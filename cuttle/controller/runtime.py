@@ -47,6 +47,12 @@ class Controller:
         # availability is checked, but nothing is loaded or unloaded.
         return ADAPTERS.get(backend) or ADAPTERS["generic"]
 
+    def _adapter_for(self, placement: dict):
+        """Kind-aware: supervised placements use the supervised adapter."""
+        if self._is_supervised(placement):
+            return ADAPTERS["supervised"]
+        return self._adapter(placement["backend"])
+
     def _is_supervised(self, placement: dict) -> bool:
         return placement.get("kind") == "supervised"
 
@@ -84,11 +90,11 @@ class Controller:
         return bool(out.stdout.strip())
 
     def _placement_models(self, placement: dict) -> list:
-        adapter = self._adapter(placement["backend"])
+        adapter = self._adapter_for(placement)
         return adapter.models(placement["control_url"])
 
     def _available(self, placement: dict) -> list[str]:
-        adapter = self._adapter(placement["backend"])
+        adapter = self._adapter_for(placement)
         fn = getattr(adapter, "available", None)
         if fn:
             return fn(placement["control_url"])
@@ -100,7 +106,7 @@ class Controller:
         for name, model in self.models.items():
             for placement in model.get("placements", []):
                 key = f"{placement['host']}/{placement['backend']}"
-                adapter = self._adapter(placement["backend"])
+                adapter = self._adapter_for(placement)
                 entry = hosts.setdefault(
                     key,
                     {
@@ -346,7 +352,7 @@ class Controller:
         if check_only:
             errors: list[str] = []
             for placement in placements:
-                adapter = self._adapter(placement["backend"])
+                adapter = self._adapter_for(placement)
                 try:
                     avail = self._available(placement)
                 except Exception as exc:  # noqa: BLE001
@@ -372,7 +378,7 @@ class Controller:
                 continue
             if self._is_supervised(placement):
                 return self._ensure_supervised(placement, wait)
-            adapter = self._adapter(placement["backend"])
+            adapter = self._adapter_for(placement)
             if placement["backend"] == "omlx":
                 return self._ensure_omlx(placement, placement["model_id"], wait)
             try:
