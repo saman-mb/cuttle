@@ -63,10 +63,7 @@ body.nav-collapsed #app { grid-template-columns: 64px minmax(0, 1fr); }
   letter-spacing: 0.3px;
   padding: 0 8px;
 }
-.brand-mark {
-  width: 22px; height: 22px; border-radius: 6px;
-  background: linear-gradient(135deg, var(--accent), var(--green));
-}
+.brand-logo { width: 28px; height: 28px; border-radius: 7px; flex: 0 0 auto; }
 
 #nav { display: flex; flex-direction: column; gap: 4px; }
 .nav-item {

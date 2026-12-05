@@ -1,6 +1,21 @@
-# llmcluster
+<p align="center">
+  <img src="docs/assets/readme-header.png" alt="Pixel-art observatory and home lab at night, with servers connected to the stars" width="100%">
+</p>
 
-**Site-as-code for heterogeneous home LLM clusters.**
+<p align="center">
+  <img src="docs/assets/logo.png" alt="llmcluster logo" width="112">
+</p>
+
+<h1 align="center">llmcluster</h1>
+
+<p align="center">
+  <a href="https://github.com/saman-mb/local-llm-cluster/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/local-llm-cluster/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB.svg" alt="Python 3.11+"></a>
+  <img src="https://img.shields.io/badge/status-v0.1-orange.svg" alt="Status: v0.1">
+</p>
+
+<p align="center"><strong>Site-as-code for heterogeneous home LLM clusters.</strong></p>
 
 One `site.yaml` describing your hosts, models, placements and routing policy.
 `llmcluster` renders the configs for the tools you already run — LiteLLM,
