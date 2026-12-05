@@ -105,29 +105,68 @@ class Controller:
 
         act = omlx.activity(base)
         ceiling = act.max_bytes
-        need = act.used_bytes + target.size_bytes + int(self.headroom_gb * 1024**3) - ceiling
         evicted: list[str] = []
-        if need > 0 and ceiling:
-            if act.active_requests > 0:
+
+        # Per-model active request check: find which models are busy.
+        busy_models: list[str] = []
+        for am in act.raw.get("models", []):
+            if int(am.get("active_requests", 0)) > 0:
+                busy_models.append(am.get("id", ""))
+
+        # Solo-model detection: target needs >60% of the ceiling.
+        # Generic: works for any model on any host, not just GLM-5.3 on a Studio.
+        solo = target.size_bytes > ceiling * 0.6 if ceiling else False
+
+        if solo:
+            # Solo models require ALL memory. Refuse if anything is active.
+            if busy_models:
                 return 409, {
                     "model": model_id,
                     "backend": "omlx",
-                    "error": "busy: active requests; cannot evict",
+                    "error": "busy: solo model requires all memory; other models have active requests",
+                    "busy_models": busy_models,
                 }
-            candidates = [
-                m for m in models
-                if m.loaded and m.id != model_id and not m.pinned and not m.is_default
-            ]
-            candidates.sort(key=lambda m: _parse_ts(m.last_access) or 0)
-            used = act.used_bytes
-            for m in candidates:
-                if used + target.size_bytes + int(self.headroom_gb * 1024**3) <= ceiling:
-                    break
-                omlx.unload(base, m.id)
-                used -= m.size_bytes
-                evicted.append(m.id)
+            # Unload ALL other non-pinned, non-default models.
+            for m in models:
+                if m.loaded and m.id != model_id and not m.pinned and not m.is_default:
+                    try:
+                        omlx.unload(base, m.id)
+                        evicted.append(m.id)
+                    except Exception:
+                        pass
+            # Give the OS a moment to actually free the memory.
+            time.sleep(2)
+        else:
+            # Non-solo: evict only what's needed to fit, oldest first.
+            need = act.used_bytes + target.size_bytes + int(self.headroom_gb * 1024**3) - ceiling
+            if need > 0 and ceiling:
+                if busy_models:
+                    return 409, {
+                        "model": model_id,
+                        "backend": "omlx",
+                        "error": "busy: active requests on other models; cannot evict",
+                        "busy_models": busy_models,
+                    }
+                candidates = [
+                    m for m in models
+                    if m.loaded and m.id != model_id and not m.pinned and not m.is_default
+                ]
+                candidates.sort(key=lambda m: _parse_ts(m.last_access) or 0)
+                used = act.used_bytes
+                for m in candidates:
+                    if used + target.size_bytes + int(self.headroom_gb * 1024**3) <= ceiling:
+                        break
+                    try:
+                        omlx.unload(base, m.id)
+                        used -= m.size_bytes
+                        evicted.append(m.id)
+                    except Exception:
+                        pass
 
-        omlx.load(base, model_id)
+        try:
+            omlx.load(base, model_id)
+        except Exception as exc:
+            return 500, {"model": model_id, "backend": "omlx", "status": "failed", "evicted": evicted, "error": str(exc)}
         end = time.time() + max(wait_ms, 0) / 1000.0
         while time.time() < end:
             current = next((m for m in omlx.models(base) if m.id == model_id), None)
@@ -137,6 +176,7 @@ class Controller:
                     "backend": "omlx",
                     "status": "loaded",
                     "evicted": evicted,
+                    "solo": solo,
                 }
             if current and not current.loading:
                 return 500, {
@@ -144,6 +184,7 @@ class Controller:
                     "backend": "omlx",
                     "status": "failed",
                     "evicted": evicted,
+                    "solo": solo,
                 }
             time.sleep(1)
         return 202, {
@@ -151,6 +192,7 @@ class Controller:
             "backend": "omlx",
             "status": "loading",
             "evicted": evicted,
+            "solo": solo,
         }
 
     def ensure(self, model: str, wait_ms: int | None = None, check_only: bool = False) -> tuple[int, dict]:
@@ -225,15 +267,26 @@ class Controller:
                 omlx = self._adapter("omlx")
                 try:
                     act = omlx.activity(base)
-                    if act.active_requests > 0:
+                    # Per-model busy check: never sweep a model with active requests.
+                    busy_ids: set[str] = {
+                        am.get("id", "")
+                        for am in act.raw.get("models", [])
+                        if int(am.get("active_requests", 0)) > 0
+                    }
+                    if busy_ids:
                         continue
                     for m in omlx.models(base):
                         if not m.loaded or m.pinned or m.is_default:
                             continue
+                        if m.id in busy_ids:
+                            continue
                         ts = _parse_ts(m.last_access)
                         if ts is not None and now - ts > idle * 60:
-                            omlx.unload(base, m.id)
-                            unloaded.append({"id": m.id, "idle_s": int(now - ts)})
+                            try:
+                                omlx.unload(base, m.id)
+                                unloaded.append({"id": m.id, "idle_s": int(now - ts)})
+                            except Exception as exc:
+                                unloaded.append({"id": m.id, "error": str(exc)})
                 except Exception as exc:  # noqa: BLE001
                     unloaded.append({"backend": base, "error": str(exc)})
         return {"unloaded": unloaded, "idle_minutes": idle}
@@ -245,8 +298,29 @@ class Controller:
         for placement in self.models[model].get("placements", []):
             if placement["backend"] != "omlx":
                 continue
+            omlx = self._adapter("omlx")
+            base = placement["control_url"]
+
+            # Guard: never unload a model with active requests.
             try:
-                self._adapter("omlx").unload(placement["control_url"], placement["model_id"])
+                for m in omlx.models(base):
+                    if m.id == placement["model_id"] and m.loaded:
+                        # Check per-model activity via the admin API
+                        act = omlx.activity(base)
+                        for am in act.raw.get("models", []):
+                            if am.get("id") == placement["model_id"]:
+                                if int(am.get("active_requests", 0)) > 0:
+                                    return 409, {
+                                        "model": model,
+                                        "error": "busy: model has active requests; refusing to unload",
+                                        "active_requests": am.get("active_requests"),
+                                    }
+                        break
+            except Exception:
+                pass  # if we can't check activity, proceed (oMLX may handle it)
+
+            try:
+                omlx.unload(base, placement["model_id"])
                 return 200, {"model": model, "status": "unloaded"}
             except Exception as exc:  # noqa: BLE001
                 return 500, {"model": model, "error": str(exc)}
