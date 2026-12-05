@@ -5,7 +5,7 @@ const $ = (sel) => document.querySelector(sel);
 const TIER_ORDER = ["trivial", "normal", "heavy", "extreme"];
 const TIER_COLOR = { trivial: "#3ECF8E", normal: "#5B9DF5", heavy: "#E0B252", extreme: "#F0716E" };
 
-const state = { selected: null, lastSnapshot: "" };
+const state = { selected: null, lastSnapshot: "", idleMinutes: 15 };
 
 // ── helpers ───────────────────────────────────────────────────
 
@@ -118,6 +118,8 @@ function renderState(data) {
 }
 
 function renderTopbar(data, idx) {
+  state.idleMinutes = data.idle_minutes ?? 15;
+  $("#sweep-btn").title = `Unload models that haven't served a request in ${state.idleMinutes} minutes (s)`;
   const hosts = Object.keys(idx.machines);
   const resident = hosts.reduce((s, h) => s + idx.machines[h].resident, 0);
   const capacity = hosts.reduce((s, h) => s + idx.machines[h].capacity, 0);
@@ -316,16 +318,19 @@ $("#route-form").addEventListener("submit", async (e) => {
   }
 });
 
-// ── sweep ─────────────────────────────────────────────────────
+// ── free memory (sweep) ───────────────────────────────────────
 
-$("#sweep-btn").onclick = async () => {
-  addActivity("sweep triggered");
-  const result = await doAction("sweep", { idle_minutes: 0 });
+async function freeMemory() {
+  const idle = state.idleMinutes ?? 15;
+  addActivity(`free memory: unloading models idle ${idle}+ min`);
+  const result = await doAction("sweep", { idle_minutes: idle });
   const unloaded = result.body?.unloaded || [];
-  addActivity(`sweep: ${unloaded.length} model(s) unloaded`);
+  addActivity(unloaded.length ? `freed: ${unloaded.join(", ")}` : "nothing idle to unload");
   state.lastSnapshot = "";
   fetchState();
-};
+}
+
+$("#sweep-btn").onclick = freeMemory;
 
 // ── activity feed ─────────────────────────────────────────────
 
@@ -342,6 +347,7 @@ function addActivity(text) {
 // ── keyboard ──────────────────────────────────────────────────
 
 document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return; // never hijack browser shortcuts (⌘R, ⌘F, …)
   if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
   switch (e.key) {
     case "k":
@@ -351,14 +357,14 @@ document.addEventListener("keydown", (e) => {
       if (state.selected) doAction("ensure", { model: state.selected }).then(() => { state.lastSnapshot = ""; fetchState(); });
       break;
     case "s":
-      doAction("sweep", { idle_minutes: 0 }).then(() => { state.lastSnapshot = ""; fetchState(); });
+      freeMemory();
       break;
     case "r":
       e.preventDefault();
       $("#route-input").focus();
       break;
     case "?":
-      alert("k = unload selected · l = load selected · s = sweep · r = route test · click a model to select");
+      alert("k = unload selected · l = load selected · s = free memory · r = route test · click a model to select");
       break;
   }
 });

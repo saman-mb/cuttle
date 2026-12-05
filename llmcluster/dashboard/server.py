@@ -65,6 +65,7 @@ class Dashboard:
                 if resp.status == 200:
                     ctrl = await resp.json()
                     state["hosts"] = ctrl.get("backends", {})
+                    state["idle_minutes"] = ctrl.get("idle_minutes", 15)
         except Exception:
             state["controller"] = "unreachable"
 
