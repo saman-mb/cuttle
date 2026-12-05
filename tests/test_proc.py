@@ -46,8 +46,8 @@ def test_adopt_returns_none_for_dead_process(run_dir):
 def test_adopt_rejects_cmdline_mismatch(run_dir):
     info = proc.spawn("t-real", ["sleep", "300"])
     meta = run_dir / "t-real.json"
-    meta.write_text(meta.read_text().replace('"sleep"', '"not-sleep"'))
-    # pid alive but cmdline doesn't match → not ours, never signal it
+    meta.write_text(meta.read_text().replace('"300"', '"999"'))
+    # pid alive but arguments don't match → not ours, never signal it
     assert proc.adopt("t-real") is None
     os.kill(info.pid, signal.SIGTERM)  # cleanup by hand
 

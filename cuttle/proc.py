@@ -71,17 +71,22 @@ def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> Proc
 
 
 def _live_process(meta: dict[str, Any]) -> psutil.Process | None:
-    """The pid's live process, only if the cmdline matches the record."""
+    """The pid's live process, only if the cmdline matches the record.
+
+    Compares arguments only (argv[1:]): on macOS psutil reports the resolved
+    framework binary in argv[0], so the spawn-time executable path never
+    matches. Processes spawned without arguments cannot be safely adopted.
+    """
     try:
         p = psutil.Process(int(meta["pid"]))
         if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
             return None
-        live = " ".join(p.cmdline())
-        recorded = " ".join(meta.get("argv", []))
-        if recorded and recorded not in live:
+        live = " ".join(p.cmdline()[1:])
+        recorded = " ".join(meta.get("argv", [])[1:])
+        if not recorded or recorded not in live:
             return None
         return p
-    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError, IndexError):
         return None
 
 
