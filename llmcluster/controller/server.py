@@ -23,7 +23,7 @@ def build_config(site_path: str | None = None, config_path: str | None = None) -
     return render_controller(site)
 
 
-def make_handler(controller: Controller):
+def make_handler(controller: Controller, site_path: str | None = None):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, payload: Any) -> None:
             body = json.dumps(payload).encode()
@@ -42,6 +42,11 @@ def make_handler(controller: Controller):
             try:
                 if path in ("/healthz", "/"):
                     return self._send(200, {"status": "ok"})
+                if path == "/reload":
+                    if not site_path:
+                        return self._send(400, {"error": "controller started without --site"})
+                    controller.reload(build_config(site_path=site_path))
+                    return self._send(200, {"ok": True})
                 if path == "/state":
                     return self._send(200, controller.state())
                 if path == "/ensure":
@@ -96,11 +101,12 @@ def run_server(
     host: str = "127.0.0.1",
     port: int = 8099,
     sweep_seconds: float | None = None,
+    site_path: str | None = None,
 ) -> None:
     seconds = sweep_seconds if sweep_seconds is not None else float(
         controller.config.get("sweep_seconds", 60)
     )
     threading.Thread(target=_sweeper, args=(controller, seconds), daemon=True).start()
-    server = ThreadingHTTPServer((host, port), make_handler(controller))
+    server = ThreadingHTTPServer((host, port), make_handler(controller, site_path=site_path))
     print(f"llmcluster controller on {host}:{port} (sweep {seconds}s)", flush=True)
     server.serve_forever()

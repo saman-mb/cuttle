@@ -46,6 +46,13 @@ Both paths are independent and optional: use `model: auto` on the gateway
 for every OpenAI client, or install the Pi extension for session stickiness,
 or both, or neither.
 
+## Requirements
+
+- Python 3.11+
+- Docker with Compose v2 (Docker Desktop on macOS/Windows; Docker Engine + the compose plugin on Linux)
+- At least one inference backend, running and reachable from Docker: oMLX, llama.cpp / llama-swap, Ollama, vLLM, LM Studio, or MTPLX. A cloud-only site works too.
+- Optional: a Kev-9B classifier on `:9931`. Without it, auto-routing falls back to the default tier.
+
 ## Quickstart
 
 ```bash
@@ -53,22 +60,28 @@ git clone https://github.com/saman-mb/local-llm-cluster
 cd local-llm-cluster
 
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e .
 
-cp examples/single-mac/site.yaml site.yaml
+# Detect this machine and the backends that are already running.
+# Review the generated file: model ids, paths, and memory sizes are best-effort.
+llmcluster probe > site.yaml
 llmcluster validate site.yaml
+
 llmcluster render site.yaml --out rendered
 cp rendered/litellm.yaml docker/litellm.yaml
 
+cp .env.example .env        # add cloud API keys if you use cloud models
 docker compose -f docker/compose.yml up -d --build
+
+llmcluster doctor site.yaml  # gateway + backend health
+open http://localhost:8080   # dashboard
 ```
+
+If `probe` reports no backends, start one first (for example `ollama serve`) or edit `site.yaml` by hand. `probe` writes `replace-me` in that case so the file still validates.
 
 Then:
 
 ```bash
-# Dashboard: memory map, kill models, route test
-open http://localhost:8080
-
 # Auto-routing for any OpenAI client
 curl -s -H "Authorization: Bearer sk-local-gateway" \
   -H "Content-Type: application/json" \
@@ -76,11 +89,27 @@ curl -s -H "Authorization: Bearer sk-local-gateway" \
   -d '{"model":"auto","messages":[{"role":"user","content":"Say OK"}]}'
 
 # See where a prompt would land
-llmcluster route --site site.yaml --prompt "fix this failing test"
+llmcluster route site.yaml --prompt "fix this failing test"
 
 # Optional: Pi extension for session stickiness
 llmcluster harness install pi --site site.yaml
 ```
+
+## Editing configuration
+
+The dashboard's **Settings** view edits `site.yaml` in place:
+
+- **Routing tiers** — which models belong to trivial / normal / heavy / extreme.
+- **Policy** — idle eviction minutes, memory headroom, default tier.
+- **Advanced** — the full `site.yaml`, with validation and timestamped backups.
+
+Saves are validated first, written with a backup in `backups/`, then the router and controller reload automatically. Model, host, or placement changes need LiteLLM restarted as well:
+
+```bash
+docker compose -f docker/compose.yml restart litellm
+```
+
+The dashboard is bound to `127.0.0.1` and writes only `site.yaml`.
 
 ## Commands
 
@@ -91,10 +120,34 @@ llmcluster harness install pi --site site.yaml
 | `render <site> --out DIR` | Emit LiteLLM/llama-swap/controller/harness configs |
 | `doctor <site>` | Check gateway and backend health |
 | `controller --site <site>` | Run the lifecycle controller on `:8099` |
-| `router --site <site>` | Run the auto-routing proxy on `:4000` |
+| `router <site>` | Run the auto-routing proxy on `:4000` |
 | `dashboard --site <site>` | Run the cluster dashboard on `:8080` |
-| `route --site <site> --prompt "…"` | Show where a prompt would be routed |
+| `route <site> --prompt "…"` | Show where a prompt would be routed |
 | `harness install pi --site <site>` | Install the Pi router extension |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Dashboard says **controller offline** | `docker compose -f docker/compose.yml ps` and `logs dashboard`. The compose file already points the dashboard at `http://llmcluster-controller:8099`. |
+| Dashboard is empty / no machines | The controller cannot reach a backend. Backends on the same machine must be reachable as `host.docker.internal`, not `localhost`, from containers. |
+| Router always picks the default tier | The classifier is not reachable from inside the router container. Set `CLASSIFIER_URL` for the router, e.g. `CLASSIFIER_URL=http://host.docker.internal:9931/v1` on macOS/Windows. Without a classifier this is expected and harmless. |
+| Cloud models return 401 | Put the provider key in `.env` (see `.env.example`) and restart: `docker compose -f docker/compose.yml up -d`. |
+| `docker compose` says port is already allocated | Change the host side of `4000`, `4001`, `8080`, or `8099` in `docker/compose.yml`. |
+| Settings save fails | The dashboard needs `site.yaml` mounted read-write and a writable backups directory; the provided compose file mounts both. |
+| Model loads but requests 404 | The `model_id` in `site.yaml` must match the backend's own model id. Fix it, then `llmcluster render` and restart LiteLLM. |
+
+## Upgrading
+
+```bash
+git pull
+. .venv/bin/activate && pip install -e .
+llmcluster render site.yaml --out rendered
+cp rendered/litellm.yaml docker/litellm.yaml
+docker compose -f docker/compose.yml up -d --build
+```
+
+Stop with `docker compose -f docker/compose.yml down`. Add `-v` only if you also want to delete the LiteLLM Postgres volume.
 
 ## Routing
 
@@ -131,7 +184,7 @@ tests/                 schema, golden renders, controller/router unit tests
 ## Status / roadmap
 
 - v0.1: schema + renderer + controller + router + dashboard
-- v0.2: planner intelligence, Ollama/vLLM adapters, benchmark catalog
+- v0.2: deeper Ollama/vLLM lifecycle (keep_alive, load/unload), planner intelligence, benchmark catalog
 - v0.3: multi-arch images, community example gallery
 
 ## License

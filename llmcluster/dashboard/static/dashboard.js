@@ -14,6 +14,7 @@ const state = {
   chartPoints: [],
   idx: null,
   data: null,
+  configLoaded: false,
 };
 
 // ── helpers ───────────────────────────────────────────────────
@@ -446,6 +447,128 @@ async function freeMemory() {
 
 $("#sweep-btn").onclick = freeMemory;
 
+// ── settings ──────────────────────────────────────────────────
+
+async function postConfig(path, payload) {
+  try {
+    const resp = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const body = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, status: resp.status, body };
+  } catch (err) {
+    return { ok: false, status: 0, body: { errors: [String(err)] } };
+  }
+}
+
+async function loadConfig(force = false) {
+  if (state.configLoaded && !force) return;
+  const resp = await fetch("/api/config");
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showConfigErrors(body.errors || ["Could not read site.yaml"]);
+    return;
+  }
+  state.configLoaded = true;
+  renderSettings(body);
+}
+
+function renderSettings(cfg) {
+  $("#settings-path").textContent = cfg.path || "";
+  const tiers = cfg.data.routing?.tiers || {};
+  const policy = cfg.data.routing?.policy || {};
+  const names = Object.keys(cfg.data.models || {});
+
+  const head = `<div class="matrix-row head"><span>Model</span>${TIER_ORDER.map((t) => `<span class="matrix-cell">${t}</span>`).join("")}</div>`;
+  const rows = names.map((name) => {
+    const cells = TIER_ORDER.map((t) => {
+      const on = (tiers[t] || []).includes(name) ? "checked" : "";
+      return `<span class="matrix-cell"><input type="checkbox" data-model="${esc(name)}" data-tier="${t}" ${on} aria-label="${esc(name)} in ${t}"></span>`;
+    }).join("");
+    return `<div class="matrix-row"><span class="m-name" title="${esc(name)}">${esc(name)}</span>${cells}</div>`;
+  }).join("");
+  $("#tier-matrix").innerHTML = head + rows;
+
+  $("#policy-idle").value = policy.idle_minutes ?? 15;
+  $("#policy-headroom").value = policy.headroom_gb ?? 8;
+  const sel = $("#policy-tier");
+  sel.innerHTML = TIER_ORDER.map((t) =>
+    `<option value="${t}" ${policy.default_tier === t ? "selected" : ""}>${t}</option>`).join("");
+
+  $("#config-yaml").value = cfg.yaml || "";
+  showConfigErrors([]);
+  const banner = $("#settings-banner");
+  banner.classList.add("hidden");
+}
+
+function showConfigErrors(errors) {
+  const box = $("#config-errors");
+  if (!errors || !errors.length) { box.classList.add("hidden"); box.textContent = ""; return; }
+  box.classList.remove("hidden");
+  box.textContent = errors.join("\n");
+}
+
+function configSaved(result) {
+  if (!result.ok) {
+    showConfigErrors(result.body?.errors || [result.body?.error || "Save failed"]);
+    toast("Settings not saved", "err");
+    return;
+  }
+  showConfigErrors([]);
+  const reloadFails = Object.entries(result.body?.reloads || {})
+    .filter(([, v]) => v.status !== 200)
+    .map(([k]) => k);
+  const banner = $("#settings-banner");
+  banner.classList.remove("hidden", "ok");
+  if (result.body?.restart_required) {
+    banner.textContent = "Saved. Model, host, or placement changes need LiteLLM restarted: docker compose restart litellm";
+    banner.classList.remove("ok");
+  } else if (reloadFails.length) {
+    banner.textContent = `Saved, but these services did not reload: ${reloadFails.join(", ")}. Restart them to apply.`;
+  } else {
+    banner.textContent = "Saved. Router and controller reloaded — changes are live.";
+    banner.classList.add("ok");
+  }
+  toast("Settings saved", "ok");
+  addActivity("settings updated");
+  state.configLoaded = false;
+  state.lastSnapshot = "";
+  loadConfig(true);
+  fetchState();
+}
+
+$("#save-tiers").onclick = async () => {
+  const tiers = Object.fromEntries(TIER_ORDER.map((t) => [t, []]));
+  document.querySelectorAll("#tier-matrix input[type=checkbox]").forEach((cb) => {
+    if (cb.checked) tiers[cb.dataset.tier].push(cb.dataset.model);
+  });
+  configSaved(await postConfig("/api/config/tiers", { tiers }));
+};
+
+$("#save-policy").onclick = async () => {
+  const policy = {
+    idle_minutes: Number($("#policy-idle").value),
+    headroom_gb: Number($("#policy-headroom").value),
+    default_tier: $("#policy-tier").value,
+  };
+  configSaved(await postConfig("/api/config/policy", { policy }));
+};
+
+$("#reload-config").onclick = () => { state.configLoaded = false; loadConfig(true); toast("Reloaded site.yaml from disk", "ok"); };
+
+$("#validate-config").onclick = async () => {
+  const result = await postConfig("/api/config/validate", { yaml: $("#config-yaml").value });
+  if (result.ok) { showConfigErrors([]); toast("Valid configuration", "ok"); }
+  else { showConfigErrors(result.body?.errors || ["Invalid configuration"]); toast("Validation failed", "err"); }
+};
+
+$("#save-config").onclick = async () => {
+  const result = await postConfig("/api/config", { yaml: $("#config-yaml").value });
+  configSaved(result);
+};
+
 // ── routing test ──────────────────────────────────────────────
 
 const PREFLIGHT_TEXT = {
@@ -589,6 +712,7 @@ const VIEWS = {
   models: ["models"],
   routing: ["routing"],
   activity: ["activity"],
+  settings: ["settings"],
 };
 
 function setView(name, updateHash = true) {
@@ -601,6 +725,7 @@ function setView(name, updateHash = true) {
   if (updateHash) history.replaceState(null, "", "#" + name);
   window.scrollTo({ top: 0 });
   if (name === "fleet") renderChart();
+  if (name === "settings" && !state.configLoaded) loadConfig();
 }
 
 document.querySelectorAll(".nav-item").forEach((a) => {

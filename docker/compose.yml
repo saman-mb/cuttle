@@ -14,7 +14,14 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - litellm
+      litellm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
 
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
@@ -27,8 +34,16 @@ services:
     command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-local-gateway}
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 18
+      start_period: 30s
 
   llmcluster-controller:
     build:
@@ -42,6 +57,12 @@ services:
       - ../site.yaml:/app/site.yaml:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
 
   dashboard:
     build:
@@ -52,9 +73,27 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ../site.yaml:/app/site.yaml:ro
+      - ../site.yaml:/app/site.yaml:rw
+      - ../backups:/backups
+    environment:
+      LLMCLUSTER_BACKUP_DIR: /backups
+    command:
+      - "--site"
+      - "/app/site.yaml"
+      - "--controller-url"
+      - "http://llmcluster-controller:8099"
+      - "--litellm-url"
+      - "http://router:4000"
+      - "--router-url"
+      - "http://router:4000"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - llmcluster-controller
-      - router
+      llmcluster-controller:
+        condition: service_healthy
+      router:
+        condition: service_healthy

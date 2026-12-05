@@ -13,6 +13,15 @@ import aiohttp
 from aiohttp import web
 import jinja2
 
+from .config import (
+    ConfigError,
+    dump_config,
+    parse_and_validate,
+    read_config,
+    structure_changed,
+    write_config,
+)
+
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -144,6 +153,51 @@ class Dashboard:
                 return {"status": 500, "body": {"error": str(exc)}}
         return {"status": 400, "body": {"error": f"unknown action {name}"}}
 
+    # ── config ───────────────────────────────────────────────────
+    async def reload_services(self) -> dict[str, Any]:
+        session = await self._get_session()
+        out: dict[str, Any] = {}
+        for name, url in (("router", self.router_url), ("controller", self.controller_url)):
+            try:
+                async with session.post(f"{url}/reload", timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    out[name] = {"status": resp.status, "body": await resp.json()}
+            except Exception as exc:  # noqa: BLE001
+                out[name] = {"status": 0, "error": str(exc)}
+        return out
+
+    async def save_config(self, text: str) -> dict[str, Any]:
+        if not self.site_path:
+            raise ConfigError(["dashboard started without --site; editing is unavailable"])
+        old = read_config(self.site_path)
+        data = parse_and_validate(self.site_path, text)
+        backup = write_config(self.site_path, text)
+        self.load_site_models()
+        return {
+            "ok": True,
+            "backup": backup,
+            "restart_required": structure_changed(old["data"], data),
+            "reloads": await self.reload_services(),
+        }
+
+    async def save_tiers(self, tiers: dict[str, list[str]]) -> dict[str, Any]:
+        cfg = read_config(self.site_path)
+        data = cfg["data"]
+        data.setdefault("routing", {})["tiers"] = tiers
+        return await self.save_config(dump_config(data))
+
+    async def save_policy(self, policy: dict[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "idle_minutes", "headroom_gb", "default_tier", "overflow",
+            "hysteresis_confidence", "fail_open",
+        }
+        cfg = read_config(self.site_path)
+        data = cfg["data"]
+        current = data.setdefault("routing", {}).setdefault("policy", {})
+        for key, value in policy.items():
+            if key in allowed:
+                current[key] = value
+        return await self.save_config(dump_config(data))
+
 
 # ── handlers ──────────────────────────────────────────────────────
 
@@ -177,6 +231,55 @@ async def handle_api_action(request: web.Request) -> web.Response:
     return web.json_response(result, status=result.get("status", 200))
 
 
+async def handle_api_config(request: web.Request) -> web.Response:
+    dash: Dashboard = request.app["dashboard"]
+    if not dash.site_path:
+        return web.json_response({"errors": ["dashboard started without --site"]}, status=400)
+    try:
+        cfg = read_config(dash.site_path)
+    except ConfigError as exc:
+        return web.json_response({"errors": exc.errors}, status=400)
+    return web.json_response(cfg)
+
+
+async def _save(request: web.Request, operation) -> web.Response:
+    dash: Dashboard = request.app["dashboard"]
+    if not dash.site_path:
+        return web.json_response({"errors": ["dashboard started without --site"]}, status=400)
+    body = await request.json()
+    try:
+        result = await operation(dash, body)
+    except ConfigError as exc:
+        return web.json_response({"errors": exc.errors}, status=400)
+    except OSError as exc:
+        return web.json_response({"errors": [f"cannot write site.yaml: {exc}"]}, status=500)
+    return web.json_response(result)
+
+
+async def handle_api_config_save(request: web.Request) -> web.Response:
+    return await _save(request, lambda dash, body: dash.save_config(body.get("yaml", "")))
+
+
+async def handle_api_tiers(request: web.Request) -> web.Response:
+    return await _save(request, lambda dash, body: dash.save_tiers(body.get("tiers", {})))
+
+
+async def handle_api_policy(request: web.Request) -> web.Response:
+    return await _save(request, lambda dash, body: dash.save_policy(body.get("policy", {})))
+
+
+async def handle_api_config_validate(request: web.Request) -> web.Response:
+    dash: Dashboard = request.app["dashboard"]
+    if not dash.site_path:
+        return web.json_response({"errors": ["dashboard started without --site"]}, status=400)
+    body = await request.json()
+    try:
+        parse_and_validate(dash.site_path, body.get("yaml", ""))
+    except ConfigError as exc:
+        return web.json_response({"errors": exc.errors}, status=400)
+    return web.json_response({"ok": True})
+
+
 def create_app(
     controller_url: str,
     litellm_url: str,
@@ -190,6 +293,11 @@ def create_app(
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/state", handle_api_state)
+    app.router.add_get("/api/config", handle_api_config)
+    app.router.add_post("/api/config", handle_api_config_save)
+    app.router.add_post("/api/config/validate", handle_api_config_validate)
+    app.router.add_post("/api/config/tiers", handle_api_tiers)
+    app.router.add_post("/api/config/policy", handle_api_policy)
     app.router.add_post("/api/action/{name}", handle_api_action)
     app.router.add_static("/static/", STATIC_DIR)
 

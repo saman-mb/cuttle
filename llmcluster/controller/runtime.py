@@ -32,15 +32,30 @@ class Controller:
         self.headroom_gb = float(config.get("headroom_gb", 8))
         self.wait_ms_default = int(config.get("wait_ms", {}).get("normal", 6000))
 
+    def reload(self, config: dict[str, Any]) -> None:
+        """Apply edited site config without restarting the controller."""
+        self.config = config
+        self.models = config.get("models", {})
+        self.idle_minutes = float(config.get("idle_minutes", 15))
+        self.headroom_gb = float(config.get("headroom_gb", 8))
+        self.wait_ms_default = int(config.get("wait_ms", {}).get("normal", 6000))
+
     # ---- adapters -----------------------------------------------------
     def _adapter(self, backend: str):
-        return ADAPTERS.get(backend)
+        # Unknown/self-managed backends fall back to the generic adapter:
+        # availability is checked, but nothing is loaded or unloaded.
+        return ADAPTERS.get(backend) or ADAPTERS["generic"]
 
     def _placement_models(self, placement: dict) -> list:
         adapter = self._adapter(placement["backend"])
-        if not adapter:
-            return []
         return adapter.models(placement["control_url"])
+
+    def _available(self, placement: dict) -> list[str]:
+        adapter = self._adapter(placement["backend"])
+        fn = getattr(adapter, "available", None)
+        if fn:
+            return fn(placement["control_url"])
+        return [m.id for m in adapter.models(placement["control_url"]) if m.loaded]
 
     # ---- state --------------------------------------------------------
     def state(self) -> dict[str, Any]:
@@ -212,18 +227,20 @@ class Controller:
             errors: list[str] = []
             for placement in placements:
                 adapter = self._adapter(placement["backend"])
-                if not adapter:
-                    continue
                 try:
-                    loaded = [m.id for m in adapter.models(placement["control_url"]) if m.loaded]
+                    avail = self._available(placement)
                 except Exception as exc:  # noqa: BLE001
                     errors.append(str(exc))
                     continue
-                if placement["model_id"] in loaded:
+                if placement["model_id"] in avail:
+                    status = "loaded" if any(
+                        m.id == placement["model_id"] and m.loaded
+                        for m in adapter.models(placement["control_url"])
+                    ) else "available"
                     return 200, {
                         "model": model,
                         "backend": placement["backend"],
-                        "status": "loaded",
+                        "status": status,
                     }
             detail = {"model": model, "status": "unavailable"}
             if errors:
@@ -234,25 +251,30 @@ class Controller:
             if placement.get("manual"):
                 continue
             adapter = self._adapter(placement["backend"])
-            if not adapter:
-                continue
             if placement["backend"] == "omlx":
                 return self._ensure_omlx(placement, placement["model_id"], wait)
             try:
-                loaded = [m.id for m in adapter.models(placement["control_url"]) if m.loaded]
+                avail = self._available(placement)
             except Exception as exc:  # noqa: BLE001
                 return 503, {"model": model, "backend": placement["backend"], "error": str(exc)}
-            if placement["model_id"] in loaded:
+            if placement["model_id"] in avail:
+                try:
+                    loaded = any(
+                        m.id == placement["model_id"] and m.loaded
+                        for m in adapter.models(placement["control_url"])
+                    )
+                except Exception:  # noqa: BLE001
+                    loaded = False
                 return 200, {
                     "model": model,
                     "backend": placement["backend"],
-                    "status": "loaded",
+                    "status": "loaded" if loaded else "available",
                 }
             return 409, {
                 "model": model,
                 "backend": placement["backend"],
                 "status": "unavailable",
-                "error": f"{placement['backend']} cannot load models on demand",
+                "error": f"{placement['backend']} does not list model {placement['model_id']}",
             }
         return 409, {"model": model, "status": "no_controllable_placement", "error": "no backend can load this model"}
 

@@ -15,3 +15,7 @@ def models(base: str) -> list[BackendModel]:
 
 def activity(base: str) -> BackendActivity:
     return BackendActivity()
+
+
+def available(base: str) -> list[str]:
+    return [m.id for m in models(base)]

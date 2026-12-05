@@ -21,6 +21,7 @@ import aiohttp
 from aiohttp import web
 
 from .config import routing_config
+from ..schema import SiteError, load_and_validate
 
 
 class Router:
@@ -55,6 +56,20 @@ class Router:
         self.decision_log_path = Path(
             os.environ.get("LLMCLUSTER_DECISION_LOG", "/tmp/llmcluster-decisions.jsonl")
         )
+
+    def apply_config(self, config: dict[str, Any]) -> None:
+        """Swap routing rules in place so edits apply without a restart."""
+        self.config = config
+        self.tier_order = config["tier_order"]
+        self.tiers = config["tiers"]
+        self.criteria = config["criteria"]
+        self.default_tier = config["default_tier"]
+        self.wait_ms = config["wait_ms"]
+        self.fail_open = config["fail_open"]
+        self.classifier_url = os.environ.get(
+            "CLASSIFIER_URL", config.get("classifier_url", "")
+        ).rstrip("/")
+        self.classifier_model = config.get("classifier_model", "")
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -239,6 +254,19 @@ async def handle_healthz(request: web.Request) -> web.Response:
     return web.json_response(router.health())
 
 
+async def handle_reload(request: web.Request) -> web.Response:
+    router: Router = request.app["router"]
+    site_path = request.app.get("site_path")
+    if not site_path:
+        return web.json_response({"error": "router started without --site"}, status=400)
+    try:
+        site = load_and_validate(site_path)
+    except SiteError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    router.apply_config(routing_config(site))
+    return web.json_response({"ok": True, "tiers": router.tier_order})
+
+
 async def handle_chat_completions(request: web.Request) -> web.StreamResponse:
     router: Router = request.app["router"]
     router.counters["requests_total"] += 1
@@ -334,20 +362,33 @@ async def handle_passthrough(request: web.Request) -> web.StreamResponse:
         return proxy_resp
 
 
-def create_app(config: dict[str, Any], litellm_url: str, port: int = 4000) -> web.Application:
+def create_app(
+    config: dict[str, Any],
+    litellm_url: str,
+    port: int = 4000,
+    site_path: str | None = None,
+) -> web.Application:
     router = Router(config, litellm_url, port)
     app = web.Application()
     app["router"] = router
+    app["site_path"] = site_path
 
     app.router.add_post("/route", handle_route)
     app.router.add_get("/healthz", handle_healthz)
+    app.router.add_post("/reload", handle_reload)
     app.router.add_post("/v1/chat/completions", handle_chat_completions)
     app.router.add_route("*", "/{tail:.*}", handle_passthrough)
 
     return app
 
 
-def run_router(config: dict[str, Any], litellm_url: str, host: str = "0.0.0.0", port: int = 4000):
-    app = create_app(config, litellm_url, port)
+def run_router(
+    config: dict[str, Any],
+    litellm_url: str,
+    host: str = "0.0.0.0",
+    port: int = 4000,
+    site_path: str | None = None,
+):
+    app = create_app(config, litellm_url, port, site_path=site_path)
     print(f"llmcluster router on {host}:{port} → {litellm_url}", flush=True)
     web.run_app(app, host=host, port=port, print=None)

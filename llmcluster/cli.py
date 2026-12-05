@@ -63,6 +63,7 @@ def _cmd_controller(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         sweep_seconds=args.sweep_seconds,
+        site_path=args.site,
     )
     return 0
 
@@ -111,7 +112,7 @@ def _cmd_router(args: argparse.Namespace) -> int:
         return 1
     config = routing_config(site)
     from .router.server import run_router
-    run_router(config, args.litellm, host=args.host, port=args.port)
+    run_router(config, args.litellm, host=args.host, port=args.port, site_path=args.site)
     return 0
 
 

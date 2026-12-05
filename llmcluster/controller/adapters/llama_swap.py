@@ -26,5 +26,10 @@ def activity(base: str) -> BackendActivity:
     return BackendActivity()
 
 
+def available(base: str) -> list[str]:
+    data = get_json(base.rstrip("/") + "/v1/models", timeout=2)
+    return [m.get("id", "") for m in data.get("data", [])]
+
+
 def unload(base: str, model_id: str) -> None:
     post_text(base.rstrip("/") + f"/api/models/unload/{quote(model_id)}", timeout=30)

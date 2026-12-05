@@ -71,12 +71,45 @@ def detect_backends() -> dict[str, str]:
     return found
 
 
+def _get(url: str, timeout: float = 2.0):
+    with _OPENER.open(url, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def detect_models(name: str, base: str) -> list[dict]:
+    """Best-effort model inventory for a detected backend."""
+    base = base.rstrip("/")
+    try:
+        if name == "omlx":
+            data = _get(base + "/admin/api/models")
+            out = []
+            for m in data.get("models", []):
+                size = int(m.get("actual_size") or m.get("estimated_size") or 0)
+                out.append({"id": m.get("id", ""), "size_gb": round(size / 1024**3, 2) if size else None})
+            return [m for m in out if m["id"]]
+        if name == "ollama":
+            data = _get(base + "/api/tags")
+            out = []
+            for m in data.get("models", []):
+                size = int(m.get("size") or 0)
+                out.append({"id": m.get("name", ""), "size_gb": round(size / 1024**3, 2) if size else None})
+            return [m for m in out if m["id"]]
+        if name in ("llama_swap", "mtplx"):
+            data = _get(base + "/v1/models")
+            return [{"id": m.get("id", ""), "size_gb": None} for m in data.get("data", []) if m.get("id")]
+    except Exception:
+        pass
+    return []
+
+
 def probe() -> dict:
+    backends = detect_backends()
     return {
         "os": platform.system().lower(),
         "chip": detect_chip(),
         "memory_gb": detect_memory_gb(),
-        "backends": detect_backends(),
+        "backends": backends,
+        "models": {name: detect_models(name, base) for name, base in backends.items()},
     }
 
 
@@ -84,14 +117,57 @@ def starter_site(info: dict) -> dict:
     backends = info["backends"]
     host_backend: dict[str, dict] = {}
     for name, base in backends.items():
-        host_backend[name] = {"gateway_url": base + "/v1", "control_url": base}
+        entry = {"gateway_url": base + "/v1", "control_url": base}
+        if name == "llama_swap":
+            entry["launcher"] = "llama-server"
+        if name == "mtplx":
+            entry["manual"] = True
+        host_backend[name] = entry
     if not host_backend:
         host_backend["llama_swap"] = {
             "gateway_url": "http://127.0.0.1:8080/v1",
             "control_url": "http://127.0.0.1:8080",
             "launcher": "llama-server",
         }
-    first = next(iter(host_backend))
+
+    models: dict[str, dict] = {}
+    for backend, items in (info.get("models") or {}).items():
+        for item in items:
+            model_id = item["id"]
+            key = model_id
+            if key in models:
+                key = f"{model_id}@{backend}"
+            placement = {"host": "primary", "backend": backend, "model_id": model_id}
+            if backend == "llama_swap":
+                placement["model_file"] = f"/path/to/{model_id.split('/')[-1]}.gguf"
+            models[key] = {
+                "memory_gb": item.get("size_gb") or 1,
+                "placements": [placement],
+            }
+
+    if not models:
+        first = next(iter(host_backend))
+        placement = {"host": "primary", "backend": first, "model_id": "replace-me"}
+        if first == "llama_swap":
+            placement["model_file"] = "/path/to/replace-me.gguf"
+        models["replace-me"] = {"memory_gb": 1, "placements": [placement]}
+
+    ordered = sorted(models, key=lambda n: models[n].get("memory_gb") or 0)
+    tiers: dict[str, list[str]] = {"trivial": [], "normal": [], "heavy": []}
+    if len(ordered) == 1:
+        tiers["normal"] = ordered
+    elif len(ordered) == 2:
+        tiers["trivial"] = ordered[:1]
+        tiers["normal"] = ordered[1:]
+    else:
+        tiers["trivial"] = ordered[:1]
+        tiers["normal"] = ordered[1:-1]
+        tiers["heavy"] = ordered[-1:]
+
+    fallbacks = {}
+    for i, name in enumerate(ordered[:-1]):
+        fallbacks[name] = ordered[i + 1:]
+
     return {
         "version": 1,
         "name": "my-cluster",
@@ -103,22 +179,16 @@ def starter_site(info: dict) -> dict:
                 "backend": host_backend,
             }
         },
-        "models": {
-            "replace-me": {
-                "memory_gb": 1,
-                "placements": [
-                    {"host": "primary", "backend": first, "model_id": "replace-me"}
-                ],
-            }
-        },
+        "models": models,
         "routing": {
-            "tiers": {"normal": ["replace-me"]},
-            "fallbacks": {},
+            "tiers": tiers,
+            "fallbacks": fallbacks,
             "policy": {
                 "idle_minutes": 15,
                 "headroom_gb": 8,
-                "preflight": {"normal": "ensure"},
-                "wait_ms": {"normal": 6000},
+                "default_tier": "normal",
+                "preflight": {"trivial": "ensure", "normal": "ensure", "heavy": "skip"},
+                "wait_ms": {"default": 5000, "trivial": 2000, "normal": 6000},
             },
         },
     }

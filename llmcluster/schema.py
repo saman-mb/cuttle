@@ -39,7 +39,6 @@ SCHEMA: dict[str, Any] = {
         },
         "hosts": {
             "type": "object",
-            "minProperties": 1,
             "additionalProperties": {
                 "type": "object",
                 "required": ["os", "memory_gb", "backend"],

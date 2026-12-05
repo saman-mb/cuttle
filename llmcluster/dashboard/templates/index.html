@@ -33,6 +33,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
         <span class="nav-label">Activity</span>
       </a>
+      <a href="#settings" class="nav-item" data-section="settings" title="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg>
+        <span class="nav-label">Settings</span>
+      </a>
     </nav>
     <button id="sidebar-toggle" class="sidebar-toggle" aria-expanded="true" aria-label="Collapse sidebar" title="Collapse sidebar">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 6l-6 6 6 6"/></svg>
@@ -130,6 +134,50 @@
           <span class="panel-sub">recent actions and routing checks</span>
         </div>
         <div id="activity-feed" class="feed"></div>
+      </section>
+
+      <section id="settings" class="panel view-hidden" data-view="settings">
+        <div class="panel-head">
+          <h2>Settings</h2>
+          <span class="panel-sub" id="settings-path"></span>
+        </div>
+        <div id="settings-banner" class="settings-banner hidden"></div>
+
+        <div class="settings-grid">
+          <div class="settings-card">
+            <h3>Routing tiers</h3>
+            <p class="panel-hint">Pick which models belong to each tier. The router chooses the smallest tier that can handle a request.</p>
+            <div id="tier-matrix" class="tier-matrix"></div>
+            <button class="btn primary" id="save-tiers">Save tiers</button>
+          </div>
+
+          <div class="settings-card">
+            <h3>Policy</h3>
+            <p class="panel-hint">When models are evicted, and how much memory to keep free.</p>
+            <label class="field">Idle eviction
+              <span class="field-row"><input id="policy-idle" type="number" min="1" step="1"> minutes</span>
+            </label>
+            <label class="field">Memory headroom
+              <span class="field-row"><input id="policy-headroom" type="number" min="0" step="0.5"> GB</span>
+            </label>
+            <label class="field">Default tier
+              <select id="policy-tier"></select>
+            </label>
+            <button class="btn primary" id="save-policy">Save policy</button>
+          </div>
+        </div>
+
+        <div class="settings-card advanced">
+          <h3>Advanced: site.yaml</h3>
+          <p class="panel-hint">Full configuration. Saving validates first and keeps a timestamped backup. Model or host changes need a LiteLLM restart; routing and policy changes apply immediately.</p>
+          <textarea id="config-yaml" spellcheck="false" aria-label="site.yaml contents"></textarea>
+          <div class="settings-actions">
+            <button class="btn" id="reload-config">Reload from disk</button>
+            <button class="btn" id="validate-config">Validate</button>
+            <button class="btn primary" id="save-config">Save configuration</button>
+          </div>
+          <div id="config-errors" class="config-errors hidden"></div>
+        </div>
       </section>
     </main>
 

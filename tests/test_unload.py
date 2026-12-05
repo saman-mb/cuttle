@@ -1,5 +1,5 @@
 """Controller unload paths for lifecycle-aware and manual backends."""
-from llmcluster.controller.adapters import llama_swap
+from llmcluster.controller.adapters import generic, llama_swap
 from llmcluster.controller.adapters.base import BackendModel
 from llmcluster.controller.runtime import Controller
 
@@ -60,6 +60,33 @@ def test_state_exposes_backend_capabilities():
     state = _controller("llama_swap").state()
     caps = state["backends"]["h/llama_swap"]["capabilities"]
     assert caps == {"load": False, "unload": True}
+
+
+def test_llama_swap_ensure_accepts_configured_but_unloaded_model(monkeypatch):
+    monkeypatch.setattr(llama_swap, "available", lambda base: ["m"])
+    monkeypatch.setattr(llama_swap, "models", lambda base: [])
+
+    code, payload = _controller("llama_swap").ensure("m")
+    assert code == 200
+    assert payload["status"] == "available"
+
+
+def test_generic_backend_is_routable(monkeypatch):
+    monkeypatch.setattr(generic, "available", lambda base: ["m"])
+    monkeypatch.setattr(generic, "models", lambda base: [])
+
+    code, payload = _controller("generic").ensure("m")
+    assert code == 200
+    assert payload["status"] == "available"
+
+
+def test_unknown_backend_falls_back_to_generic(monkeypatch):
+    monkeypatch.setattr(generic, "available", lambda base: ["m"])
+    monkeypatch.setattr(generic, "models", lambda base: [])
+
+    code, payload = _controller("ollama").ensure("m")
+    assert code == 200
+    assert payload["status"] == "available"
 
 
 def test_sweep_evicts_swappable_backend(monkeypatch):

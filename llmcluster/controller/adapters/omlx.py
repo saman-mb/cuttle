@@ -40,6 +40,10 @@ def activity(base: str) -> BackendActivity:
     )
 
 
+def available(base: str) -> list[str]:
+    return [m.id for m in models(base)]
+
+
 def load(base: str, model_id: str) -> None:
     post_json(base.rstrip("/") + f"/admin/api/models/{quote(model_id)}/load")
 

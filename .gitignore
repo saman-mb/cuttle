@@ -10,4 +10,6 @@ build/
 rendered/
 /site.yaml
 .env
+/backups/*
+!/backups/.gitkeep
 .DS_Store
