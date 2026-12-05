@@ -28,8 +28,12 @@ class Router:
         self.config = config
         self.litellm_url = litellm_url.rstrip("/")
         self.port = port
-        self.controller_url = config["controller_url"].rstrip("/")
-        self.classifier_url = config.get("classifier_url", "").rstrip("/")
+        self.controller_url = os.environ.get(
+            "CONTROLLER_URL", config["controller_url"]
+        ).rstrip("/")
+        self.classifier_url = os.environ.get(
+            "CLASSIFIER_URL", config.get("classifier_url", "")
+        ).rstrip("/")
         self.classifier_model = config.get("classifier_model", "")
         self.tier_order = config["tier_order"]
         self.tiers = config["tiers"]

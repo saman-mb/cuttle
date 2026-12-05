@@ -9,4 +9,4 @@ RUN pip install .
 
 EXPOSE 4000
 ENTRYPOINT ["llmcluster", "router"]
-CMD ["--site", "/app/site.yaml", "--litellm", "http://litellm:4001", "--host", "0.0.0.0", "--port", "4000"]
+CMD ["/app/site.yaml", "--litellm", "http://litellm:4000", "--host", "0.0.0.0", "--port", "4000"]
