@@ -204,6 +204,7 @@ h2 {
 
 /* ── model roster ───────────────────────────────────────────── */
 #model-rows { border-top: 1px solid var(--line); }
+.model-legend + #model-rows { border-top: none; }
 
 .model-row {
   display: grid;
@@ -222,8 +223,21 @@ h2 {
 .model-dot { width: 8px; height: 8px; border-radius: 50%; }
 .model-dot.loaded { background: var(--green); }
 .model-dot.unloaded { background: transparent; border: 1px solid var(--dim); }
-.model-dot.cloud { background: var(--t-heavy); }
+.model-dot.cloud { background: transparent; border: 1.5px solid var(--t-heavy); }
 .model-dot.unknown { background: transparent; border: 1px dashed var(--dim); }
+
+.model-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--dim);
+  border-top: 1px solid var(--line);
+}
+.model-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.model-legend i { display: inline-block; }
 
 .empty-state {
   padding: 36px 20px;

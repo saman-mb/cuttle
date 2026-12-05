@@ -278,11 +278,14 @@ function renderRoster(data, idx) {
     row.setAttribute("role", "button");
     row.setAttribute("aria-pressed", state.selected === name ? "true" : "false");
     const dotClass = meta.cloud ? "cloud" : unknown ? "unknown" : loaded ? "loaded" : "unloaded";
+    const dotTitle = meta.cloud ? "cloud model — always available, no local memory"
+      : unknown ? "controller unreachable — state unknown"
+      : loaded ? "loaded in local memory" : "not loaded";
     const pill = meta.embedding ? `<span class="tier-pill">embed</span>`
       : tier ? `<span class="tier-pill" style="--seg:${color}">${tier}</span>`
       : `<span class="tier-pill">—</span>`;
     row.innerHTML = `
-      <span class="model-dot ${dotClass}"></span>
+      <span class="model-dot ${dotClass}" title="${esc(dotTitle)}"></span>
       <span class="model-name" title="${esc(name)}">${esc(name)}</span>
       ${pill}
       <span class="model-place">${esc(place)}</span>
