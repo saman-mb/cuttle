@@ -134,3 +134,24 @@ def test_ensure_master_key_keeps_existing(tmp_path):
         )
     )
     assert ensure_master_key(str(path)) == "sk-my-key"
+
+
+def test_default_children_pass_master_key_to_litellm(tmp_path):
+    from cuttle.daemon import default_children
+
+    path = tmp_path / "cluster.yaml"
+    path.write_text(
+        yaml.safe_dump({"version": 2, "gateway": {"port": 4000, "master_key": "sk-x"}})
+    )
+    children = default_children(str(path), str(tmp_path))
+    litellm = next(c for c in children if c.name == "cuttle-litellm")
+    assert litellm.env["LITELLM_MASTER_KEY"] == "sk-x"
+
+
+def test_env_file_is_loaded_and_merged(tmp_path):
+    from cuttle.daemon import load_env_file
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("CLOUD_KEY=abc\n# comment\nEMPTY_LINE_OK=yes\n")
+    env = load_env_file(env_file)
+    assert env == {"CLOUD_KEY": "abc", "EMPTY_LINE_OK": "yes"}

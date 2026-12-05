@@ -48,6 +48,21 @@ def _health_ok(port: int, path: str, timeout: float = 2.0) -> bool:
         return False
 
 
+def load_env_file(path: str | Path) -> dict[str, str]:
+    """Minimal KEY=VALUE loader (.env). Comments and blanks skipped."""
+    env: dict[str, str] = {}
+    p = Path(path)
+    if not p.exists():
+        return env
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        env[key.strip()] = value.strip().strip("'\"")
+    return env
+
+
 def default_children(
     cluster_path: str,
     rendered_dir: str,
@@ -60,7 +75,23 @@ def default_children(
     py = sys.executable
     litellm_bin = shutil.which("litellm") or str(Path(py).parent / "litellm")
     cluster = str(Path(cluster_path).resolve())
+    cluster_dir = Path(cluster).parent
     litellm_config = str(Path(rendered_dir).resolve() / "litellm.yaml")
+
+    try:
+        cluster_data = yaml.safe_load(Path(cluster).read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        cluster_data = {}
+    master_key = (cluster_data.get("gateway") or {}).get("master_key", "")
+    extra_env = load_env_file(cluster_dir / ".env")
+
+    litellm_env: dict[str, str] = dict(extra_env)
+    if master_key:
+        litellm_env["LITELLM_MASTER_KEY"] = str(master_key)
+    router_env: dict[str, str] = {
+        "CONTROLLER_URL": f"http://127.0.0.1:{controller_port}",
+        **extra_env,
+    }
     return [
         Child(
             name="cuttle-controller",
@@ -83,6 +114,7 @@ def default_children(
             ],
             port=litellm_port,
             health_path="/health/liveliness",
+            env=litellm_env,
         ),
         Child(
             name="cuttle-router",
@@ -94,7 +126,7 @@ def default_children(
             ],
             port=router_port,
             health_path="/healthz",
-            env={"CONTROLLER_URL": f"http://127.0.0.1:{controller_port}"},
+            env=router_env,
         ),
     ]
 
