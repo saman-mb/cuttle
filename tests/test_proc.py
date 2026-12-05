@@ -1,0 +1,63 @@
+"""Process manager: detached spawn, pidfile adopt, guarded stop."""
+import os
+import signal
+import time
+
+import pytest
+
+from cuttle import proc
+
+
+@pytest.fixture(autouse=True)
+def run_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUTTLE_RUN_DIR", str(tmp_path / "run"))
+    yield tmp_path / "run"
+
+
+def test_spawn_is_alive_and_recorded(run_dir):
+    info = proc.spawn("t-sleep", ["sleep", "300"])
+    assert info.pid > 0
+    assert proc.alive("t-sleep")
+    meta = run_dir / "t-sleep.json"
+    assert meta.exists()
+
+
+def test_stop_terminates_and_cleans(run_dir):
+    proc.spawn("t-sleep", ["sleep", "300"])
+    assert proc.stop("t-sleep", timeout=5)
+    assert not proc.alive("t-sleep")
+    assert not (run_dir / "t-sleep.json").exists()
+
+
+def test_adopt_recovers_pid_after_memory_loss(run_dir):
+    info = proc.spawn("t-sleep", ["sleep", "300"])
+    # in-memory state gone (daemon restart) — adopt from pidfile
+    again = proc.adopt("t-sleep")
+    assert again is not None and again.pid == info.pid
+
+
+def test_adopt_returns_none_for_dead_process(run_dir):
+    info = proc.spawn("t-sleep", ["sleep", "300"])
+    os.kill(info.pid, signal.SIGKILL)
+    time.sleep(0.2)
+    assert proc.adopt("t-sleep") is None
+
+
+def test_adopt_rejects_cmdline_mismatch(run_dir):
+    info = proc.spawn("t-real", ["sleep", "300"])
+    meta = run_dir / "t-real.json"
+    meta.write_text(meta.read_text().replace('"sleep"', '"not-sleep"'))
+    # pid alive but cmdline doesn't match → not ours, never signal it
+    assert proc.adopt("t-real") is None
+    os.kill(info.pid, signal.SIGTERM)  # cleanup by hand
+
+
+def test_stop_without_process_is_a_noop(run_dir):
+    assert proc.stop("never-spawned")
+
+
+def test_spawn_appends_to_log(run_dir):
+    proc.spawn("t-echo", ["bash", "-c", "echo hello-from-child"])
+    time.sleep(0.5)
+    log = run_dir / "t-echo.log"
+    assert "hello-from-child" in log.read_text()

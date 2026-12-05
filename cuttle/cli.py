@@ -83,8 +83,9 @@ def _cmd_route(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     config = routing_config(site)
-    config["classifier_url"] = config.get("classifier_url", "").replace("host.docker.internal", "127.0.0.1")
-    config["controller_url"] = config.get("controller_url", "").replace("host.docker.internal", "127.0.0.1")
+    for key in ("decisioning_url", "classifier_url", "controller_url"):
+        if config.get(key):
+            config[key] = config[key].replace("host.docker.internal", "127.0.0.1")
 
     from .router.server import Router
 
