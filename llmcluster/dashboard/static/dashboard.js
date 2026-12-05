@@ -68,7 +68,10 @@ function renderStatusStrip(data) {
       chip.textContent = `${host.host || key}: ${isManual ? "manual" : "unreachable"}`;
     } else {
       const loaded = (host.models || []).length;
-      const totalMem = (host.models || []).reduce((s, m) => s + (m.size_gb || 0), 0);
+      const totalMem = (host.models || []).reduce((s, m) => {
+        const meta = (data.models_meta || {})[m.id] || {};
+        return s + (m.size_gb || meta.memory_gb || 0);
+      }, 0);
       chip.className = "chip " + (loaded > 0 ? "ok" : "dim");
       chip.textContent = `${host.host || key}: ${loaded > 0 ? `${totalMem.toFixed(0)} GB loaded` : "idle"}`;
     }
