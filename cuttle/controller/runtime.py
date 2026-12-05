@@ -205,6 +205,7 @@ class Controller:
         while time.time() < deadline:
             try:
                 if model_id in self._adapter("supervised").available(base):
+                    proc.refresh_meta(name)  # exec-wrappers rewrite cmdline
                     info = proc.adopt(name)
                     return 200, {
                         "model": model_id,
@@ -214,7 +215,7 @@ class Controller:
                     }
             except Exception:  # noqa: BLE001
                 pass
-            if not proc.alive(name):
+            if not proc.running(name):
                 log_tail = ""
                 try:
                     log_path = proc.run_dir() / f"{name}.log"
@@ -540,7 +541,7 @@ class Controller:
         for placement in self.models[model].get("placements", []):
             if self._is_supervised(placement):
                 name = self._supervised_name(placement)
-                if not proc.alive(name):
+                if not proc.running(name):
                     return 200, {"model": model, "status": "not_loaded"}
                 if self._port_busy(int(placement["port"])):
                     return 409, {

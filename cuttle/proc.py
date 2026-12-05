@@ -48,31 +48,6 @@ def _meta(name: str) -> dict[str, Any] | None:
         return None
 
 
-def _settle_cmdline(pid: int, argv: list[str], settle_s: float = 2.0) -> list[str]:
-    """Wait out exec-wrappers and record the cmdline the process becomes.
-
-    Launchers like `mtplx serve` re-exec into a different command line
-    within milliseconds; adoption must match the post-exec args or a healthy
-    engine reads as dead. Samples until the cmdline is stable or the window
-    closes; falls back to the spawn argv.
-    """
-    deadline = time.time() + settle_s
-    last: list[str] | None = None
-    while time.time() < deadline:
-        try:
-            live = psutil.Process(pid).cmdline()
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            return argv
-        if live and live != last:
-            last = live
-            time.sleep(0.25)
-            continue
-        if live and live == last:
-            return live if len(live) > 1 else argv
-        time.sleep(0.25)
-    return last or argv
-
-
 def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> ProcInfo:
     """Start a detached process and record its identity."""
     run_dir().mkdir(parents=True, exist_ok=True)
@@ -88,12 +63,45 @@ def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> Proc
         )
     finally:
         log.close()
-    settled = _settle_cmdline(proc_.pid, list(argv))
-    info = ProcInfo(pid=proc_.pid, argv=settled, started_ts=time.time())
+    info = ProcInfo(pid=proc_.pid, argv=list(argv), started_ts=time.time())
     _meta_path(name).write_text(
         json.dumps({"pid": info.pid, "argv": info.argv, "started_ts": info.started_ts})
     )
     return info
+
+
+def running(name: str) -> bool:
+    """Fresh-spawn liveness: the recorded pid is alive, whatever its cmdline.
+
+    Meaningful only for the caller that just spawned the process (identity
+    is fresh). Cross-restart checks must use adopt().
+    """
+    meta = _meta(name)
+    if not meta:
+        return False
+    try:
+        p = psutil.Process(int(meta["pid"]))
+        return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
+        return False
+
+
+def refresh_meta(name: str) -> ProcInfo | None:
+    """Re-record the live cmdline (exec-wrappers rewrite it)."""
+    meta = _meta(name)
+    if not meta:
+        return None
+    try:
+        live = psutil.Process(int(meta["pid"])).cmdline()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
+        return None
+    if not live:
+        return None
+    meta["argv"] = live
+    _meta_path(name).write_text(json.dumps(meta))
+    return ProcInfo(
+        pid=int(meta["pid"]), argv=list(live), started_ts=float(meta.get("started_ts", 0.0))
+    )
 
 
 def _live_process(meta: dict[str, Any]) -> psutil.Process | None:
@@ -135,32 +143,35 @@ def alive(name: str) -> bool:
 def stop(name: str, timeout: float = 10.0) -> bool:
     """Terminate a process group we spawned. True when it is gone.
 
-    Never signals a live process whose cmdline doesn't match the record:
-    that process isn't ours.
+    Acts on the recorded pid's process group — that group was created by our
+    spawn (own session), so group identity is ours even after exec-wrappers
+    rewrite the cmdline. Never touches a pid that is no longer alive.
     """
     meta = _meta(name)
     if meta:
-        p = _live_process(meta)
-        if p is not None:
-            try:
-                pgid = os.getpgid(p.pid)
-                os.killpg(pgid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                p.terminate()
-            try:
-                p.wait(timeout=timeout)
-            except psutil.TimeoutExpired:
+        try:
+            p = psutil.Process(int(meta["pid"]))
+            if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
                 try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, UnboundLocalError):
-                    p.kill()
-                p.wait(timeout=5)
-    if meta:
+                    pgid = os.getpgid(p.pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    p.terminate()
+                try:
+                    p.wait(timeout=timeout)
+                except psutil.TimeoutExpired:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, UnboundLocalError):
+                        p.kill()
+                    p.wait(timeout=5)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
+            pass
         try:
             _meta_path(name).unlink(missing_ok=True)
         except OSError:
             pass
-    return not alive(name)
+    return not running(name)
 
 
 def processes() -> dict[str, ProcInfo]:

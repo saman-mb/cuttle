@@ -57,13 +57,16 @@ def test_stop_without_process_is_a_noop(run_dir):
 
 
 def test_spawn_records_post_exec_cmdline(run_dir):
-    # bash -c 'exec sleep 300' re-execs into a different cmdline; adoption
-    # must match what the process BECAME, not what we typed.
-    proc.spawn("t-reexec", ["bash", "-c", "exec sleep 300"])
-    time.sleep(2.5)
-    assert proc.alive("t-reexec")
+    # bash -c 'exec sleep 300' re-execs into a different cmdline; monitoring
+    # a fresh spawn must use running(), and refresh_meta must re-record what
+    # the process BECAME so later adoption still matches.
+    info = proc.spawn("t-reexec", ["bash", "-c", "exec sleep 300"])
+    assert proc.running("t-reexec")  # fresh spawn: pid identity, any cmdline
+    time.sleep(0.5)
+    proc.refresh_meta("t-reexec")
+    assert proc.alive("t-reexec")  # strict match against the post-exec args
     assert proc.stop("t-reexec")
-    assert not proc.alive("t-reexec")
+    assert not proc.running("t-reexec")
 
 
 def test_spawn_appends_to_log(run_dir):
