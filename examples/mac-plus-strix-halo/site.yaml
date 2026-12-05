@@ -76,6 +76,18 @@ models:
         model_file: /models/muse-glimmer/Muse-Glimmer-30B-Q4_K_M.gguf
         context: 131072
 
+  nomic-embed:
+    memory_gb: 0.14
+    embedding: true
+    placements:
+      - host: framework
+        backend: llama_swap
+        model_id: nomic-embed-text
+        model_file: /models/nomic-embed-text/nomic-embed-text-v1.5.Q8_0.gguf
+        context: 8192
+        flags:
+          embedding: true
+
   glm-5.3-flash:
     memory_gb: 181
     placements:

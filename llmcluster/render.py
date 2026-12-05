@@ -15,6 +15,11 @@ def _placement_deployment(site: Site, name: str, model: dict, placement: dict) -
     host = placement["host"]
     backend_name = placement["backend"]
     backend = site.host_backend(host, backend_name)
+    info: dict[str, Any] = {"id": f"{name}-{host}-{backend_name}"}
+    if model.get("embedding"):
+        info["mode"] = "embedding"
+    if model.get("vision"):
+        info["supports_vision"] = True
     return {
         "model_name": name,
         "litellm_params": {
@@ -23,7 +28,7 @@ def _placement_deployment(site: Site, name: str, model: dict, placement: dict) -
             "api_key": backend.get("api_key", "local"),
             "max_parallel_requests": int(backend.get("max_parallel", 1)),
         },
-        "model_info": {"id": f"{name}-{host}-{backend_name}"},
+        "model_info": info,
     }
 
 
@@ -58,7 +63,8 @@ def render_litellm(site: Site) -> dict[str, Any]:
             },
         ),
     }
-    litellm_settings: dict[str, Any] = {"drop_params": True}
+    litellm_settings: dict[str, Any] = dict(gateway.get("litellm_settings") or {})
+    litellm_settings.setdefault("drop_params", True)
     fallbacks = site.routing.get("fallbacks") or {}
     if fallbacks:
         litellm_settings["fallbacks"] = [{name: chain} for name, chain in fallbacks.items()]
