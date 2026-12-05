@@ -42,6 +42,8 @@ def render_litellm(site: Site) -> dict[str, Any]:
                 "api_base": cp["api_base"],
                 "api_key": f"os.environ/{cp.get('api_key_env', 'API_KEY')}",
             }
+            if cp.get("extra_headers"):
+                params["extra_headers"] = cp["extra_headers"]
             model_list.append(
                 {"model_name": name, "litellm_params": params, "model_info": {"id": f"{name}-cloud"}}
             )
