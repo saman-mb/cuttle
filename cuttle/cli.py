@@ -11,6 +11,7 @@ import yaml
 
 from . import __version__
 from .controller import build_config, run_server, Controller
+from .daemon import ensure_master_key
 from .doctor import print_report, run_doctor
 from .harness import install_pi, uninstall_pi, pi_config
 from .probe import main as probe_main
@@ -149,14 +150,10 @@ def _compose_path(args: argparse.Namespace) -> Path | None:
 
 def _cmd_up(args: argparse.Namespace) -> int:
     root = Path.cwd()
-    compose = _compose_path(args)
-    if not compose:
-        return 1
-
-    site_path = root / "cluster.yaml"
-    if not site_path.exists():
+    cluster_path = root / "cluster.yaml"
+    if not cluster_path.exists():
         info = probe()
-        site_path.write_text(
+        cluster_path.write_text(
             yaml.safe_dump(
                 starter_site(info),
                 sort_keys=False,
@@ -166,44 +163,52 @@ def _cmd_up(args: argparse.Namespace) -> int:
             )
         )
         detected = ", ".join(info["backends"]) or "none"
-        print(f"wrote {site_path} (detected backends: {detected})")
+        print(f"wrote {cluster_path} (detected backends: {detected})")
         if not info["backends"]:
             print("warning: no inference backend detected — edit cluster.yaml or start one, then rerun")
 
     try:
-        site = load_and_validate(str(site_path))
+        site = load_and_validate(str(cluster_path))
     except SiteError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    gateway = site.data.get("gateway", {})
+    router_port = int(gateway.get("port", 4000))
+    controller_port = int(gateway.get("controller_port", 8099))
+    litellm_port = int(gateway.get("litellm_port", 4001))
+
     out = root / "rendered"
     render_all(site, str(out))
-    shutil.copyfile(out / "litellm.yaml", root / "docker" / "litellm.yaml")
-    (root / "backups").mkdir(exist_ok=True)
-    if not (root / ".env").exists() and (root / ".env.example").exists():
-        shutil.copyfile(root / ".env.example", root / ".env")
-        print("created .env from .env.example — add cloud API keys if you use them")
+    key = ensure_master_key(str(cluster_path))
 
-    cmd = ["docker", "compose", "-f", str(compose), "up", "-d"]
-    if args.build:
-        cmd.append("--build")
-    if args.wait:
-        cmd.append("--wait")
-    print("+ " + " ".join(cmd), flush=True)
+    from .daemon import Daemon, default_children
+
+    children = default_children(
+        str(cluster_path),
+        str(out),
+        router_port=router_port,
+        controller_port=controller_port,
+        litellm_port=litellm_port,
+    )
+    daemon = Daemon(str(cluster_path), children=children)
+
+    print("+ cuttled native stack:", ", ".join(c.name for c in children), flush=True)
     if args.dry_run:
         return 0
-    try:
-        code = subprocess.run(cmd, cwd=root).returncode
-    except FileNotFoundError:
-        print("error: docker is not installed or not on PATH", file=sys.stderr)
+
+    result = daemon.start_children()
+    if result.get("error"):
+        print(f"error: {result['error']}", file=sys.stderr)
         return 1
-    if code != 0:
-        return code
+    print(f"  started:  {', '.join(result['started']) or '-'}")
+    print(f"  adopted:  {', '.join(result['adopted']) or '-'}")
 
     print()
     print("stack is up:")
-    print("  dashboard  http://localhost:8080")
-    print("  router     http://localhost:4000   (use model: \"auto\")")
+    print(f"  router     http://127.0.0.1:{router_port}   (use model: \"auto\")")
+    print(f"  dashboard  cuttle dashboard --site {cluster_path}")
+    print(f"  key        {key}")
     print("  stop       cuttle down")
     if args.doctor:
         rows, ok = run_doctor(site)
@@ -215,21 +220,70 @@ def _cmd_up(args: argparse.Namespace) -> int:
 
 
 def _cmd_down(args: argparse.Namespace) -> int:
-    compose = _compose_path(args)
-    if not compose:
-        return 1
-    return subprocess.run(
-        ["docker", "compose", "-f", str(compose), "down"], cwd=Path.cwd()
-    ).returncode
+    from .daemon import Daemon
+
+    daemon = Daemon(str(Path.cwd() / "cluster.yaml"))
+    result = daemon.stop_children()
+    stopped = ", ".join(result["stopped"]) or "-"
+    print(f"stopped: {stopped}")
+    if result["not_running"]:
+        print(f"not running: {', '.join(result['not_running'])}")
+    print("engines are left running by design — they serve independently of cuttled")
+    return 0
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    compose = _compose_path(args)
-    if not compose:
-        return 1
-    return subprocess.run(
-        ["docker", "compose", "-f", str(compose), "ps"], cwd=Path.cwd()
-    ).returncode
+    import json as _json
+
+    import urllib.request
+
+    from .daemon import Daemon
+
+    daemon = Daemon(str(Path.cwd() / "cluster.yaml"))
+    state = daemon.status()
+    print(f"cluster: {state['cluster']}")
+    for name, info in state["children"].items():
+        mark = "up" if info["alive"] and info["healthy"] else ("alive" if info["alive"] else "down")
+        pid = info["pid"] or "-"
+        print(f"  {name:<18} {mark:<6} pid {pid}  port {info['port']}")
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8099/state", timeout=3) as resp:
+            ctl = _json.load(resp)
+        loaded = sum(
+            len(b.get("models", [])) for b in ctl.get("backends", {}).values()
+        )
+        print(f"  backends reporting: {len(ctl.get('backends', {}))}, models loaded: {loaded}")
+        for key, b in ctl.get("backends", {}).items():
+            err = b.get("error")
+            flag = f"  error: {err}" if err else ""
+            print(f"    {key}:{flag}")
+    except Exception:
+        print("  controller state unavailable (is the stack up? run `cuttle up`)")
+    return 0
+
+
+def _cmd_daemon(args: argparse.Namespace) -> int:
+    from .daemon import Daemon, install_service, uninstall_service
+
+    cluster = str(Path.cwd() / "cluster.yaml")
+    if args.daemon_cmd == "run":
+        daemon = Daemon(cluster)
+        result = daemon.start_children()
+        if result.get("error"):
+            print(f"error: {result['error']}", file=sys.stderr)
+            return 1
+        print("cuttled running — supervising children until stopped", flush=True)
+        daemon.run_forever()
+        return 0
+    if args.daemon_cmd == "stop":
+        result = Daemon(cluster).stop_children()
+        print("stopped:", ", ".join(result["stopped"]) or "-")
+        return 0
+    if args.daemon_cmd == "install":
+        return install_service(cluster)
+    if args.daemon_cmd == "uninstall":
+        return uninstall_service()
+    return 1
 
 
 def _cmd_harness_uninstall(args: argparse.Namespace) -> int:
@@ -278,21 +332,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--native", action="store_true", help="use localhost instead of host.docker.internal")
     p.set_defaults(func=lambda args: probe_main(native=args.native))
 
-    p = sub.add_parser("up", help="probe, render, and start the whole stack")
-    p.add_argument("--no-build", action="store_false", dest="build", default=True)
-    p.add_argument("--no-wait", action="store_false", dest="wait", default=True)
+    p = sub.add_parser("up", help="validate, render, and start the native stack")
     p.add_argument("--no-doctor", action="store_false", dest="doctor", default=True)
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--compose", default="docker/compose.yml")
     p.set_defaults(func=_cmd_up)
 
-    p = sub.add_parser("down", help="stop the stack")
-    p.add_argument("--compose", default="docker/compose.yml")
+    p = sub.add_parser("down", help="stop the native stack (engines keep running)")
     p.set_defaults(func=_cmd_down)
 
-    p = sub.add_parser("status", help="show stack container status")
-    p.add_argument("--compose", default="docker/compose.yml")
+    p = sub.add_parser("status", help="show daemon children and backend health")
     p.set_defaults(func=_cmd_status)
+
+    p = sub.add_parser("daemon", help="manage the cuttled service")
+    dsub = p.add_subparsers(dest="daemon_cmd", required=True)
+    dsub.add_parser("run", help="supervise children in the foreground")
+    dsub.add_parser("stop", help="stop the supervised children")
+    dsub.add_parser("install", help="install as a user service (launchd/systemd)")
+    dsub.add_parser("uninstall", help="remove the user service")
+    p.set_defaults(func=_cmd_daemon)
 
     p = sub.add_parser("validate", help="validate cluster.yaml")
     p.add_argument("site")
