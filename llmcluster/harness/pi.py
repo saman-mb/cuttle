@@ -1,4 +1,4 @@
-"""Pi harness integration: generic router extension + model registry install."""
+"""Pi harness integration: thin router client + model registry install."""
 from __future__ import annotations
 
 import json
@@ -9,29 +9,31 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from ..schema import Site
 
 
-def router_config(site: Site) -> dict[str, Any]:
+def pi_config(site: Site) -> dict[str, Any]:
+    """Thin-client config: just the router URL and fallback."""
     gateway = site.data.get("gateway", {})
-    policy = site.routing.get("policy") or {}
     tiers = site.routing.get("tiers") or {}
+    policy = site.routing.get("policy") or {}
+
+    # Default model: first member of the default tier, or first non-cloud model.
+    default_tier = policy.get("default_tier", "normal")
+    members = tiers.get(default_tier, [])
+    if not members:
+        for tier_members in tiers.values():
+            members = tier_members
+            if members:
+                break
+    default_model = members[0] if members else ""
+
     return {
-        "controller_url": gateway.get("controller_url", "http://127.0.0.1:8099"),
-        "fail_open": bool(policy.get("fail_open", True)),
-        "tier_order": list(tiers.keys()),
-        "tiers": {
-            tier: [{"provider": "gateway", "id": name} for name in chain]
-            for tier, chain in tiers.items()
-        },
-        "preflight": policy.get("preflight", {}),
-        "wait_ms": policy.get("wait_ms", {}),
-        "classifier": site.data.get("classifier"),
-        "default_tier": policy.get("default_tier", "normal"),
-        "downgrade_confidence": float(policy.get("downgrade_confidence", 0.6)),
+        "router_url": gateway.get("public_base", f"http://localhost:{gateway.get('port', 4000)}"),
+        "default_model": default_model,
         "context_window": int(policy.get("context_window", 262144)),
-        "overflow_tier": policy.get("overflow_tier", "heavy"),
-        "criteria": policy.get("criteria", {}),
     }
 
 
@@ -44,7 +46,7 @@ def _gateway_models(site: Site) -> list[dict[str, Any]]:
                 "name": name,
                 "contextWindow": int(model.get("context_window", 1048576)),
                 "maxTokens": int(model.get("max_tokens", 32768)),
-                "input": ["text", "image"] if model.get("vision") else ["text", "image"],
+                "input": ["text", "image"],
                 "reasoning": True,
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             }
@@ -113,7 +115,7 @@ def install_pi(
         agent_dir.mkdir(parents=True, exist_ok=True)
         (agent_dir / "extensions").mkdir(parents=True, exist_ok=True)
 
-    config = router_config(site)
+    config = pi_config(site)
     actions.append(f"write {config_path}")
     if not dry_run:
         with open(config_path, "w", encoding="utf-8") as fh:
@@ -141,7 +143,7 @@ def install_pi(
         "gateway",
         {
             "name": "Local Gateway (LiteLLM)",
-            "baseUrl": "http://localhost:4000/v1",
+            "baseUrl": f"http://localhost:{site.data.get('gateway', {}).get('port', 4000)}/v1",
             "api": "openai-completions",
             "apiKey": site.data.get("gateway", {}).get("master_key", "sk-local-gateway"),
             "authHeader": True,
@@ -193,3 +195,29 @@ def install_pi(
         "backups": backups,
         "virtual_model": "llmcluster/auto",
     }
+
+
+def uninstall_pi(pi_agent_dir: str | Path | None = None) -> dict[str, Any]:
+    """Remove the llmcluster Pi integration, restoring backups if present."""
+    agent_dir = Path(pi_agent_dir or os.path.expanduser("~/.pi/agent"))
+    actions: list[str] = []
+
+    targets = [
+        agent_dir / "llmcluster-router.json",
+        agent_dir / "extensions" / "llmcluster-router.ts",
+    ]
+
+    for target in targets:
+        if not target.exists():
+            continue
+        # Find the most recent backup
+        backups = sorted(target.parent.glob(target.name + ".bak-*"))
+        if backups:
+            shutil.copy2(backups[-1], target)
+            actions.append(f"restored {target} from {backups[-1].name}")
+            target.unlink()
+        else:
+            target.unlink()
+            actions.append(f"removed {target}")
+
+    return {"actions": actions, "agent_dir": str(agent_dir)}

@@ -7,7 +7,7 @@ import sys
 from . import __version__
 from .controller import build_config, run_server, Controller
 from .doctor import print_report, run_doctor
-from .harness import install_pi, router_config
+from .harness import install_pi, uninstall_pi, pi_config
 from .probe import main as probe_main
 from .render import render_all
 from .router.config import routing_config, autogen_criteria
@@ -128,6 +128,18 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_harness_uninstall(args: argparse.Namespace) -> int:
+    if args.target != "pi":
+        print(f"unsupported harness: {args.target}", file=sys.stderr)
+        return 1
+    result = uninstall_pi(pi_agent_dir=args.pi_agent_dir)
+    for action in result["actions"]:
+        print(action)
+    if not result["actions"]:
+        print("nothing to uninstall")
+    return 0
+
+
 def _cmd_harness_install(args: argparse.Namespace) -> int:
     try:
         site = load_and_validate(args.site)
@@ -214,6 +226,11 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--no-set-default", action="store_true")
     install.add_argument("--dry-run", action="store_true")
     install.set_defaults(func=_cmd_harness_install)
+
+    uninstall = hsub.add_parser("uninstall", help="uninstall a harness integration")
+    uninstall.add_argument("target", choices=["pi"])
+    uninstall.add_argument("--pi-agent-dir")
+    uninstall.set_defaults(func=_cmd_harness_uninstall)
 
     return parser
 
