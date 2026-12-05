@@ -109,11 +109,15 @@ class Controller:
                         "control_url": placement["control_url"],
                         "models": [],
                         "error": None,
-                        "capabilities": {
-                            "load": bool(getattr(adapter, "SUPPORTS_ENSURE", False)),
-                            "unload": bool(getattr(adapter, "SUPPORTS_UNLOAD", False)),
-                            "supervise": self._is_supervised(placement),
-                        },
+                        "capabilities": (
+                            {"load": True, "unload": True, "supervise": True}
+                            if self._is_supervised(placement)
+                            else {
+                                "load": bool(getattr(adapter, "SUPPORTS_ENSURE", False)),
+                                "unload": bool(getattr(adapter, "SUPPORTS_UNLOAD", False)),
+                                "supervise": False,
+                            }
+                        ),
                     },
                 )
                 if self._is_supervised(placement):

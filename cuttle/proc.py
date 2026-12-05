@@ -48,6 +48,31 @@ def _meta(name: str) -> dict[str, Any] | None:
         return None
 
 
+def _settle_cmdline(pid: int, argv: list[str], settle_s: float = 2.0) -> list[str]:
+    """Wait out exec-wrappers and record the cmdline the process becomes.
+
+    Launchers like `mtplx serve` re-exec into a different command line
+    within milliseconds; adoption must match the post-exec args or a healthy
+    engine reads as dead. Samples until the cmdline is stable or the window
+    closes; falls back to the spawn argv.
+    """
+    deadline = time.time() + settle_s
+    last: list[str] | None = None
+    while time.time() < deadline:
+        try:
+            live = psutil.Process(pid).cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            return argv
+        if live and live != last:
+            last = live
+            time.sleep(0.25)
+            continue
+        if live and live == last:
+            return live if len(live) > 1 else argv
+        time.sleep(0.25)
+    return last or argv
+
+
 def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> ProcInfo:
     """Start a detached process and record its identity."""
     run_dir().mkdir(parents=True, exist_ok=True)
@@ -63,7 +88,8 @@ def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> Proc
         )
     finally:
         log.close()
-    info = ProcInfo(pid=proc_.pid, argv=list(argv), started_ts=time.time())
+    settled = _settle_cmdline(proc_.pid, list(argv))
+    info = ProcInfo(pid=proc_.pid, argv=settled, started_ts=time.time())
     _meta_path(name).write_text(
         json.dumps({"pid": info.pid, "argv": info.argv, "started_ts": info.started_ts})
     )

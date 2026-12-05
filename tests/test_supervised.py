@@ -108,7 +108,7 @@ def test_state_reports_supervise_capability_and_pid(engine):
     c = make_controller(engine)
     c.ensure("sup-model", wait_ms=15000)
     entry = c.state()["backends"]["studio/llama_cpp"]
-    assert entry["capabilities"]["supervise"] is True
+    assert entry["capabilities"] == {"load": True, "unload": True, "supervise": True}
     assert entry.get("pid", 0) > 0
 
 

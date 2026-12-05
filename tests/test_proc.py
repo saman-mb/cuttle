@@ -56,6 +56,16 @@ def test_stop_without_process_is_a_noop(run_dir):
     assert proc.stop("never-spawned")
 
 
+def test_spawn_records_post_exec_cmdline(run_dir):
+    # bash -c 'exec sleep 300' re-execs into a different cmdline; adoption
+    # must match what the process BECAME, not what we typed.
+    proc.spawn("t-reexec", ["bash", "-c", "exec sleep 300"])
+    time.sleep(2.5)
+    assert proc.alive("t-reexec")
+    assert proc.stop("t-reexec")
+    assert not proc.alive("t-reexec")
+
+
 def test_spawn_appends_to_log(run_dir):
     proc.spawn("t-echo", ["bash", "-c", "echo hello-from-child"])
     time.sleep(0.5)
