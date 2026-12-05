@@ -484,6 +484,7 @@ $("#route-form").addEventListener("submit", async (e) => {
 
 function renderChart() {
   const box = $("#chart");
+  if (box.closest("[data-view]")?.classList.contains("view-hidden")) return;
   const pts = state.history;
   if (!pts.length) {
     box.innerHTML = '<div class="empty-state">Waiting for the first memory sample…</div>';
@@ -581,21 +582,55 @@ function addActivity(text, isError = false) {
   while (feed.children.length > 60) feed.removeChild(feed.lastChild);
 }
 
-// ── navigation / search / keyboard ────────────────────────────
+// ── views / search / keyboard ─────────────────────────────────
 
-const sections = ["fleet", "models", "routing", "activity"];
-const observer = new IntersectionObserver((entries) => {
-  for (const en of entries) {
-    if (en.isIntersecting) {
-      document.querySelectorAll(".nav-item").forEach((a) =>
-        a.classList.toggle("active", a.dataset.section === en.target.id));
-    }
-  }
-}, { rootMargin: "-30% 0px -60% 0px" });
-sections.forEach((id) => { const el = document.getElementById(id); if (el) observer.observe(el); });
+const VIEWS = {
+  fleet: ["fleet", "chart-panel"],
+  models: ["models"],
+  routing: ["routing"],
+  activity: ["activity"],
+};
+
+function setView(name, updateHash = true) {
+  if (!VIEWS[name]) name = "fleet";
+  state.view = name;
+  document.querySelectorAll("[data-view]").forEach((el) =>
+    el.classList.toggle("view-hidden", !VIEWS[name].includes(el.id)));
+  document.querySelectorAll(".nav-item").forEach((a) =>
+    a.classList.toggle("active", a.dataset.section === name));
+  if (updateHash) history.replaceState(null, "", "#" + name);
+  window.scrollTo({ top: 0 });
+  if (name === "fleet") renderChart();
+}
+
+document.querySelectorAll(".nav-item").forEach((a) => {
+  a.addEventListener("click", (e) => {
+    e.preventDefault();
+    setView(a.dataset.section);
+  });
+});
+
+window.addEventListener("hashchange", () => setView(location.hash.replace("#", ""), false));
+
+// Collapsible sidebar, remembered across visits.
+const navToggle = $("#sidebar-toggle");
+function applyNav(collapsed) {
+  document.body.classList.toggle("nav-collapsed", collapsed);
+  const label = collapsed ? "Expand sidebar" : "Collapse sidebar";
+  navToggle.setAttribute("aria-expanded", String(!collapsed));
+  navToggle.setAttribute("aria-label", label);
+  navToggle.title = label;
+  try { localStorage.setItem("llmcluster.navCollapsed", collapsed ? "1" : "0"); } catch (_) {}
+  renderChart();
+}
+navToggle.addEventListener("click", () => applyNav(!document.body.classList.contains("nav-collapsed")));
+let navCollapsed = false;
+try { navCollapsed = localStorage.getItem("llmcluster.navCollapsed") === "1"; } catch (_) {}
+applyNav(navCollapsed);
 
 $("#model-search").addEventListener("input", (e) => {
   state.filter = e.target.value;
+  if (state.view !== "models") setView("models");
   if (state.data) renderRoster(state.data, state.idx);
 });
 $("#model-search").addEventListener("keydown", (e) => {
@@ -609,7 +644,7 @@ document.addEventListener("keydown", (e) => {
     case "k": if (state.selected) modelAction(state.selected, "unload"); break;
     case "l": if (state.selected) modelAction(state.selected, "ensure"); break;
     case "s": freeMemory(); break;
-    case "r": e.preventDefault(); $("#route-input").focus(); break;
+    case "r": e.preventDefault(); setView("routing"); $("#route-input").focus(); break;
     case "/": e.preventDefault(); $("#model-search").focus(); break;
     case "?": alert("k = unload selected · l = load selected · s = free memory · r = routing test · / = filter models · click a model to select it"); break;
   }
@@ -617,6 +652,7 @@ document.addEventListener("keydown", (e) => {
 
 // ── init ──────────────────────────────────────────────────────
 
+setView(location.hash.replace("#", "") || "fleet", false);
 fetchState();
 setInterval(fetchState, 3000);
 addActivity("Dashboard connected");

@@ -14,26 +14,29 @@
   <aside id="sidebar">
     <div class="brand">
       <span class="brand-mark"></span>
-      <span>llmcluster</span>
+      <span class="brand-text">llmcluster</span>
     </div>
     <nav id="nav">
-      <a href="#fleet" class="nav-item active" data-section="fleet">
+      <a href="#fleet" class="nav-item active" data-section="fleet" title="Fleet">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
-        Fleet
+        <span class="nav-label">Fleet</span>
       </a>
-      <a href="#models" class="nav-item" data-section="models">
+      <a href="#models" class="nav-item" data-section="models" title="Models">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
-        Models
+        <span class="nav-label">Models</span>
       </a>
-      <a href="#routing" class="nav-item" data-section="routing">
+      <a href="#routing" class="nav-item" data-section="routing" title="Routing">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 17h16"/><circle cx="18" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></svg>
-        Routing
+        <span class="nav-label">Routing</span>
       </a>
-      <a href="#activity" class="nav-item" data-section="activity">
+      <a href="#activity" class="nav-item" data-section="activity" title="Activity">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
-        Activity
+        <span class="nav-label">Activity</span>
       </a>
     </nav>
+    <button id="sidebar-toggle" class="sidebar-toggle" aria-expanded="true" aria-label="Collapse sidebar" title="Collapse sidebar">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 6l-6 6 6 6"/></svg>
+    </button>
     <div class="sidebar-foot">
       <div id="controller-status" class="health"><span class="health-dot"></span><span class="health-label">controller</span></div>
       <div id="router-status" class="health"><span class="health-dot"></span><span class="health-label">router</span></div>
@@ -74,7 +77,7 @@
         </div>
       </section>
 
-      <section id="fleet" class="panel">
+      <section id="fleet" class="panel" data-view="fleet">
         <div class="panel-head">
           <h2>Fleet</h2>
           <span class="panel-sub">models currently in each machine's memory</span>
@@ -82,32 +85,30 @@
         <div id="machines"></div>
       </section>
 
-      <div id="mid">
-        <section id="chart-panel" class="panel">
-          <div class="panel-head">
-            <h2>Memory in use</h2>
-            <span class="panel-sub" id="chart-sub">last 10 minutes · sampled every 3 s</span>
-          </div>
-          <div id="chart"></div>
-        </section>
+      <section id="chart-panel" class="panel" data-view="fleet">
+        <div class="panel-head">
+          <h2>Memory in use</h2>
+          <span class="panel-sub" id="chart-sub">last 10 minutes · sampled every 3 s</span>
+        </div>
+        <div id="chart"></div>
+      </section>
 
-        <section id="routing" class="panel">
-          <div class="panel-head">
-            <h2>Routing test</h2>
-            <span class="panel-sub">dry run</span>
-          </div>
-          <p class="panel-hint">Type any prompt to see which model would handle it. Nothing is sent to the model — this only checks the routing decision.</p>
-          <form id="route-form">
-            <input type="text" id="route-input" placeholder="e.g. refactor my auth code" autocomplete="off">
-            <button type="submit" class="btn primary">Check routing</button>
-          </form>
-          <div id="route-result" class="route-result hidden"></div>
-          <div class="tier-dist-head">Models per tier</div>
-          <div class="tier-dist" id="tier-dist"></div>
-        </section>
-      </div>
+      <section id="routing" class="panel" data-view="routing">
+        <div class="panel-head">
+          <h2>Routing test</h2>
+          <span class="panel-sub">dry run</span>
+        </div>
+        <p class="panel-hint">Type any prompt to see which model would handle it. Nothing is sent to the model — this only checks the routing decision.</p>
+        <form id="route-form">
+          <input type="text" id="route-input" placeholder="e.g. refactor my auth code" autocomplete="off">
+          <button type="submit" class="btn primary">Check routing</button>
+        </form>
+        <div id="route-result" class="route-result hidden"></div>
+        <div class="tier-dist-head">Models per tier</div>
+        <div class="tier-dist" id="tier-dist"></div>
+      </section>
 
-      <section id="models" class="panel">
+      <section id="models" class="panel" data-view="models">
         <div class="panel-head">
           <h2>Models</h2>
           <span class="panel-sub" id="models-sub">load, unload, and see where each model runs</span>
@@ -123,7 +124,7 @@
         <div id="model-rows"></div>
       </section>
 
-      <section id="activity" class="panel">
+      <section id="activity" class="panel" data-view="activity">
         <div class="panel-head">
           <h2>Activity</h2>
           <span class="panel-sub">recent actions and routing checks</span>
