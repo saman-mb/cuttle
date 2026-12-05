@@ -5,6 +5,7 @@ from .base import BackendActivity, BackendModel, get_json
 
 BACKEND = "mtplx"
 SUPPORTS_ENSURE = False
+SUPPORTS_UNLOAD = False
 
 
 def models(base: str) -> list[BackendModel]:

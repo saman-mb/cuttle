@@ -1,10 +1,11 @@
-"""llama-swap adapter — state only; llama-swap swaps models itself."""
+"""llama-swap adapter — state plus per-model unload via its admin API."""
 from __future__ import annotations
 
-from .base import BackendActivity, BackendModel, get_json
+from .base import BackendActivity, BackendModel, get_json, post_text, quote
 
 BACKEND = "llama_swap"
 SUPPORTS_ENSURE = False
+SUPPORTS_UNLOAD = True
 
 
 def models(base: str) -> list[BackendModel]:
@@ -23,3 +24,7 @@ def models(base: str) -> list[BackendModel]:
 
 def activity(base: str) -> BackendActivity:
     return BackendActivity()
+
+
+def unload(base: str, model_id: str) -> None:
+    post_text(base.rstrip("/") + f"/api/models/unload/{quote(model_id)}", timeout=30)

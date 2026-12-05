@@ -48,6 +48,7 @@ class Controller:
         for name, model in self.models.items():
             for placement in model.get("placements", []):
                 key = f"{placement['host']}/{placement['backend']}"
+                adapter = self._adapter(placement["backend"])
                 entry = hosts.setdefault(
                     key,
                     {
@@ -56,6 +57,10 @@ class Controller:
                         "control_url": placement["control_url"],
                         "models": [],
                         "error": None,
+                        "capabilities": {
+                            "load": bool(getattr(adapter, "SUPPORTS_ENSURE", False)),
+                            "unload": bool(getattr(adapter, "SUPPORTS_UNLOAD", False)),
+                        },
                     },
                 )
                 try:
@@ -247,8 +252,9 @@ class Controller:
                 "model": model,
                 "backend": placement["backend"],
                 "status": "unavailable",
+                "error": f"{placement['backend']} cannot load models on demand",
             }
-        return 409, {"model": model, "status": "no_controllable_placement"}
+        return 409, {"model": model, "status": "no_controllable_placement", "error": "no backend can load this model"}
 
     # ---- sweep --------------------------------------------------------
     def sweep(self, idle_minutes: float | None = None) -> dict[str, Any]:
@@ -296,10 +302,29 @@ class Controller:
         if model not in self.models:
             return 404, {"error": f"unknown model {model}"}
         for placement in self.models[model].get("placements", []):
-            if placement["backend"] != "omlx":
+            adapter = self._adapter(placement["backend"])
+            if not adapter or not getattr(adapter, "SUPPORTS_UNLOAD", False):
                 continue
-            omlx = self._adapter("omlx")
             base = placement["control_url"]
+
+            if placement["backend"] != "omlx":
+                # Backends without an activity API (llama-swap): unload only
+                # if the model is actually running; the backend stops it.
+                try:
+                    loaded = [m.id for m in adapter.models(base) if m.loaded]
+                except Exception as exc:  # noqa: BLE001
+                    return 503, {
+                        "model": model,
+                        "error": f"cannot verify model state; refusing to unload ({exc})",
+                    }
+                if placement["model_id"] not in loaded:
+                    return 200, {"model": model, "status": "not_loaded"}
+                try:
+                    adapter.unload(base, placement["model_id"])
+                    return 200, {"model": model, "status": "unloaded", "backend": placement["backend"]}
+                except Exception as exc:  # noqa: BLE001
+                    return 500, {"model": model, "error": str(exc)}
+            omlx = adapter
 
             # Guard: never unload a model with active requests.
             # FAIL CLOSED: if we can't check activity, refuse to unload.
@@ -308,6 +333,8 @@ class Controller:
                     (m for m in omlx.models(base) if m.id == placement["model_id"] and m.loaded),
                     None,
                 )
+                if not m:
+                    return 200, {"model": model, "status": "not_loaded", "backend": "omlx"}
                 if m:
                     act = omlx.activity(base)
                     for am in act.raw.get("models", []):
@@ -339,4 +366,4 @@ class Controller:
                 return 200, {"model": model, "status": "unloaded"}
             except Exception as exc:  # noqa: BLE001
                 return 500, {"model": model, "error": str(exc)}
-        return 409, {"model": model, "error": "no controllable placement"}
+        return 409, {"model": model, "error": "no controllable placement: backend cannot unload models"}

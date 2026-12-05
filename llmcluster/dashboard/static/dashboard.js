@@ -34,6 +34,7 @@ function buildIndex(data) {
   const siteHosts = data.site_hosts || {};
   const idToName = {};       // "host/backend/model_id" -> site model name
   const loadedIds = new Set();
+  const caps = {};           // "host/backend" -> {load, unload}
   const machines = {};       // host -> { backends: [...], loaded: [...] }
 
   for (const [name, m] of Object.entries(meta)) {
@@ -46,6 +47,7 @@ function buildIndex(data) {
     const host = b.host || key.split("/")[0];
     const backend = b.backend || key.split("/")[1] || "?";
     const machine = (machines[host] ||= { backends: [], loaded: [] });
+    caps[`${host}/${backend}`] = b.capabilities || {};
     const manual = !!(siteHosts[host]?.backend?.[backend]?.manual);
     machine.backends.push({ key, backend, manual, error: b.error || null, count: (b.models || []).length });
 
@@ -74,7 +76,7 @@ function buildIndex(data) {
     return (m?.placements || []).some((p) => loadedIds.has(`${p.host}/${p.backend}/${p.model_id}`));
   };
 
-  return { meta, siteHosts, machines, isLoaded };
+  return { meta, siteHosts, machines, caps, isLoaded };
 }
 
 // ── data fetch ────────────────────────────────────────────────
@@ -84,7 +86,10 @@ async function fetchState() {
     const resp = await fetch("/api/state");
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    const snapshot = JSON.stringify([data.hosts, data.models, data.router, data.routing]);
+    const snapshot = JSON.stringify([
+      data.hosts, data.models, data.router, data.routing,
+      data.models_meta, data.site_hosts, data.idle_minutes, data.controller,
+    ]);
     if (snapshot !== state.lastSnapshot) {
       state.lastSnapshot = snapshot;
       renderState(data);
@@ -101,10 +106,11 @@ async function doAction(name, payload = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    return await resp.json();
+    const data = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, httpStatus: resp.status, body: data.body ?? data };
   } catch (err) {
     console.error(`action ${name} failed:`, err);
-    return { error: String(err) };
+    return { ok: false, httpStatus: 0, body: { error: String(err) } };
   }
 }
 
@@ -119,11 +125,18 @@ function renderState(data) {
 
 function renderTopbar(data, idx) {
   state.idleMinutes = data.idle_minutes ?? 15;
-  $("#sweep-btn").title = `Unload models that haven't served a request in ${state.idleMinutes} minutes (s)`;
+  $("#sweep-btn").title = `Unload models idle ${state.idleMinutes}+ min on backends that report activity (s)`;
   const hosts = Object.keys(idx.machines);
   const resident = hosts.reduce((s, h) => s + idx.machines[h].resident, 0);
   const capacity = hosts.reduce((s, h) => s + idx.machines[h].capacity, 0);
-  $("#fleet-summary").textContent = `${hosts.length} machines · ${fmtGB(resident)} GB resident · ${fmtGB(capacity)} GB capacity`;
+  const down = data.controller === "unreachable";
+  $("#fleet-summary").textContent = down
+    ? "controller unreachable"
+    : `${hosts.length} machines · ${fmtGB(resident)} GB resident · ${fmtGB(capacity)} GB capacity`;
+
+  const cs = $("#controller-status");
+  cs.textContent = down ? "controller unreachable" : "controller ok";
+  cs.className = "status-pill " + (down ? "err" : "ok");
 
   const rc = $("#router-status");
   if (data.router) {
@@ -138,6 +151,14 @@ function renderTopbar(data, idx) {
 function renderMachines(data, idx) {
   const container = $("#machines");
   container.innerHTML = "";
+
+  if (!Object.keys(idx.machines).length) {
+    const down = data.controller === "unreachable";
+    container.innerHTML = `<div class="empty-state">${down
+      ? "The controller is unreachable. Fleet state is unavailable until it reconnects."
+      : "No machines configured. Add hosts and backends to site.yaml."}</div>`;
+    return;
+  }
 
   for (const [host, machine] of Object.entries(idx.machines)) {
     const cap = machine.capacity;
@@ -237,6 +258,7 @@ function renderMachines(data, idx) {
 function renderRoster(data, idx) {
   const container = $("#model-rows");
   container.innerHTML = "";
+  const unknown = data.controller === "unreachable";
   const names = [...Object.keys(idx.meta)];
   for (const n of data.models || []) if (!names.includes(n)) names.push(n);
 
@@ -251,22 +273,28 @@ function renderRoster(data, idx) {
       : "—";
 
     const row = document.createElement("div");
-    row.className = `model-row ${loaded ? "" : "unloaded"} ${state.selected === name ? "selected" : ""}`;
+    row.className = `model-row ${loaded && !unknown ? "" : "unloaded"} ${state.selected === name ? "selected" : ""}`;
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    row.setAttribute("aria-pressed", state.selected === name ? "true" : "false");
+    const dotClass = meta.cloud ? "cloud" : unknown ? "unknown" : loaded ? "loaded" : "unloaded";
     const pill = meta.embedding ? `<span class="tier-pill">embed</span>`
       : tier ? `<span class="tier-pill" style="--seg:${color}">${tier}</span>`
       : `<span class="tier-pill">—</span>`;
-    const action = meta.cloud ? `<span class="model-place">always on</span>`
-      : loaded ? `<button class="btn small danger" data-action="unload" data-model="${esc(name)}">Unload</button>`
-      : `<button class="btn small" data-action="ensure" data-model="${esc(name)}">Load</button>`;
     row.innerHTML = `
-      <span class="model-dot ${meta.cloud ? "cloud" : loaded ? "loaded" : "unloaded"}"></span>
+      <span class="model-dot ${dotClass}"></span>
       <span class="model-name" title="${esc(name)}">${esc(name)}</span>
       ${pill}
       <span class="model-place">${esc(place)}</span>
       <span class="model-size">${meta.memory_gb ? fmtGB(meta.memory_gb) + " GB" : ""}</span>
-      ${action}`;
+      ${actionCell(name, meta, loaded, idx, unknown)}`;
     row.onclick = (e) => {
       if (e.target.tagName === "BUTTON") return;
+      selectModel(name);
+    };
+    row.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
       selectModel(name);
     };
     container.appendChild(row);
@@ -277,15 +305,37 @@ function renderRoster(data, idx) {
       e.stopPropagation();
       const action = btn.dataset.action;
       const model = btn.dataset.model;
-      addActivity(`${action === "ensure" ? "load" : "unload"}: ${model}`);
+      const verb = action === "ensure" ? "load" : "unload";
+      addActivity(`${verb}: ${model}`);
       btn.disabled = true;
       btn.textContent = "…";
       const result = await doAction(action, { model });
-      addActivity(`${action === "ensure" ? "load" : "unload"}: ${model} → ${result.body?.status || result.error || "done"}`);
+      if (result.ok) {
+        addActivity(`${verb}: ${model} → ${result.body?.status || "done"}`);
+      } else {
+        addActivity(`${verb} failed: ${result.body?.error || "HTTP " + result.httpStatus}`, true);
+      }
       state.lastSnapshot = "";
       fetchState();
     };
   });
+}
+
+function actionCell(name, meta, loaded, idx, unknown = false) {
+  if (meta.cloud) return `<span class="model-place">always on</span>`;
+  if (unknown) return `<span class="model-place">unknown</span>`;
+  const placement = (meta.placements || [])[0];
+  if (!placement) return "";
+  const caps = idx.caps[`${placement.host}/${placement.backend}`] || {};
+  const manual = !!idx.siteHosts[placement.host]?.backend?.[placement.backend]?.manual;
+  if (manual) return `<span class="model-place">manual</span>`;
+  if (loaded && caps.unload) {
+    return `<button class="btn small danger" data-action="unload" data-model="${esc(name)}">Unload</button>`;
+  }
+  if (!loaded && caps.load) {
+    return `<button class="btn small" data-action="ensure" data-model="${esc(name)}">Load</button>`;
+  }
+  return `<span class="model-place">${loaded ? "loaded" : "on demand"}</span>`;
 }
 
 function selectModel(name) {
@@ -314,7 +364,7 @@ $("#route-form").addEventListener("submit", async (e) => {
       <span class="preflight">${esc(result.body.preflight)} · ${result.body.wait_ms} ms</span>`;
     addActivity(`route: ${tier} → ${result.body.model}`);
   } else {
-    el.innerHTML = '<span class="preflight" style="color:var(--red)">router unreachable</span>';
+    el.innerHTML = `<span class="preflight" style="color:var(--red)">route failed: ${esc(result.body?.error || "HTTP " + result.httpStatus)}</span>`;
   }
 });
 
@@ -325,7 +375,17 @@ async function freeMemory() {
   addActivity(`free memory: unloading models idle ${idle}+ min`);
   const result = await doAction("sweep", { idle_minutes: idle });
   const unloaded = result.body?.unloaded || [];
-  addActivity(unloaded.length ? `freed: ${unloaded.join(", ")}` : "nothing idle to unload");
+  const freed = unloaded.filter((u) => u.id && !u.error).map((u) => u.id);
+  const failed = unloaded.filter((u) => u.error);
+  if (!result.ok) {
+    addActivity(`free memory failed: ${result.body?.error || "HTTP " + result.httpStatus}`, true);
+  } else if (freed.length) {
+    addActivity(`freed: ${freed.join(", ")}`);
+  } else if (failed.length) {
+    addActivity(`free memory failed: ${failed.map((u) => u.id || u.backend).join(", ")}`, true);
+  } else {
+    addActivity("nothing idle to unload");
+  }
   state.lastSnapshot = "";
   fetchState();
 }
@@ -335,9 +395,9 @@ $("#sweep-btn").onclick = freeMemory;
 // ── activity feed ─────────────────────────────────────────────
 
 const feed = $("#activity-feed");
-function addActivity(text) {
+function addActivity(text, isError = false) {
   const entry = document.createElement("div");
-  entry.className = "feed-entry";
+  entry.className = "feed-entry" + (isError ? " err" : "");
   const ts = new Date().toLocaleTimeString("en-GB", { hour12: false });
   entry.innerHTML = `<span class="ts">${ts}</span>${esc(text)}`;
   feed.prepend(entry);
@@ -346,15 +406,27 @@ function addActivity(text) {
 
 // ── keyboard ──────────────────────────────────────────────────
 
+async function quickAction(action) {
+  if (!state.selected) return;
+  const model = state.selected;
+  const verb = action === "ensure" ? "load" : "unload";
+  addActivity(`${verb}: ${model}`);
+  const result = await doAction(action, { model });
+  if (result.ok) addActivity(`${verb}: ${model} → ${result.body?.status || "done"}`);
+  else addActivity(`${verb} failed: ${result.body?.error || "HTTP " + result.httpStatus}`, true);
+  state.lastSnapshot = "";
+  fetchState();
+}
+
 document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return; // never hijack browser shortcuts (⌘R, ⌘F, …)
   if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
   switch (e.key) {
     case "k":
-      if (state.selected) doAction("unload", { model: state.selected }).then(() => { state.lastSnapshot = ""; fetchState(); });
+      quickAction("unload");
       break;
     case "l":
-      if (state.selected) doAction("ensure", { model: state.selected }).then(() => { state.lastSnapshot = ""; fetchState(); });
+      quickAction("ensure");
       break;
     case "s":
       freeMemory();

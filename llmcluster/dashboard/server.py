@@ -170,7 +170,10 @@ async def handle_api_action(request: web.Request) -> web.Response:
     dash: Dashboard = request.app["dashboard"]
     body = await request.json()
     name = request.match_info["name"]
-    result = await dash.action(name, body)
+    try:
+        result = await dash.action(name, body)
+    except Exception as exc:  # noqa: BLE001
+        result = {"status": 502, "body": {"error": f"{type(exc).__name__}: {exc}"}}
     return web.json_response(result, status=result.get("status", 200))
 
 

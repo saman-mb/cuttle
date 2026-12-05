@@ -223,6 +223,17 @@ h2 {
 .model-dot.loaded { background: var(--green); }
 .model-dot.unloaded { background: transparent; border: 1px solid var(--dim); }
 .model-dot.cloud { background: var(--t-heavy); }
+.model-dot.unknown { background: transparent; border: 1px dashed var(--dim); }
+
+.empty-state {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+}
 
 .model-name {
   font-family: var(--mono);
@@ -317,6 +328,7 @@ h2 {
 .feed-entry { padding: 3px 0; color: var(--text); border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
 .feed-entry:last-child { border-bottom: none; }
 .feed-entry .ts { color: var(--dim); margin-right: 10px; }
+.feed-entry.err { color: var(--red); }
 
 /* ── footer ─────────────────────────────────────────────────── */
 #keyboard-hint {
@@ -341,6 +353,12 @@ kbd {
 ::-webkit-scrollbar { width: 5px; }
 ::-webkit-scrollbar-track { background: var(--ink); }
 ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
+
+@media (max-width: 720px) {
+  #topbar { flex-wrap: wrap; gap: 8px 10px; padding: 10px 14px; }
+  .spacer { flex-basis: 0; }
+  .fleet-summary { flex-basis: 100%; order: 10; }
+}
 
 @media (max-width: 640px) {
   .machine-name { font-size: 18px; }

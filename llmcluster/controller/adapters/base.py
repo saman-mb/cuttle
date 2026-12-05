@@ -44,5 +44,12 @@ def post_json(url: str, timeout: float = 180.0) -> Any:
         return json.loads(raw) if raw else {}
 
 
+def post_text(url: str, timeout: float = 180.0) -> str:
+    """POST an admin endpoint that replies with plain text."""
+    req = urllib.request.Request(url, method="POST")
+    with _OPENER.open(req, timeout=timeout) as resp:
+        return resp.read().decode(errors="replace")
+
+
 def quote(model_id: str) -> str:
     return urllib.parse.quote(model_id, safe="")

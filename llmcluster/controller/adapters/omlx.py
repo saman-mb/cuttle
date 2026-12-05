@@ -5,6 +5,7 @@ from .base import BackendActivity, BackendModel, get_json, post_json, quote
 
 BACKEND = "omlx"
 SUPPORTS_ENSURE = True
+SUPPORTS_UNLOAD = True
 
 
 def models(base: str) -> list[BackendModel]:
