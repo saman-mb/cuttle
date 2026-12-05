@@ -302,22 +302,37 @@ class Controller:
             base = placement["control_url"]
 
             # Guard: never unload a model with active requests.
+            # FAIL CLOSED: if we can't check activity, refuse to unload.
             try:
-                for m in omlx.models(base):
-                    if m.id == placement["model_id"] and m.loaded:
-                        # Check per-model activity via the admin API
-                        act = omlx.activity(base)
-                        for am in act.raw.get("models", []):
-                            if am.get("id") == placement["model_id"]:
-                                if int(am.get("active_requests", 0)) > 0:
-                                    return 409, {
-                                        "model": model,
-                                        "error": "busy: model has active requests; refusing to unload",
-                                        "active_requests": am.get("active_requests"),
-                                    }
-                        break
-            except Exception:
-                pass  # if we can't check activity, proceed (oMLX may handle it)
+                m = next(
+                    (m for m in omlx.models(base) if m.id == placement["model_id"] and m.loaded),
+                    None,
+                )
+                if m:
+                    act = omlx.activity(base)
+                    for am in act.raw.get("models", []):
+                        if am.get("id") == placement["model_id"]:
+                            if int(am.get("active_requests", 0)) > 0:
+                                return 409, {
+                                    "model": model,
+                                    "error": "busy: model has active requests; refusing to unload",
+                                    "active_requests": am.get("active_requests"),
+                                }
+                            break
+                    else:
+                        # Model not found in activity data — it might have
+                        # just started. Check global count as fallback.
+                        if act.active_requests > 0:
+                            return 409, {
+                                "model": model,
+                                "error": "busy: global active requests present; refusing to unload",
+                                "active_requests": act.active_requests,
+                            }
+            except Exception as exc:
+                return 503, {
+                    "model": model,
+                    "error": f"cannot verify model is idle; refusing to unload ({exc})",
+                }
 
             try:
                 omlx.unload(base, placement["model_id"])
