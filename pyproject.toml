@@ -23,5 +23,8 @@ llmcluster = "llmcluster.cli:main"
 [tool.setuptools.packages.find]
 include = ["llmcluster*"]
 
+[tool.setuptools.package-data]
+llmcluster = ["harness/*.ts"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

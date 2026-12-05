@@ -153,13 +153,35 @@ class Controller:
             "evicted": evicted,
         }
 
-    def ensure(self, model: str, wait_ms: int | None = None) -> tuple[int, dict]:
+    def ensure(self, model: str, wait_ms: int | None = None, check_only: bool = False) -> tuple[int, dict]:
         if model not in self.models:
             return 404, {"error": f"unknown model {model}"}
         wait = self.wait_ms_default if wait_ms is None else wait_ms
         placements = self.models[model].get("placements", [])
         if not placements:
             return 200, {"model": model, "status": "cloud_or_unmanaged"}
+
+        if check_only:
+            errors: list[str] = []
+            for placement in placements:
+                adapter = self._adapter(placement["backend"])
+                if not adapter:
+                    continue
+                try:
+                    loaded = [m.id for m in adapter.models(placement["control_url"]) if m.loaded]
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(str(exc))
+                    continue
+                if placement["model_id"] in loaded:
+                    return 200, {
+                        "model": model,
+                        "backend": placement["backend"],
+                        "status": "loaded",
+                    }
+            detail = {"model": model, "status": "unavailable"}
+            if errors:
+                detail["errors"] = errors
+            return 409, detail
 
         for placement in placements:
             if placement.get("manual"):

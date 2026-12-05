@@ -7,6 +7,7 @@ import sys
 from . import __version__
 from .controller import build_config, run_server, Controller
 from .doctor import print_report, run_doctor
+from .harness import install_pi, router_config
 from .probe import main as probe_main
 from .render import render_all
 from .schema import SiteError, load_and_validate, validate_site, load_site
@@ -65,6 +66,31 @@ def _cmd_controller(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_harness_install(args: argparse.Namespace) -> int:
+    try:
+        site = load_and_validate(args.site)
+    except SiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.target != "pi":
+        print(f"unsupported harness: {args.target}", file=sys.stderr)
+        return 1
+    result = install_pi(
+        site,
+        pi_agent_dir=args.pi_agent_dir,
+        set_default=not args.no_set_default,
+        dry_run=args.dry_run,
+    )
+    for action in result["actions"]:
+        print(action)
+    for backup in result["backups"]:
+        print(f"backup {backup}")
+    print(f"installed virtual model: {result['virtual_model']}")
+    if not args.dry_run:
+        print("restart Pi (or start a new session) to load the extension")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="llmcluster", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
@@ -93,6 +119,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8099)
     p.add_argument("--sweep-seconds", type=float)
     p.set_defaults(func=_cmd_controller)
+
+    p = sub.add_parser("harness", help="install harness integrations")
+    hsub = p.add_subparsers(dest="harness_cmd", required=True)
+    install = hsub.add_parser("install", help="install a harness integration")
+    install.add_argument("target", choices=["pi"])
+    install.add_argument("--site", required=True)
+    install.add_argument("--pi-agent-dir")
+    install.add_argument("--no-set-default", action="store_true")
+    install.add_argument("--dry-run", action="store_true")
+    install.set_defaults(func=_cmd_harness_install)
 
     return parser
 

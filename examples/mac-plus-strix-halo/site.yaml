@@ -5,6 +5,11 @@ gateway:
   port: 4000
   master_key: sk-local-gateway
 
+classifier:
+  provider: llama.cpp
+  id: ggml-org/Kev-9B-GGUF:Q8_0
+  base_url: http://localhost:9931/v1
+
 hosts:
   studio:
     os: macos

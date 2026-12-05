@@ -49,8 +49,11 @@ def make_handler(controller: Controller):
                     if not model:
                         return self._send(400, {"error": "model required"})
                     wait_ms = query.get("wait_ms")
+                    mode = (query.get("mode") or ["ensure"])[0]
                     code, payload = controller.ensure(
-                        model, int(wait_ms[0]) if wait_ms else None
+                        model,
+                        int(wait_ms[0]) if wait_ms else None,
+                        check_only=mode == "check",
                     )
                     return self._send(code, payload)
                 if path == "/unload":

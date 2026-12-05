@@ -70,6 +70,7 @@ compose stack.
 | `llmcluster render <site> --out DIR` | Emit LiteLLM/llama-swap/controller/harness configs |
 | `llmcluster doctor <site>` | Check gateway and backend health |
 | `llmcluster controller --site <site>` | Run the lifecycle controller on `:8099` |
+| `llmcluster harness install pi --site <site>` | Install the generic Pi router extension + model registry entries |
 
 Controller endpoints: `GET /state`, `POST /ensure?model=…&wait_ms=…`,
 `POST /unload?model=…`, `POST /sweep?idle_minutes=…`, `GET /healthz`.
