@@ -152,7 +152,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
     if not compose:
         return 1
 
-    site_path = root / "site.yaml"
+    site_path = root / "cluster.yaml"
     if not site_path.exists():
         info = probe()
         site_path.write_text(
@@ -167,7 +167,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
         detected = ", ".join(info["backends"]) or "none"
         print(f"wrote {site_path} (detected backends: {detected})")
         if not info["backends"]:
-            print("warning: no inference backend detected — edit site.yaml or start one, then rerun")
+            print("warning: no inference backend detected — edit cluster.yaml or start one, then rerun")
 
     try:
         site = load_and_validate(str(site_path))
@@ -273,7 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("probe", help="detect hardware/backends and print a starter site.yaml")
+    p = sub.add_parser("probe", help="detect hardware/backends and print a starter cluster.yaml")
     p.add_argument("--native", action="store_true", help="use localhost instead of host.docker.internal")
     p.set_defaults(func=lambda args: probe_main(native=args.native))
 
@@ -293,11 +293,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compose", default="docker/compose.yml")
     p.set_defaults(func=_cmd_status)
 
-    p = sub.add_parser("validate", help="validate site.yaml")
+    p = sub.add_parser("validate", help="validate cluster.yaml")
     p.add_argument("site")
     p.set_defaults(func=_cmd_validate)
 
-    p = sub.add_parser("render", help="render configs from site.yaml")
+    p = sub.add_parser("render", help="render configs from cluster.yaml")
     p.add_argument("site")
     p.add_argument("--out", default="rendered")
     p.set_defaults(func=_cmd_render)

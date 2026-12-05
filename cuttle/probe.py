@@ -1,4 +1,4 @@
-"""Best-effort hardware/backend probe -> starter site.yaml."""
+"""Best-effort hardware/backend probe -> starter cluster.yaml."""
 from __future__ import annotations
 
 import json
@@ -175,7 +175,7 @@ def starter_site(info: dict, docker: bool = True) -> dict:
         fallbacks[name] = ordered[i + 1:]
 
     return {
-        "version": 1,
+        "version": 2,
         "name": "my-cluster",
         "hosts": {
             "primary": {

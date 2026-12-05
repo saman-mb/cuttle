@@ -1,4 +1,4 @@
-"""Render a site.yaml into configs for the tools we reuse."""
+"""Render a cluster.yaml into configs for the tools we reuse."""
 from __future__ import annotations
 
 import json
