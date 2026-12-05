@@ -4,51 +4,47 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>llmcluster</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230C1018'/%3E%3Crect x='3' y='9' width='10' height='3' rx='1' fill='%23D9A441'/%3E%3Crect x='3' y='4' width='6' height='3' rx='1' fill='%235B9DF5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/fonts/fonts.css">
   <link rel="stylesheet" href="/static/dashboard.css">
 </head>
 <body>
 
-<header id="status-strip">
+<header id="topbar">
   <span class="brand">llmcluster</span>
-  <span id="host-chips"></span>
+  <span id="fleet-summary" class="fleet-summary"></span>
   <span class="spacer"></span>
-  <span id="router-status" class="chip dim">router: —</span>
-  <button id="sweep-btn" class="btn small" title="Sweep idle models (s)">sweep</button>
+  <span id="router-status" class="status-pill dim">router —</span>
+  <button id="sweep-btn" class="btn" title="Unload idle models (s)">Sweep idle</button>
 </header>
 
 <main>
-  <section id="memory-map">
-    <h2>memory map</h2>
-    <div id="hosts"></div>
+  <section id="fleet" aria-label="Machines">
+    <div id="machines"></div>
   </section>
 
-  <div id="split">
-    <section id="models-panel">
-      <h2>models</h2>
-      <div id="model-cards"></div>
+  <div id="columns">
+    <section id="roster" aria-label="Models">
+      <h2>Models</h2>
+      <div id="model-rows"></div>
     </section>
 
-    <section id="right-panel">
-      <h2>route test</h2>
+    <section id="side" aria-label="Routing and activity">
+      <h2>Route a prompt</h2>
       <form id="route-form">
-        <input type="text" id="route-input" placeholder="type a prompt to see where it routes…" autocomplete="off">
-        <button type="submit" class="btn small">test</button>
+        <input type="text" id="route-input" placeholder="Type a prompt to see where it goes" autocomplete="off">
+        <button type="submit" class="btn">Test</button>
       </form>
       <div id="route-result" class="route-result hidden"></div>
 
-      <h2>activity</h2>
+      <h2>Activity</h2>
       <div id="activity-feed" class="feed"></div>
     </section>
   </div>
-
-  <section id="backends-panel">
-    <h2>backends</h2>
-    <div id="backend-status"></div>
-  </section>
 </main>
 
 <footer id="keyboard-hint">
-  <kbd>k</kbd> kill selected · <kbd>l</kbd> load · <kbd>s</kbd> sweep · <kbd>r</kbd> route test · <kbd>?</kbd> help
+  <kbd>k</kbd> unload selected · <kbd>l</kbd> load selected · <kbd>s</kbd> sweep · <kbd>r</kbd> route test · <kbd>?</kbd> help
 </footer>
 
 <script src="/static/dashboard.js"></script>

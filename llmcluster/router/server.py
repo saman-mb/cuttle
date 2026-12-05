@@ -104,13 +104,23 @@ class Router:
             return None, 0.0
         return None, 0.0
 
+    # ── wait budgets ──────────────────────────────────────────────
+    def wait_for(self, model: str) -> int:
+        """Model override wins, then the model's tier budget, then default."""
+        if model in self.wait_ms:
+            return self.wait_ms[model]
+        for tier in self.tier_order:
+            if model in self.tiers.get(tier, []) and tier in self.wait_ms:
+                return self.wait_ms[tier]
+        return self.wait_ms.get("default", 5000)
+
     # ── preflight ─────────────────────────────────────────────────
     async def preflight(self, model: str) -> tuple[bool, str]:
         """Ask the controller if this model is servable right now."""
         if model not in [m for members in self.tiers.values() for m in members]:
             return True, "not_in_tiers"
 
-        wait = self.wait_ms.get(model, self.wait_ms.get("default", 5000))
+        wait = self.wait_for(model)
         if wait == 0:
             return True, "skip"
 
@@ -182,7 +192,7 @@ class Router:
             "confidence": round(confidence, 3),
             "model": model,
             "preflight": "ensure" if model else "unavailable",
-            "wait_ms": self.wait_ms.get(model, self.wait_ms.get("default", 5000)),
+            "wait_ms": self.wait_for(model) if model else 0,
             "fallbacks": [m for m in self.tiers.get(tier, []) if m != model],
         }
 

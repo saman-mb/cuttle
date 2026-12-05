@@ -26,7 +26,7 @@ llmcluster = "llmcluster.cli:main"
 include = ["llmcluster*"]
 
 [tool.setuptools.package-data]
-llmcluster = ["harness/*.ts", "dashboard/templates/*.html", "dashboard/static/*"]
+llmcluster = ["harness/*.ts", "dashboard/templates/*.html", "dashboard/static/*", "dashboard/static/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

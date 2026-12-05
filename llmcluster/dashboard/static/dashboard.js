@@ -1,22 +1,80 @@
-// llmcluster dashboard — vanilla JS, no framework
+// llmcluster dashboard — vanilla JS, no framework.
+// One block per machine; gauges are true-scale (resident GB / host capacity).
 
 const $ = (sel) => document.querySelector(sel);
-const state = {
-  selected: null,
-  models: [],
-  hosts: {},
-};
+const TIER_ORDER = ["trivial", "normal", "heavy", "extreme"];
+const TIER_COLOR = { trivial: "#3ECF8E", normal: "#5B9DF5", heavy: "#E0B252", extreme: "#F0716E" };
+
+const state = { selected: null, lastSnapshot: "" };
 
 // ── helpers ───────────────────────────────────────────────────
 
-function fmtGB(bytes) {
-  if (!bytes) return "0 GB";
-  return (bytes / 1073741824).toFixed(1) + " GB";
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function fmtGB(n) {
+  const v = Math.round(n * 10) / 10;
+  return v % 1 === 0 ? v.toFixed(0) : v.toFixed(1);
 }
 
-function tierColor(tier) {
-  const map = { trivial: "#10B981", normal: "#3B82F6", heavy: "#C9963C", extreme: "#EF4444" };
-  return map[tier] || "#64748B";
+function prettyChip(chip) {
+  return chip.split("-").map((w) => (w.length <= 3 ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1))).join(" ");
+}
+
+function tierOf(name, data) {
+  const tiers = data.routing?.tiers || {};
+  for (const t of TIER_ORDER) {
+    if ((tiers[t] || []).includes(name)) return t;
+  }
+  return null;
+}
+
+// Index the live state once per render so every panel shares the same numbers.
+function buildIndex(data) {
+  const meta = data.models_meta || {};
+  const siteHosts = data.site_hosts || {};
+  const idToName = {};       // "host/backend/model_id" -> site model name
+  const loadedIds = new Set();
+  const machines = {};       // host -> { backends: [...], loaded: [...] }
+
+  for (const [name, m] of Object.entries(meta)) {
+    for (const p of m.placements || []) {
+      idToName[`${p.host}/${p.backend}/${p.model_id}`] = name;
+    }
+  }
+
+  for (const [key, b] of Object.entries(data.hosts || {})) {
+    const host = b.host || key.split("/")[0];
+    const backend = b.backend || key.split("/")[1] || "?";
+    const machine = (machines[host] ||= { backends: [], loaded: [] });
+    const manual = !!(siteHosts[host]?.backend?.[backend]?.manual);
+    machine.backends.push({ key, backend, manual, error: b.error || null, count: (b.models || []).length });
+
+    if (b.error) continue;
+    for (const m of b.models || []) {
+      const id = `${host}/${backend}/${m.id}`;
+      loadedIds.add(id);
+      const name = idToName[id] || m.id;
+      const mem = m.size_gb || meta[name]?.memory_gb || 0;
+      machine.loaded.push({ id: m.id, name, mem, tier: tierOf(name, data) });
+    }
+  }
+
+  for (const [host, machine] of Object.entries(machines)) {
+    const spec = siteHosts[host] || {};
+    machine.capacity = spec.ceiling_gb || spec.memory_gb || 0;
+    machine.resident = machine.loaded.reduce((s, m) => s + m.mem, 0);
+    if (!machine.capacity) machine.capacity = Math.max(64, Math.ceil(machine.resident * 1.25));
+    machine.spec = spec;
+    machine.loaded.sort((a, b) => b.mem - a.mem);
+  }
+
+  const isLoaded = (name) => {
+    const m = meta[name];
+    if (m?.cloud) return true;
+    return (m?.placements || []).some((p) => loadedIds.has(`${p.host}/${p.backend}/${p.model_id}`));
+  };
+
+  return { meta, siteHosts, machines, isLoaded };
 }
 
 // ── data fetch ────────────────────────────────────────────────
@@ -26,7 +84,11 @@ async function fetchState() {
     const resp = await fetch("/api/state");
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    renderState(data);
+    const snapshot = JSON.stringify([data.hosts, data.models, data.router, data.routing]);
+    if (snapshot !== state.lastSnapshot) {
+      state.lastSnapshot = snapshot;
+      renderState(data);
+    }
   } catch (err) {
     console.error("state fetch failed:", err);
   }
@@ -46,155 +108,166 @@ async function doAction(name, payload = {}) {
   }
 }
 
-// ── rendering ──────────────────────────────────────────────────
+// ── rendering ─────────────────────────────────────────────────
 
 function renderState(data) {
-  renderStatusStrip(data);
-  renderMemoryMap(data);
-  renderModelCards(data);
-  renderBackends(data);
+  const idx = buildIndex(data);
+  renderTopbar(data, idx);
+  renderMachines(data, idx);
+  renderRoster(data, idx);
 }
 
-function renderStatusStrip(data) {
-  const strip = $("#host-chips");
-  strip.innerHTML = "";
-  for (const [key, host] of Object.entries(data.hosts || {})) {
-    const chip = document.createElement("span");
-    if (host.error) {
-      // Check if this is a manual backend (expected to be down)
-      const meta = (data.models_meta || {})[key];
-      const isManual = meta?.manual || key.includes("mtplx");
-      chip.className = "chip " + (isManual ? "dim" : "err");
-      chip.textContent = `${host.host || key}: ${isManual ? "manual" : "unreachable"}`;
-    } else {
-      const loaded = (host.models || []).length;
-      const totalMem = (host.models || []).reduce((s, m) => {
-        const meta = (data.models_meta || {})[m.id] || {};
-        return s + (m.size_gb || meta.memory_gb || 0);
-      }, 0);
-      chip.className = "chip " + (loaded > 0 ? "ok" : "dim");
-      chip.textContent = `${host.host || key}: ${loaded > 0 ? `${totalMem.toFixed(0)} GB loaded` : "idle"}`;
-    }
-    strip.appendChild(chip);
-  }
+function renderTopbar(data, idx) {
+  const hosts = Object.keys(idx.machines);
+  const resident = hosts.reduce((s, h) => s + idx.machines[h].resident, 0);
+  const capacity = hosts.reduce((s, h) => s + idx.machines[h].capacity, 0);
+  $("#fleet-summary").textContent = `${hosts.length} machines · ${fmtGB(resident)} GB resident · ${fmtGB(capacity)} GB capacity`;
+
+  const rc = $("#router-status");
   if (data.router) {
-    const rc = $("#router-status");
-    rc.textContent = `router: ${data.router.status || "—"} · ${data.router.auto_routed || 0} auto`;
-    rc.className = "chip ok";
+    rc.textContent = `router ok · ${data.router.auto_routed || 0} auto-routed`;
+    rc.className = "status-pill ok";
+  } else {
+    rc.textContent = "router unreachable";
+    rc.className = "status-pill err";
   }
 }
 
-function renderMemoryMap(data) {
-  const container = $("#hosts");
+function renderMachines(data, idx) {
+  const container = $("#machines");
   container.innerHTML = "";
-  for (const [key, host] of Object.entries(data.hosts || {})) {
-    const block = document.createElement("div");
-    block.className = "host-block";
 
-    const header = document.createElement("div");
-    header.className = "host-header";
-    const loadedCount = (host.models || []).length;
-    const totalMem = (host.models || []).reduce((s, m) => s + (m.size_gb || 0), 0);
-    header.innerHTML = `
-      <span class="host-name">${host.host || key}</span>
-      <span class="host-meta">${host.backend || ""} ${loadedCount > 0 ? `· ${totalMem.toFixed(0)} GB in memory` : "· idle"}</span>
-    `;
-    block.appendChild(header);
+  for (const [host, machine] of Object.entries(idx.machines)) {
+    const cap = machine.capacity;
+    const el = document.createElement("article");
+    el.className = "machine";
 
-    const bar = document.createElement("div");
-    bar.className = "mem-bar";
+    const spec = machine.spec;
+    const hw = spec.chip ? prettyChip(spec.chip) : spec.gpu ? `GPU ${spec.gpu}` : "";
+    const specLine = [hw, spec.os, `${fmtGB(spec.memory_gb || cap)} GB`].filter(Boolean).join(" · ");
 
-    if (host.error) {
+    // head
+    const head = document.createElement("div");
+    head.className = "machine-head";
+    head.innerHTML = `
+      <div>
+        <span class="machine-name">${esc(host)}</span>
+        <span class="machine-spec">${esc(specLine)}</span>
+      </div>
+      <div class="machine-readout">
+        <span class="readout-num">${fmtGB(machine.resident)}</span><span class="readout-cap">/ ${fmtGB(cap)} GB</span>
+      </div>`;
+    el.appendChild(head);
+
+    // gauge — true scale
+    const track = document.createElement("div");
+    track.className = "gauge-track";
+    const narrow = [];
+    for (const m of machine.loaded) {
+      const pct = (m.mem / cap) * 100;
       const seg = document.createElement("div");
-      seg.className = "mem-segment free";
-      const isManual = key.includes("mtplx") || (data.models_meta || {})[key]?.manual;
-      seg.textContent = isManual ? "manual backend — not running" : `error: ${host.error}`;
-      seg.style.color = isManual ? "var(--text-dim)" : "var(--red)";
-      bar.appendChild(seg);
-    } else if (host.models && host.models.length > 0) {
-      for (const model of host.models) {
-        const seg = document.createElement("div");
-        seg.className = "mem-segment model";
-        const meta = (data.models_meta || {})[model.id] || {};
-        const mem = model.size_gb || (meta.memory_gb) || 0;
-        const tier = getTierForModel(model.id, data);
-        seg.style.width = `${Math.max(mem * 2, 4)}%`;
-        seg.style.background = tierColor(tier) + "22";
-        seg.style.borderColor = tierColor(tier) + "55";
-        seg.innerHTML = `<span class="label">${model.id.split("/").pop()} · ${mem}GB</span>`;
-        seg.onclick = () => selectModel(model.id);
-        bar.appendChild(seg);
+      seg.className = "gauge-seg";
+      const color = TIER_COLOR[m.tier] || "#77839C";
+      seg.style.setProperty("--seg", color);
+      seg.style.width = `${Math.max(pct, 0.6)}%`;
+      seg.title = `${m.name} · ${fmtGB(m.mem)} GB`;
+      if (pct >= 7) {
+        seg.innerHTML = `<span class="seg-label">${esc(m.name)} · ${fmtGB(m.mem)} GB</span>`;
+      } else {
+        narrow.push({ ...m, color });
       }
-      const free = document.createElement("div");
-      free.className = "mem-segment free";
-      free.textContent = "free";
-      bar.appendChild(free);
-    } else {
-      const free = document.createElement("div");
-      free.className = "mem-segment free";
-      free.textContent = "no models loaded";
-      bar.appendChild(free);
+      seg.onclick = () => selectModel(m.name);
+      track.appendChild(seg);
     }
-    block.appendChild(bar);
+    const free = document.createElement("div");
+    free.className = "gauge-free";
+    free.textContent = machine.loaded.length ? `${fmtGB(cap - machine.resident)} GB free` : "no models loaded";
+    track.appendChild(free);
+    el.appendChild(track);
 
-    const footer = document.createElement("div");
-    footer.className = "host-footer";
-    const status = host.error
-      ? `<span style="color:${key.includes("mtplx") ? "var(--text-dim)" : "var(--red)"}">${key.includes("mtplx") ? "manual" : host.error}</span>`
-      : `${(host.models || []).length} loaded`;
-    footer.innerHTML = `<span>${status}</span><span>${host.control_url || ""}</span>`;
-    block.appendChild(footer);
+    // ruler
+    const ruler = document.createElement("div");
+    ruler.className = "gauge-ruler";
+    for (let i = 0; i < 4; i++) {
+      const t = document.createElement("span");
+      t.textContent = fmtGB((cap * i) / 4);
+      ruler.appendChild(t);
+    }
+    const last = document.createElement("span");
+    last.textContent = `${fmtGB(cap)} GB`;
+    ruler.appendChild(last);
+    el.appendChild(ruler);
 
-    container.appendChild(block);
+    // legend for segments too narrow to label
+    if (narrow.length) {
+      const legend = document.createElement("div");
+      legend.className = "gauge-legend";
+      for (const m of narrow) {
+        const item = document.createElement("span");
+        item.className = "legend-item";
+        item.innerHTML = `<span class="legend-dot" style="--seg:${m.color}"></span>${esc(m.name)} · ${fmtGB(m.mem)} GB`;
+        legend.appendChild(item);
+      }
+      el.appendChild(legend);
+    }
+
+    // backends live inside the machine
+    const backends = document.createElement("div");
+    backends.className = "machine-backends";
+    for (const b of machine.backends) {
+      const line = document.createElement("span");
+      let cls, status;
+      if (b.error && b.manual) { cls = "manual"; status = "manual · not running"; }
+      else if (b.error) { cls = "down"; status = "unreachable"; }
+      else if (b.count > 0) { cls = "up"; status = `${b.count} loaded`; }
+      else { cls = "idle"; status = "idle"; }
+      line.className = `backend-line ${cls}`;
+      line.innerHTML = `<span class="backend-dot"></span>${esc(b.backend)} <em>${esc(status)}</em>`;
+      line.title = b.error || "";
+      backends.appendChild(line);
+    }
+    el.appendChild(backends);
+
+    container.appendChild(el);
   }
 }
 
-function getTierForModel(modelId, data) {
-  const tiers = data.models_meta?.routing?.tiers || {};
-  for (const [tier, members] of Object.entries(tiers)) {
-    if (members.includes(modelId)) return tier;
-  }
-  return "normal";
-}
-
-function getModelHost(modelId, data) {
-  const meta = (data.models_meta || {})[modelId] || {};
-  const placements = meta.placements || [];
-  if (placements.length > 0) {
-    return `${placements[0].host}/${placements[0].backend}`;
-  }
-  if (meta.cloud) return "cloud";
-  return "—";
-}
-
-function renderModelCards(data) {
-  const container = $("#model-cards");
+function renderRoster(data, idx) {
+  const container = $("#model-rows");
   container.innerHTML = "";
-  const modelNames = data.models || [];
-  for (const name of modelNames) {
-    const meta = (data.models_meta || {})[name] || {};
-    const isLoaded = isModelLoaded(name, data);
-    const host = getModelHost(name, data);
-    const card = document.createElement("div");
-    card.className = `model-card ${isLoaded ? "" : "unloaded"} ${state.selected === name ? "selected" : ""}`;
+  const names = [...Object.keys(idx.meta)];
+  for (const n of data.models || []) if (!names.includes(n)) names.push(n);
 
-    const tier = getTierForModel(name, data);
-    card.innerHTML = `
-      <span class="model-status ${isLoaded ? "loaded" : "unloaded"}">${isLoaded ? "●" : "○"}</span>
-      <span class="model-name">${name}</span>
-      <span class="model-meta" style="color:${tierColor(tier)}">${tier}</span>
-      <span class="model-meta">${host}</span>
-      <span class="model-meta">${meta.memory_gb ? meta.memory_gb + " GB" : ""}</span>
-      <span class="model-actions">
-        ${isLoaded ? `<button class="btn small danger" data-action="unload" data-model="${name}">kill</button>` : `<button class="btn small" data-action="ensure" data-model="${name}">load</button>`}
-      </span>
-    `;
-    card.onclick = (e) => {
+  for (const name of names) {
+    const meta = idx.meta[name] || {};
+    const loaded = idx.isLoaded(name);
+    const tier = tierOf(name, data);
+    const color = TIER_COLOR[tier] || "#77839C";
+    const placements = meta.placements || [];
+    const place = meta.cloud ? "cloud"
+      : placements.length ? `${placements[0].host}/${placements[0].backend}${placements.length > 1 ? ` +${placements.length - 1}` : ""}`
+      : "—";
+
+    const row = document.createElement("div");
+    row.className = `model-row ${loaded ? "" : "unloaded"} ${state.selected === name ? "selected" : ""}`;
+    const pill = meta.embedding ? `<span class="tier-pill">embed</span>`
+      : tier ? `<span class="tier-pill" style="--seg:${color}">${tier}</span>`
+      : `<span class="tier-pill">—</span>`;
+    const action = meta.cloud ? `<span class="model-place">always on</span>`
+      : loaded ? `<button class="btn small danger" data-action="unload" data-model="${esc(name)}">Unload</button>`
+      : `<button class="btn small" data-action="ensure" data-model="${esc(name)}">Load</button>`;
+    row.innerHTML = `
+      <span class="model-dot ${meta.cloud ? "cloud" : loaded ? "loaded" : "unloaded"}"></span>
+      <span class="model-name" title="${esc(name)}">${esc(name)}</span>
+      ${pill}
+      <span class="model-place">${esc(place)}</span>
+      <span class="model-size">${meta.memory_gb ? fmtGB(meta.memory_gb) + " GB" : ""}</span>
+      ${action}`;
+    row.onclick = (e) => {
       if (e.target.tagName === "BUTTON") return;
-      state.selected = name;
-      renderModelCards(data);
+      selectModel(name);
     };
-    container.appendChild(card);
+    container.appendChild(row);
   }
 
   container.querySelectorAll("button[data-action]").forEach((btn) => {
@@ -202,43 +275,21 @@ function renderModelCards(data) {
       e.stopPropagation();
       const action = btn.dataset.action;
       const model = btn.dataset.model;
-      addActivity(`${action}: ${model}`);
+      addActivity(`${action === "ensure" ? "load" : "unload"}: ${model}`);
       btn.disabled = true;
       btn.textContent = "…";
       const result = await doAction(action, { model });
-      addActivity(`${action}: ${model} → ${result.body?.status || result.error || "done"}`);
-      btn.disabled = false;
+      addActivity(`${action === "ensure" ? "load" : "unload"}: ${model} → ${result.body?.status || result.error || "done"}`);
+      state.lastSnapshot = "";
       fetchState();
     };
   });
 }
 
-function isModelLoaded(name, data) {
-  for (const host of Object.values(data.hosts || {})) {
-    if (host.models) {
-      for (const m of host.models) {
-        if (m.id === name) return true;
-      }
-    }
-  }
-  return false;
-}
-
-function renderBackends(data) {
-  const container = $("#backend-status");
-  container.innerHTML = "";
-  for (const [key, host] of Object.entries(data.hosts || {})) {
-    const chip = document.createElement("div");
-    chip.className = "backend-chip";
-    const up = !host.error;
-    const isManual = key.includes("mtplx") || (data.models_meta || {})[key]?.manual;
-    chip.innerHTML = `
-      <span class="backend-dot ${up ? "up" : (isManual ? "" : "down")}" ${!up && isManual ? 'style="background:var(--text-dim)"' : ""}></span>
-      <span>${host.host || key} / ${host.backend || "?"}</span>
-      ${!up ? `<span style="color:var(--text-dim);font-size:10px">${isManual ? "manual" : "down"}</span>` : ""}
-    `;
-    container.appendChild(chip);
-  }
+function selectModel(name) {
+  state.selected = state.selected === name ? null : name;
+  state.lastSnapshot = "";
+  fetchState();
 }
 
 // ── route test ────────────────────────────────────────────────
@@ -249,18 +300,19 @@ $("#route-form").addEventListener("submit", async (e) => {
   if (!prompt) return;
   const el = $("#route-result");
   el.classList.remove("hidden");
-  el.innerHTML = '<span style="color:var(--text-dim)">classifying…</span>';
+  el.innerHTML = '<span class="preflight">classifying…</span>';
   const result = await doAction("route-test", { prompt });
-  if (result.body) {
+  if (result.body?.model) {
+    const tier = result.body.tier;
+    const color = TIER_COLOR[tier] || "#77839C";
     el.innerHTML = `
-      <span class="tier">${result.body.tier}</span> →
-      <span class="model">${result.body.model}</span>
-      <span class="preflight">· ${result.body.preflight} · ${result.body.wait_ms}ms</span>
-    `;
-    el.style.color = "";
+      <span class="tier-pill" style="--seg:${color}">${esc(tier)}</span>
+      <span class="arrow">→</span>
+      <span class="model">${esc(result.body.model)}</span>
+      <span class="preflight">${esc(result.body.preflight)} · ${result.body.wait_ms} ms</span>`;
+    addActivity(`route: ${tier} → ${result.body.model}`);
   } else {
-    el.textContent = "router unreachable";
-    el.style.color = "var(--red)";
+    el.innerHTML = '<span class="preflight" style="color:var(--red)">router unreachable</span>';
   }
 });
 
@@ -271,48 +323,47 @@ $("#sweep-btn").onclick = async () => {
   const result = await doAction("sweep", { idle_minutes: 0 });
   const unloaded = result.body?.unloaded || [];
   addActivity(`sweep: ${unloaded.length} model(s) unloaded`);
+  state.lastSnapshot = "";
   fetchState();
 };
 
-// ── activity feed ──────────────────────────────────────────────
+// ── activity feed ─────────────────────────────────────────────
 
 const feed = $("#activity-feed");
 function addActivity(text) {
   const entry = document.createElement("div");
   entry.className = "feed-entry";
   const ts = new Date().toLocaleTimeString("en-GB", { hour12: false });
-  entry.innerHTML = `<span class="ts">${ts}</span>${text}`;
+  entry.innerHTML = `<span class="ts">${ts}</span>${esc(text)}`;
   feed.prepend(entry);
-  while (feed.children.length > 50) {
-    feed.removeChild(feed.lastChild);
-  }
+  while (feed.children.length > 50) feed.removeChild(feed.lastChild);
 }
 
-// ── keyboard ────────────────────────────────────────────────
+// ── keyboard ──────────────────────────────────────────────────
 
 document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
   switch (e.key) {
     case "k":
-      if (state.selected) doAction("unload", { model: state.selected }).then(fetchState);
+      if (state.selected) doAction("unload", { model: state.selected }).then(() => { state.lastSnapshot = ""; fetchState(); });
       break;
     case "l":
-      if (state.selected) doAction("ensure", { model: state.selected }).then(fetchState);
+      if (state.selected) doAction("ensure", { model: state.selected }).then(() => { state.lastSnapshot = ""; fetchState(); });
       break;
     case "s":
-      doAction("sweep", { idle_minutes: 0 }).then(fetchState);
+      doAction("sweep", { idle_minutes: 0 }).then(() => { state.lastSnapshot = ""; fetchState(); });
       break;
     case "r":
       e.preventDefault();
       $("#route-input").focus();
       break;
     case "?":
-      alert("k=kill selected · l=load selected · s=sweep · r=route test · click model to select");
+      alert("k = unload selected · l = load selected · s = sweep · r = route test · click a model to select");
       break;
   }
 });
 
-// ── init ─────────────────────────────────────────────────────
+// ── init ──────────────────────────────────────────────────────
 
 fetchState();
 setInterval(fetchState, 3000);

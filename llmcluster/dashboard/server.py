@@ -31,6 +31,8 @@ class Dashboard:
         self.site_path = site_path
         self._session: aiohttp.ClientSession | None = None
         self._site_models: dict[str, Any] = {}
+        self._site_routing: dict[str, Any] = {}
+        self._site_hosts: dict[str, Any] = {}
         self._gateway_key: str = "sk-local-gateway"
         self.jinja = jinja2.Environment(
             loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
@@ -49,6 +51,8 @@ class Dashboard:
         with open(self.site_path) as fh:
             data = yaml.safe_load(fh) or {}
         self._site_models = data.get("models", {})
+        self._site_routing = data.get("routing", {})
+        self._site_hosts = data.get("hosts", {})
         self._gateway_key = (data.get("gateway") or {}).get("master_key", "sk-local-gateway")
 
     # ── data gathering ────────────────────────────────────────────
@@ -156,6 +160,8 @@ async def handle_api_state(request: web.Request) -> web.Response:
     dash.load_site_models()
     state = await dash.get_state()
     state["models_meta"] = dash._site_models
+    state["routing"] = dash._site_routing
+    state["site_hosts"] = dash._site_hosts
     return web.json_response(state)
 
 
