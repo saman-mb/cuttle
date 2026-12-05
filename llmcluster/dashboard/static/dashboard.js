@@ -60,14 +60,23 @@ function renderStatusStrip(data) {
   strip.innerHTML = "";
   for (const [key, host] of Object.entries(data.hosts || {})) {
     const chip = document.createElement("span");
-    chip.className = "chip " + (host.error ? "err" : "ok");
-    const loaded = (host.models || []).length;
-    chip.textContent = `${host.host || key}: ${host.error ? "unreachable" : loaded + " loaded"}`;
+    if (host.error) {
+      // Check if this is a manual backend (expected to be down)
+      const meta = (data.models_meta || {})[key];
+      const isManual = meta?.manual || key.includes("mtplx");
+      chip.className = "chip " + (isManual ? "dim" : "err");
+      chip.textContent = `${host.host || key}: ${isManual ? "manual" : "unreachable"}`;
+    } else {
+      const loaded = (host.models || []).length;
+      const totalMem = (host.models || []).reduce((s, m) => s + (m.size_gb || 0), 0);
+      chip.className = "chip " + (loaded > 0 ? "ok" : "dim");
+      chip.textContent = `${host.host || key}: ${loaded > 0 ? `${totalMem.toFixed(0)} GB loaded` : "idle"}`;
+    }
     strip.appendChild(chip);
   }
   if (data.router) {
     const rc = $("#router-status");
-    rc.textContent = `router: ${data.router.status || "—"} · ${data.router.auto_routed || 0} auto · ${data.router.requests_total || 0} total`;
+    rc.textContent = `router: ${data.router.status || "—"} · ${data.router.auto_routed || 0} auto`;
     rc.className = "chip ok";
   }
 }
@@ -81,7 +90,12 @@ function renderMemoryMap(data) {
 
     const header = document.createElement("div");
     header.className = "host-header";
-    header.innerHTML = `<span class="host-name">${host.host || key}</span><span class="host-meta">${host.backend || ""}</span>`;
+    const loadedCount = (host.models || []).length;
+    const totalMem = (host.models || []).reduce((s, m) => s + (m.size_gb || 0), 0);
+    header.innerHTML = `
+      <span class="host-name">${host.host || key}</span>
+      <span class="host-meta">${host.backend || ""} ${loadedCount > 0 ? `· ${totalMem.toFixed(0)} GB in memory` : "· idle"}</span>
+    `;
     block.appendChild(header);
 
     const bar = document.createElement("div");
@@ -90,8 +104,9 @@ function renderMemoryMap(data) {
     if (host.error) {
       const seg = document.createElement("div");
       seg.className = "mem-segment free";
-      seg.textContent = `unreachable: ${host.error}`;
-      seg.style.color = "var(--red)";
+      const isManual = key.includes("mtplx") || (data.models_meta || {})[key]?.manual;
+      seg.textContent = isManual ? "manual backend — not running" : `error: ${host.error}`;
+      seg.style.color = isManual ? "var(--text-dim)" : "var(--red)";
       bar.appendChild(seg);
     } else if (host.models && host.models.length > 0) {
       for (const model of host.models) {
@@ -114,14 +129,16 @@ function renderMemoryMap(data) {
     } else {
       const free = document.createElement("div");
       free.className = "mem-segment free";
-      free.textContent = "idle — no models loaded";
+      free.textContent = "no models loaded";
       bar.appendChild(free);
     }
     block.appendChild(bar);
 
     const footer = document.createElement("div");
     footer.className = "host-footer";
-    const status = host.error ? `<span style="color:var(--red)">error: ${host.error}</span>` : `${(host.models || []).length} loaded`;
+    const status = host.error
+      ? `<span style="color:${key.includes("mtplx") ? "var(--text-dim)" : "var(--red)"}">${key.includes("mtplx") ? "manual" : host.error}</span>`
+      : `${(host.models || []).length} loaded`;
     footer.innerHTML = `<span>${status}</span><span>${host.control_url || ""}</span>`;
     block.appendChild(footer);
 
@@ -130,10 +147,21 @@ function renderMemoryMap(data) {
 }
 
 function getTierForModel(modelId, data) {
-  for (const [tier, members] of Object.entries(data.models_meta?.routing?.tiers || {})) {
+  const tiers = data.models_meta?.routing?.tiers || {};
+  for (const [tier, members] of Object.entries(tiers)) {
     if (members.includes(modelId)) return tier;
   }
   return "normal";
+}
+
+function getModelHost(modelId, data) {
+  const meta = (data.models_meta || {})[modelId] || {};
+  const placements = meta.placements || [];
+  if (placements.length > 0) {
+    return `${placements[0].host}/${placements[0].backend}`;
+  }
+  if (meta.cloud) return "cloud";
+  return "—";
 }
 
 function renderModelCards(data) {
@@ -143,6 +171,7 @@ function renderModelCards(data) {
   for (const name of modelNames) {
     const meta = (data.models_meta || {})[name] || {};
     const isLoaded = isModelLoaded(name, data);
+    const host = getModelHost(name, data);
     const card = document.createElement("div");
     card.className = `model-card ${isLoaded ? "" : "unloaded"} ${state.selected === name ? "selected" : ""}`;
 
@@ -151,6 +180,7 @@ function renderModelCards(data) {
       <span class="model-status ${isLoaded ? "loaded" : "unloaded"}">${isLoaded ? "●" : "○"}</span>
       <span class="model-name">${name}</span>
       <span class="model-meta" style="color:${tierColor(tier)}">${tier}</span>
+      <span class="model-meta">${host}</span>
       <span class="model-meta">${meta.memory_gb ? meta.memory_gb + " GB" : ""}</span>
       <span class="model-actions">
         ${isLoaded ? `<button class="btn small danger" data-action="unload" data-model="${name}">kill</button>` : `<button class="btn small" data-action="ensure" data-model="${name}">load</button>`}
@@ -164,15 +194,17 @@ function renderModelCards(data) {
     container.appendChild(card);
   }
 
-  // Bind action buttons
   container.querySelectorAll("button[data-action]").forEach((btn) => {
     btn.onclick = async (e) => {
       e.stopPropagation();
       const action = btn.dataset.action;
       const model = btn.dataset.model;
       addActivity(`${action}: ${model}`);
+      btn.disabled = true;
+      btn.textContent = "…";
       const result = await doAction(action, { model });
       addActivity(`${action}: ${model} → ${result.body?.status || result.error || "done"}`);
+      btn.disabled = false;
       fetchState();
     };
   });
@@ -196,10 +228,11 @@ function renderBackends(data) {
     const chip = document.createElement("div");
     chip.className = "backend-chip";
     const up = !host.error;
+    const isManual = key.includes("mtplx") || (data.models_meta || {})[key]?.manual;
     chip.innerHTML = `
-      <span class="backend-dot ${up ? "up" : "down"}"></span>
+      <span class="backend-dot ${up ? "up" : (isManual ? "" : "down")}" ${!up && isManual ? 'style="background:var(--text-dim)"' : ""}></span>
       <span>${host.host || key} / ${host.backend || "?"}</span>
-      ${!up && (host.backend === "mtplx") ? `<button class="btn small" onclick="doAction('mtplx-start',{}).then(()=>fetchState())">start</button>` : ""}
+      ${!up ? `<span style="color:var(--text-dim);font-size:10px">${isManual ? "manual" : "down"}</span>` : ""}
     `;
     container.appendChild(chip);
   }
@@ -211,15 +244,17 @@ $("#route-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const prompt = $("#route-input").value.trim();
   if (!prompt) return;
-  const result = await doAction("route-test", { prompt });
   const el = $("#route-result");
   el.classList.remove("hidden");
+  el.innerHTML = '<span style="color:var(--text-dim)">classifying…</span>';
+  const result = await doAction("route-test", { prompt });
   if (result.body) {
     el.innerHTML = `
       <span class="tier">${result.body.tier}</span> →
       <span class="model">${result.body.model}</span>
-      <span class="preflight">· preflight ${result.body.preflight} · ${result.body.wait_ms}ms</span>
+      <span class="preflight">· ${result.body.preflight} · ${result.body.wait_ms}ms</span>
     `;
+    el.style.color = "";
   } else {
     el.textContent = "router unreachable";
     el.style.color = "var(--red)";

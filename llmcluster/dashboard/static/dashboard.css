@@ -343,6 +343,9 @@ kbd {
 ::-webkit-scrollbar-track { background: var(--bg); }
 ::-webkit-scrollbar-thumb { background: var(--border); }
 
+/* ── route result visibility ─────────────────────────────── */
+.hidden { display: none; }
+
 /* ── reduced motion ──────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
