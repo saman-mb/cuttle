@@ -55,6 +55,11 @@ def run_doctor(site: Site) -> tuple[list[tuple[str, bool, str]], bool]:
                 ok, detail = _status(base + suffix)
                 if ok:
                     break
+            if not ok and params.get("kind") == "supervised":
+                # Supervised engines start on demand; down-but-configured is
+                # a healthy state, not a failure.
+                rows.append((f"{host}/{backend}", True, "supervised, starts on demand"))
+                continue
             rows.append((f"{host}/{backend}", ok, detail))
 
     return rows, all(row[1] for row in rows)
