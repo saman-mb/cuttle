@@ -1,0 +1,125 @@
+version: 1
+name: mac-plus-strix-halo
+
+gateway:
+  port: 4000
+  master_key: sk-local-gateway
+
+hosts:
+  studio:
+    os: macos
+    chip: apple-m5-ultra
+    memory_gb: 256
+    backend:
+      omlx:
+        gateway_url: http://host.docker.internal:8000/v1
+        control_url: http://host.docker.internal:8000
+        max_parallel: 4
+      mtplx:
+        gateway_url: http://host.docker.internal:8004/v1
+        control_url: http://host.docker.internal:8004
+        manual: true
+        max_parallel: 4
+
+  framework:
+    os: linux
+    gpu: gfx1151
+    memory_gb: 124
+    ceiling_gb: 110
+    backend:
+      llama_swap:
+        gateway_url: http://192.168.1.50:8080/v1
+        control_url: http://192.168.1.50:8080
+        launcher: llama-server
+        max_parallel: 1
+
+models:
+  glm-4.7-flash:
+    memory_gb: 16.5
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: GLM-4.7-Flash-4bit
+
+  qwen4-35b:
+    memory_gb: 34
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: Qwen4-35B-A3B-oQ4e-mtp
+      - host: framework
+        backend: llama_swap
+        model_id: qwen4-35b
+        model_file: /models/qwen4-35b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
+        context: 262144
+        flags:
+          spec-type: draft-mtp
+
+  inkling-2-mini:
+    memory_gb: 20
+    placements:
+      - host: studio
+        backend: mtplx
+        model_id: mtplx-inkling-2-mini-optimized-quality
+      - host: framework
+        backend: llama_swap
+        model_id: inkling-2-mini
+        model_file: /models/inkling-2-mini/Inkling-2-Mini-Q4_K_M.gguf
+        context: 262144
+
+  muse-glimmer:
+    memory_gb: 17
+    placements:
+      - host: framework
+        backend: llama_swap
+        model_id: muse-glimmer
+        model_file: /models/muse-glimmer/Muse-Glimmer-30B-Q4_K_M.gguf
+        context: 131072
+
+  glm-5.3-flash:
+    memory_gb: 181
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: GLM-5.3-Flash-oQ4e-mtp
+
+  cloud-glm-5.3:
+    cloud: true
+    cloud_params:
+      model: glm-5.3
+      api_base: https://opencode.ai/inference/go/openai/v1
+      api_key_env: OPENCODE_GO_API_KEY
+
+  cloud-qwen4-max:
+    cloud: true
+    cloud_params:
+      model: qwen4-max
+      api_base: https://opencode.ai/inference/go/openai/v1
+      api_key_env: OPENCODE_GO_API_KEY
+
+routing:
+  tiers:
+    trivial: [glm-4.7-flash]
+    normal: [qwen4-35b, inkling-2-mini, muse-glimmer]
+    heavy: [cloud-glm-5.3, cloud-qwen4-max]
+    extreme: [cloud-qwen4-max, cloud-glm-5.3]
+  fallbacks:
+    glm-4.7-flash: [qwen4-35b, cloud-glm-5.3]
+    qwen4-35b: [glm-5.3-flash, cloud-glm-5.3]
+    inkling-2-mini: [qwen4-35b, cloud-glm-5.3]
+    muse-glimmer: [qwen4-35b, cloud-glm-5.3]
+    glm-5.3-flash: [qwen4-35b, cloud-glm-5.3]
+    cloud-glm-5.3: [cloud-qwen4-max, qwen4-35b]
+    cloud-qwen4-max: [cloud-glm-5.3, qwen4-35b]
+  policy:
+    idle_minutes: 15
+    headroom_gb: 8
+    preflight:
+      trivial: ensure
+      normal: ensure
+      heavy: skip
+      extreme: skip
+    wait_ms:
+      trivial: 2000
+      normal: 6000
+      pin: 60000

@@ -8,6 +8,6 @@ dist/
 build/
 *.egg-info/
 rendered/
-site.yaml
+/site.yaml
 .env
 .DS_Store

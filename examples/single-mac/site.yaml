@@ -1,0 +1,63 @@
+version: 1
+name: single-mac
+
+gateway:
+  port: 4000
+  master_key: sk-local-gateway
+
+hosts:
+  studio:
+    os: macos
+    chip: apple-m5-ultra
+    memory_gb: 256
+    backend:
+      omlx:
+        gateway_url: http://host.docker.internal:8000/v1
+        control_url: http://host.docker.internal:8000
+        max_parallel: 4
+      mtplx:
+        gateway_url: http://host.docker.internal:8004/v1
+        control_url: http://host.docker.internal:8004
+        manual: true
+        max_parallel: 4
+
+models:
+  glm-4.7-flash:
+    memory_gb: 16.5
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: GLM-4.7-Flash-4bit
+
+  qwen4-35b:
+    memory_gb: 34
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: Qwen4-35B-A3B-oQ4e-mtp
+
+  cloud-glm-5.3:
+    cloud: true
+    cloud_params:
+      model: glm-5.3
+      api_base: https://opencode.ai/inference/go/openai/v1
+      api_key_env: OPENCODE_GO_API_KEY
+
+routing:
+  tiers:
+    trivial: [glm-4.7-flash]
+    normal: [qwen4-35b]
+    heavy: [cloud-glm-5.3]
+  fallbacks:
+    glm-4.7-flash: [qwen4-35b, cloud-glm-5.3]
+    qwen4-35b: [cloud-glm-5.3]
+  policy:
+    idle_minutes: 15
+    headroom_gb: 8
+    preflight:
+      trivial: ensure
+      normal: ensure
+      heavy: skip
+    wait_ms:
+      trivial: 2000
+      normal: 6000
