@@ -31,6 +31,7 @@ class Dashboard:
         self.site_path = site_path
         self._session: aiohttp.ClientSession | None = None
         self._site_models: dict[str, Any] = {}
+        self._gateway_key: str = "sk-local-gateway"
         self.jinja = jinja2.Environment(
             loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
             autoescape=True,
@@ -48,6 +49,7 @@ class Dashboard:
         with open(self.site_path) as fh:
             data = yaml.safe_load(fh) or {}
         self._site_models = data.get("models", {})
+        self._gateway_key = (data.get("gateway") or {}).get("master_key", "sk-local-gateway")
 
     # ── data gathering ────────────────────────────────────────────
     async def get_state(self) -> dict[str, Any]:
@@ -70,10 +72,10 @@ class Dashboard:
             state["router"] = None
 
         try:
-            headers = {}
+            auth_headers = {"Authorization": f"Bearer {self._gateway_key}"}
             async with session.get(
                 f"{self.litellm_url}/v1/models",
-                headers=headers,
+                headers=auth_headers,
                 timeout=aiohttp.ClientTimeout(total=3),
             ) as resp:
                 if resp.status == 200:
