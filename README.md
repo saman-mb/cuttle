@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/readme-header.png" alt="Pixel-art observatory and home lab at night, with servers connected to the stars" width="100%">
+  <img src="docs/assets/readme-header.png" alt="Pixel-art underwater server reef: glowing rock machines on the seabed wired with cyan and magenta light" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/logo.png" alt="cuttle logo" width="112">
+  <img src="docs/assets/logo.png" alt="Pixel-art cuttlefish wearing goggles and holding a wrench" width="112">
 </p>
 
 <h1 align="center">cuttle</h1>
