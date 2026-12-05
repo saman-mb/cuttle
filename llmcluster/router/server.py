@@ -1,0 +1,339 @@
+"""Router service — transparent proxy at :4000 with auto-routing.
+
+- POST /v1/chat/completions with model:"auto" → classify → preflight →
+  rewrite → forward to LiteLLM (transparent streaming, x-served-model header)
+- POST /route → decision only (no completion forwarded)
+- Everything else → pass through to LiteLLM untouched
+- GET /healthz → status + counters
+- Decision log → JSONL file
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+
+from .config import routing_config
+
+
+class Router:
+    def __init__(self, config: dict[str, Any], litellm_url: str, port: int = 4000):
+        self.config = config
+        self.litellm_url = litellm_url.rstrip("/")
+        self.port = port
+        self.controller_url = config["controller_url"].rstrip("/")
+        self.classifier_url = config.get("classifier_url", "").rstrip("/")
+        self.classifier_model = config.get("classifier_model", "")
+        self.tier_order = config["tier_order"]
+        self.tiers = config["tiers"]
+        self.criteria = config["criteria"]
+        self.default_tier = config["default_tier"]
+        self.wait_ms = config["wait_ms"]
+        self.fail_open = config["fail_open"]
+
+        self.counters: dict[str, int] = {
+            "requests_total": 0,
+            "auto_routed": 0,
+            "passthrough": 0,
+            "preflight_ensure": 0,
+            "preflight_skip": 0,
+            "fallbacks_used": 0,
+        }
+        self.preflight_latencies: list[float] = []
+        self._session: aiohttp.ClientSession | None = None
+        self.decision_log_path = Path(
+            os.environ.get("LLMCLUSTER_DECISION_LOG", "/tmp/llmcluster-decisions.jsonl")
+        )
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    # ── classification ────────────────────────────────────────────
+    async def classify(self, prompt: str) -> tuple[str | None, float]:
+        """Call the decision model, return (tier_name, confidence)."""
+        if not self.classifier_url or not self.classifier_model:
+            return None, 0.0
+
+        criteria_text = "\n".join(
+            f"- {tier}: {desc}" for tier, desc in self.criteria.items()
+        )
+        tier_names = list(self.criteria.keys())
+
+        try:
+            session = await self._get_session()
+            async with session.post(
+                f"{self.classifier_url.rstrip('/')}/systemone",
+                json={
+                    "model": self.classifier_model,
+                    "state": f"User request: {prompt[:1600]}",
+                    "questions": {
+                        "tier": {
+                            "type": "choice",
+                            "instructions": "Pick the smallest tier that can handle it fully.",
+                            "criteria": self.criteria,
+                        }
+                    },
+                },
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status != 200:
+                    return None, 0.0
+                data = await resp.json()
+                answer = data.get("answers", {}).get("tier", {})
+                if answer.get("type") != "choice":
+                    return None, 0.0
+                choice = answer.get("choice", "").lower()
+                confidence = float(answer.get("confidence", 0.0))
+                for tier in tier_names:
+                    if tier in choice:
+                        return tier, confidence
+        except Exception:
+            return None, 0.0
+        return None, 0.0
+
+    # ── preflight ─────────────────────────────────────────────────
+    async def preflight(self, model: str) -> tuple[bool, str]:
+        """Ask the controller if this model is servable right now."""
+        if model not in [m for members in self.tiers.values() for m in members]:
+            return True, "not_in_tiers"
+
+        wait = self.wait_ms.get(model, self.wait_ms.get("default", 5000))
+        if wait == 0:
+            return True, "skip"
+
+        try:
+            session = await self._get_session()
+            start = time.monotonic()
+            async with session.post(
+                f"{self.controller_url}/ensure",
+                params={"model": model, "wait_ms": str(wait)},
+                timeout=aiohttp.ClientTimeout(total=max(wait / 1000, 2) + 2),
+            ) as resp:
+                elapsed = (time.monotonic() - start) * 1000
+                self.preflight_latencies.append(elapsed)
+                if len(self.preflight_latencies) > 100:
+                    self.preflight_latencies.pop(0)
+                if resp.status == 200:
+                    self.counters["preflight_ensure"] += 1
+                    return True, "loaded"
+                return False, f"status_{resp.status}"
+        except Exception:
+            if self.fail_open:
+                return True, "fail_open"
+            return False, "controller_unreachable"
+
+    # ── model selection ──────────────────────────────────────────
+    async def pick_model(self, prompt: str, tier: str) -> str | None:
+        """Walk the tier's chain, preflight each candidate, return the first that passes."""
+        members = self.tiers.get(tier, [])
+        for model in members:
+            ok, _ = await self.preflight(model)
+            if ok:
+                return model
+        # Step up a tier
+        idx = self.tier_order.index(tier) if tier in self.tier_order else 0
+        for t in self.tier_order[idx + 1:]:
+            for model in self.tiers.get(t, []):
+                ok, _ = await self.preflight(model)
+                if ok:
+                    self.counters["fallbacks_used"] += 1
+                    return model
+        return None
+
+    # ── decision logging ──────────────────────────────────────────
+    def log_decision(self, prompt: str, tier: str, model: str, preflight: str, fallbacks: list[str]):
+        entry = {
+            "ts": time.time(),
+            "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest()[:16],
+            "tier": tier,
+            "model": model,
+            "preflight": preflight,
+            "fallbacks": fallbacks,
+        }
+        try:
+            with open(self.decision_log_path, "a") as fh:
+                fh.write(json.dumps(entry) + "\n")
+        except OSError:
+            pass
+
+    # ── route (decision only) ────────────────────────────────────
+    async def route(self, prompt: str) -> dict[str, Any]:
+        tier, confidence = await self.classify(prompt)
+        if tier is None:
+            tier = self.default_tier
+        model = await self.pick_model(prompt, tier)
+        if model is None:
+            model = self.tiers.get(self.tier_order[-1], [None])[-1] if self.tier_order else None
+        return {
+            "tier": tier,
+            "confidence": round(confidence, 3),
+            "model": model,
+            "preflight": "ensure" if model else "unavailable",
+            "wait_ms": self.wait_ms.get(model, self.wait_ms.get("default", 5000)),
+            "fallbacks": [m for m in self.tiers.get(tier, []) if m != model],
+        }
+
+    # ── health ────────────────────────────────────────────────────
+    def health(self) -> dict[str, Any]:
+        latencies = sorted(self.preflight_latencies)
+        p50 = latencies[len(latencies) // 2] if latencies else 0
+        p95 = latencies[int(len(latencies) * 0.95)] if latencies else 0
+        return {
+            "status": "ok",
+            **self.counters,
+            "preflight_p50_ms": round(p50, 1),
+            "preflight_p95_ms": round(p95, 1),
+            "classifier": "up" if self.classifier_url else "none",
+            "tiers": self.tier_order,
+        }
+
+
+# ── HTTP handlers ─────────────────────────────────────────────────
+
+def extract_last_user(messages: list[dict[str, Any]]) -> str:
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            content = m.get("content", "")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return " ".join(
+                    b.get("text", "") for b in content if b.get("type") == "text"
+                )
+    return ""
+
+
+async def handle_route(request: web.Request) -> web.Response:
+    router: Router = request.app["router"]
+    body = await request.json()
+    prompt = body.get("prompt", "")
+    result = await router.route(prompt)
+    return web.json_response(result)
+
+
+async def handle_healthz(request: web.Request) -> web.Response:
+    router: Router = request.app["router"]
+    return web.json_response(router.health())
+
+
+async def handle_chat_completions(request: web.Request) -> web.StreamResponse:
+    router: Router = request.app["router"]
+    router.counters["requests_total"] += 1
+
+    body = await request.json()
+    model = body.get("model", "")
+
+    if model != "auto":
+        router.counters["passthrough"] += 1
+        return await forward(request, body, router)
+
+    # Auto-routing
+    router.counters["auto_routed"] += 1
+    prompt = extract_last_user(body.get("messages", []))
+
+    tier, confidence = await router.classify(prompt)
+    if tier is None:
+        tier = router.default_tier
+
+    resolved = await router.pick_model(prompt, tier)
+    if resolved is None:
+        return web.json_response(
+            {"error": {"message": "no model available from auto-routing", "type": "routing_error"}},
+            status=503,
+        )
+
+    body["model"] = resolved
+    router.log_decision(prompt, tier, resolved, "ensure", [])
+
+    response = await forward(request, body, router, extra_headers={"x-served-model": resolved})
+    return response
+
+
+async def forward(
+    request: web.Request,
+    body: dict[str, Any],
+    router: Router,
+    extra_headers: dict[str, str] | None = None,
+) -> web.StreamResponse:
+    """Transparent streaming proxy to LiteLLM."""
+    session = await router._get_session()
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": request.headers.get("Authorization", ""),
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    url = f"{router.litellm_url}/v1/chat/completions"
+    async with session.post(url, json=body, headers=headers) as upstream:
+        proxy_resp = web.StreamResponse(
+            status=upstream.status,
+            reason=upstream.reason,
+        )
+        for key, value in upstream.headers.items():
+            if key.lower() not in ("transfer-encoding", "content-encoding", "content-length"):
+                proxy_resp.headers[key] = value
+        if extra_headers:
+            for key, value in extra_headers.items():
+                proxy_resp.headers[key] = value
+
+        await proxy_resp.prepare(request)
+        async for chunk in upstream.content.iter_any():
+            await proxy_resp.write(chunk)
+        await proxy_resp.write_eof()
+        return proxy_resp
+
+
+async def handle_passthrough(request: web.Request) -> web.StreamResponse:
+    """Forward any non-chat request to LiteLLM untouched."""
+    router: Router = request.app["router"]
+    session = await router._get_session()
+
+    url = f"{router.litellm_url}{request.path_qs}"
+    method = request.method
+    body = await request.read() if method in ("POST", "PUT", "PATCH") else None
+
+    headers = {}
+    for key in ("Authorization", "Content-Type", "Accept"):
+        if key in request.headers:
+            headers[key] = request.headers[key]
+
+    async with session.request(method, url, data=body, headers=headers) as upstream:
+        proxy_resp = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+        for key, value in upstream.headers.items():
+            if key.lower() not in ("transfer-encoding", "content-encoding", "content-length"):
+                proxy_resp.headers[key] = value
+        await proxy_resp.prepare(request)
+        async for chunk in upstream.content.iter_any():
+            await proxy_resp.write(chunk)
+        await proxy_resp.write_eof()
+        return proxy_resp
+
+
+def create_app(config: dict[str, Any], litellm_url: str, port: int = 4000) -> web.Application:
+    router = Router(config, litellm_url, port)
+    app = web.Application()
+    app["router"] = router
+
+    app.router.add_post("/route", handle_route)
+    app.router.add_get("/healthz", handle_healthz)
+    app.router.add_post("/v1/chat/completions", handle_chat_completions)
+    app.router.add_route("*", "/{tail:.*}", handle_passthrough)
+
+    return app
+
+
+def run_router(config: dict[str, Any], litellm_url: str, host: str = "0.0.0.0", port: int = 4000):
+    app = create_app(config, litellm_url, port)
+    print(f"llmcluster router on {host}:{port} → {litellm_url}", flush=True)
+    web.run_app(app, host=host, port=port, print=None)

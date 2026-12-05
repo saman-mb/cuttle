@@ -10,6 +10,7 @@ from .doctor import print_report, run_doctor
 from .harness import install_pi, router_config
 from .probe import main as probe_main
 from .render import render_all
+from .router.config import routing_config, autogen_criteria
 from .schema import SiteError, load_and_validate, validate_site, load_site
 
 
@@ -62,6 +63,67 @@ def _cmd_controller(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         sweep_seconds=args.sweep_seconds,
+    )
+    return 0
+
+
+def _cmd_route(args: argparse.Namespace) -> int:
+    import asyncio
+    import json as _json
+    try:
+        site = load_and_validate(args.site)
+    except SiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    config = routing_config(site)
+
+    from .router.server import Router
+
+    async def _route():
+        router = Router(config, args.litellm)
+        try:
+            return await router.route(args.prompt)
+        finally:
+            if router._session and not router._session.closed:
+                await router._session.close()
+
+    result = asyncio.run(_route())
+
+    if args.json:
+        print(_json.dumps(result, indent=2))
+    else:
+        tier_colors = {"trivial": "\033[32m", "normal": "\033[34m", "heavy": "\033[33m", "extreme": "\033[31m"}
+        c = tier_colors.get(result["tier"], "")
+        reset = "\033[0m"
+        print(f"mode:      {c}{result['tier']}{reset}")
+        print(f"model:     {result['model']}")
+        print(f"preflight: {result['preflight']} · {result['wait_ms']}ms")
+        if result.get("fallbacks"):
+            print(f"fallbacks: {' → '.join(result['fallbacks'])}")
+    return 0
+
+
+def _cmd_router(args: argparse.Namespace) -> int:
+    try:
+        site = load_and_validate(args.site)
+    except SiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    config = routing_config(site)
+    from .router.server import run_router
+    run_router(config, args.litellm, host=args.host, port=args.port)
+    return 0
+
+
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    from .dashboard.server import run_dashboard
+    run_dashboard(
+        controller_url=args.controller_url,
+        litellm_url=args.litellm_url,
+        router_url=args.router_url,
+        site_path=args.site,
+        host=args.host,
+        port=args.port,
     )
     return 0
 
@@ -119,6 +181,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8099)
     p.add_argument("--sweep-seconds", type=float)
     p.set_defaults(func=_cmd_controller)
+
+    p = sub.add_parser("route", help="show where a prompt would be routed")
+    p.add_argument("site")
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--litellm", default="http://127.0.0.1:4000")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_route)
+
+    p = sub.add_parser("router", help="run the auto-routing proxy")
+    p.add_argument("site")
+    p.add_argument("--litellm", default="http://127.0.0.1:4001")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=4000)
+    p.set_defaults(func=_cmd_router)
+
+    p = sub.add_parser("dashboard", help="run the cluster dashboard")
+    p.add_argument("--site")
+    p.add_argument("--controller-url", default="http://127.0.0.1:8099")
+    p.add_argument("--litellm-url", default="http://127.0.0.1:4000")
+    p.add_argument("--router-url", default="http://127.0.0.1:4000")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8080)
+    p.set_defaults(func=_cmd_dashboard)
 
     p = sub.add_parser("harness", help="install harness integrations")
     hsub = p.add_subparsers(dest="harness_cmd", required=True)

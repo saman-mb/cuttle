@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>llmcluster</title>
+  <link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+
+<header id="status-strip">
+  <span class="brand">llmcluster</span>
+  <span id="host-chips"></span>
+  <span class="spacer"></span>
+  <span id="router-status" class="chip dim">router: —</span>
+  <button id="sweep-btn" class="btn small" title="Sweep idle models (s)">sweep</button>
+</header>
+
+<main>
+  <section id="memory-map">
+    <h2>memory map</h2>
+    <div id="hosts"></div>
+  </section>
+
+  <div id="split">
+    <section id="models-panel">
+      <h2>models</h2>
+      <div id="model-cards"></div>
+    </section>
+
+    <section id="right-panel">
+      <h2>route test</h2>
+      <form id="route-form">
+        <input type="text" id="route-input" placeholder="type a prompt to see where it routes…" autocomplete="off">
+        <button type="submit" class="btn small">test</button>
+      </form>
+      <div id="route-result" class="route-result hidden"></div>
+
+      <h2>activity</h2>
+      <div id="activity-feed" class="feed"></div>
+    </section>
+  </div>
+
+  <section id="backends-panel">
+    <h2>backends</h2>
+    <div id="backend-status"></div>
+  </section>
+</main>
+
+<footer id="keyboard-hint">
+  <kbd>k</kbd> kill selected · <kbd>l</kbd> load · <kbd>s</kbd> sweep · <kbd>r</kbd> route test · <kbd>?</kbd> help
+</footer>
+
+<script src="/static/dashboard.js"></script>
+</body>
+</html>

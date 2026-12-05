@@ -1,7 +1,36 @@
 name: llmcluster
 
 services:
-  controller:
+  router:
+    build:
+      context: ..
+      dockerfile: docker/router.Dockerfile
+    container_name: llmcluster-router
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    volumes:
+      - ../site.yaml:/app/site.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - litellm
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: litellm
+    restart: unless-stopped
+    ports:
+      - "4001:4000"
+    volumes:
+      - ./litellm.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-local-gateway}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  llmcluster-controller:
     build:
       context: ..
       dockerfile: docker/controller.Dockerfile
@@ -13,3 +42,19 @@ services:
       - ../site.yaml:/app/site.yaml:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  dashboard:
+    build:
+      context: ..
+      dockerfile: docker/dashboard.Dockerfile
+    container_name: llmcluster-dashboard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ../site.yaml:/app/site.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - llmcluster-controller
+      - router

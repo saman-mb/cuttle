@@ -131,12 +131,14 @@ routing:
   policy:
     idle_minutes: 15
     headroom_gb: 8
-    preflight:
-      trivial: ensure
-      normal: ensure
-      heavy: skip
-      extreme: skip
+    default_tier: normal
+    overflow: last
+    hysteresis_confidence: 0.6
+    fail_open: true
     wait_ms:
+      default: 5000
       trivial: 2000
       normal: 6000
-      pin: 60000
+      glm-5.3-flash: 60000
+      cloud-glm-5.3: 0
+      cloud-qwen4-max: 0
