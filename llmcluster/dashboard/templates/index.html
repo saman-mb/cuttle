@@ -4,54 +4,139 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>llmcluster</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230C1018'/%3E%3Crect x='3' y='9' width='10' height='3' rx='1' fill='%23D9A441'/%3E%3Crect x='3' y='4' width='6' height='3' rx='1' fill='%235B9DF5'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%231C1C2A'/%3E%3Crect x='3' y='9' width='10' height='3' rx='1.5' fill='%23179ED1'/%3E%3Crect x='3' y='4' width='6' height='3' rx='1.5' fill='%2310A26C'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/fonts/fonts.css">
   <link rel="stylesheet" href="/static/dashboard.css">
 </head>
 <body>
 
-<header id="topbar">
-  <span class="brand">llmcluster</span>
-  <span id="fleet-summary" class="fleet-summary"></span>
-  <span class="spacer"></span>
-  <span id="controller-status" class="status-pill dim">controller —</span>
-  <span id="router-status" class="status-pill dim">router —</span>
-  <button id="sweep-btn" class="btn" title="Unload models that haven't served a request recently">Free memory</button>
-</header>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <span>llmcluster</span>
+    </div>
+    <nav id="nav">
+      <a href="#fleet" class="nav-item active" data-section="fleet">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+        Fleet
+      </a>
+      <a href="#models" class="nav-item" data-section="models">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        Models
+      </a>
+      <a href="#routing" class="nav-item" data-section="routing">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 17h16"/><circle cx="18" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></svg>
+        Routing
+      </a>
+      <a href="#activity" class="nav-item" data-section="activity">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+        Activity
+      </a>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="controller-status" class="health"><span class="health-dot"></span><span class="health-label">controller</span></div>
+      <div id="router-status" class="health"><span class="health-dot"></span><span class="health-label">router</span></div>
+    </div>
+  </aside>
 
-<main>
-  <section id="fleet" aria-label="Machines">
-    <div id="machines"></div>
-  </section>
-
-  <div id="columns">
-    <section id="roster" aria-label="Models">
-      <h2>Models</h2>
-      <div class="model-legend">
-        <span><i class="model-dot loaded"></i>loaded</span>
-        <span><i class="model-dot unloaded"></i>not loaded</span>
-        <span><i class="model-dot cloud"></i>cloud, always available</span>
+  <div id="content">
+    <header id="topbar">
+      <div class="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input type="search" id="model-search" placeholder="Filter models" autocomplete="off" aria-label="Filter models">
       </div>
-      <div id="model-rows"></div>
-    </section>
+      <span class="spacer"></span>
+      <button id="sweep-btn" class="btn primary" title="Unload idle models">Free memory</button>
+    </header>
 
-    <section id="side" aria-label="Routing and activity">
-      <h2>Route a prompt</h2>
-      <form id="route-form">
-        <input type="text" id="route-input" placeholder="Type a prompt to see where it goes" autocomplete="off">
-        <button type="submit" class="btn">Test</button>
-      </form>
-      <div id="route-result" class="route-result hidden"></div>
+    <main>
+      <section id="kpis" aria-label="Fleet summary">
+        <div class="kpi">
+          <span class="kpi-label">Machines online</span>
+          <span class="kpi-value" id="kpi-machines">—</span>
+          <span class="kpi-note" id="kpi-machines-note"></span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Memory in use</span>
+          <span class="kpi-value" id="kpi-memory">—</span>
+          <span class="kpi-note" id="kpi-memory-note"></span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Models loaded</span>
+          <span class="kpi-value" id="kpi-models">—</span>
+          <span class="kpi-note" id="kpi-models-note"></span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Auto-routed requests</span>
+          <span class="kpi-value" id="kpi-auto">—</span>
+          <span class="kpi-note" id="kpi-auto-note"></span>
+        </div>
+      </section>
 
-      <h2>Activity</h2>
-      <div id="activity-feed" class="feed"></div>
-    </section>
+      <section id="fleet" class="panel">
+        <div class="panel-head">
+          <h2>Fleet</h2>
+          <span class="panel-sub">models currently in each machine's memory</span>
+        </div>
+        <div id="machines"></div>
+      </section>
+
+      <div id="mid">
+        <section id="chart-panel" class="panel">
+          <div class="panel-head">
+            <h2>Memory in use</h2>
+            <span class="panel-sub" id="chart-sub">last 10 minutes · sampled every 3 s</span>
+          </div>
+          <div id="chart"></div>
+        </section>
+
+        <section id="routing" class="panel">
+          <div class="panel-head">
+            <h2>Routing test</h2>
+            <span class="panel-sub">dry run</span>
+          </div>
+          <p class="panel-hint">Type any prompt to see which model would handle it. Nothing is sent to the model — this only checks the routing decision.</p>
+          <form id="route-form">
+            <input type="text" id="route-input" placeholder="e.g. refactor my auth code" autocomplete="off">
+            <button type="submit" class="btn primary">Check routing</button>
+          </form>
+          <div id="route-result" class="route-result hidden"></div>
+          <div class="tier-dist-head">Models per tier</div>
+          <div class="tier-dist" id="tier-dist"></div>
+        </section>
+      </div>
+
+      <section id="models" class="panel">
+        <div class="panel-head">
+          <h2>Models</h2>
+          <span class="panel-sub" id="models-sub">load, unload, and see where each model runs</span>
+        </div>
+        <div class="model-header">
+          <span>Model</span>
+          <span>State</span>
+          <span>Tier</span>
+          <span>Runs on</span>
+          <span class="num">Size</span>
+          <span></span>
+        </div>
+        <div id="model-rows"></div>
+      </section>
+
+      <section id="activity" class="panel">
+        <div class="panel-head">
+          <h2>Activity</h2>
+          <span class="panel-sub">recent actions and routing checks</span>
+        </div>
+        <div id="activity-feed" class="feed"></div>
+      </section>
+    </main>
+
+    <footer id="keyboard-hint">
+      <kbd>k</kbd> unload selected · <kbd>l</kbd> load selected · <kbd>s</kbd> free memory · <kbd>r</kbd> route test · <kbd>/</kbd> filter · <kbd>?</kbd> help
+    </footer>
   </div>
-</main>
-
-<footer id="keyboard-hint">
-  <kbd>k</kbd> unload selected · <kbd>l</kbd> load selected · <kbd>s</kbd> free memory · <kbd>r</kbd> route test · <kbd>?</kbd> help
-</footer>
+</div>
 
 <script src="/static/dashboard.js"></script>
 </body>

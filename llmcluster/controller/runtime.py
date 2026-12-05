@@ -259,18 +259,43 @@ class Controller:
     # ---- sweep --------------------------------------------------------
     def sweep(self, idle_minutes: float | None = None) -> dict[str, Any]:
         idle = self.idle_minutes if idle_minutes is None else idle_minutes
-        seen: set[str] = set()
+        seen: set[tuple[str, str]] = set()
         unloaded: list[dict] = []
         now = time.time()
+
+        id_map: dict[tuple[str, str], tuple[str, Any]] = {}
+        for name, model in self.models.items():
+            for p in model.get("placements", []):
+                id_map[(p["backend"], p["model_id"])] = (name, model.get("memory_gb"))
+
         for model in self.models.values():
             for placement in model.get("placements", []):
-                if placement["backend"] != "omlx":
-                    continue
+                backend = placement["backend"]
                 base = placement["control_url"]
-                if base in seen:
+                if (backend, base) in seen:
                     continue
-                seen.add(base)
-                omlx = self._adapter("omlx")
+                seen.add((backend, base))
+                adapter = self._adapter(backend)
+                if not adapter or not getattr(adapter, "SUPPORTS_UNLOAD", False):
+                    continue
+
+                if backend == "llama_swap":
+                    # Swappable backend: no idle telemetry, but models reload on
+                    # demand, so an explicit sweep may evict what is loaded.
+                    try:
+                        for m in adapter.models(base):
+                            if not m.loaded:
+                                continue
+                            adapter.unload(base, m.id)
+                            name, mem = id_map.get((backend, m.id), (m.id, None))
+                            unloaded.append({"id": m.id, "model": name, "memory_gb": mem, "reason": "swappable"})
+                    except Exception as exc:  # noqa: BLE001
+                        unloaded.append({"backend": base, "error": str(exc)})
+                    continue
+
+                if backend != "omlx":
+                    continue
+                omlx = adapter
                 try:
                     act = omlx.activity(base)
                     # Per-model busy check: never sweep a model with active requests.
@@ -290,8 +315,9 @@ class Controller:
                         if ts is not None and now - ts > idle * 60:
                             try:
                                 omlx.unload(base, m.id)
-                                unloaded.append({"id": m.id, "idle_s": int(now - ts)})
-                            except Exception as exc:
+                                name, mem = id_map.get((backend, m.id), (m.id, None))
+                                unloaded.append({"id": m.id, "model": name, "memory_gb": mem, "idle_s": int(now - ts)})
+                            except Exception as exc:  # noqa: BLE001
                                 unloaded.append({"id": m.id, "error": str(exc)})
                 except Exception as exc:  # noqa: BLE001
                     unloaded.append({"backend": base, "error": str(exc)})

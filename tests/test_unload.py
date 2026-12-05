@@ -60,3 +60,14 @@ def test_state_exposes_backend_capabilities():
     state = _controller("llama_swap").state()
     caps = state["backends"]["h/llama_swap"]["capabilities"]
     assert caps == {"load": False, "unload": True}
+
+
+def test_sweep_evicts_swappable_backend(monkeypatch):
+    calls = []
+    monkeypatch.setattr(llama_swap, "models", lambda base: [BackendModel(id="m", loaded=True)])
+    monkeypatch.setattr(llama_swap, "unload", lambda base, model_id: calls.append(model_id))
+
+    result = _controller("llama_swap").sweep()
+    assert calls == ["m"]
+    assert result["unloaded"][0]["model"] == "m"
+    assert result["unloaded"][0]["memory_gb"] == 1
