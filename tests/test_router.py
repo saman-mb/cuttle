@@ -1,5 +1,5 @@
 """Router wait-budget resolution: model override > tier budget > default."""
-from llmcluster.router.server import Router
+from cuttle.router.server import Router
 
 CONFIG = {
     "controller_url": "http://127.0.0.1:8099",

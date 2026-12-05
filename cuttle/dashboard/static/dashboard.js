@@ -1,4 +1,4 @@
-// llmcluster dashboard — vanilla JS, no framework.
+// cuttle dashboard — vanilla JS, no framework.
 // Plain-language states, true-scale memory, live chart, visible action results.
 
 const $ = (sel) => document.querySelector(sel);
@@ -901,12 +901,12 @@ function applyNav(collapsed) {
   navToggle.setAttribute("aria-expanded", String(!collapsed));
   navToggle.setAttribute("aria-label", label);
   navToggle.title = label;
-  try { localStorage.setItem("llmcluster.navCollapsed", collapsed ? "1" : "0"); } catch (_) {}
+  try { localStorage.setItem("cuttle.navCollapsed", collapsed ? "1" : "0"); } catch (_) {}
   renderChart();
 }
 navToggle.addEventListener("click", () => applyNav(!document.body.classList.contains("nav-collapsed")));
 let navCollapsed = false;
-try { navCollapsed = localStorage.getItem("llmcluster.navCollapsed") === "1"; } catch (_) {}
+try { navCollapsed = localStorage.getItem("cuttle.navCollapsed") === "1"; } catch (_) {}
 applyNav(navCollapsed);
 
 $("#model-search").addEventListener("input", (e) => {

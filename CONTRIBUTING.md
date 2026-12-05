@@ -13,12 +13,12 @@ pytest
 ## Adding an adapter
 
 See `docs/adapter-contract.md`. An adapter is a module in
-`llmcluster/controller/adapters/` with `models()` and, if supported,
+`cuttle/controller/adapters/` with `models()` and, if supported,
 `activity()`, `load()`, `unload()`. Add a mock-HTTP test; no GPU required.
 
 ## Changing the schema
 
-1. Update `SCHEMA` in `llmcluster/schema.py`.
+1. Update `SCHEMA` in `cuttle/schema.py`.
 2. Update `examples/*/site.yaml`.
 3. Add/extend tests in `tests/test_render.py`.
 4. Update `docs/install.md` if user-visible.

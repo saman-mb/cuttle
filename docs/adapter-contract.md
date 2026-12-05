@@ -1,7 +1,7 @@
 # Adapter contract
 
 Adapters let the controller manage runtimes with different capabilities.
-Every adapter lives in `llmcluster/controller/adapters/` and exposes:
+Every adapter lives in `cuttle/controller/adapters/` and exposes:
 
 | Function | Required | Purpose |
 |---|---|---|

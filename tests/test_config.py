@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from llmcluster.dashboard.config import (
+from cuttle.dashboard.config import (
     ConfigError,
     dump_config,
     parse_and_validate,

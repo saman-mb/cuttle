@@ -1,7 +1,7 @@
 """Controller unload paths for lifecycle-aware and manual backends."""
-from llmcluster.controller.adapters import generic, llama_swap
-from llmcluster.controller.adapters.base import BackendModel
-from llmcluster.controller.runtime import Controller
+from cuttle.controller.adapters import generic, llama_swap
+from cuttle.controller.adapters.base import BackendModel
+from cuttle.controller.runtime import Controller
 
 
 def _controller(backend: str, model_id: str = "m", manual: bool = False) -> Controller:

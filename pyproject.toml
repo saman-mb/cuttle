@@ -3,7 +3,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "llmcluster"
+name = "cuttle"
 version = "0.1.0"
 description = "Site-as-code for heterogeneous home LLM clusters"
 readme = "README.md"
@@ -20,13 +20,13 @@ dependencies = [
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-llmcluster = "llmcluster.cli:main"
+cuttle = "cuttle.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["llmcluster*"]
+include = ["cuttle*"]
 
 [tool.setuptools.package-data]
-llmcluster = ["harness/*.ts", "dashboard/templates/*.html", "dashboard/static/*", "dashboard/static/fonts/*"]
+cuttle = ["harness/*.ts", "dashboard/templates/*.html", "dashboard/static/*", "dashboard/static/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

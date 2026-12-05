@@ -1,6 +1,6 @@
 # Routing
 
-llmcluster routes requests through four fixed tiers. The **names** are the
+cuttle routes requests through four fixed tiers. The **names** are the
 same for everyone; the **models each tier resolves to** are yours.
 
 ## Tiers
@@ -67,10 +67,10 @@ Send `model: "auto"` to the gateway and the router:
 4. Forwards to LiteLLM with the resolved model name (transparent streaming)
 5. Returns the response with an **`x-served-model`** header
 
-## `llmcluster route`
+## `cuttle route`
 
 ```bash
-llmcluster route site.yaml --prompt "fix this failing test"
+cuttle route site.yaml --prompt "fix this failing test"
 ```
 
 Shows where a prompt *would* land — tier, model, preflight, wait, fallbacks —
@@ -91,8 +91,8 @@ Every auto-routed request is logged to JSONL:
  "model": "qwen4-35b", "preflight": "ensure", "fallbacks": []}
 ```
 
-Located at `/tmp/llmcluster-decisions.jsonl` (override with
-`LLMCLUSTER_DECISION_LOG`).
+Located at `/tmp/cuttle-decisions.jsonl` (override with
+`CUTTLE_DECISION_LOG`).
 
 ## Pi extension (optional)
 
@@ -101,8 +101,8 @@ same model to protect the prompt cache. It calls `POST /route` for fresh user
 turns and returns the previous model for continuations. ~40 lines.
 
 ```bash
-llmcluster harness install pi --site site.yaml
-llmcluster harness uninstall pi
+cuttle harness install pi --site site.yaml
+cuttle harness uninstall pi
 ```
 
 Both paths (gateway `auto` and Pi extension) are independent and optional.

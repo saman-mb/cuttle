@@ -2,13 +2,13 @@ from pathlib import Path
 
 import pytest
 
-from llmcluster.render import (
+from cuttle.render import (
     render_controller,
     render_llama_swap,
     render_litellm,
     render_pi,
 )
-from llmcluster.schema import SiteError, load_and_validate, load_site, validate_site
+from cuttle.schema import SiteError, load_and_validate, load_site, validate_site
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"

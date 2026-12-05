@@ -440,5 +440,5 @@ def run_dashboard(
     port: int = 8080,
 ):
     app = create_app(controller_url, litellm_url, router_url, site_path)
-    print(f"llmcluster dashboard on {host}:{port}", flush=True)
+    print(f"cuttle dashboard on {host}:{port}", flush=True)
     web.run_app(app, host=host, port=port, print=None)

@@ -1,4 +1,4 @@
-"""llmcluster command line."""
+"""cuttle command line."""
 from __future__ import annotations
 
 import argparse
@@ -203,7 +203,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
     print("stack is up:")
     print("  dashboard  http://localhost:8080")
     print("  router     http://localhost:4000   (use model: \"auto\")")
-    print("  stop       llmcluster down")
+    print("  stop       cuttle down")
     if args.doctor:
         rows, ok = run_doctor(site)
         print()
@@ -269,7 +269,7 @@ def _cmd_harness_install(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="llmcluster", description=__doc__)
+    parser = argparse.ArgumentParser(prog="cuttle", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
 

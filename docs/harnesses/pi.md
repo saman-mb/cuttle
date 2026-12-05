@@ -1,25 +1,25 @@
 # Pi harness integration
 
-`llmcluster` ships a generic Pi extension that implements Kev-routed auto
+`cuttle` ships a generic Pi extension that implements Kev-routed auto
 selection with controller preflight. All site-specific policy comes from
 `site.yaml`; the extension itself is static.
 
 ## Install
 
 ```bash
-llmcluster harness install pi --site site.yaml
+cuttle harness install pi --site site.yaml
 ```
 
 This is idempotent and backs up existing files. It writes:
 
 | Path | Contents |
 |---|---|
-| `~/.pi/agent/llmcluster-router.json` | tiers, preflight modes/budgets, classifier |
-| `~/.pi/agent/extensions/llmcluster-router.ts` | generic router extension |
+| `~/.pi/agent/cuttle-router.json` | tiers, preflight modes/budgets, classifier |
+| `~/.pi/agent/extensions/cuttle-router.ts` | generic router extension |
 | `~/.pi/agent/models.json` | merges the `gateway` models + classifier provider |
-| `~/.pi/agent/settings.json` | sets default `llmcluster/auto` (disable with `--no-set-default`) |
+| `~/.pi/agent/settings.json` | sets default `cuttle/auto` (disable with `--no-set-default`) |
 
-Restart Pi or start a new session, then select `llmcluster/auto` (or rely on
+Restart Pi or start a new session, then select `cuttle/auto` (or rely on
 the default).
 
 ## How routing works
@@ -63,7 +63,7 @@ routing:
 
 ## Notes
 
-- The extension registers `llmcluster/auto`; it does not overwrite another
+- The extension registers `cuttle/auto`; it does not overwrite another
   router extension.
 - If the controller is not running, `ensure` calls fail open by default.
 - Uninstall: remove the generated files and restore the `.bak-*` copies created

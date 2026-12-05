@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from llmcluster.controller.runtime import Controller
-from llmcluster.render import render_controller
-from llmcluster.schema import load_and_validate
+from cuttle.controller.runtime import Controller
+from cuttle.render import render_controller
+from cuttle.schema import load_and_validate
 
 ROOT = Path(__file__).resolve().parents[1]
 

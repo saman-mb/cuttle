@@ -1,6 +1,6 @@
 """Probe output must always be a valid starter site."""
-from llmcluster.probe import starter_site
-from llmcluster.schema import Site, validate_site
+from cuttle.probe import starter_site
+from cuttle.schema import Site, validate_site
 
 
 def _valid(info):

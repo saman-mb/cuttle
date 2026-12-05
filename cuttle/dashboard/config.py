@@ -59,7 +59,7 @@ def backup_config(path: str) -> str | None:
     except OSError:
         owner = None
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    folder = os.environ.get("LLMCLUSTER_BACKUP_DIR") or os.path.dirname(path) or "."
+    folder = os.environ.get("CUTTLE_BACKUP_DIR") or os.path.dirname(path) or "."
     os.makedirs(folder, exist_ok=True)
     backup = os.path.join(folder, os.path.basename(path) + f".bak.{stamp}")
     shutil.copy2(path, backup)

@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from llmcluster.controller.adapters.base import BackendModel
-from llmcluster.dashboard.config import ConfigError, read_config
-from llmcluster.dashboard.server import Dashboard
+from cuttle.controller.adapters.base import BackendModel
+from cuttle.dashboard.config import ConfigError, read_config
+from cuttle.dashboard.server import Dashboard
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "examples" / "single-mac" / "site.yaml"
@@ -122,7 +122,7 @@ def test_llama_swap_requires_model_file(tmp_path):
 
 
 def test_available_models_excludes_known_and_reports_sizes(tmp_path, monkeypatch):
-    from llmcluster.controller.adapters import omlx
+    from cuttle.controller.adapters import omlx
 
     dash, _ = _dash(tmp_path)
     monkeypatch.setattr(

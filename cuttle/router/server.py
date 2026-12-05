@@ -54,7 +54,7 @@ class Router:
         self.preflight_latencies: list[float] = []
         self._session: aiohttp.ClientSession | None = None
         self.decision_log_path = Path(
-            os.environ.get("LLMCLUSTER_DECISION_LOG", "/tmp/llmcluster-decisions.jsonl")
+            os.environ.get("CUTTLE_DECISION_LOG", "/tmp/cuttle-decisions.jsonl")
         )
 
     def apply_config(self, config: dict[str, Any]) -> None:
@@ -390,5 +390,5 @@ def run_router(
     site_path: str | None = None,
 ):
     app = create_app(config, litellm_url, port, site_path=site_path)
-    print(f"llmcluster router on {host}:{port} → {litellm_url}", flush=True)
+    print(f"cuttle router on {host}:{port} → {litellm_url}", flush=True)
     web.run_app(app, host=host, port=port, print=None)

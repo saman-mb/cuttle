@@ -3,14 +3,14 @@
 This guide takes you from a clean machine to a running cluster with a dashboard.
 There are two paths:
 
-- **Fast path:** one command, `llmcluster up`.
+- **Fast path:** one command, `cuttle up`.
 - **Manual path:** probe, inspect, render, and start each piece yourself.
 
 Both produce the same stack.
 
 ## What gets installed
 
-`llmcluster` itself is a Python CLI. The Docker stack it renders has four services:
+`cuttle` itself is a Python CLI. The Docker stack it renders has four services:
 
 | Service | Port | Role |
 |---|---|---|
@@ -21,13 +21,13 @@ Both produce the same stack.
 
 **Inference engines are not bundled yet.** oMLX, llama.cpp/llama-swap, Ollama,
 vLLM, LM Studio, and MTPLX run natively so they can use the GPU. Packaging them
-into one app is tracked in [#2](https://github.com/saman-mb/local-llm-cluster/issues/2).
+into one app is tracked in [#2](https://github.com/saman-mb/cuttle/issues/2).
 
 ## Requirements
 
 - macOS 13+ (Apple Silicon or Intel) or Linux (x86_64/arm64).
   Windows works through WSL2 for now; native support is tracked in
-  [#1](https://github.com/saman-mb/local-llm-cluster/issues/1).
+  [#1](https://github.com/saman-mb/cuttle/issues/1).
 - Python 3.11+.
 - Docker with Compose v2:
   - macOS/Windows: Docker Desktop.
@@ -41,14 +41,14 @@ into one app is tracked in [#2](https://github.com/saman-mb/local-llm-cluster/is
 From the repository root:
 
 ```bash
-git clone https://github.com/saman-mb/local-llm-cluster
-cd local-llm-cluster
+git clone https://github.com/saman-mb/cuttle
+cd cuttle
 
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -e .
 
-llmcluster up
+cuttle up
 ```
 
 `up` does the following:
@@ -62,17 +62,17 @@ llmcluster up
 5. Creates `.env` from `.env.example` if it does not exist.
 6. Starts Docker Compose with `--build --wait`, so it blocks until the services
    pass their health checks.
-7. Runs `llmcluster doctor` and prints the dashboard and router URLs.
+7. Runs `cuttle doctor` and prints the dashboard and router URLs.
 
 Open **http://localhost:8080**.
 
 Useful flags:
 
 ```bash
-llmcluster up --dry-run     # probe/render/copy, print the compose command, do not start
-llmcluster up --no-build    # use existing images
-llmcluster up --no-wait     # do not wait for health checks
-llmcluster up --no-doctor   # skip the final health report
+cuttle up --dry-run     # probe/render/copy, print the compose command, do not start
+cuttle up --no-build    # use existing images
+cuttle up --no-wait     # do not wait for health checks
+cuttle up --no-doctor   # skip the final health report
 ```
 
 ### If no backend is detected
@@ -85,7 +85,7 @@ warning: no inference backend detected — edit site.yaml or start one, then rer
 ```
 
 Start a backend (for example `ollama serve`), edit `site.yaml`, then run
-`llmcluster up` again. The dashboard will show the model and the controller will
+`cuttle up` again. The dashboard will show the model and the controller will
 manage it once the backend is reachable.
 
 ### Review the generated site
@@ -95,7 +95,7 @@ manage it once the backend is reachable.
 - `model_id` matches the backend's own model id (oMLX and llama-swap are strict).
 - `memory_gb` is realistic; it drives eviction and the memory map.
 - `hosts.<host>.backend` URLs use `host.docker.internal` for engines on the
-  Docker host. `llmcluster probe --native` writes `127.0.0.1` instead.
+  Docker host. `cuttle probe --native` writes `127.0.0.1` instead.
 - tier membership reflects what you want: trivial / normal / heavy / extreme.
 
 ## Prepare a backend
@@ -121,8 +121,8 @@ Use this when you want to see or change each artifact.
 ### 1. Install the CLI
 
 ```bash
-git clone https://github.com/saman-mb/local-llm-cluster
-cd local-llm-cluster
+git clone https://github.com/saman-mb/cuttle
+cd cuttle
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -e .
@@ -131,9 +131,9 @@ pip install -e .
 ### 2. Write `site.yaml`
 
 ```bash
-llmcluster probe > site.yaml
+cuttle probe > site.yaml
 $EDITOR site.yaml
-llmcluster validate site.yaml
+cuttle validate site.yaml
 ```
 
 `probe` detects oMLX, llama-swap, Ollama, and MTPLX on their default ports and
@@ -176,7 +176,7 @@ routing:
 ### 3. Render
 
 ```bash
-llmcluster render site.yaml --out rendered
+cuttle render site.yaml --out rendered
 cp rendered/litellm.yaml docker/litellm.yaml
 ```
 
@@ -197,7 +197,7 @@ cloud models reference. `.env` is gitignored.
 
 ```bash
 docker compose -f docker/compose.yml up -d --build --wait
-llmcluster doctor site.yaml
+cuttle doctor site.yaml
 ```
 
 The first build takes a few minutes. `--wait` returns when the health checks
@@ -206,7 +206,7 @@ pass.
 ### 6. Verify
 
 ```bash
-llmcluster status
+cuttle status
 curl -s -H "Authorization: Bearer sk-local-gateway" \
   -H "Content-Type: application/json" \
   localhost:4000/v1/chat/completions \
@@ -240,7 +240,7 @@ routing:
     default_tier: heavy
 ```
 
-Put `OPENAI_API_KEY=...` in `.env`, then `llmcluster up`.
+Put `OPENAI_API_KEY=...` in `.env`, then `cuttle up`.
 
 ## Multiple machines
 
@@ -288,10 +288,10 @@ LAN or VPN.
 
 | Check | Command | Expected |
 |---|---|---|
-| Containers | `llmcluster status` | all services `Up`/`healthy` |
-| Gateway + backends | `llmcluster doctor site.yaml` | every row `OK` |
+| Containers | `cuttle status` | all services `Up`/`healthy` |
+| Gateway + backends | `cuttle doctor site.yaml` | every row `OK` |
 | Dashboard | `open http://localhost:8080` | fleet + models rendered |
-| Routing decision | `llmcluster route site.yaml --prompt "fix this test"` | tier + model |
+| Routing decision | `cuttle route site.yaml --prompt "fix this test"` | tier + model |
 | Auto completion | `curl ... model:"auto"` | completion + `x-served-model` |
 | Settings | dashboard → Settings | tier matrix + policy load |
 
@@ -317,10 +317,10 @@ docker compose -f docker/compose.yml restart litellm
 ## Operations
 
 ```bash
-llmcluster status                                  # container status
+cuttle status                                  # container status
 docker compose -f docker/compose.yml logs -f       # all logs
 docker compose -f docker/compose.yml logs -f dashboard
-llmcluster down                                    # stop, keep data
+cuttle down                                    # stop, keep data
 docker compose -f docker/compose.yml down -v       # stop and delete the DB volume
 ```
 
@@ -330,7 +330,7 @@ docker compose -f docker/compose.yml down -v       # stop and delete the DB volu
 git pull
 . .venv/bin/activate
 pip install -e .
-llmcluster up            # re-probes only if site.yaml is missing; re-renders and restarts
+cuttle up            # re-probes only if site.yaml is missing; re-renders and restarts
 ```
 
 If `site.yaml` exists, `up` uses it. Re-render manually after editing models and
@@ -342,14 +342,14 @@ restart LiteLLM as above.
 |---|---|
 | `docker: command not found` | Install Docker Desktop or Docker Engine + Compose v2. |
 | Port already allocated | Change the host side of `4000`, `4001`, `8080`, or `8099` in `docker/compose.yml`, or stop the conflicting service. |
-| Dashboard says **controller offline** | `llmcluster status`, then `logs dashboard`. The compose file points the dashboard at `http://llmcluster-controller:8099`; if you changed service names, update it. |
+| Dashboard says **controller offline** | `cuttle status`, then `logs dashboard`. The compose file points the dashboard at `http://cuttle-controller:8099`; if you changed service names, update it. |
 | Router always picks the default tier | Classifier unreachable from inside the router. Set `CLASSIFIER_URL` to `http://host.docker.internal:9931/v1` (or the host gateway address). Without a classifier this is expected. |
 | Cloud model returns 401 | Add the key to `.env` (name must match `api_key_env` in `site.yaml`) and `docker compose ... up -d`. |
-| Model 404 from the backend | `model_id` in `site.yaml` does not match the backend's id. Fix, `llmcluster render`, copy, restart LiteLLM. |
+| Model 404 from the backend | `model_id` in `site.yaml` does not match the backend's id. Fix, `cuttle render`, copy, restart LiteLLM. |
 | Settings save fails | `site.yaml` must be mounted read-write and `backups/` writable; the provided compose file does both. |
 | `docker compose up` hangs on health | Check `logs litellm` and `logs router`; LiteLLM may be failing to load `docker/litellm.yaml`. |
 | llama-swap model never routes | It must appear in `/v1/models`; the router checks availability there, not `/running`. |
-| `llmcluster up` says no backend | Start oMLX/llama-swap/Ollama first, or edit `site.yaml` manually, then rerun. |
+| `cuttle up` says no backend | Start oMLX/llama-swap/Ollama first, or edit `site.yaml` manually, then rerun. |
 | Native dashboard cannot see backends | Its site uses `host.docker.internal`, which is container-only. Use the Docker dashboard, or a `--native` site. |
 
 ## Security notes
@@ -366,7 +366,7 @@ restart LiteLLM as above.
 ## Uninstall
 
 ```bash
-llmcluster down
+cuttle down
 docker compose -f docker/compose.yml down -v   # also deletes the LiteLLM DB
 rm -rf .venv rendered backups
 ```
@@ -375,8 +375,8 @@ Remove the cloned repository when done.
 
 ## Known gaps
 
-- Inference engines are not bundled yet; one-app install is [#2](https://github.com/saman-mb/local-llm-cluster/issues/2).
-- Windows is WSL2-only for now: [#1](https://github.com/saman-mb/local-llm-cluster/issues/1).
+- Inference engines are not bundled yet; one-app install is [#2](https://github.com/saman-mb/cuttle/issues/2).
+- Windows is WSL2-only for now: [#1](https://github.com/saman-mb/cuttle/issues/1).
 - LiteLLM image uses the moving `main-stable` tag; pin it for reproducible installs.
 - `probe` scans local default ports only; remote machines and custom ports are
   declared in `site.yaml`.

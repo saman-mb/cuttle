@@ -1,7 +1,7 @@
 """Unload-all keeps busy/pinned oMLX models and stops llama-swap models."""
-from llmcluster.controller.adapters import llama_swap, omlx
-from llmcluster.controller.adapters.base import BackendActivity, BackendModel
-from llmcluster.controller.runtime import Controller
+from cuttle.controller.adapters import llama_swap, omlx
+from cuttle.controller.adapters.base import BackendActivity, BackendModel
+from cuttle.controller.runtime import Controller
 
 
 def _omlx_controller():

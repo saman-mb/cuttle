@@ -15,4 +15,4 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
       - run: pytest -q
-      - run: python -m compileall -q llmcluster
+      - run: python -m compileall -q cuttle

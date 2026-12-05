@@ -1,6 +1,6 @@
 """Cloud-only sites validate and render without hosts."""
-from llmcluster.render import render_litellm
-from llmcluster.schema import Site, validate_site
+from cuttle.render import render_litellm
+from cuttle.schema import Site, validate_site
 
 
 def _cloud_site():

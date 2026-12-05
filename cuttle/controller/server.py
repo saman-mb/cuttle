@@ -110,5 +110,5 @@ def run_server(
     )
     threading.Thread(target=_sweeper, args=(controller, seconds), daemon=True).start()
     server = ThreadingHTTPServer((host, port), make_handler(controller, site_path=site_path))
-    print(f"llmcluster controller on {host}:{port} (sweep {seconds}s)", flush=True)
+    print(f"cuttle controller on {host}:{port} (sweep {seconds}s)", flush=True)
     server.serve_forever()

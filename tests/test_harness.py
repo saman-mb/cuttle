@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
 
-from llmcluster.harness import install_pi, uninstall_pi, pi_config
-from llmcluster.schema import load_and_validate
+from cuttle.harness import install_pi, uninstall_pi, pi_config
+from cuttle.schema import load_and_validate
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,12 +28,12 @@ def test_install_pi(tmp_path: Path):
         json.dumps({"providers": {"other": {"models": []}}}), encoding="utf-8"
     )
     result = install_pi(_site(), pi_agent_dir=tmp_path)
-    assert (tmp_path / "llmcluster-router.json").exists()
-    assert (tmp_path / "extensions" / "llmcluster-router.ts").exists()
-    assert result["virtual_model"] == "llmcluster/auto"
+    assert (tmp_path / "cuttle-router.json").exists()
+    assert (tmp_path / "extensions" / "cuttle-router.ts").exists()
+    assert result["virtual_model"] == "cuttle/auto"
 
     # Config is thin
-    config = json.loads((tmp_path / "llmcluster-router.json").read_text(encoding="utf-8"))
+    config = json.loads((tmp_path / "cuttle-router.json").read_text(encoding="utf-8"))
     assert "router_url" in config
     assert "tiers" not in config
 
@@ -48,25 +48,25 @@ def test_install_pi(tmp_path: Path):
 
     # Settings default
     settings = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
-    assert settings["defaultProvider"] == "llmcluster"
+    assert settings["defaultProvider"] == "cuttle"
     assert settings["defaultModel"] == "auto"
 
 
 def test_install_pi_dry_run(tmp_path: Path):
     result = install_pi(_site(), pi_agent_dir=tmp_path, dry_run=True)
     assert result["dry_run"] is True
-    assert not (tmp_path / "llmcluster-router.json").exists()
+    assert not (tmp_path / "cuttle-router.json").exists()
 
 
 def test_uninstall_pi(tmp_path: Path):
     install_pi(_site(), pi_agent_dir=tmp_path)
-    assert (tmp_path / "llmcluster-router.json").exists()
+    assert (tmp_path / "cuttle-router.json").exists()
 
     result = uninstall_pi(pi_agent_dir=tmp_path)
     assert result["actions"], "uninstall should report actions"
     # After uninstall, files should be gone (no backup existed on first install)
-    assert not (tmp_path / "llmcluster-router.json").exists()
-    assert not (tmp_path / "extensions" / "llmcluster-router.ts").exists()
+    assert not (tmp_path / "cuttle-router.json").exists()
+    assert not (tmp_path / "extensions" / "cuttle-router.ts").exists()
 
 
 def test_uninstall_with_backup(tmp_path: Path):

@@ -7,11 +7,11 @@ upgrades, and troubleshooting.
 The shortest path:
 
 ```bash
-git clone https://github.com/saman-mb/local-llm-cluster
-cd local-llm-cluster
+git clone https://github.com/saman-mb/cuttle
+cd cuttle
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
-llmcluster up
+cuttle up
 ```
 
 Then open http://localhost:8080.

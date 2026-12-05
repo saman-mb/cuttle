@@ -1,4 +1,4 @@
-name: llmcluster
+name: cuttle
 
 services:
   router:
@@ -11,7 +11,7 @@ services:
     volumes:
       - ../site.yaml:/app/site.yaml:ro
     environment:
-      CONTROLLER_URL: http://llmcluster-controller:8099
+      CONTROLLER_URL: http://cuttle-controller:8099
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -46,7 +46,7 @@ services:
       retries: 18
       start_period: 30s
 
-  llmcluster-controller:
+  cuttle-controller:
     build:
       context: ..
       dockerfile: docker/controller.Dockerfile
@@ -75,12 +75,12 @@ services:
       - ../site.yaml:/app/site.yaml:rw
       - ../backups:/backups
     environment:
-      LLMCLUSTER_BACKUP_DIR: /backups
+      CUTTLE_BACKUP_DIR: /backups
     command:
       - "--site"
       - "/app/site.yaml"
       - "--controller-url"
-      - "http://llmcluster-controller:8099"
+      - "http://cuttle-controller:8099"
       - "--litellm-url"
       - "http://router:4000"
       - "--router-url"
@@ -92,7 +92,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      llmcluster-controller:
+      cuttle-controller:
         condition: service_healthy
       router:
         condition: service_healthy

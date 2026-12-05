@@ -59,7 +59,7 @@ def _merge_classifier(providers: dict[str, Any], classifier: dict[str, Any]) -> 
     entry = providers.setdefault(
         provider,
         {
-            "name": f"{provider} (llmcluster)",
+            "name": f"{provider} (cuttle)",
             "baseUrl": classifier.get("base_url", "http://localhost:9931/v1"),
             "api": "openai-completions",
             "apiKey": "llama",
@@ -106,8 +106,8 @@ def install_pi(
     actions: list[str] = []
     backups: list[str] = []
 
-    config_path = agent_dir / "llmcluster-router.json"
-    extension_path = agent_dir / "extensions" / "llmcluster-router.ts"
+    config_path = agent_dir / "cuttle-router.json"
+    extension_path = agent_dir / "extensions" / "cuttle-router.ts"
     models_path = agent_dir / "models.json"
     settings_path = agent_dir / "settings.json"
 
@@ -122,7 +122,7 @@ def install_pi(
             json.dump(config, fh, indent=2)
             fh.write("\n")
 
-    template = (files("llmcluster.harness") / "pi_router.ts").read_text(encoding="utf-8")
+    template = (files("cuttle.harness") / "pi_router.ts").read_text(encoding="utf-8")
     actions.append(f"write {extension_path}")
     if not dry_run:
         if extension_path.exists():
@@ -176,7 +176,7 @@ def install_pi(
                 settings = json.loads(settings_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 settings = {}
-        settings["defaultProvider"] = "llmcluster"
+        settings["defaultProvider"] = "cuttle"
         settings["defaultModel"] = "auto"
         actions.append(f"set default model in {settings_path}")
         if not dry_run:
@@ -193,18 +193,18 @@ def install_pi(
         "agent_dir": str(agent_dir),
         "actions": actions,
         "backups": backups,
-        "virtual_model": "llmcluster/auto",
+        "virtual_model": "cuttle/auto",
     }
 
 
 def uninstall_pi(pi_agent_dir: str | Path | None = None) -> dict[str, Any]:
-    """Remove the llmcluster Pi integration, restoring backups if present."""
+    """Remove the cuttle Pi integration, restoring backups if present."""
     agent_dir = Path(pi_agent_dir or os.path.expanduser("~/.pi/agent"))
     actions: list[str] = []
 
     targets = [
-        agent_dir / "llmcluster-router.json",
-        agent_dir / "extensions" / "llmcluster-router.ts",
+        agent_dir / "cuttle-router.json",
+        agent_dir / "extensions" / "cuttle-router.ts",
     ]
 
     for target in targets:
