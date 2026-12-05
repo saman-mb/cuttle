@@ -21,7 +21,7 @@ See `docs/adapter-contract.md`. An adapter is a module in
 1. Update `SCHEMA` in `llmcluster/schema.py`.
 2. Update `examples/*/site.yaml`.
 3. Add/extend tests in `tests/test_render.py`.
-4. Update `docs/quickstart.md` if user-visible.
+4. Update `docs/install.md` if user-visible.
 
 Schema changes are versioned: bump `version` only for breaking changes.
 

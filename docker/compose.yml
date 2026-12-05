@@ -5,12 +5,13 @@ services:
     build:
       context: ..
       dockerfile: docker/router.Dockerfile
-    container_name: llmcluster-router
     restart: unless-stopped
     ports:
       - "4000:4000"
     volumes:
       - ../site.yaml:/app/site.yaml:ro
+    environment:
+      CONTROLLER_URL: http://llmcluster-controller:8099
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -25,17 +26,17 @@ services:
 
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
-    container_name: litellm
     restart: unless-stopped
     ports:
       - "4001:4000"
     volumes:
       - ./litellm.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
+    env_file:
+      - path: ../.env
+        required: false
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-local-gateway}
-      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -49,7 +50,6 @@ services:
     build:
       context: ..
       dockerfile: docker/controller.Dockerfile
-    container_name: llmcluster-controller
     restart: unless-stopped
     ports:
       - "127.0.0.1:8099:8099"
@@ -68,7 +68,6 @@ services:
     build:
       context: ..
       dockerfile: docker/dashboard.Dockerfile
-    container_name: llmcluster-dashboard
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"
@@ -97,3 +96,9 @@ services:
         condition: service_healthy
       router:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s

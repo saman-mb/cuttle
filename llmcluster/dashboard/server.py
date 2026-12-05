@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ import aiohttp
 from aiohttp import web
 import jinja2
 
+from ..controller.adapters import ADAPTERS
 from .config import (
     ConfigError,
     dump_config,
@@ -128,6 +130,12 @@ class Dashboard:
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 return {"status": resp.status, "body": await resp.json()}
+        elif name == "unload-all":
+            async with session.post(
+                f"{self.controller_url}/unload-all",
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as resp:
+                return {"status": resp.status, "body": await resp.json()}
         elif name == "route-test":
             prompt = payload.get("prompt", "")
             async with session.post(
@@ -196,6 +204,111 @@ class Dashboard:
         for key, value in policy.items():
             if key in allowed:
                 current[key] = value
+        return await self.save_config(dump_config(data))
+
+    def _available_models_sync(self) -> dict[str, Any]:
+        cfg = read_config(self.site_path)
+        data = cfg["data"]
+        known: set[tuple[str, str, str]] = set()
+        for model in (data.get("models") or {}).values():
+            for p in model.get("placements") or []:
+                known.add((p.get("host", ""), p.get("backend", ""), p.get("model_id", "")))
+
+        found: list[dict[str, Any]] = []
+        hosts: dict[str, list[str]] = {}
+        for host, hcfg in (data.get("hosts") or {}).items():
+            for backend, bcfg in (hcfg.get("backend") or {}).items():
+                hosts.setdefault(host, []).append(backend)
+                adapter = ADAPTERS.get(backend) or ADAPTERS["generic"]
+                base = bcfg.get("control_url") or bcfg.get("gateway_url", "")
+                try:
+                    models = adapter.models(base)
+                except Exception:  # noqa: BLE001
+                    continue
+                for m in models:
+                    if (host, backend, m.id) in known:
+                        continue
+                    found.append({
+                        "host": host,
+                        "backend": backend,
+                        "model_id": m.id,
+                        "memory_gb": round(m.size_bytes / 1024**3, 2) if m.size_bytes else None,
+                        "loaded": bool(m.loaded),
+                    })
+
+        cloud_defaults: dict[str, Any] = {}
+        for model in (data.get("models") or {}).values():
+            if model.get("cloud") and model.get("cloud_params"):
+                params = model["cloud_params"]
+                cloud_defaults = {
+                    "api_base": params.get("api_base", ""),
+                    "api_key_env": params.get("api_key_env", ""),
+                }
+                break
+
+        return {"models": found, "hosts": hosts, "cloud_defaults": cloud_defaults}
+
+    async def available_models(self) -> dict[str, Any]:
+        if not self.site_path:
+            raise ConfigError(["dashboard started without --site"])
+        return await asyncio.to_thread(self._available_models_sync)
+
+    async def save_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        name = str(payload.get("name", "")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@/-]*", name):
+            raise ConfigError(["model name must start with a letter or digit and contain no spaces"])
+
+        cfg = read_config(self.site_path)
+        data = cfg["data"]
+        if name in (data.get("models") or {}):
+            raise ConfigError([f"model {name!r} already exists"])
+
+        tiers = payload.get("tiers") or []
+        valid_tiers = set((data.get("routing") or {}).get("tiers") or {})
+        bad = [t for t in tiers if t not in valid_tiers]
+        if bad:
+            raise ConfigError([f"unknown tier(s): {', '.join(bad)}"])
+
+        if payload.get("cloud"):
+            model_id = str(payload.get("model", "")).strip()
+            api_base = str(payload.get("api_base", "")).strip()
+            if not model_id or not api_base:
+                raise ConfigError(["cloud models need model and api_base"])
+            model: dict[str, Any] = {
+                "cloud": True,
+                "cloud_params": {"model": model_id, "api_base": api_base},
+            }
+            if payload.get("api_key_env"):
+                model["cloud_params"]["api_key_env"] = str(payload["api_key_env"]).strip()
+        else:
+            host = str(payload.get("host", "")).strip()
+            backend = str(payload.get("backend", "")).strip()
+            model_id = str(payload.get("model_id", "")).strip()
+            if not host or not backend or not model_id:
+                raise ConfigError(["local models need host, backend, and model_id"])
+            if host not in (data.get("hosts") or {}):
+                raise ConfigError([f"unknown host {host!r}"])
+            if backend not in (data["hosts"][host].get("backend") or {}):
+                raise ConfigError([f"host {host!r} has no backend {backend!r}"])
+            placement: dict[str, Any] = {"host": host, "backend": backend, "model_id": model_id}
+            if payload.get("model_file"):
+                placement["model_file"] = str(payload["model_file"]).strip()
+            elif backend == "llama_swap":
+                raise ConfigError(["llama-swap placements need model_file"])
+            try:
+                memory_gb = float(payload.get("memory_gb") or 1)
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(["memory_gb must be a number"]) from exc
+            if memory_gb <= 0:
+                raise ConfigError(["memory_gb must be greater than zero"])
+            model = {"memory_gb": memory_gb, "placements": [placement]}
+
+        data.setdefault("models", {})[name] = model
+        for tier in tiers:
+            chain = data["routing"]["tiers"][tier]
+            if name not in chain:
+                chain.append(name)
+
         return await self.save_config(dump_config(data))
 
 
@@ -280,6 +393,18 @@ async def handle_api_config_validate(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def handle_api_available_models(request: web.Request) -> web.Response:
+    dash: Dashboard = request.app["dashboard"]
+    try:
+        return web.json_response(await dash.available_models())
+    except ConfigError as exc:
+        return web.json_response({"errors": exc.errors}, status=400)
+
+
+async def handle_api_add_model(request: web.Request) -> web.Response:
+    return await _save(request, lambda dash, body: dash.save_model(body))
+
+
 def create_app(
     controller_url: str,
     litellm_url: str,
@@ -296,6 +421,8 @@ def create_app(
     app.router.add_get("/api/config", handle_api_config)
     app.router.add_post("/api/config", handle_api_config_save)
     app.router.add_post("/api/config/validate", handle_api_config_validate)
+    app.router.add_get("/api/available-models", handle_api_available_models)
+    app.router.add_post("/api/config/model", handle_api_add_model)
     app.router.add_post("/api/config/tiers", handle_api_tiers)
     app.router.add_post("/api/config/policy", handle_api_policy)
     app.router.add_post("/api/action/{name}", handle_api_action)

@@ -54,6 +54,7 @@
         <input type="search" id="model-search" placeholder="Filter models" autocomplete="off" aria-label="Filter models">
       </div>
       <span class="spacer"></span>
+      <button id="unload-all-btn" class="btn rose" title="Unload every model (pinned and busy oMLX models stay)">Unload all</button>
       <button id="sweep-btn" class="btn primary" title="Unload idle models">Free memory</button>
     </header>
 
@@ -148,7 +149,10 @@
             <h3>Routing tiers</h3>
             <p class="panel-hint">Pick which models belong to each tier. The router chooses the smallest tier that can handle a request.</p>
             <div id="tier-matrix" class="tier-matrix"></div>
-            <button class="btn primary" id="save-tiers">Save tiers</button>
+            <div class="settings-actions">
+              <button class="btn primary" id="save-tiers">Save tiers</button>
+              <button class="btn" id="add-model-btn">Add model</button>
+            </div>
           </div>
 
           <div class="settings-card">
@@ -186,6 +190,76 @@
     </footer>
   </div>
 </div>
+
+<dialog id="model-dialog" class="dialog" aria-labelledby="model-dialog-title">
+  <form id="model-form">
+    <div class="dialog-head">
+      <h3 id="model-dialog-title">Add a model</h3>
+      <button type="button" class="dialog-close" id="model-cancel-x" aria-label="Close">×</button>
+    </div>
+    <p class="panel-hint">Models detected on a machine appear below. You can also enter one manually, including cloud models.</p>
+
+    <div class="seg" role="group" aria-label="Model type">
+      <label><input type="radio" name="model-type" value="local" checked> Local</label>
+      <label><input type="radio" name="model-type" value="cloud"> Cloud</label>
+    </div>
+
+    <div id="local-fields">
+      <label class="dialog-field full">Detected on
+        <select id="detect-model"><option value="">— choose a detected model (optional) —</option></select>
+      </label>
+      <div class="form-grid">
+        <label class="dialog-field">Name in llmcluster
+          <input id="new-name" placeholder="qwen3-32b" autocomplete="off" required>
+        </label>
+        <label class="dialog-field">Memory
+          <span class="input-unit"><input id="new-memory" type="number" min="0.1" step="any" value="1"> GB</span>
+        </label>
+        <label class="dialog-field">Host
+          <select id="new-host"></select>
+        </label>
+        <label class="dialog-field">Backend
+          <select id="new-backend"></select>
+        </label>
+        <label class="dialog-field full">Backend model id
+          <input id="new-model-id" placeholder="Qwen3-32B-4bit" autocomplete="off">
+        </label>
+        <label class="dialog-field full" id="model-file-row">Model file <span class="dim">(llama-swap needs the GGUF path)</span>
+          <input id="new-model-file" placeholder="/models/qwen3.gguf" autocomplete="off">
+        </label>
+      </div>
+    </div>
+
+    <div id="cloud-fields" class="hidden">
+      <div class="form-grid">
+        <label class="dialog-field full">Upstream model id
+          <input id="new-cloud-model" placeholder="gpt-4o" autocomplete="off">
+        </label>
+        <label class="dialog-field full">API base
+          <input id="new-api-base" placeholder="https://api.openai.com/v1" autocomplete="off">
+        </label>
+        <label class="dialog-field full">API key env var
+          <input id="new-api-key-env" placeholder="OPENAI_API_KEY" autocomplete="off">
+        </label>
+      </div>
+    </div>
+
+    <div class="dialog-tiers">
+      <span>Add to tiers</span>
+      <label><input type="checkbox" name="new-tier" value="trivial"> trivial</label>
+      <label><input type="checkbox" name="new-tier" value="normal" checked> normal</label>
+      <label><input type="checkbox" name="new-tier" value="heavy"> heavy</label>
+      <label><input type="checkbox" name="new-tier" value="extreme"> extreme</label>
+    </div>
+
+    <div id="model-errors" class="config-errors hidden"></div>
+
+    <div class="dialog-actions">
+      <button type="button" class="btn" id="model-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="model-save">Add model</button>
+    </div>
+  </form>
+</dialog>
 
 <script src="/static/dashboard.js"></script>
 </body>

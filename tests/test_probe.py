@@ -36,6 +36,24 @@ def test_llama_swap_starter_gets_model_file_placeholder():
     assert placement["model_file"].endswith("muse.gguf")
 
 
+def test_probe_uses_docker_host_for_containers():
+    site = starter_site({
+        "os": "darwin", "chip": "m", "memory_gb": 64,
+        "backends": {"omlx": "http://127.0.0.1:8000"},
+        "models": {"omlx": [{"id": "m", "size_gb": 2}]},
+    })
+    assert site["hosts"]["primary"]["backend"]["omlx"]["control_url"] == "http://host.docker.internal:8000"
+
+
+def test_probe_native_uses_loopback():
+    site = starter_site({
+        "os": "darwin", "chip": "m", "memory_gb": 64,
+        "backends": {"omlx": "http://127.0.0.1:8000"},
+        "models": {"omlx": [{"id": "m", "size_gb": 2}]},
+    }, docker=False)
+    assert site["hosts"]["primary"]["backend"]["omlx"]["control_url"] == "http://127.0.0.1:8000"
+
+
 def test_tiers_are_populated_from_model_sizes():
     site, errors = _valid({
         "os": "linux", "chip": "x", "memory_gb": 64,

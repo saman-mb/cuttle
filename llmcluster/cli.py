@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
 import sys
+from pathlib import Path
+
+import yaml
 
 from . import __version__
 from .controller import build_config, run_server, Controller
 from .doctor import print_report, run_doctor
 from .harness import install_pi, uninstall_pi, pi_config
 from .probe import main as probe_main
+from .probe import probe, starter_site
 from .render import render_all
 from .router.config import routing_config, autogen_criteria
 from .schema import SiteError, load_and_validate, validate_site, load_site
@@ -77,6 +83,8 @@ def _cmd_route(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     config = routing_config(site)
+    config["classifier_url"] = config.get("classifier_url", "").replace("host.docker.internal", "127.0.0.1")
+    config["controller_url"] = config.get("controller_url", "").replace("host.docker.internal", "127.0.0.1")
 
     from .router.server import Router
 
@@ -129,6 +137,100 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _compose_path(args: argparse.Namespace) -> Path | None:
+    root = Path.cwd()
+    path = (root / args.compose).resolve()
+    if not path.exists():
+        print(f"error: {path} not found — run this from the repo root", file=sys.stderr)
+        return None
+    return path
+
+
+def _cmd_up(args: argparse.Namespace) -> int:
+    root = Path.cwd()
+    compose = _compose_path(args)
+    if not compose:
+        return 1
+
+    site_path = root / "site.yaml"
+    if not site_path.exists():
+        info = probe()
+        site_path.write_text(
+            yaml.safe_dump(
+                starter_site(info),
+                sort_keys=False,
+                allow_unicode=True,
+                default_flow_style=False,
+                width=120,
+            )
+        )
+        detected = ", ".join(info["backends"]) or "none"
+        print(f"wrote {site_path} (detected backends: {detected})")
+        if not info["backends"]:
+            print("warning: no inference backend detected — edit site.yaml or start one, then rerun")
+
+    try:
+        site = load_and_validate(str(site_path))
+    except SiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    out = root / "rendered"
+    render_all(site, str(out))
+    shutil.copyfile(out / "litellm.yaml", root / "docker" / "litellm.yaml")
+    (root / "backups").mkdir(exist_ok=True)
+    if not (root / ".env").exists() and (root / ".env.example").exists():
+        shutil.copyfile(root / ".env.example", root / ".env")
+        print("created .env from .env.example — add cloud API keys if you use them")
+
+    cmd = ["docker", "compose", "-f", str(compose), "up", "-d"]
+    if args.build:
+        cmd.append("--build")
+    if args.wait:
+        cmd.append("--wait")
+    print("+ " + " ".join(cmd), flush=True)
+    if args.dry_run:
+        return 0
+    try:
+        code = subprocess.run(cmd, cwd=root).returncode
+    except FileNotFoundError:
+        print("error: docker is not installed or not on PATH", file=sys.stderr)
+        return 1
+    if code != 0:
+        return code
+
+    print()
+    print("stack is up:")
+    print("  dashboard  http://localhost:8080")
+    print("  router     http://localhost:4000   (use model: \"auto\")")
+    print("  stop       llmcluster down")
+    if args.doctor:
+        rows, ok = run_doctor(site)
+        print()
+        print_report(rows)
+        if not ok:
+            print("\nwarning: stack is running, but some backends are unreachable; see above")
+    return 0
+
+
+def _cmd_down(args: argparse.Namespace) -> int:
+    compose = _compose_path(args)
+    if not compose:
+        return 1
+    return subprocess.run(
+        ["docker", "compose", "-f", str(compose), "down"], cwd=Path.cwd()
+    ).returncode
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    compose = _compose_path(args)
+    if not compose:
+        return 1
+    return subprocess.run(
+        ["docker", "compose", "-f", str(compose), "ps"], cwd=Path.cwd()
+    ).returncode
+
+
 def _cmd_harness_uninstall(args: argparse.Namespace) -> int:
     if args.target != "pi":
         print(f"unsupported harness: {args.target}", file=sys.stderr)
@@ -172,7 +274,24 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("probe", help="detect hardware/backends and print a starter site.yaml")
-    p.set_defaults(func=lambda _args: probe_main())
+    p.add_argument("--native", action="store_true", help="use localhost instead of host.docker.internal")
+    p.set_defaults(func=lambda args: probe_main(native=args.native))
+
+    p = sub.add_parser("up", help="probe, render, and start the whole stack")
+    p.add_argument("--no-build", action="store_false", dest="build", default=True)
+    p.add_argument("--no-wait", action="store_false", dest="wait", default=True)
+    p.add_argument("--no-doctor", action="store_false", dest="doctor", default=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--compose", default="docker/compose.yml")
+    p.set_defaults(func=_cmd_up)
+
+    p = sub.add_parser("down", help="stop the stack")
+    p.add_argument("--compose", default="docker/compose.yml")
+    p.set_defaults(func=_cmd_down)
+
+    p = sub.add_parser("status", help="show stack container status")
+    p.add_argument("--compose", default="docker/compose.yml")
+    p.set_defaults(func=_cmd_status)
 
     p = sub.add_parser("validate", help="validate site.yaml")
     p.add_argument("site")

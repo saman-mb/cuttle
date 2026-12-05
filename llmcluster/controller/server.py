@@ -72,6 +72,8 @@ def make_handler(controller: Controller, site_path: str | None = None):
                     return self._send(
                         200, controller.sweep(float(idle[0]) if idle else None)
                     )
+                if path == "/unload-all":
+                    return self._send(200, controller.unload_all())
                 return self._send(404, {"error": "unknown path"})
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"error": str(exc)})

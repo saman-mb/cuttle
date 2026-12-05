@@ -167,6 +167,8 @@ main { padding: 22px 24px 40px; display: flex; flex-direction: column; gap: 20px
 .btn.primary { background: var(--accent); border-color: transparent; color: #07131B; font-weight: 600; }
 .btn.primary:hover { filter: brightness(1.12); color: #07131B; }
 .btn.danger:hover { border-color: var(--rose); color: var(--rose); }
+.btn.rose { color: var(--rose); border-color: color-mix(in srgb, var(--rose) 35%, var(--line)); }
+.btn.rose:hover { background: color-mix(in srgb, var(--rose) 12%, transparent); color: var(--rose); border-color: var(--rose); }
 .btn.small { font-size: 11.5px; padding: 3px 11px; }
 .btn:disabled { opacity: 0.5; cursor: wait; }
 
@@ -471,6 +473,80 @@ kbd { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border: 1px s
 
 @media (max-width: 1100px) {
   .settings-grid { grid-template-columns: 1fr; }
+}
+
+/* ── add-model dialog ───────────────────────────────────────── */
+input[type="checkbox"] {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--page);
+  vertical-align: middle;
+  cursor: pointer;
+  position: relative;
+  flex: 0 0 auto;
+}
+input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid #07131B;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.dialog {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 0;
+  background: var(--card);
+  color: var(--text);
+  width: min(640px, 92vw);
+  max-height: 90vh;
+  overflow: auto;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55);
+}
+.dialog::backdrop { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(3px); }
+.dialog form { padding: 20px; }
+.dialog-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.dialog-head h3 { font-size: 17px; font-weight: 600; }
+.dialog-close {
+  background: none; border: none; color: var(--dim);
+  font-size: 24px; line-height: 1; cursor: pointer; padding: 0 4px;
+}
+.dialog-close:hover { color: var(--text); }
+.seg { display: flex; gap: 4px; margin: 10px 0 16px; background: var(--page); border: 1px solid var(--line); border-radius: 9px; padding: 3px; width: fit-content; }
+.seg label {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 14px; border-radius: 7px;
+  font-size: 12.5px; color: var(--dim); cursor: pointer;
+}
+.seg label:has(input:checked) { background: var(--card-2); color: var(--text); }
+.seg input { accent-color: var(--accent); }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.dialog-field { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--dim); }
+.dialog-field.full { grid-column: 1 / -1; }
+.dialog-field input, .dialog-field select {
+  background: var(--page); border: 1px solid var(--line); border-radius: 8px;
+  color: var(--text); padding: 8px 10px;
+  font-family: var(--mono); font-size: 12.5px; width: 100%;
+}
+.dialog-field .dim { color: var(--dim); font-weight: 400; }
+.input-unit { display: flex; align-items: center; gap: 6px; color: var(--dim); font-family: var(--mono); font-size: 12px; }
+.input-unit input { width: 100%; }
+.dialog-tiers { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 14px; font-size: 12px; color: var(--dim); }
+.dialog-tiers > span { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; }
+.dialog-tiers label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text); }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+
+@media (max-width: 640px) {
+  .form-grid { grid-template-columns: 1fr; }
 }
 
 /* ── responsive ─────────────────────────────────────────────── */

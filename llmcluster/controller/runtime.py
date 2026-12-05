@@ -345,6 +345,73 @@ class Controller:
                     unloaded.append({"backend": base, "error": str(exc)})
         return {"unloaded": unloaded, "idle_minutes": idle}
 
+    # ---- unload all ---------------------------------------------------
+    def unload_all(self) -> dict[str, Any]:
+        """Evict every evictable model. Busy oMLX models and pinned models are kept."""
+        seen: set[tuple[str, str]] = set()
+        unloaded: list[dict] = []
+        busy: list[dict] = []
+        skipped: list[dict] = []
+        errors: list[dict] = []
+
+        id_map: dict[tuple[str, str], tuple[str, Any]] = {}
+        for name, model in self.models.items():
+            for p in model.get("placements", []):
+                id_map[(p["backend"], p["model_id"])] = (name, model.get("memory_gb"))
+
+        for model in self.models.values():
+            for placement in model.get("placements", []):
+                backend = placement["backend"]
+                base = placement["control_url"]
+                if (backend, base) in seen:
+                    continue
+                seen.add((backend, base))
+                adapter = self._adapter(backend)
+                if not getattr(adapter, "SUPPORTS_UNLOAD", False):
+                    continue
+
+                try:
+                    loaded = [m for m in adapter.models(base) if m.loaded]
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"backend": base, "error": str(exc)})
+                    continue
+
+                active: dict[str, int] = {}
+                if backend == "omlx":
+                    try:
+                        act = adapter.activity(base)
+                        active = {
+                            am.get("id", ""): int(am.get("active_requests", 0))
+                            for am in act.raw.get("models", [])
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({"backend": base, "error": str(exc)})
+                        continue
+
+                for m in loaded:
+                    name, site_mem = id_map.get((backend, m.id), (m.id, None))
+                    mem = round(m.size_bytes / 1024**3, 2) if m.size_bytes else site_mem
+                    if backend == "omlx" and (m.pinned or m.is_default):
+                        skipped.append({"id": m.id, "model": name, "reason": "pinned" if m.pinned else "default"})
+                        continue
+                    if active.get(m.id, 0) > 0:
+                        busy.append({"id": m.id, "model": name, "active_requests": active[m.id]})
+                        continue
+                    try:
+                        adapter.unload(base, m.id)
+                        unloaded.append({"id": m.id, "model": name, "memory_gb": mem, "backend": backend})
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({"id": m.id, "model": name, "error": str(exc)})
+
+        freed = sum(u.get("memory_gb") or 0 for u in unloaded)
+        return {
+            "unloaded": unloaded,
+            "busy": busy,
+            "skipped": skipped,
+            "errors": errors,
+            "freed_gb": round(freed, 2),
+        }
+
     # ---- unload -------------------------------------------------------
     def unload(self, model: str) -> tuple[int, dict]:
         if model not in self.models:

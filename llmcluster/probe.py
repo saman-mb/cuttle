@@ -113,10 +113,16 @@ def probe() -> dict:
     }
 
 
-def starter_site(info: dict) -> dict:
+def _docker_base(base: str) -> str:
+    return base.replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
+
+
+def starter_site(info: dict, docker: bool = True) -> dict:
     backends = info["backends"]
     host_backend: dict[str, dict] = {}
     for name, base in backends.items():
+        if docker:
+            base = _docker_base(base)
         entry = {"gateway_url": base + "/v1", "control_url": base}
         if name == "llama_swap":
             entry["launcher"] = "llama-server"
@@ -194,9 +200,9 @@ def starter_site(info: dict) -> dict:
     }
 
 
-def main() -> int:
+def main(native: bool = False) -> int:
     info = probe()
-    print(yaml.safe_dump(starter_site(info), sort_keys=False))
+    print(yaml.safe_dump(starter_site(info, docker=not native), sort_keys=False))
     print(f"# detected: {json.dumps(info)}", file=sys.stderr)
     return 0
 

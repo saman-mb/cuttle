@@ -55,6 +55,9 @@ or both, or neither.
 
 ## Quickstart
 
+**Full guide: [docs/install.md](docs/install.md)** — prerequisites, manual path,
+cloud-only, multiple machines, networking, troubleshooting, upgrades.
+
 ```bash
 git clone https://github.com/saman-mb/local-llm-cluster
 cd local-llm-cluster
@@ -62,22 +65,35 @@ cd local-llm-cluster
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
 
-# Detect this machine and the backends that are already running.
-# Review the generated file: model ids, paths, and memory sizes are best-effort.
-llmcluster probe > site.yaml
-llmcluster validate site.yaml
-
-llmcluster render site.yaml --out rendered
-cp rendered/litellm.yaml docker/litellm.yaml
-
-cp .env.example .env        # add cloud API keys if you use cloud models
-docker compose -f docker/compose.yml up -d --build
-
-llmcluster doctor site.yaml  # gateway + backend health
-open http://localhost:8080   # dashboard
+llmcluster up
 ```
 
-If `probe` reports no backends, start one first (for example `ollama serve`) or edit `site.yaml` by hand. `probe` writes `replace-me` in that case so the file still validates.
+`up` is the one-command path: it detects this machine and its running backends,
+writes `site.yaml`, renders the stack, copies the LiteLLM config, creates
+`.env`, starts Docker Compose with health checks, then runs `doctor` and prints
+the dashboard URL.
+
+If `site.yaml` already exists, `up` uses it. Editing models or placements later
+still needs LiteLLM restarted (the dashboard Settings view warns you):
+
+```bash
+docker compose -f docker/compose.yml restart litellm
+```
+
+### Manual path
+
+If you want each step separately:
+
+```bash
+llmcluster probe > site.yaml      # inspect/edit the generated file
+llmcluster validate site.yaml
+llmcluster render site.yaml --out rendered
+cp rendered/litellm.yaml docker/litellm.yaml
+cp .env.example .env              # add cloud API keys if needed
+docker compose -f docker/compose.yml up -d --build
+llmcluster doctor site.yaml
+open http://localhost:8080
+```
 
 Then:
 
@@ -116,6 +132,9 @@ The dashboard is bound to `127.0.0.1` and writes only `site.yaml`.
 | Command | Purpose |
 |---|---|
 | `probe` | Detect OS/chip/RAM/backends → starter `site.yaml` |
+| `up` | Probe, render, and start the whole stack |
+| `down` | Stop the stack |
+| `status` | Show stack container status |
 | `validate <site>` | Schema + memory-ceiling checks |
 | `render <site> --out DIR` | Emit LiteLLM/llama-swap/controller/harness configs |
 | `doctor <site>` | Check gateway and backend health |
@@ -177,7 +196,7 @@ llmcluster/dashboard/  web dashboard (memory map, actions, activity feed)
 llmcluster/harness/    Pi extension installer + templates
 examples/              single-mac, mac-plus-strix-halo
 docker/                controller/router/dashboard images + compose
-docs/                  quickstart, adapter contract, hardware notes, routing
+docs/                  installation, adapter contract, hardware notes, routing
 tests/                 schema, golden renders, controller/router unit tests
 ```
 

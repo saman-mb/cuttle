@@ -15,6 +15,8 @@ const state = {
   idx: null,
   data: null,
   configLoaded: false,
+  settingsCfg: null,
+  available: [],
 };
 
 // ── helpers ───────────────────────────────────────────────────
@@ -447,6 +449,45 @@ async function freeMemory() {
 
 $("#sweep-btn").onclick = freeMemory;
 
+async function unloadAll() {
+  const ok = confirm(
+    "Unload every model?\n\n" +
+    "• oMLX: models with active requests and pinned models are kept.\n" +
+    "• llama-swap: running models stop immediately and reload on demand.\n" +
+    "• Cloud and manual engines are untouched."
+  );
+  if (!ok) return;
+  const btn = $("#unload-all-btn");
+  btn.disabled = true;
+  btn.textContent = "Unloading…";
+  const result = await doAction("unload-all");
+  btn.disabled = false;
+  btn.textContent = "Unload all";
+
+  if (!result.ok) {
+    const msg = `Unload all failed: ${result.body?.error || "HTTP " + result.httpStatus}`;
+    toast(msg, "err"); addActivity(msg, true);
+  } else {
+    const unloaded = result.body?.unloaded || [];
+    const busy = result.body?.busy || [];
+    const skipped = result.body?.skipped || [];
+    const errors = result.body?.errors || [];
+    const freed = result.body?.freed_gb || 0;
+    let msg = unloaded.length
+      ? `Unloaded ${unloaded.length} model${unloaded.length === 1 ? "" : "s"} — freed ${fmtGB(freed)} GB`
+      : "No models to unload";
+    if (busy.length) msg += ` · kept ${busy.length} busy`;
+    if (skipped.length) msg += ` · kept ${skipped.length} pinned`;
+    if (errors.length) msg += ` · ${errors.length} error${errors.length === 1 ? "" : "s"}`;
+    toast(msg, busy.length || errors.length ? "err" : "ok");
+    addActivity(msg, busy.length > 0 || errors.length > 0);
+  }
+  state.lastSnapshot = "";
+  fetchState();
+}
+
+$("#unload-all-btn").onclick = unloadAll;
+
 // ── settings ──────────────────────────────────────────────────
 
 async function postConfig(path, payload) {
@@ -476,6 +517,7 @@ async function loadConfig(force = false) {
 }
 
 function renderSettings(cfg) {
+  state.settingsCfg = cfg;
   $("#settings-path").textContent = cfg.path || "";
   const tiers = cfg.data.routing?.tiers || {};
   const policy = cfg.data.routing?.policy || {};
@@ -499,8 +541,6 @@ function renderSettings(cfg) {
 
   $("#config-yaml").value = cfg.yaml || "";
   showConfigErrors([]);
-  const banner = $("#settings-banner");
-  banner.classList.add("hidden");
 }
 
 function showConfigErrors(errors) {
@@ -555,6 +595,122 @@ $("#save-policy").onclick = async () => {
   };
   configSaved(await postConfig("/api/config/policy", { policy }));
 };
+
+// ── add model ─────────────────────────────────────────────────
+
+const modelDialog = $("#model-dialog");
+
+function modelType() {
+  return document.querySelector('input[name="model-type"]:checked')?.value || "local";
+}
+
+function toggleModelType() {
+  const cloud = modelType() === "cloud";
+  $("#local-fields").classList.toggle("hidden", cloud);
+  $("#cloud-fields").classList.toggle("hidden", !cloud);
+}
+
+function updateBackendOptions() {
+  const cfg = state.settingsCfg;
+  const host = $("#new-host").value;
+  const backends = Object.keys(cfg?.data?.hosts?.[host]?.backend || {});
+  const sel = $("#new-backend");
+  sel.innerHTML = backends.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
+  if (backends.length) sel.value = backends[0];
+  $("#model-file-row").classList.toggle("hidden", sel.value !== "llama_swap");
+}
+
+function showModelErrors(errors) {
+  const box = $("#model-errors");
+  if (!errors || !errors.length) { box.classList.add("hidden"); box.textContent = ""; return; }
+  box.classList.remove("hidden");
+  box.textContent = errors.join("\n");
+}
+
+async function openModelDialog() {
+  if (modelDialog.open) return;
+  const cfg = state.settingsCfg;
+  if (!cfg) return;
+  $("#model-form").reset();
+  showModelErrors([]);
+  toggleModelType();
+
+  const hosts = Object.keys(cfg.data.hosts || {});
+  $("#new-host").innerHTML = hosts.map((h) => `<option value="${esc(h)}">${esc(h)}</option>`).join("");
+  updateBackendOptions();
+  $("#new-model-file").value = "";
+  $("#new-model-id").value = "";
+
+  try {
+    const resp = await fetch("/api/available-models");
+    const data = await resp.json();
+    state.available = data.models || [];
+    const opts = state.available.map((m, i) =>
+      `<option value="${i}">${esc(m.host)}/${esc(m.backend)} · ${esc(m.model_id)}${m.loaded ? " (loaded)" : ""}</option>`).join("");
+    $("#detect-model").innerHTML = `<option value="">— choose a detected model (optional) —</option>${opts}`;
+    if (data.cloud_defaults) {
+      $("#new-api-base").value = data.cloud_defaults.api_base || "";
+      $("#new-api-key-env").value = data.cloud_defaults.api_key_env || "";
+    }
+  } catch (_) {
+    state.available = [];
+  }
+
+  modelDialog.showModal();
+}
+
+$("#add-model-btn").onclick = openModelDialog;
+$("#model-cancel").onclick = () => modelDialog.close();
+$("#model-cancel-x").onclick = () => modelDialog.close();
+document.querySelectorAll('input[name="model-type"]').forEach((r) => r.addEventListener("change", toggleModelType));
+$("#new-host").addEventListener("change", updateBackendOptions);
+$("#new-backend").addEventListener("change", () => {
+  $("#model-file-row").classList.toggle("hidden", $("#new-backend").value !== "llama_swap");
+});
+
+$("#detect-model").addEventListener("change", (e) => {
+  const item = state.available[Number(e.target.value)];
+  if (!item) return;
+  $("#new-host").value = item.host;
+  updateBackendOptions();
+  $("#new-backend").value = item.backend;
+  $("#new-model-id").value = item.model_id;
+  if (item.memory_gb) $("#new-memory").value = item.memory_gb;
+  if (!$("#new-name").value) {
+    $("#new-name").value = item.model_id.split("/").pop().replace(/[:. ]+/g, "-").toLowerCase();
+  }
+  $("#model-file-row").classList.toggle("hidden", item.backend !== "llama_swap");
+});
+
+$("#model-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const cloud = modelType() === "cloud";
+  const tiers = [...document.querySelectorAll('input[name="new-tier"]:checked')].map((c) => c.value);
+  const payload = { name: $("#new-name").value.trim(), cloud, tiers };
+  if (cloud) {
+    payload.model = $("#new-cloud-model").value.trim();
+    payload.api_base = $("#new-api-base").value.trim();
+    payload.api_key_env = $("#new-api-key-env").value.trim();
+  } else {
+    payload.host = $("#new-host").value;
+    payload.backend = $("#new-backend").value;
+    payload.model_id = $("#new-model-id").value.trim();
+    payload.memory_gb = Number($("#new-memory").value);
+    payload.model_file = $("#new-model-file").value.trim();
+  }
+  const btn = $("#model-save");
+  btn.disabled = true;
+  btn.textContent = "Adding…";
+  const result = await postConfig("/api/config/model", payload);
+  btn.disabled = false;
+  btn.textContent = "Add model";
+  if (!result.ok) {
+    showModelErrors(result.body?.errors || [result.body?.error || "Could not add model"]);
+    return;
+  }
+  modelDialog.close();
+  configSaved(result);
+});
 
 $("#reload-config").onclick = () => { state.configLoaded = false; loadConfig(true); toast("Reloaded site.yaml from disk", "ok"); };
 
