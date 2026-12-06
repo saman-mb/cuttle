@@ -41,10 +41,20 @@ itself.
 3. Validates, renders configs, ensures a master key exists.
 4. Starts the three children and waits for their health checks.
 5. Prints the endpoint, the key, and `cuttle down` to stop.
+6. Installs the `cuttled` user service (launchd/systemd) unless `--no-daemon`.
+
+The starter lands in `~/.cuttle/cluster.yaml` when there is no
+`./cluster.yaml`; no directory setup is needed. `doctor`, `validate`,
+`render`, `route`, `status`, `top` and `gateway` take no path argument —
+resolution is `$CUTTLE_CLUSTER` → `./cluster.yaml` → the recorded cluster →
+`~/.cuttle/cluster.yaml`.
+
+No engine installed? `up --init` prints the install commands and stops
+instead of writing a placeholder cluster. `up --init --cloud` writes the
+cloud-only starter (needs `OPENAI_API_KEY`).
 
 Re-running `up` is always safe: running children are adopted, never
-duplicated. Commands operate on `./cluster.yaml`, or the cluster recorded
-by your last `up` (works from any directory); `--cluster PATH` is explicit.
+duplicated; `--cluster PATH` is explicit.
 
 ## Agent skills and the install prompt
 
