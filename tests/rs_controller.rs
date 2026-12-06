@@ -396,3 +396,56 @@ async fn supervised_ensure_busy_guard_unload_and_http_routes() {
     assert_eq!(body["status"], "unloaded");
     assert!(!proc::alive("studio-llama_cpp"));
 }
+
+/// A blocking listener that accepts connections and never writes a byte: the
+/// shape of a machine that is asleep or blackholed (ARP resolves, no RST, no RST
+/// means no fast failure). Regression guard for probe timeouts: the adapter
+/// layer must keep passing a short per-request timeout to get_json/post_text,
+/// because the controller's own reqwest client has none.
+fn start_stall_server() -> String {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept() {
+            held.push(sock);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn state_probe_does_not_hang_on_stalled_backend() {
+    let base = start_stall_server();
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": base,
+                    "manual": false,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 50},
+    }));
+
+    let started = std::time::Instant::now();
+    let state = tokio::time::timeout(Duration::from_secs(8), ctl.state())
+        .await
+        .expect("state() hung on a stalled backend - probe client needs a timeout");
+    let elapsed = started.elapsed();
+
+    let err = &state["backends"]["h/llama_swap"]["error"];
+    assert!(!err.is_null(), "expected a probe error, got {state}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "probe against a stalled backend took {elapsed:?} - adapters must pass a \
+         short per-request timeout to get_json/post_text"
+    );
+}
