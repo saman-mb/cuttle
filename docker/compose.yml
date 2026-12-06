@@ -1,5 +1,11 @@
 name: cuttle
 
+# EXPERIMENTAL packaging. Native `cuttled` is the supported runtime; this
+# compose file is a starting point, not covered by CI. Render the litellm
+# config first:
+#   cuttle render cluster.yaml --out rendered
+# then: docker compose -f docker/compose.yml up
+
 services:
   router:
     build:
@@ -9,7 +15,7 @@ services:
     ports:
       - "4000:4000"
     volumes:
-      - ../site.yaml:/app/site.yaml:ro
+      - ../cluster.yaml:/app/cluster.yaml:ro
     environment:
       CONTROLLER_URL: http://cuttle-controller:8099
     extra_hosts:
@@ -28,9 +34,9 @@ services:
     image: ghcr.io/berriai/litellm:main-stable
     restart: unless-stopped
     ports:
-      - "4001:4000"
+      - "127.0.0.1:4001:4000"
     volumes:
-      - ./litellm.yaml:/app/config.yaml:ro
+      - ../rendered/litellm.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
     env_file:
       - path: ../.env
@@ -54,7 +60,7 @@ services:
     ports:
       - "127.0.0.1:8099:8099"
     volumes:
-      - ../site.yaml:/app/site.yaml:ro
+      - ../cluster.yaml:/app/cluster.yaml:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -72,13 +78,13 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ../site.yaml:/app/site.yaml:rw
+      - ../cluster.yaml:/app/cluster.yaml:rw
       - ../backups:/backups
     environment:
       CUTTLE_BACKUP_DIR: /backups
     command:
       - "--site"
-      - "/app/site.yaml"
+      - "/app/cluster.yaml"
       - "--controller-url"
       - "http://cuttle-controller:8099"
       - "--litellm-url"

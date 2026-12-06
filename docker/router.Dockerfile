@@ -12,4 +12,4 @@ COPY --from=builder /src/target/release/cuttle /usr/local/bin/cuttle
 WORKDIR /app
 EXPOSE 4000
 ENTRYPOINT ["cuttle", "router"]
-CMD ["/app/site.yaml", "--litellm", "http://litellm:4000", "--host", "0.0.0.0", "--port", "4000"]
+CMD ["/app/cluster.yaml", "--litellm", "http://litellm:4000", "--host", "0.0.0.0", "--port", "4000"]

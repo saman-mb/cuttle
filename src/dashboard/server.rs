@@ -343,7 +343,7 @@ impl DashboardService {
         let old = read_config(site_path)?;
         let data = parse_and_validate(site_path, text)?;
         let backup = write_config(site_path, text).map_err(|e| {
-            ConfigError(vec![format!("cannot write site.yaml: {e}")])
+            ConfigError(vec![format!("cannot write cluster.yaml: {e}")])
         })?;
         self.load_site_models().await;
         Ok(json!({

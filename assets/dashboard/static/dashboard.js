@@ -211,7 +211,7 @@ function renderMachines(data, idx) {
   if (!Object.keys(idx.machines).length) {
     container.innerHTML = `<div class="empty-state">${data.controller === "unreachable"
       ? "The controller is offline, so machine state can't be read. It will reconnect automatically."
-      : "No machines configured yet. Add hosts and backends to site.yaml."}</div>`;
+      : "No machines configured yet. Add hosts and backends to cluster.yaml."}</div>`;
     return;
   }
 
@@ -509,7 +509,7 @@ async function loadConfig(force = false) {
   const resp = await fetch("/api/config");
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    showConfigErrors(body.errors || ["Could not read site.yaml"]);
+    showConfigErrors(body.errors || ["Could not read cluster.yaml"]);
     return;
   }
   state.configLoaded = true;
@@ -712,7 +712,7 @@ $("#model-form").addEventListener("submit", async (e) => {
   configSaved(result);
 });
 
-$("#reload-config").onclick = () => { state.configLoaded = false; loadConfig(true); toast("Reloaded site.yaml from disk", "ok"); };
+$("#reload-config").onclick = () => { state.configLoaded = false; loadConfig(true); toast("Reloaded cluster.yaml from disk", "ok"); };
 
 $("#validate-config").onclick = async () => {
   const result = await postConfig("/api/config/validate", { yaml: $("#config-yaml").value });

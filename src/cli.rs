@@ -133,7 +133,7 @@ pub enum Commands {
         site: PathBuf,
         #[arg(long, default_value = "http://127.0.0.1:4001")]
         litellm: String,
-        #[arg(long, default_value = "0.0.0.0")]
+        #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 4000)]
         port: u16,

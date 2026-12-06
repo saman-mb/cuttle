@@ -12,4 +12,4 @@ COPY --from=builder /src/target/release/cuttle /usr/local/bin/cuttle
 WORKDIR /app
 EXPOSE 8099
 ENTRYPOINT ["cuttle", "controller"]
-CMD ["--site", "/app/site.yaml", "--host", "0.0.0.0", "--port", "8099"]
+CMD ["--site", "/app/cluster.yaml", "--host", "0.0.0.0", "--port", "8099"]

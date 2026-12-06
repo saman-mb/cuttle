@@ -72,7 +72,7 @@ pub fn backup_config(path: impl AsRef<Path>) -> Option<PathBuf> {
                 .to_path_buf()
         });
     let _ = fs::create_dir_all(&folder);
-    let base_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("site.yaml");
+    let base_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("cluster.yaml");
     let backup = folder.join(format!("{base_name}.bak.{stamp}"));
     let _ = fs::copy(p, &backup);
 
