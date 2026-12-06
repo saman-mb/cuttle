@@ -1,0 +1,295 @@
+//! Typed, validated edits to cluster.yaml. The TUI and the CLI both go
+//! through here: read → mutate → validate → backup → atomic write. An invalid
+//! edit never touches the file.
+
+use anyhow::{anyhow, Result};
+use chrono::Local;
+use serde_yaml_ng::{Mapping, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::schema::{validate_site, Site};
+
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub path: PathBuf,
+    pub summary: String,
+    pub backup: Option<PathBuf>,
+}
+
+fn read_raw(path: &Path) -> Result<Value> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+    serde_yaml_ng::from_str(&text).map_err(|e| anyhow!("YAML parse error: {e}"))
+}
+
+fn map_entry<'a>(root: &'a mut Mapping, key: &str) -> Result<&'a mut Mapping> {
+    let value = root
+        .entry(Value::from(key))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    value
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("'{key}' must be a mapping"))
+}
+
+fn seq_entry<'a>(root: &'a mut Mapping, key: &str) -> Result<&'a mut Vec<Value>> {
+    let value = root
+        .entry(Value::from(key))
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    value
+        .as_sequence_mut()
+        .ok_or_else(|| anyhow!("'{key}' must be a sequence"))
+}
+
+/// Accept a pasted engine URL and derive the OpenAI-compatible gateway URL and
+/// the admin/control URL from it.
+pub fn split_gateway_url(input: &str) -> (String, String) {
+    let trimmed = input.trim().trim_end_matches('/');
+    if let Some(base) = trimmed.strip_suffix("/v1") {
+        (trimmed.to_string(), base.to_string())
+    } else {
+        (format!("{trimmed}/v1"), trimmed.to_string())
+    }
+}
+
+fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
+    let site = Site::from_value(path.to_path_buf(), raw.clone())?;
+    let errors = validate_site(&site);
+    if !errors.is_empty() {
+        return Err(anyhow!(
+            "refusing to write — the result would be invalid:\n  {}",
+            errors.join("\n  ")
+        ));
+    }
+
+    let text = serde_yaml_ng::to_string(&raw)?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let backup = {
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cluster.yaml".into());
+        let dest = dir.join(format!("{name}.bak.{stamp}"));
+        fs::copy(path, &dest).ok().map(|_| dest)
+    };
+
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cluster.yaml".into())
+    ));
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)?;
+
+    Ok(Change {
+        path: path.to_path_buf(),
+        summary,
+        backup,
+    })
+}
+
+fn model_exists(raw: &Value, name: &str) -> bool {
+    raw.get("models")
+        .and_then(|m| m.get(name))
+        .is_some()
+}
+
+fn host_backend_exists(raw: &Value, host: &str, backend: &str) -> bool {
+    raw.get("hosts")
+        .and_then(|h| h.get(host))
+        .and_then(|h| h.get("backend"))
+        .and_then(|b| b.get(backend))
+        .is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_host(
+    path: &Path,
+    name: &str,
+    os: &str,
+    memory_gb: f64,
+    ceiling_gb: Option<f64>,
+    backend: &str,
+    url: &str,
+    api_key: Option<&str>,
+    launcher: Option<&str>,
+) -> Result<Change> {
+    let mut raw = read_raw(path)?;
+    let (gateway, control) = split_gateway_url(url);
+    let root = raw
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
+    let hosts = map_entry(root, "hosts")?;
+    let host = map_entry(hosts, name)?;
+    host.insert(Value::from("os"), Value::from(os));
+    host.insert(Value::from("memory_gb"), Value::from(memory_gb));
+    if let Some(ceiling) = ceiling_gb {
+        host.insert(Value::from("ceiling_gb"), Value::from(ceiling));
+    }
+    let backends = map_entry(host, "backend")?;
+    let mut entry = Mapping::new();
+    entry.insert(Value::from("gateway_url"), Value::from(gateway.clone()));
+    entry.insert(Value::from("control_url"), Value::from(control.clone()));
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        entry.insert(Value::from("api_key"), Value::from(key));
+    }
+    if backend == "llama_swap" {
+        entry.insert(
+            Value::from("launcher"),
+            Value::from(launcher.unwrap_or("llama-server")),
+        );
+    }
+    backends.insert(Value::from(backend), Value::Mapping(entry));
+
+    commit(
+        path,
+        raw,
+        format!("host {name} → {backend} at {gateway}"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_model(
+    path: &Path,
+    name: &str,
+    host: &str,
+    backend: &str,
+    model_id: &str,
+    memory_gb: Option<f64>,
+    context: Option<u64>,
+    model_file: Option<&str>,
+    embedding: bool,
+) -> Result<Change> {
+    let mut raw = read_raw(path)?;
+    if !host_backend_exists(&raw, host, backend) {
+        return Err(anyhow!(
+            "unknown host/backend {host}/{backend} — add it first with `cuttle host add`"
+        ));
+    }
+    let exists = model_exists(&raw, name);
+    let root = raw
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
+    let models = map_entry(root, "models")?;
+    let model = map_entry(models, name)?;
+
+    if let Some(mem) = memory_gb {
+        model.insert(Value::from("memory_gb"), Value::from(mem));
+    } else if !exists {
+        return Err(anyhow!("memory_gb is required for a new model"));
+    }
+    if embedding {
+        model.insert(Value::from("embedding"), Value::Bool(true));
+    }
+    if backend == "llama_swap" && model_file.is_none() {
+        return Err(anyhow!(
+            "llama_swap needs --model-file (the GGUF path on {host})"
+        ));
+    }
+
+    let placements = seq_entry(model, "placements")?;
+    let mut placement = Mapping::new();
+    placement.insert(Value::from("host"), Value::from(host));
+    placement.insert(Value::from("backend"), Value::from(backend));
+    placement.insert(Value::from("model_id"), Value::from(model_id));
+    if let Some(ctx) = context {
+        placement.insert(Value::from("context"), Value::from(ctx));
+    }
+    if let Some(file) = model_file {
+        placement.insert(Value::from("model_file"), Value::from(file));
+    }
+
+    let mut replaced = false;
+    for existing in placements.iter_mut() {
+        let Some(map) = existing.as_mapping_mut() else { continue };
+        if map.get(Value::from("host")).and_then(|v| v.as_str()) == Some(host)
+            && map.get(Value::from("backend")).and_then(|v| v.as_str()) == Some(backend)
+        {
+            *existing = Value::Mapping(placement.clone());
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        placements.push(Value::Mapping(placement));
+    }
+
+    commit(
+        path,
+        raw,
+        format!("model {name} → {host}/{backend}:{model_id}"),
+    )
+}
+
+fn prune_model_from_lists(map: &mut Mapping, name: &str) {
+    let keys: Vec<Value> = map.keys().cloned().collect();
+    for key in keys {
+        if key.as_str() == Some(name) {
+            map.remove(&key);
+            continue;
+        }
+        let mut empty = false;
+        if let Some(seq) = map.get_mut(&key).and_then(|v| v.as_sequence_mut()) {
+            seq.retain(|v| v.as_str() != Some(name));
+            empty = seq.is_empty();
+        }
+        if empty {
+            map.remove(&key);
+        }
+    }
+}
+
+pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
+    let mut raw = read_raw(path)?;
+    let root = raw
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
+    let removed = root
+        .get_mut(Value::from("models"))
+        .and_then(|m| m.as_mapping_mut())
+        .and_then(|m| m.remove(Value::from(name)))
+        .is_some();
+    if !removed {
+        return Err(anyhow!("model {name} is not configured"));
+    }
+    if let Some(routing) = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+    {
+        for section in ["tiers", "fallbacks", "context_window_fallbacks"] {
+            if let Some(map) = routing.get_mut(Value::from(section)).and_then(|s| s.as_mapping_mut()) {
+                prune_model_from_lists(map, name);
+            }
+        }
+    }
+    commit(path, raw, format!("removed model {name}"))
+}
+
+pub fn set_tier(path: &Path, tier: &str, model: &str, present: bool) -> Result<Change> {
+    let mut raw = read_raw(path)?;
+    if present && !model_exists(&raw, model) {
+        return Err(anyhow!(
+            "model {model} is not configured — add it first with `cuttle model add`"
+        ));
+    }
+    let root = raw
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
+    let routing = map_entry(root, "routing")?;
+    let tiers = map_entry(routing, "tiers")?;
+    let members = seq_entry(tiers, tier)?;
+    members.retain(|m| m.as_str() != Some(model));
+    if present {
+        members.push(Value::from(model));
+    }
+    commit(
+        path,
+        raw,
+        format!(
+            "tier {tier} {} {model}",
+            if present { "includes" } else { "drops" }
+        ),
+    )
+}

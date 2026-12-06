@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod assets;
 pub mod cli;
+pub mod cluster_edit;
 pub mod controller;
 pub mod daemon;
 pub mod dashboard;
