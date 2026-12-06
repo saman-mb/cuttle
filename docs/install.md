@@ -8,13 +8,15 @@ natively under the `cuttled` daemon — no Docker required, no root.
 - **From source (Rust):**
   ```bash
   cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
-  uv tool install 'litellm[proxy]'    # add --with 'langfuse>=4.7,<5' if Langfuse callbacks are enabled
+  uv tool install 'litellm[proxy]'    # the only Python component; cuttled supervises it
   cuttle up --init
   ```
 - **Local clone:** `cargo install --path . --root ~/.local --force` (`~/.local/bin` on `PATH`).
 - **Cloud-only, zero engines:** start from
   [`examples/cloud-only/cluster.yaml`](../examples/cloud-only/cluster.yaml) —
   two commands to a working endpoint.
+- **Let an agent do it:** `cuttle install-prompt` prints the full brief —
+  see [Agent skills and the install prompt](#agent-skills-and-the-install-prompt).
 
 ## What runs
 
@@ -43,6 +45,69 @@ Re-running `up` is always safe: running children are adopted, never
 duplicated. Commands operate on `./cluster.yaml`, or the cluster recorded
 by your last `up` (works from any directory); `--cluster PATH` is explicit.
 
+## Agent skills and the install prompt
+
+cuttle ships three skills inside the binary. Installed into a coding agent's
+skills directory, they give it the exact procedures and ownership rules for
+driving cuttle:
+
+| Skill | Use it for |
+|---|---|
+| `cuttle-setup` | installing cuttle, `up --init`, a first cluster, adding machines |
+| `cuttle-admin` | day-2 work: status, loads, unloads, sweeps, routing checks |
+| `cuttle-troubleshoot` | a child is down, a port is taken, routing is falling back |
+
+List and install them:
+
+```bash
+cuttle skills list
+cuttle skills install
+```
+
+With no `--dest`, `cuttle skills install` copies into every harness skills
+directory whose parent already exists:
+
+- `~/.claude/skills`
+- `~/.config/opencode/skills`
+- `~/.agents/skills`
+
+Install into one specific directory instead:
+
+```bash
+cuttle skills install --dest ~/.claude/skills
+```
+
+The command writes `<dest>/<skill>/SKILL.md` for each skill. It is safe to
+re-run; same-named files are overwritten with the version embedded in the
+binary you are running. If no known directory exists, it exits with the
+explicit `--dest` form to use.
+
+### The canonical install prompt
+
+`cuttle install-prompt` prints a ready-to-paste brief for a coding agent:
+
+```bash
+cuttle install-prompt                 # stdout
+cuttle install-prompt --out setup.md  # write it to a file
+```
+
+Hand it to a fresh agent session either way:
+
+- Paste the output as the first message.
+- Save it with `--out`, then say: "Follow the instructions in setup.md."
+
+The prompt points the agent at the three skill files and restates the rules
+that override convenience: adopt running engines instead of reconfiguring
+them, route every config write through validate → backup → reload, and stop
+and report on a safety refusal (409, memory ceiling) instead of working
+around it. It ends by asking for one real `model: "auto"` completion — with
+the `x-served-model` header read back — and an auditable report of what was
+detected, adopted, created, and changed.
+
+Run the prompt from a cuttle checkout when possible — its skill paths are
+`skills/<name>/SKILL.md` — or run `cuttle skills install` first so the agent
+can read the installed copies.
+
 ## The daemon as a service
 
 ```bash
@@ -65,6 +130,21 @@ cuttle agent run --token <t>             # on the new machine
 Enrollment verifies the coordinator can dial the agent back; the node then
 appears in `cluster.yaml` with capability labels. Backends on that machine
 route by URL.
+
+The agent listens on `0.0.0.0:8100` by design — the coordinator must be able
+to reach it. It is token-gated; keep it on your LAN or tailnet, not the open
+internet.
+
+## Upgrades
+
+```bash
+cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local --force
+cuttle down && cuttle up     # children respawn from the new binary
+cuttle daemon install        # if you run it as a user service: refresh the unit
+```
+
+Engines keep running across the restart — a cuttle upgrade never reloads
+model weights.
 
 ## Day-2
 
@@ -100,5 +180,7 @@ them.
 | `no cluster.yaml here and none recorded` | Run from your cluster directory, or `cuttle up --init` for a fresh one. |
 | Decisioning shows `down (heuristic fallback)` | The configured decisioning model is unreachable; routing still works via the heuristic. |
 
-Docker users: `docker/compose.yml` still packages the same stack; it is
-optional, not the default.
+Docker packaging is **experimental and not covered by CI** — native
+`cuttled` is the supported runtime. If you want to try it anyway:
+`cuttle render cluster.yaml --out rendered` first (compose mounts
+`rendered/litellm.yaml`), then `docker compose -f docker/compose.yml up`.

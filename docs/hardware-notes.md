@@ -7,7 +7,7 @@ record sources and dates when adding rows.
 
 | Hardware | Preferred runtime | Why |
 |---|---|---|
-| Apple Silicon | oMLX (MLX) for MLX models; llama.cpp for classifier/GGUF | MLX is the native fast path; oMLX adds fused kernels, MTP, LRU |
+| Apple Silicon | oMLX (MLX) for MLX models; llama.cpp for GGUF | MLX is the native fast path; oMLX adds fused kernels, MTP, LRU |
 | AMD Strix Halo (gfx1151) | llama.cpp + Vulkan RADV | Measured ~30% faster than LM Studio's packaged runtime; Vulkan beat ROCm by ~14% generation on MoE |
 | NVIDIA | llama.cpp CUDA or vLLM | vLLM for throughput; llama.cpp for single-user simplicity |
 | CPU | llama.cpp | small models only |
@@ -16,10 +16,10 @@ record sources and dates when adding rows.
 
 | Platform | Ceiling | Note |
 |---|---|---|
-| Strix Halo 128 GB | **~110 GB GPU-addressable** | Hard hangs above this in community tests; set `ceiling_gb: 110` in site.yaml |
+| Strix Halo 128 GB | **~110 GB GPU-addressable** | Hard hangs above this in community tests; set `ceiling_gb: 110` in cluster.yaml |
 | macOS | ~75% of RAM by default for GPU | Raise with `sysctl iogpu.wired_limit_mb=…`; document per machine |
 | oMLX | configurable memory guard | Soft/hard thresholds; LRU eviction |
-| MTPLX | one model per server | No admin API; start/stop manually |
+| MTPLX | one model per server | No admin API; cuttle supervises the process |
 
 ## Model lifecycle
 

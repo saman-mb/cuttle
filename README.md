@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.82%2B-orange.svg" alt="Rust"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust"></a>
   <img src="https://img.shields.io/badge/status-v0.3-orange.svg" alt="Status: v0.3">
 </p>
 
@@ -63,18 +63,18 @@ cuttled (native user service — launchd / systemd; no Docker required)
  └─ engines               your inference servers — supervised where they
                           lack an admin API, adopted if cuttle spawned them
 
-clients: cuttle top (TUI) · cuttle <cmd> --json (CLI) · cuttle dashboard (web)
+clients: cuttle top (TUI) · cuttle route --json (CLI) · cuttle dashboard (web)
 ```
 
-One static Rust binary, one daemon, no root, no containers. Docker remains
-available as optional packaging (`docker/compose.yml`) for container-first
-users; it is not the runtime.
+One self-contained Rust binary, one daemon, no root, no containers. Docker
+remains available as experimental packaging (`docker/compose.yml`) for
+container-first users; it is not the runtime.
 
 ## Sixty seconds to first token
 
 ```bash
 cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
-uv tool install 'litellm[proxy]'    # upstream proxy used by cuttled (add --with 'langfuse>=4.7,<5' if Langfuse callbacks are enabled)
+uv tool install 'litellm[proxy]'    # litellm is the only Python piece; cuttled supervises it
 cuttle up --init                    # probe + auto-config + start
 ```
 
@@ -82,6 +82,30 @@ No engines at all? Cloud-only is a first-class mode — an example cluster with
 zero hosts ships in [`examples/cloud-only/`](examples/cloud-only/cluster.yaml).
 
 Building from a local clone: `cargo install --path . --root ~/.local --force`.
+
+## Agent skills
+
+cuttle ships three skills — embedded in the binary — that teach a coding
+agent to install, run, and repair the cluster:
+
+| Skill | Covers |
+|---|---|
+| `cuttle-setup` | install, first run, adding machines |
+| `cuttle-admin` | day-2 operations: loads, unloads, sweeps, routing checks |
+| `cuttle-troubleshoot` | diagnosis and recovery |
+
+```bash
+cuttle skills list                              # what ships
+cuttle skills install                           # into detected harness skill dirs
+cuttle skills install --dest ~/.claude/skills   # or one explicit directory
+cuttle install-prompt                           # the canonical setup prompt
+```
+
+The skills encode the ownership rules — adopt, never clobber; every config
+write validates and backs up first; a 409 is reported, never worked around.
+`cuttle install-prompt` prints the brief that points an agent at the skills
+and makes it verify the result with a real `model: "auto"` completion. Details:
+[docs/install.md#agent-skills-and-the-install-prompt](docs/install.md#agent-skills-and-the-install-prompt).
 
 ## Supported engines
 
@@ -167,8 +191,8 @@ roadmap.
 
 ## Status
 
-v0.3 — single static Rust binary (`ratatui` + `tachyonfx` TUI, `axum`
-control plane, `cuttled` supervisor). Running in production on a
+v0.3 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
+`axum` control plane, `cuttled` supervisor). Running in production on a
 two-machine home cluster (M5 Ultra Studio + AMD Framework). Full guide:
 [docs/install.md](docs/install.md).
 

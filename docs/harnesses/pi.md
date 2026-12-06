@@ -1,70 +1,50 @@
 # Pi harness integration
 
-`cuttle` ships a generic Pi extension that implements Kev-routed auto
-selection with controller preflight. All site-specific policy comes from
-`site.yaml`; the extension itself is static.
+`cuttle harness install pi` wires Pi to the cuttle gateway: a virtual
+`cuttle/auto` model whose routing decisions come from the cuttle router
+(`model: "auto"`), with session stickiness so tool continuations keep the
+same model and prompt cache.
+
+All policy lives in `cluster.yaml`; the extension itself is static.
 
 ## Install
 
 ```bash
-cuttle harness install pi --site site.yaml
+cuttle harness install pi --site cluster.yaml
 ```
 
-This is idempotent and backs up existing files. It writes:
+Idempotent. It backs up `cuttle-router.ts`, `models.json`, and `settings.json`
+before rewriting them (`*.bak-<timestamp>`), and writes:
 
 | Path | Contents |
 |---|---|
-| `~/.pi/agent/cuttle-router.json` | tiers, preflight modes/budgets, classifier |
-| `~/.pi/agent/extensions/cuttle-router.ts` | generic router extension |
-| `~/.pi/agent/models.json` | merges the `gateway` models + classifier provider |
-| `~/.pi/agent/settings.json` | sets default `cuttle/auto` (disable with `--no-set-default`) |
+| `~/.pi/agent/cuttle-router.json` | `router_url`, `default_model`, `context_window` derived from `gateway.port` / `gateway.public_base`, `routing.tiers`, and `routing.policy` |
+| `~/.pi/agent/extensions/cuttle-router.ts` | the router extension |
+| `~/.pi/agent/models.json` | merges the `gateway` provider (one model entry per `models:` key) |
+| `~/.pi/agent/settings.json` | sets the default to `cuttle/auto` (disable with `--no-set-default`) |
 
-Restart Pi or start a new session, then select `cuttle/auto` (or rely on
-the default).
+Other flags: `--dry-run` (print actions, write nothing), `--pi-agent-dir`
+(non-default Pi install). `cuttle harness uninstall pi` restores the latest
+backup of `cuttle-router.json` and the extension, or removes them if there is
+no backup. It leaves `models.json` and `settings.json` alone — remove the
+`gateway` provider or the default there yourself if you want them gone.
+
+Restart Pi or start a new session, then select `cuttle/auto` (or rely on the
+default).
 
 ## How routing works
 
-1. Kev (configured under top-level `classifier:` in `site.yaml`) classifies the
-   request into a tier defined in `routing.tiers`.
-2. The extension walks that tier's chain.
-3. For each candidate, it calls the controller with the tier's
-   `routing.policy.preflight` mode and `wait_ms`:
-   - `ensure` → `POST /ensure?model=…&wait_ms=…`
-   - `check` → `POST /ensure?model=…&mode=check`
-   - `skip` → dispatch immediately
-4. The first candidate that passes is used; failures step to the next
-   candidate, then up a tier.
-5. Controlled by `routing.policy`:
-   - `fail_open: true` — controller down does not block dispatch
-   - `downgrade_confidence` — heavy→light hysteresis
-   - `default_tier`, `overflow_tier`, `context_window`
+1. On each turn the extension posts the conversation to the cuttle router's
+   `/route` endpoint.
+2. The router classifies the prompt — via the `decisioning:` model when
+   configured, otherwise a length + keyword heuristic — picks a tier from
+   `routing.tiers`, and preflights its candidates against the controller
+   (load, make room, or refuse).
+3. The extension sends the turn to the returned model through the gateway.
+   If the router is unreachable it falls back to `default_model`.
+4. Tool continuations reuse the previous model for session stickiness.
 
-Cloud models are normally `skip`; managed-elsewhere backends (llama-swap,
-MTPLX) use `check`.
-
-## Example site fragment
-
-```yaml
-classifier:
-  provider: llama.cpp
-  id: ggml-org/Kev-9B-GGUF:Q8_0
-  base_url: http://localhost:9931/v1
-
-routing:
-  policy:
-    preflight:
-      trivial: ensure
-      normal: ensure
-      heavy: skip
-    wait_ms:
-      trivial: 2000
-      normal: 6000
-```
-
-## Notes
-
-- The extension registers `cuttle/auto`; it does not overwrite another
-  router extension.
-- If the controller is not running, `ensure` calls fail open by default.
-- Uninstall: remove the generated files and restore the `.bak-*` copies created
-  by the installer.
+Routing decisions come from the router alone; router health reports
+`down (heuristic fallback)` when the `decisioning:` model is unavailable. If
+`classifier:` is configured, install also registers that model with Pi's
+classifier slot — it has no effect on routing.

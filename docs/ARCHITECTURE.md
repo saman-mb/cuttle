@@ -13,8 +13,8 @@ supervised processes:
 - **router `:4000`** — the only thing your clients talk to. OpenAI-compatible,
   streaming, and the home of `model: "auto"`.
 - **litellm `:4001`** — the upstream gateway (fallback chains, cloud
-  providers). Cuttle runs it as a subprocess so you never deploy it
-  separately.
+  providers). Cuttle runs it as a subprocess so you never configure or
+  manage it separately.
 - **controller `:8099`** — the lifecycle brain: load, unload, idle sweeps,
   and every safety guard.
 
@@ -76,9 +76,10 @@ with.
 ## 4. Machines beyond the first
 
 The same binary runs in two roles. The **coordinator** (the main machine)
-runs the control plane plus an agent; every other machine runs just the
-**agent** — a small token-gated service on `:8100` that fingerprints its
-host and executes locally.
+runs the control plane; every other machine runs just the **agent** — a
+small token-gated service on `:8100` that fingerprints its host and executes
+locally. (The agent binds its LAN address by design: the coordinator must be
+able to dial it back.)
 
 Enrollment is one command and cannot half-happen: `cuttle node add` prints
 a single-use token; the new machine joins with it; the coordinator *dials
@@ -97,6 +98,7 @@ Rename a box, swap hardware — the cluster description still holds.
 - No hangs — every preflight and fallback is bounded by a wait budget.
 - Crash-safety by adoption, not reload — engines are detached; cuttled
   restarts re-adopt.
-- Loopback by default — every control-plane port binds `127.0.0.1` until
-  you deliberately expose more.
+- Loopback by default — the local control plane binds `127.0.0.1` until
+  you deliberately expose more; only the node agent binds its LAN address
+  (the coordinator must be able to dial it back).
 - `cluster.yaml` is the truth — every write validates and backs up first.

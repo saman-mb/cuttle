@@ -61,7 +61,7 @@ All lifecycle operations check per-model active requests before acting:
 
 Send `model: "auto"` to the gateway and the router:
 
-1. Classifies your prompt via the decision model (Kev, or a heuristic if Kev is down)
+1. Classifies your prompt via the `decisioning:` model, or a heuristic if none is configured or reachable
 2. Calls the controller's preflight (`/ensure`) with the tier's wait budget
 3. Walks the tier's chain until a model passes preflight
 4. Forwards to LiteLLM with the resolved model name (transparent streaming)
@@ -70,7 +70,7 @@ Send `model: "auto"` to the gateway and the router:
 ## `cuttle route`
 
 ```bash
-cuttle route site.yaml --prompt "fix this failing test"
+cuttle route cluster.yaml --prompt "fix this failing test"
 ```
 
 Shows where a prompt *would* land — tier, model, preflight, wait, fallbacks —
@@ -98,10 +98,10 @@ Located at `/tmp/cuttle-decisions.jsonl` (override with
 
 The Pi extension adds **session stickiness** — tool continuations stay on the
 same model to protect the prompt cache. It calls `POST /route` for fresh user
-turns and returns the previous model for continuations. ~40 lines.
+turns and returns the previous model for continuations.
 
 ```bash
-cuttle harness install pi --site site.yaml
+cuttle harness install pi --site cluster.yaml
 cuttle harness uninstall pi
 ```
 
