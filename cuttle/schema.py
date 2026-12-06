@@ -109,7 +109,7 @@ SCHEMA: dict[str, Any] = {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "required": ["host", "backend", "model_id"],
+                            "required": ["backend"],
                             "properties": {
                                 "host": {"type": "string"},
                                 "backend": {"type": "string"},
@@ -117,7 +117,21 @@ SCHEMA: dict[str, Any] = {
                                 "model_file": {"type": "string"},
                                 "context": {"type": "integer"},
                                 "flags": {"type": "object"},
+                                "select": {
+                                    "type": "object",
+                                    "additionalProperties": True,
+                                },
                             },
+                            "allOf": [
+                                {
+                                    "if": {"not": {"required": ["select"]}},
+                                    "then": {"required": ["host", "model_id"]},
+                                },
+                                {
+                                    "if": {"required": ["select"]},
+                                    "then": {"required": ["model_id"]},
+                                },
+                            ],
                             "additionalProperties": True,
                         },
                     },
@@ -222,13 +236,36 @@ def validate_site(site: Site) -> list[str]:
             continue
         for i, placement in enumerate(model["placements"]):
             where = f"models.{model_name}.placements[{i}]"
-            host = placement.get("host")
             backend = placement.get("backend")
+            select = placement.get("select")
+            host = placement.get("host")
+            if select:
+                from .nodes import match_hosts
+
+                matched = match_hosts(site, select)
+                if not matched:
+                    errors.append(f"{where}: no host matches select {select}")
+                    continue
+                if not any(
+                    backend in hosts[h].get("backend", {}) for h in matched
+                ):
+                    errors.append(
+                        f"{where}: no host matching select {select} has backend {backend!r}"
+                    )
+                continue
             if host not in hosts:
                 errors.append(f"{where}: unknown host {host!r}")
                 continue
             if backend not in hosts[host]["backend"]:
                 errors.append(f"{where}: host {host!r} has no backend {backend!r}")
+            mem = model.get("memory_gb")
+            ceiling = hosts[host].get("ceiling_gb", hosts[host]["memory_gb"])
+            if mem is not None and mem > ceiling:
+                errors.append(
+                    f"{where}: model memory {mem} GB exceeds host {host!r} ceiling {ceiling} GB"
+                )
+            if backend == "llama_swap" and not placement.get("model_file"):
+                errors.append(f"{where}: llama_swap placement needs model_file")
             mem = model.get("memory_gb")
             ceiling = hosts[host].get("ceiling_gb", hosts[host]["memory_gb"])
             if mem is not None and mem > ceiling:
