@@ -245,3 +245,36 @@ async fn handle_join_verifies_token_and_dials_back() {
         .unwrap()
         .contains_key(YamlValue::from("halfjoined")));
 }
+
+#[tokio::test]
+async fn fingerprint_backends_use_the_advertised_host_not_loopback() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("HOME", dir.path());
+    let cluster = dir.path().join("cluster.yaml");
+    std::fs::write(&cluster, CLUSTER).unwrap();
+
+    let body = json!({
+        "token": issue_join_token(600).unwrap(),
+        "name": "worker",
+        "advertise_url": "http://10.0.0.99:8100",
+        "entry": {"os": "linux", "memory_gb": 64, "backend": {}},
+        "fingerprint": {"backends": {"ollama": {"models": 3}}},
+    });
+    let (code, payload) = handle_join(&cluster, &body, |_| async { true }).await;
+    assert_eq!(code, 200, "{payload}");
+
+    let site = load_and_validate(&cluster).unwrap();
+    let backend = site
+        .host_backend("worker", "ollama")
+        .expect("enrolled backend");
+    assert_eq!(
+        backend.get(YamlValue::from("gateway_url")).unwrap().as_str(),
+        Some("http://10.0.0.99:11434/v1"),
+        "a remote node must not be enrolled with loopback engine URLs"
+    );
+    assert_eq!(
+        backend.get(YamlValue::from("control_url")).unwrap().as_str(),
+        Some("http://10.0.0.99:11434")
+    );
+}

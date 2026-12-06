@@ -313,8 +313,23 @@ pub fn verify_join_token(token: &str) -> bool {
     valid
 }
 
-fn port_hint(backend: &str) -> &'static str {
-    match backend {
+/// Host part of an advertised agent URL, so engine backends enrolled from a
+/// remote node point at that node rather than at the coordinator's loopback.
+fn url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next()?;
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().map(ToString::to_string);
+    }
+    let host = authority.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn port_hint(backend: &str) -> &'static str {    match backend {
         "omlx" | "vllm" => ":8000",
         "ollama" => ":11434",
         "lmstudio" => ":1234",
@@ -399,14 +414,15 @@ where
             .and_then(|f| f.get("backends"))
             .and_then(|v| v.as_object())
         {
+            let node_host = url_host(advertise).unwrap_or_else(|| "127.0.0.1".to_string());
             let mut bmap = JsonMap::new();
             for backend in fp_backends.keys() {
                 let hint = port_hint(backend);
                 bmap.insert(
                     backend.clone(),
                     json!({
-                        "gateway_url": format!("http://127.0.0.1{hint}"),
-                        "control_url": format!("http://127.0.0.1{hint}"),
+                        "gateway_url": format!("http://{node_host}{hint}/v1"),
+                        "control_url": format!("http://{node_host}{hint}"),
                     }),
                 );
             }
