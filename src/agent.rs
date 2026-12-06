@@ -20,6 +20,42 @@ use crate::proc;
 
 pub const AGENT_PORT: u16 = 8100;
 
+/// The address a coordinator should dial back to reach this node.
+/// Enrollment used to advertise loopback, so a remote join always failed.
+pub fn advertise_url_from(ip: Option<std::net::IpAddr>, port: u16) -> String {
+    match ip {
+        Some(ip) => format!("http://{ip}:{port}"),
+        None => format!("http://127.0.0.1:{port}"),
+    }
+}
+
+pub fn advertise_url(port: u16) -> String {
+    advertise_url_from(detect_local_ip(), port)
+}
+
+fn detect_local_ip() -> Option<std::net::IpAddr> {
+    if let Ok(out) = std::process::Command::new("tailscale")
+        .args(["ip", "-4"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(ip) = text
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse().ok())
+            {
+                return Some(ip);
+            }
+        }
+    }
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("10.255.255.255:1").ok()?;
+    sock.local_addr().ok().map(|a| a.ip())
+}
+
 pub type FingerprintFn = Arc<dyn Fn() -> Value + Send + Sync>;
 
 pub fn slice_path() -> PathBuf {
@@ -155,7 +191,7 @@ pub async fn join(
     name: &str,
     port: u16,
 ) -> Result<(u16, Value)> {
-    let advertise = format!("http://127.0.0.1:{port}");
+    let advertise = advertise_url(port);
     let fp = default_fingerprint().await;
     let body = json!({
         "token": token,
@@ -181,4 +217,16 @@ pub async fn join(
         .await
         .unwrap_or_else(|_| json!({ "error": "invalid coordinator response" }));
     Ok((status, payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advertise_url_from;
+
+    #[test]
+    fn advertise_prefers_a_routable_ip_and_falls_back_to_loopback() {
+        let lan: std::net::IpAddr = "10.0.0.50".parse().unwrap();
+        assert_eq!(advertise_url_from(Some(lan), 8100), "http://10.0.0.50:8100");
+        assert_eq!(advertise_url_from(None, 8100), "http://127.0.0.1:8100");
+    }
 }
