@@ -22,6 +22,8 @@ SCHEMA: dict[str, Any] = {
                 "model": {"type": "string", "minLength": 1},
                 "base_url": {"type": "string", "minLength": 1},
                 "method": {"enum": ["structured", "heuristic"], "default": "structured"},
+                "api_key": {"type": "string"},
+                "api_key_env": {"type": "string"},
             },
             "additionalProperties": True,
         },

@@ -41,6 +41,8 @@ class Router:
         self.decisioning_model = (
             config.get("decisioning_model") or config.get("classifier_model") or ""
         )
+        self.decisioning_api_key = config.get("decisioning_api_key", "")
+        self.decisioning_api_key_env = config.get("decisioning_api_key_env", "")
         self.tier_order = config["tier_order"]
         self.tiers = config["tiers"]
         self.criteria = config["criteria"]
@@ -80,6 +82,8 @@ class Router:
         self.decisioning_model = (
             config.get("decisioning_model") or config.get("classifier_model") or ""
         )
+        self.decisioning_api_key = config.get("decisioning_api_key", "")
+        self.decisioning_api_key_env = config.get("decisioning_api_key_env", "")
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -114,6 +118,14 @@ class Router:
             return live[0] if live else self.default_tier
         return self.default_tier
 
+    def _decisioning_key(self) -> str:
+        """Direct key, or resolved from the named env var."""
+        if self.decisioning_api_key:
+            return self.decisioning_api_key
+        if self.decisioning_api_key_env:
+            return os.environ.get(self.decisioning_api_key_env, "")
+        return ""
+
     async def _classify_structured(self, prompt: str) -> tuple[str, float] | None:
         """Standard OpenAI chat completions with JSON output.
 
@@ -131,8 +143,13 @@ class Router:
         )
         try:
             session = await self._get_session()
+            headers: dict[str, str] = {}
+            key = self._decisioning_key()
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
             async with session.post(
                 f"{self.decisioning_url.rstrip('/')}/chat/completions",
+                headers=headers,
                 json={
                     "model": self.decisioning_model,
                     "messages": [
@@ -155,12 +172,16 @@ class Router:
                 tier = str(parsed.get("tier", "")).strip().lower()
                 confidence = float(parsed.get("confidence", 0.7))
                 if tier in self.criteria:
+                    self._decisioning_state = "up"
                     return tier, confidence
                 for name in self.criteria:
                     if name in tier:
+                        self._decisioning_state = "up"
                         return name, confidence
         except Exception:
+            self._decisioning_state = "down"
             return None
+        self._decisioning_state = "down"
         return None
 
     async def classify(self, prompt: str) -> tuple[str | None, float]:
@@ -174,6 +195,14 @@ class Router:
             if result is not None:
                 return result
         return self._heuristic(prompt), 0.5
+
+    def _decisioning_status(self) -> str:
+        """Honest: config says what SHOULD work; the last call says what DOES."""
+        if not (self.decisioning_url and self.decisioning_model):
+            return "heuristic"
+        if self._decisioning_state == "down":
+            return "down (heuristic fallback)"
+        return "up"
 
     # ── wait budgets ──────────────────────────────────────────────
     def wait_for(self, model: str) -> int:
@@ -278,7 +307,8 @@ class Router:
             "preflight_p50_ms": round(p50, 1),
             "preflight_p95_ms": round(p95, 1),
             "classifier": "up" if (self.decisioning_url and self.decisioning_model) else "heuristic",
-            "decisioning": "up" if (self.decisioning_url and self.decisioning_model) else "heuristic",
+            "decisioning": self._decisioning_status(),
+            "decisioning_state": self._decisioning_status(),
             "tiers": self.tier_order,
         }
 

@@ -88,4 +88,6 @@ def routing_config(site: Site) -> dict[str, Any]:
         "controller_url": site.data.get("gateway", {}).get("controller_url", "http://127.0.0.1:8099"),
         "decisioning_url": decisioning.get("base_url") or legacy_classifier.get("base_url", ""),
         "decisioning_model": decisioning.get("model") or legacy_classifier.get("id", ""),
+        "decisioning_api_key": decisioning.get("api_key", ""),
+        "decisioning_api_key_env": decisioning.get("api_key_env", ""),
     }
