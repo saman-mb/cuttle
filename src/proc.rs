@@ -254,6 +254,127 @@ pub fn refresh_meta(name: &str) -> Option<ProcInfo> {
     })
 }
 
+/// Best-effort pid listening on a loopback port. lsof is present on macOS and
+/// most Linux installs; on Linux without it, fall back to /proc/net/tcp.
+pub fn pid_listening_on(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("lsof")
+        .args([
+            "-nP",
+            &format!("-iTCP:{port}"),
+            "-sTCP:LISTEN",
+            "-t",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Ok(pid) = line.parse::<u32>() {
+            return Some(pid);
+        }
+    }
+    pid_listening_on_from_proc(port)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_listening_on_from_proc(port: u16) -> Option<u32> {
+    use std::fs;
+    // Listening sockets for 127.0.0.1:<port> / 0.0.0.0:<port> in /proc/net/tcp.
+    let hex_port = format!("{:04X}", port);
+    let inode = {
+        let text = fs::read_to_string("/proc/net/tcp").ok()?;
+        let mut inode = None;
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            let local = cols[1];
+            let state = cols[3];
+            if state != "0A" {
+                continue; // LISTEN
+            }
+            let Some((_, p)) = local.split_once(':') else { continue };
+            if p.eq_ignore_ascii_case(&hex_port) {
+                inode = Some(cols[9].to_string());
+                break;
+            }
+        }
+        inode?
+    };
+    let target = format!("socket:[{inode}]");
+    for entry in fs::read_dir("/proc").ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else { continue };
+        for fd in fds.flatten() {
+            if let Ok(link) = fs::read_link(fd.path()) {
+                if link.to_string_lossy() == target {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_listening_on_from_proc(_port: u16) -> Option<u32> {
+    None
+}
+
+/// Does the live command line of `pid` match the argv a child was spawned
+/// with? This identifies our own processes even when their metadata is gone:
+/// the command line is what the OS guarantees, the metadata file is a cache.
+pub fn pid_matches_argv(pid: u32, argv: &[String]) -> bool {
+    let Some(cmd) = live_cmdline(pid) else {
+        return false;
+    };
+    if argv.len() <= 1 || cmd.len() <= 1 {
+        return false;
+    }
+    cmd[1..].join(" ") == argv[1..].join(" ")
+}
+
+/// Stop a pid and, when it leads its own process group, everything in that
+/// group. SIGTERM first, SIGKILL after the timeout.
+pub fn stop_pid(pid: u32, timeout: Duration) -> bool {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{kill, killpg, Signal};
+        use nix::unistd::Pid as NixPid;
+        if !is_alive_non_zombie(pid) {
+            return false;
+        }
+        let nix_pid = NixPid::from_raw(pid as i32);
+        match group_id(pid) {
+            Some(pg) if pg == pid as i32 => {
+                let _ = killpg(nix_pid, Signal::SIGTERM);
+            }
+            _ => {
+                let _ = kill(nix_pid, Signal::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline && is_alive_non_zombie(pid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if is_alive_non_zombie(pid) {
+            let _ = kill(nix_pid, Signal::SIGKILL);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        !is_alive_non_zombie(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, timeout);
+        false
+    }
+}
+
 pub fn adopt(name: &str) -> Option<ProcInfo> {
     let meta = read_meta(name)?;
     if !live_process_matches(&meta) {

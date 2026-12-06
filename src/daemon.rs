@@ -318,15 +318,48 @@ impl Daemon {
                 continue;
             }
             if port_in_use(child.port) {
-                return StartResult {
-                    started,
-                    adopted,
-                    unhealthy: vec![],
-                    error: Some(format!(
-                        "port {} is already in use by another process and {} is not running under cuttle — stop it or change the port",
-                        child.port, child.name
-                    )),
-                };
+                // The port is held but the child is not tracked: if the
+                // listener's command line is ours, the metadata was lost
+                // (daemon restart, rewritten files) — stop the stale process
+                // and start a fresh one in its place.
+                let owner = proc::pid_listening_on(child.port);
+                let ours = owner
+                    .map(|pid| proc::pid_matches_argv(pid, &child.argv))
+                    .unwrap_or(false);
+                if ours {
+                    if let Some(pid) = owner {
+                        proc::stop_pid(pid, Duration::from_secs(10));
+                    }
+                    // Wait for the socket to be released.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline && port_in_use(child.port) {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if port_in_use(child.port) {
+                        return StartResult {
+                            started,
+                            adopted,
+                            unhealthy: vec![],
+                            error: Some(format!(
+                                "port {} is still held after stopping the stale {} process",
+                                child.port, child.name
+                            )),
+                        };
+                    }
+                } else {
+                    let who = owner
+                        .map(|pid| format!("pid {pid}"))
+                        .unwrap_or_else(|| "an unidentified process".to_string());
+                    return StartResult {
+                        started,
+                        adopted,
+                        unhealthy: vec![],
+                        error: Some(format!(
+                            "port {} is already in use by {who} and {} is not running under cuttle — stop it or change the port",
+                            child.port, child.name
+                        )),
+                    };
+                }
             }
             let env = if child.env.is_empty() {
                 None
@@ -381,6 +414,19 @@ impl Daemon {
         for child in &self.children {
             if proc::owned(&child.name) {
                 proc::stop(&child.name, Duration::from_secs(10));
+                stopped.push(child.name.clone());
+                continue;
+            }
+            // Not tracked, but still listening with our command line: the
+            // metadata was lost. Leave it running and `down` would lie.
+            let owner = proc::pid_listening_on(child.port);
+            let ours = owner
+                .map(|pid| proc::pid_matches_argv(pid, &child.argv))
+                .unwrap_or(false);
+            if ours {
+                if let Some(pid) = owner {
+                    proc::stop_pid(pid, Duration::from_secs(10));
+                }
                 stopped.push(child.name.clone());
             } else {
                 not_running.push(child.name.clone());

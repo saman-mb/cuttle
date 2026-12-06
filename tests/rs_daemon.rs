@@ -222,3 +222,67 @@ fn service_install_and_uninstall_renders_without_touching_launchctl() {
     assert_eq!(uninstall_service_with_ctl(false).unwrap(), 0);
     assert!(!svc_path.exists());
 }
+
+/// The 2026-12-06 outage: children lost their tracking metadata (daemon
+/// restart / rewritten run dir), so `down` reported "not running" while the
+/// processes still held their ports, and `up`/`apply` errored out instead of
+/// recovering. Port + command-line identity must recover them.
+#[test]
+fn untracked_child_holding_its_port_is_still_stopped_and_restarted() {
+    let (_g, dir) = setup_env();
+    let child = stub_child("stub-orphan");
+    let d = Daemon::new("/nonexistent", Some(vec![child.clone()]), "rendered");
+
+    let res = d.start_children(15.0);
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(port_in_use(child.port));
+
+    // Simulate lost metadata: the process lives, the record is gone.
+    std::fs::remove_file(dir.path().join("run").join("stub-orphan.json")).unwrap();
+    assert!(!proc::owned("stub-orphan"), "precondition: tracking is lost");
+    assert!(
+        proc::pid_matches_argv(
+            proc::pid_listening_on(child.port).expect("port owner"),
+            &child.argv
+        ),
+        "precondition: the port owner is identifiable as ours"
+    );
+
+    // down must stop it, not claim it is not running.
+    let stop = d.stop_children();
+    assert_eq!(stop.stopped, vec!["stub-orphan".to_string()], "{stop:?}");
+    assert!(
+        stop.not_running.is_empty(),
+        "an untracked child holding its port must never be reported as not running: {stop:?}"
+    );
+    // SIGTERM returns before the kernel releases the listening socket.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && port_in_use(child.port) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!port_in_use(child.port), "the port must be released");
+
+    // up must recover: restart in place without a port collision error.
+    let res2 = d.start_children(15.0);
+    assert!(res2.error.is_none(), "{:?}", res2.error);
+    assert_eq!(res2.started, vec!["stub-orphan".to_string()]);
+    assert!(proc::owned("stub-orphan"));
+    assert!(port_in_use(child.port));
+
+    let _ = d.stop_children();
+}
+
+#[test]
+fn foreign_listener_on_the_port_is_still_refused() {
+    let (_g, _dir) = setup_env();
+    let child = stub_child("stub-foreign");
+    // A listener that is NOT our child: a plain socket owned by this test.
+    let listener = TcpListener::bind(("127.0.0.1", child.port)).unwrap();
+    let d = Daemon::new("/nonexistent", Some(vec![child.clone()]), "rendered");
+
+    let res = d.start_children(2.0);
+    let err = res.error.expect("a foreign listener must be refused");
+    assert!(err.contains(&child.port.to_string()), "{err}");
+    assert!(!proc::owned("stub-foreign"));
+    drop(listener);
+}
