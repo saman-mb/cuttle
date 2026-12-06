@@ -252,3 +252,75 @@ def test_every_package_data_file_is_declared():
         and not any(fnmatch.fnmatch(str(rel.relative_to(pkg)), g) for g in globs)
     ]
     assert not undeclared, f"data files not in package-data: {undeclared}"
+
+
+def _entry(models=None, error=None, caps=None):
+    return {
+        "host": "a",
+        "backend": "b",
+        "models": models or [],
+        "error": error,
+        "capabilities": caps or {},
+    }
+
+
+def test_mascot_renders_natural_palette_not_flat_tint():
+    """A down backend used to flood every opaque pixel magma red; natural
+    render must carry the pixel art's own token mix (biolume/gold/chroma/…)."""
+    rows = mascot.render(depth="truecolor", tint=None)
+    colors = {c for r in rows for c in (r.fg + r.bg) if c}
+    assert len(colors) >= 3
+
+
+def test_refresh_logs_transitions_not_heartbeats():
+    import asyncio
+
+    from cuttle.tui.app import CuttleTop
+
+    state = {"entry": _entry(models=[{"id": "m1", "size_gb": 16.5}])}
+
+    def fetch():
+        return ({"backends": {"a/b": state["entry"]}, "models": {}}, {"decisioning": "up"})
+
+    async def go():
+        app = CuttleTop(fetch=fetch)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.15)
+            assert any("watching" in e for e in app._events)
+            n = len(app._events)
+            app.action_refresh()
+            app.action_refresh()
+            await pilot.pause(0.05)
+            assert len(app._events) == n, app._events  # no heartbeat spam
+            state["entry"] = _entry(error="boom")
+            app.action_refresh()
+            await pilot.pause(0.05)
+            assert any("a/b: serving → down" in e for e in app._events), app._events
+
+    asyncio.run(go())
+
+
+def test_companion_rail_wide_visible_narrow_hidden():
+    import asyncio
+
+    from cuttle.tui.app import CuttleTop
+
+    fake = ({"backends": {"a/b": _entry(models=[{"id": "m1", "size_gb": 1.0}])}, "models": {}}, {"decisioning": "up"})
+
+    async def go():
+        app = CuttleTop(fetch=lambda: fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.15)
+            companion = app.query_one("#companion")
+            assert companion.display is True
+            assert companion.size.width >= 30
+            # both panels fill their 1fr halves instead of collapsing to rows
+            assert app.query_one("#nodes").size.height >= 12
+            assert app.query_one("#models").size.height >= 12
+
+        narrow = CuttleTop(fetch=lambda: fake)
+        async with narrow.run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.15)
+            assert narrow.query_one("#companion").display is False
+
+    asyncio.run(go())
