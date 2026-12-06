@@ -508,10 +508,7 @@ impl TelemetryStore {
         let prefill_samples: Vec<f64> = guard
             .recent
             .iter()
-            .filter_map(|r| match (r.prompt_tokens, r.ttft_ms) {
-                (Some(p), Some(ttft)) if p > 0 && ttft >= 5.0 => Some((p as f64) / (ttft / 1000.0)),
-                _ => None,
-            })
+            .filter_map(|r| prefill_tps(r.prompt_tokens, r.cached_tokens, r.ttft_ms))
             .collect();
         let cluster_avg_prefill_tps = if prefill_samples.is_empty() {
             None
@@ -886,6 +883,18 @@ fn now_unix_sec() -> u64 {
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+/// Prefill throughput from the tokens actually processed, excluding KV cache hits.
+/// A prompt re-sent with most of its context cached must not report absurd tok/s.
+pub fn prefill_tps(prompt: Option<u64>, cached: Option<u64>, ttft_ms: Option<f64>) -> Option<f64> {
+    match (prompt, ttft_ms) {
+        (Some(p), Some(ttft)) if p > 0 && ttft >= 5.0 => {
+            let fresh = p.saturating_sub(cached.unwrap_or(0));
+            (fresh > 0).then(|| fresh as f64 / (ttft / 1000.0))
+        }
+        _ => None,
+    }
 }
 
 fn percentile(samples: &[f64], p: f64) -> Option<f64> {

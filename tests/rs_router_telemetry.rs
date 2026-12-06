@@ -180,6 +180,15 @@ async fn http_router_streams_sse_and_exposes_telemetry() {
 }
 
 #[test]
+fn prefill_tps_uses_uncached_prompt_tokens() {
+    use cuttle::router::telemetry::prefill_tps;
+    assert_eq!(prefill_tps(Some(1000), Some(800), Some(100.0)), Some(2000.0));
+    assert_eq!(prefill_tps(Some(1000), None, Some(100.0)), Some(10_000.0));
+    assert_eq!(prefill_tps(Some(1000), Some(1000), Some(100.0)), None);
+    assert_eq!(prefill_tps(Some(1000), Some(0), Some(1.0)), None);
+}
+
+#[test]
 fn five_min_waveform_prefill_and_live_prompt_tokens_exposed() {
     let store = Arc::new(TelemetryStore::with_stats_path(None));
     let mut tracker = store.begin_stream("qwen4-35b", "studio", Some("heavy".into()));
