@@ -29,6 +29,10 @@ pub struct BackendModel {
 pub struct BackendActivity {
     pub used_bytes: u64,
     pub max_bytes: u64,
+    /// The engine's eviction threshold (oMLX memory_pressure.soft_bytes).
+    /// Loads must stay under this, not under max_bytes: the engine starts
+    /// evicting serving models the moment usage crosses it.
+    pub soft_bytes: u64,
     pub active_requests: u64,
     pub pressure: String,
     pub raw: Value,
@@ -39,6 +43,7 @@ impl Default for BackendActivity {
         Self {
             used_bytes: 0,
             max_bytes: 0,
+            soft_bytes: 0,
             active_requests: 0,
             pressure: "ok".to_string(),
             raw: Value::Object(Default::default()),

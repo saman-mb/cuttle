@@ -578,10 +578,96 @@ impl Controller {
             return (409, Value::Object(detail));
         }
 
-        for p in &placements {
-            if p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false) {
-                continue;
+        let controllable: Vec<&Value> = placements
+            .iter()
+            .filter(|p| !p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false))
+            .collect();
+
+        // Pass 1: already loaded somewhere — serve from there with zero
+        // memory churn, even if another host has more free memory.
+        for p in &controllable {
+            let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+            let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+            let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+            let adapter = self.adapter_for(p);
+            let Ok(models) = adapter.models(&self.client, base).await else {
+                continue; // unreachable host: the next placement gets its turn
+            };
+            if models.iter().any(|m| m.id == model_id && m.loaded) {
+                return (
+                    200,
+                    json!({
+                        "model": model,
+                        "backend": backend,
+                        "host": host,
+                        "status": "loaded",
+                    }),
+                );
             }
+        }
+
+        // Pass 2: a placement with room for the model plus headroom — score
+        // every host against live free memory, take the first that fits
+        // without evicting anything.
+        for p in &controllable {
+            let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+            let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+            let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+            if backend == "omlx" {
+                let omlx = adapter_for("omlx");
+                let (Ok(models), Ok(act)) = (
+                    omlx.models(&self.client, base).await,
+                    omlx.activity(&self.client, base).await,
+                ) else {
+                    continue;
+                };
+                let Some(target) = models.iter().find(|m| m.id == model_id) else {
+                    continue;
+                };
+                let ceiling = if act.soft_bytes > 0 {
+                    act.soft_bytes
+                } else {
+                    act.max_bytes
+                };
+                if ceiling == 0 {
+                    // No reported limits: nothing to score, let ensure_omlx proceed.
+                    return self.ensure_omlx(p, model_id, wait, cfg.headroom_gb).await;
+                }
+                let needed =
+                    target.size_bytes + (cfg.headroom_gb * 1024_f64.powi(3)) as u64;
+                if act.used_bytes.saturating_add(needed) <= ceiling {
+                    return self.ensure_omlx(p, model_id, wait, cfg.headroom_gb).await;
+                }
+                continue; // full: try the next placement
+            }
+            if is_supervised(p) {
+                return self.ensure_supervised(p, wait).await;
+            }
+            let adapter = self.adapter_for(p);
+            let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+            match adapter.available(&self.client, base).await {
+                Ok(avail) if avail.iter().any(|id| id == model_id) => {
+                    return (
+                        200,
+                        json!({
+                            "model": model,
+                            "backend": backend,
+                            "host": host,
+                            "status": "available",
+                        }),
+                    );
+                }
+                Ok(_) => continue,
+                Err(_) => continue,
+            }
+        }
+
+        // Pass 3: nothing fits anywhere — fall back to the first controllable
+        // placement so its guard produces the refusal (with eviction semantics
+        // preserved for the single-host case).
+        if let Some(p) = controllable.first() {
             if is_supervised(p) {
                 return self.ensure_supervised(p, wait).await;
             }
@@ -592,6 +678,7 @@ impl Controller {
                 return self.ensure_omlx(p, model_id, wait, cfg.headroom_gb).await;
             }
             let adapter = self.adapter_for(p);
+            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
             let avail = match adapter.available(&self.client, base).await {
                 Ok(a) => a,
                 Err(e) => {
@@ -612,6 +699,7 @@ impl Controller {
                     json!({
                         "model": model,
                         "backend": backend,
+                        "host": host,
                         "status": if loaded { "loaded" } else { "available" },
                     }),
                 );
@@ -771,6 +859,7 @@ impl Controller {
             .get("control_url")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let host = placement.get("host").and_then(|v| v.as_str()).unwrap_or("");
         let omlx = adapter_for("omlx");
         let models = match omlx.models(&self.client, base).await {
             Ok(m) => m,
@@ -790,13 +879,13 @@ impl Controller {
         if target.loaded {
             return (
                 200,
-                json!({ "model": model_id, "backend": "omlx", "status": "loaded" }),
+                json!({ "model": model_id, "backend": "omlx", "host": host, "status": "loaded" }),
             );
         }
         if target.loading {
             return (
                 202,
-                json!({ "model": model_id, "backend": "omlx", "status": "loading" }),
+                json!({ "model": model_id, "backend": "omlx", "host": host, "status": "loading" }),
             );
         }
 
@@ -821,7 +910,14 @@ impl Controller {
                 )
             }
         };
-        let ceiling = act.max_bytes;
+        // The honest ceiling is the engine's eviction threshold, not the
+        // absolute max: crossing the soft limit makes oMLX evict serving
+        // models mid-stream. Without a reported soft limit, fall back to max.
+        let ceiling = if act.soft_bytes > 0 {
+            act.soft_bytes
+        } else {
+            act.max_bytes
+        };
         let mut evicted: Vec<String> = Vec::new();
         let busy_models = active_model_ids(&act);
 
@@ -892,6 +988,41 @@ impl Controller {
             }
         }
 
+        // Final guard: even after (or without) eviction the load may not fit.
+        // Loading anyway hands the decision to oMLX, which answers by evicting
+        // whatever is serving — exactly the swap storm this guard exists to
+        // prevent.
+        if ceiling > 0 {
+            let free = ceiling.saturating_sub(act.used_bytes);
+            let needed = target
+                .size_bytes
+                .saturating_add(headroom_bytes);
+            if act
+                .used_bytes
+                .saturating_add(needed)
+                .saturating_sub(evicted_bytes(&models, &evicted))
+                > ceiling
+            {
+                let free_gb = ((free as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
+                let need_gb = ((needed as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
+                return (
+                    409,
+                    json!({
+                        "model": model_id,
+                        "backend": "omlx",
+                        "host": host,
+                        "error": format!(
+                            "insufficient memory: {model_id} needs {need_gb} GB with headroom, \
+                             {free_gb} GB free on the engine's soft limit"
+                        ),
+                        "free_gb": free_gb,
+                        "needed_gb": need_gb,
+                        "evicted": evicted,
+                    }),
+                );
+            }
+        }
+
         if let Err(e) = omlx.load(&self.client, base, model_id).await {
             return (
                 500,
@@ -915,6 +1046,7 @@ impl Controller {
                             json!({
                                 "model": model_id,
                                 "backend": "omlx",
+                                "host": host,
                                 "status": "loaded",
                                 "evicted": evicted,
                                 "solo": solo,
@@ -943,6 +1075,7 @@ impl Controller {
             json!({
                 "model": model_id,
                 "backend": "omlx",
+                "host": host,
                 "status": "loading",
                 "evicted": evicted,
                 "solo": solo,
@@ -1392,4 +1525,14 @@ fn build_id_map(models: &Map<String, Value>) -> HashMap<(String, String), (Strin
         }
     }
     id_map
+}
+
+/// Sum of the sizes of the models that were evicted for this load, so the
+/// final memory guard judges post-eviction usage rather than pre-eviction.
+fn evicted_bytes(models: &[BackendModel], evicted: &[String]) -> u64 {
+    models
+        .iter()
+        .filter(|m| evicted.contains(&m.id))
+        .map(|m| m.size_bytes)
+        .sum()
 }

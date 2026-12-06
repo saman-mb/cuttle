@@ -449,3 +449,281 @@ async fn state_probe_does_not_hang_on_stalled_backend() {
          short per-request timeout to get_json/post_text"
     );
 }
+
+fn gib(n: u64) -> u64 {
+    n * 1024 * 1024 * 1024
+}
+
+fn omlx_controller(base: &str, mid: &str, headroom: f64) -> Controller {
+    Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 34,
+                "placements": [{
+                    "host": "h",
+                    "backend": "omlx",
+                    "model_id": mid,
+                    "control_url": base,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": headroom,
+        "wait_ms": {"normal": 1500},
+    }))
+}
+
+fn two_host_controller(first: &str, second: &str, headroom: f64) -> Controller {
+    Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 34,
+                "placements": [
+                    {"host": "h1", "backend": "omlx", "model_id": "qwen", "control_url": first},
+                    {"host": "h2", "backend": "omlx", "model_id": "qwen", "control_url": second},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": headroom,
+        "wait_ms": {"normal": 1500},
+    }))
+}
+
+#[tokio::test]
+async fn omlx_ensure_refuses_when_the_soft_limit_leaves_no_room() {
+    // The exact live incident: GLM loaded at 190 GiB, oMLX soft limit 201 GiB,
+    // qwen4-35b is 34 GiB. The old code used model_memory_max (240) and
+    // green-lit the load; oMLX then evicted the serving model mid-stream.
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "qwen", "loaded": false, "actual_size": gib(34)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(190),
+                        "model_memory_max": gib(240),
+                        "memory_pressure": {"soft_bytes": gib(201), "hard_bytes": gib(217)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    let ctl = omlx_controller(&base, "qwen", 8.0);
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(
+        code, 409,
+        "190+34+8 = 232 GiB must exceed the 201 GiB soft limit, got {body}"
+    );
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("memory"),
+        "refusal must name memory: {err}"
+    );
+    assert!(
+        err.contains("free"),
+        "refusal must state the free memory: {err}"
+    );
+    assert!(
+        st.lock().unwrap().loads.is_empty(),
+        "a refused load must never reach the engine"
+    );
+}
+
+#[tokio::test]
+async fn omlx_ensure_ceiling_is_the_soft_limit() {
+    // used 190 + size 8 + headroom 8 = 206: above the soft limit (201) but
+    // below model_memory_max (240). The ceiling must be the soft limit, so
+    // this load is refused; without a soft limit the max applies and it loads.
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "qwen", "loaded": false, "actual_size": gib(8)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(190),
+                        "model_memory_max": gib(240),
+                        "memory_pressure": {"soft_bytes": gib(201), "hard_bytes": gib(217)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    let ctl = omlx_controller(&base, "qwen", 8.0);
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(
+        code, 409,
+        "206 GiB needed must exceed the 201 GiB soft limit even though it fits the max, got {body}"
+    );
+
+    // Same engine without a reported soft limit: the max is the ceiling, load proceeds.
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/admin/api/activity".into()),
+        (
+            StatusCode::OK,
+            json!({
+                "active_models": {
+                    "model_memory_used": gib(190),
+                    "model_memory_max": gib(240),
+                    "total_active_requests": 0,
+                    "models": []
+                }
+            }),
+        ),
+    );
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_ne!(code, 409, "without a soft limit the max applies: {body}");
+    assert_eq!(
+        st.lock().unwrap().loads,
+        vec!["qwen".to_string()],
+        "the load must reach the engine when the (absent) soft limit falls back to the max"
+    );
+}
+
+#[tokio::test]
+async fn omlx_ensure_serves_from_the_host_with_room() {
+    // h1 is nearly full (soft 201, used 190), h2 has room. The placement
+    // choice must score live free memory, not take the first placement.
+    let st1 = Arc::new(Mutex::new(MockEngine::default()));
+    let st2 = Arc::new(Mutex::new(MockEngine::default()));
+    for (st, used) in [&st1, &st2].into_iter().zip([190u64, 10]) {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "qwen", "loaded": false, "actual_size": gib(34)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(used),
+                        "model_memory_max": gib(240),
+                        "memory_pressure": {"soft_bytes": gib(201), "hard_bytes": gib(217)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let first = start_mock(st1.clone()).await;
+    let second = start_mock(st2.clone()).await;
+    let ctl = two_host_controller(&first, &second, 8.0);
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert!(
+        code == 200 || code == 202,
+        "the load proceeds on the host with room: {code} {body}"
+    );
+    assert_eq!(
+        body["host"], "h2",
+        "the host with room must serve: {body}"
+    );
+    assert!(
+        st1.lock().unwrap().loads.is_empty(),
+        "the full host must not be touched"
+    );
+    assert_eq!(st2.lock().unwrap().loads, vec!["qwen".to_string()]);
+}
+
+#[tokio::test]
+async fn omlx_ensure_loaded_anywhere_is_a_fast_no_op() {
+    // The model is already loaded on h1: serve from there, zero memory churn,
+    // even though h2 has more free memory.
+    let st1 = Arc::new(Mutex::new(MockEngine::default()));
+    let st2 = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st1.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "qwen", "loaded": true, "actual_size": gib(34)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(34),
+                        "model_memory_max": gib(240),
+                        "memory_pressure": {"soft_bytes": gib(201), "hard_bytes": gib(217)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    {
+        let mut g2 = st2.lock().unwrap();
+        g2.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [{"id": "qwen", "loaded": false, "actual_size": gib(34)}]}),
+            ),
+        );
+    }
+    let first = start_mock(st1.clone()).await;
+    let second = start_mock(st2.clone()).await;
+    let ctl = two_host_controller(&first, &second, 8.0);
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "loaded", "{body}");
+    assert_eq!(body["host"], "h1", "{body}");
+    assert!(st1.lock().unwrap().loads.is_empty(), "already loaded");
+    assert!(st2.lock().unwrap().loads.is_empty(), "no churn elsewhere");
+}

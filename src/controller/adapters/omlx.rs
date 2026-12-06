@@ -76,6 +76,11 @@ impl Adapter for OmlxAdapter {
             .get("model_memory_max")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let soft_bytes = active
+            .get("memory_pressure")
+            .and_then(|mp| mp.get("soft_bytes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let active_requests = active
             .get("total_active_requests")
             .and_then(|v| v.as_u64())
@@ -89,6 +94,7 @@ impl Adapter for OmlxAdapter {
         Ok(BackendActivity {
             used_bytes,
             max_bytes,
+            soft_bytes,
             active_requests,
             pressure,
             raw: active,

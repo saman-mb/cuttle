@@ -189,11 +189,12 @@ async fn auto_route_sse_streaming_injects_x_served_model() {
     let mut cfg = router_config_fixture("", "");
     cfg["controller_url"] = json!(format!("http://127.0.0.1:{cport}"));
 
-    {
-        let _g = ENV_LOCK.lock().await;
-        std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
-        std::env::set_var("CUTTLE_STATS_PATH", "none");
-    }
+    // Hold the env lock for the whole body: CUTTLE_DECISION_LOG is process
+    // global and captured at create_app, so a sibling test's set_var between
+    // ours and create_app would steal the log path.
+    let _g = ENV_LOCK.lock().await;
+    std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
 
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
 
@@ -426,4 +427,112 @@ async fn local_only_uses_the_heuristic_when_the_classifier_is_offbox() {
     let service = RouterService::new(config, "http://127.0.0.1:4001", 4000);
     let (tier, _conf) = service.classify("architect a distributed system").await;
     assert_eq!(tier, "heavy", "an off-box classifier must not be called");
+}
+
+#[tokio::test]
+async fn explicit_model_goes_through_the_memory_guard() {
+    // A mid-stream GLM and a second window asking for an explicit model that
+    // does not fit: the refusal must come from the controller's memory guard,
+    // never a forward that lets oMLX evict the serving model.
+    let log_path = std::env::temp_dir().join(format!(
+        "cuttle-router-explicit-guard-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log_path);
+
+    // Mock upstream: any forward here is a bug.
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { (StatusCode::OK, "forwarded") }),
+    );
+    let ul = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uport = ul.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(ul, upstream).await;
+    });
+
+    // Mock controller: the memory guard refuses the first ensure with
+    // busy/free detail, then passes once the conflict clears.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ctl = Router::new().route(
+        "/ensure",
+        post(move || {
+            let calls = calls.clone();
+            async move {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "model": "mid",
+                        "backend": "omlx",
+                        "error": "busy: active requests on other models; cannot evict",
+                        "busy_models": ["glm-5.3"],
+                    })),
+                )
+            } else {
+                (StatusCode::OK, Json(json!({"status": "loaded"})))
+            }
+            }
+        }),
+    );
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cport = cl.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(cl, ctl).await;
+    });
+
+    let mut cfg = router_config_fixture("", "");
+    cfg["controller_url"] = json!(format!("http://127.0.0.1:{cport}"));
+
+    let _g = ENV_LOCK.lock().await;
+    std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+
+    let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
+
+    let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rport = rl.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(rl, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Explicit in-tier model: refused by the guard, never forwarded.
+    let resp = client
+        .post(format!("http://127.0.0.1:{rport}/v1/chat/completions"))
+        .json(&json!({
+            "model": "mid",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::CONFLICT,
+        "the controller's refusal must surface to the caller"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body.to_string().contains("busy"),
+        "refusal must carry the guard's reason: {body}"
+    );
+
+    // Guard passes: the request forwards.
+    let resp = client
+        .post(format!("http://127.0.0.1:{rport}/v1/chat/completions"))
+        .json(&json!({
+            "model": "mid",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
 }

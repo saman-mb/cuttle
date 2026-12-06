@@ -210,6 +210,7 @@ struct Counters {
     passthrough: u64,
     preflight_ensure: u64,
     preflight_skip: u64,
+    guard_refusals: u64,
     fallbacks_used: u64,
 }
 
@@ -589,6 +590,69 @@ impl RouterService {
                     (false, "controller_unreachable".to_string())
                 }
             }
+        }
+    }
+
+    /// Memory guard for explicitly requested local models: a request that
+    /// names a model goes through the same controller `ensure` the auto path
+    /// uses, so a second window cannot evict a serving model mid-stream.
+    /// Returns the refusal response when the guard blocks the request.
+    async fn guard_explicit(&self, cfg: &RouterConfig, model: &str) -> Option<Response> {
+        let in_tiers = cfg
+            .tiers
+            .values()
+            .any(|members| members.iter().any(|m| m == model));
+        if !in_tiers {
+            return None;
+        }
+        let wait = Self::wait_for_cfg(cfg, model);
+        if wait == 0 {
+            self.counters.lock().unwrap().preflight_skip += 1;
+            return None;
+        }
+        let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
+        let url = format!("{}/ensure", cfg.controller_url);
+        let resp = self
+            .api_client
+            .post(&url)
+            .query(&[("model", model), ("wait_ms", &wait.to_string())])
+            .timeout(Duration::from_secs_f64(timeout_s))
+            .send()
+            .await;
+        self.counters.lock().unwrap().preflight_ensure += 1;
+        match resp {
+            Ok(r) if r.status() == reqwest::StatusCode::OK => None,
+            // Still loading on another placement: the forward waits it out.
+            Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => None,
+            Ok(r) => {
+                let status = r.status();
+                let payload = r.json::<Value>().await.unwrap_or_else(|_| {
+                    json!({ "error": { "message": format!("controller refused {model}") } })
+                });
+                Some(
+                    (
+                        StatusCode::from_u16(status.as_u16())
+                            .unwrap_or(StatusCode::CONFLICT),
+                        Json(payload),
+                    )
+                        .into_response(),
+                )
+            }
+            Err(_) if cfg.fail_open => None,
+            Err(_) => Some(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": {
+                            "message": format!(
+                                "controller unreachable; cannot verify {model} fits memory"
+                            ),
+                            "type": "guard_unreachable",
+                        }
+                    })),
+                )
+                    .into_response(),
+            ),
         }
     }
 
@@ -1006,6 +1070,14 @@ async fn handle_chat_completions(
                         .into_response();
                 }
             }
+        }
+        let refusal = {
+            let cfg = st.router.config.read().await;
+            st.router.guard_explicit(&cfg, &model).await
+        };
+        if let Some(refusal) = refusal {
+            st.router.counters.lock().unwrap().guard_refusals += 1;
+            return refusal;
         }
         st.router.counters.lock().unwrap().passthrough += 1;
         let node = st.router.config.read().await.node_for(&model);

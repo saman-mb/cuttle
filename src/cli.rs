@@ -1,5 +1,5 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -580,7 +580,7 @@ async fn dispatch(cmd: Commands) -> i32 {
             ModelCmd::Unload { name, cluster } => {
                 cmd_model_op(Op::Unload, &name, None, cluster).await
             }
-            ModelCmd::List { json, cluster } => cmd_model_list(json, cluster),
+            ModelCmd::List { json, cluster } => cmd_model_list(json, cluster).await,
             ModelCmd::Add {
                 name,
                 host,
@@ -1997,7 +1997,8 @@ async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32 {
     cmd_up(false, false, no_daemon, true, false, Some(cluster)).await
 }
 
-fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
+async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
+    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
         return 1;
     };
@@ -2039,11 +2040,78 @@ fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {    let Som
             }));
         }
     }
+    // Free memory per host: live soft-limit headroom from the controller,
+    // so placement decisions can be sanity-checked from the CLI.
+    let (_, controller_port, _) = cluster_ports(Some(&cluster));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok();
+    let state: Option<Value> = match client {
+        Some(c) => {
+            let resp = c
+                .get(format!("http://127.0.0.1:{controller_port}/state"))
+                .send()
+                .await
+                .ok()
+                .and_then(|r| r.error_for_status().ok());
+            match resp {
+                Some(r) => r.json::<Value>().await.ok(),
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let hosts: Vec<(String, f64, Option<f64>)> = state
+        .and_then(|state| {
+            state["backends"].as_object().map(|backends| {
+                let mut rows: Vec<(String, f64, Option<f64>)> = backends
+                    .iter()
+                    .filter_map(|(key, b)| {
+                        let used = b["used_gb"].as_f64()?;
+                        let free = match b["soft_gb"].as_f64() {
+                            Some(soft) => soft - used,
+                            None => b["max_gb"].as_f64()? - used,
+                        };
+                        Some((key.clone(), used, Some(free)))
+                    })
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                rows
+            })
+        })
+        .unwrap_or_default();
+
     if json_out {
         if let Ok(text) = serde_json::to_string_pretty(&Value::Array(out)) {
             println!("{text}");
         }
+        if !hosts.is_empty() {
+            let hosts_json: Vec<Value> = hosts
+                .iter()
+                .map(|(key, used, free)| {
+                    json!({
+                        "host": key,
+                        "used_gb": used,
+                        "free_gb": free.unwrap_or(f64::NAN),
+                    })
+                })
+                .collect();
+            if let Ok(text) = serde_json::to_string_pretty(&Value::Array(hosts_json)) {
+                println!("{text}");
+            }
+        }
         return 0;
+    }
+    for (key, used, free) in &hosts {
+        match free {
+            Some(free) => println!("{key:<24} {used:>6.1} GB used, {free:.1} GB free"),
+            None => println!("{key:<24} {used:>6.1} GB used"),
+        }
+    }
+    if !hosts.is_empty() {
+        println!();
     }
     for m in out {
         let name = m["name"].as_str().unwrap_or("?");
