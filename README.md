@@ -6,16 +6,17 @@
   <img src="docs/assets/logo.png" alt="Pixel-art cuttlefish wearing goggles and holding a wrench" width="112">
 </p>
 
-<h1 align="center">cuttle</h1>
+<h1 align="center">Cuttle</h1>
 
 <p align="center">
   <a href="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://crates.io/crates/cuttle-local-llm"><img src="https://img.shields.io/crates/v/cuttle-local-llm.svg" alt="crates.io"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/status-v0.3-orange.svg" alt="Status: v0.3">
+  <img src="https://img.shields.io/badge/status-v0.4-orange.svg" alt="Status: v0.4">
 </p>
 
-<p align="center"><strong>Serve local LLMs at home — across every machine you own.</strong></p>
+<p align="center"><strong>Local LLM orchestrator — serve every model on every machine you own at one address.</strong></p>
 
 cuttle turns the machines in your house into one local LLM serving cluster.
 Point it at whatever already runs your models — Ollama, vLLM, llama.cpp,
@@ -73,10 +74,12 @@ container-first users; it is not the runtime.
 ## Sixty seconds to first token
 
 ```bash
-cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
+cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
 uv tool install 'litellm[proxy]'    # litellm is the only Python piece; cuttled supervises it
 cuttle up --init                    # probe + auto-config + start
 ```
+
+Pre-release / unreleased: `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
 
 No engines at all? Cloud-only is a first-class mode — an example cluster with
 zero hosts ships in [`examples/cloud-only/`](examples/cloud-only/cluster.yaml).

@@ -5,12 +5,13 @@ natively under the `cuttled` daemon — no Docker required, no root.
 
 ## Paths
 
-- **From source (Rust):**
+- **From crates.io (Rust):**
   ```bash
-  cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
+  cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
   uv tool install 'litellm[proxy]'    # the only Python component; cuttled supervises it
   cuttle up --init
   ```
+- **Unreleased (git):** `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
 - **Local clone:** `cargo install --path . --root ~/.local --force` (`~/.local/bin` on `PATH`).
 - **Cloud-only, zero engines:** start from
   [`examples/cloud-only/cluster.yaml`](../examples/cloud-only/cluster.yaml) —
@@ -138,7 +139,7 @@ internet.
 ## Upgrades
 
 ```bash
-cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local --force
+cargo install cuttle-local-llm --root ~/.local --force   # or --git for unreleased
 cuttle down && cuttle up     # children respawn from the new binary
 cuttle daemon install        # if you run it as a user service: refresh the unit
 ```

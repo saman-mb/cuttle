@@ -628,8 +628,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cuttle"
-version = "0.3.0"
+name = "cuttle-local-llm"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",

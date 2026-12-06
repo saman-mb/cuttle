@@ -1,9 +1,28 @@
 [package]
-name = "cuttle"
-version = "0.3.0"
+name = "cuttle-local-llm"
+version = "0.4.0"
 edition = "2021"
-description = "Site-as-code for heterogeneous home LLM clusters"
+rust-version = "1.88"
+description = "Cuttle: local LLM orchestrator for heterogeneous home clusters. One OpenAI-compatible address across every machine you own."
 license = "Apache-2.0"
+repository = "https://github.com/saman-mb/cuttle"
+homepage = "https://github.com/saman-mb/cuttle"
+documentation = "https://docs.rs/cuttle-local-llm"
+readme = "README.md"
+keywords = ["llm", "local-llm", "inference", "ollama", "orchestration"]
+categories = ["command-line-utilities", "artificial-intelligence"]
+exclude = [
+    ".dockerignore",
+    ".env.example",
+    ".github",
+    ".gitignore",
+    ".worktrees",
+    "AGENTS.md",
+    "backups",
+    "docker",
+    "docs/superpowers",
+    "tools",
+]
 
 [lib]
 name = "cuttle"

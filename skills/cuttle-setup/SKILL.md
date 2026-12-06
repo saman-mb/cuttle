@@ -26,7 +26,7 @@ working cluster with the least destruction to what already exists.
 
 1. **Install** (skip if `cuttle --version` and `litellm --version` work):
    ```bash
-   cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local --force
+   cargo install cuttle-local-llm --root ~/.local --force   # binary is `cuttle`
    uv tool install 'litellm[proxy]'    # add --with 'langfuse>=4.7,<5' if cluster.yaml uses Langfuse callbacks
    ```
    Engines never ship with cuttle. If the user wants an engine they don't
