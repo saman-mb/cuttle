@@ -1,4 +1,5 @@
 """Process manager: detached spawn, pidfile adopt, guarded stop."""
+import json
 import os
 import signal
 import time
@@ -50,6 +51,32 @@ def test_adopt_rejects_cmdline_mismatch(run_dir):
     # pid alive but arguments don't match → not ours, never signal it
     assert proc.adopt("t-real") is None
     os.kill(info.pid, signal.SIGTERM)  # cleanup by hand
+
+
+def test_adopt_requires_exact_args_not_substring(run_dir):
+    # "sleep 30" is a substring of "sleep 300": substring identity is not
+    # identity. A tampered/stale meta must not adopt a lookalike process.
+    info = proc.spawn("t-sub", ["sleep", "300"])
+    meta = run_dir / "t-sub.json"
+    meta.write_text(meta.read_text().replace('"300"', '"30"'))
+    assert proc.adopt("t-sub") is None
+    os.kill(info.pid, signal.SIGTERM)
+
+
+def test_stop_refuses_foreign_pgid(run_dir):
+    # Identity is the recorded pgid: a pid whose group doesn't match (stale
+    # meta + pid reuse) is not ours — stop must refuse to signal it.
+    info = proc.spawn("t-pgid", ["sleep", "300"])
+    meta = run_dir / "t-pgid.json"
+    data = json.loads(meta.read_text())
+    data["pgid"] = data["pid"] + 1000  # wrong group → not ours
+    meta.write_text(json.dumps(data))
+    proc.stop("t-pgid")  # must refuse, not raise
+    time.sleep(0.3)
+    # the real process was NOT signaled
+    assert proc.running_pid(info.pid)
+    os.kill(info.pid, signal.SIGTERM)  # cleanup by hand
+    time.sleep(0.3)
 
 
 def test_stop_without_process_is_a_noop(run_dir):

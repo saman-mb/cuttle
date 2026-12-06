@@ -64,8 +64,13 @@ def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> Proc
     finally:
         log.close()
     info = ProcInfo(pid=proc_.pid, argv=list(argv), started_ts=time.time())
+    # start_new_session guarantees pgid == pid at spawn; recording it lets
+    # stop() verify the group is still OURS even after exec-wrappers rewrite
+    # the cmdline, and never signal a recycled pid's group.
     _meta_path(name).write_text(
-        json.dumps({"pid": info.pid, "argv": info.argv, "started_ts": info.started_ts})
+        json.dumps(
+            {"pid": info.pid, "pgid": proc_.pid, "argv": info.argv, "started_ts": info.started_ts}
+        )
     )
     return info
 
@@ -83,6 +88,15 @@ def running(name: str) -> bool:
         p = psutil.Process(int(meta["pid"]))
         return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
     except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
+        return False
+
+
+def running_pid(pid: int) -> bool:
+    """Is this raw pid alive? (test/inspection helper)"""
+    try:
+        p = psutil.Process(pid)
+        return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
         return False
 
 
@@ -105,11 +119,12 @@ def refresh_meta(name: str) -> ProcInfo | None:
 
 
 def _live_process(meta: dict[str, Any]) -> psutil.Process | None:
-    """The pid's live process, only if the cmdline matches the record.
+    """The pid's live process, only if the args match the record exactly.
 
     Compares arguments only (argv[1:]): on macOS psutil reports the resolved
     framework binary in argv[0], so the spawn-time executable path never
-    matches. Processes spawned without arguments cannot be safely adopted.
+    matches. Exact equality, never substring: "sleep 30" is not "sleep 300".
+    Processes spawned without arguments cannot be safely adopted.
     """
     try:
         p = psutil.Process(int(meta["pid"]))
@@ -117,7 +132,7 @@ def _live_process(meta: dict[str, Any]) -> psutil.Process | None:
             return None
         live = " ".join(p.cmdline()[1:])
         recorded = " ".join(meta.get("argv", [])[1:])
-        if not recorded or recorded not in live:
+        if not recorded or recorded != live:
             return None
         return p
     except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError, IndexError):
@@ -143,30 +158,42 @@ def alive(name: str) -> bool:
 def stop(name: str, timeout: float = 10.0) -> bool:
     """Terminate a process group we spawned. True when it is gone.
 
-    Acts on the recorded pid's process group — that group was created by our
-    spawn (own session), so group identity is ours even after exec-wrappers
-    rewrite the cmdline. Never touches a pid that is no longer alive.
+    Identity is the recorded pgid (created by our spawn's start_new_session):
+    if the pid now leads a different group — stale meta plus pid reuse — the
+    process is not ours and is never signaled. Legacy meta without a pgid
+    falls back to exact cmdline verification.
     """
     meta = _meta(name)
     if meta:
+        ours = False
         try:
             p = psutil.Process(int(meta["pid"]))
-            if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
-                try:
-                    pgid = os.getpgid(p.pid)
-                    os.killpg(pgid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    p.terminate()
-                try:
-                    p.wait(timeout=timeout)
-                except psutil.TimeoutExpired:
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, UnboundLocalError):
-                        p.kill()
-                    p.wait(timeout=5)
+            alive = p.is_running() and p.status() != psutil.STATUS_ZOMBIE
         except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
-            pass
+            alive = False
+            p = None
+        if alive:
+            if meta.get("pgid"):
+                try:
+                    ours = os.getpgid(p.pid) == int(meta["pgid"])
+                except (ProcessLookupError, PermissionError, OSError):
+                    ours = False
+            else:
+                ours = _live_process(meta) is not None
+        if ours and p is not None:
+            try:
+                pgid = os.getpgid(p.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                p.terminate()
+            try:
+                p.wait(timeout=timeout)
+            except psutil.TimeoutExpired:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, UnboundLocalError):
+                    p.kill()
+                p.wait(timeout=5)
         try:
             _meta_path(name).unlink(missing_ok=True)
         except OSError:
