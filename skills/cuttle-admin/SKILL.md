@@ -86,7 +86,7 @@ runtime promise.
 ```bash
 cuttle upgrade             # latest release: checksum-verified, then swapped in
 cuttle upgrade --check     # is a newer release available?
-cuttle upgrade --version 0.5.0
+cuttle upgrade --version 0.5.1
 cuttle upgrade --rollback  # restore cuttle.prev from the last upgrade
 cuttle apply               # restart the children on the new binary
 ```
