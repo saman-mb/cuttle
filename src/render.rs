@@ -153,6 +153,7 @@ fn filter_fallbacks(
 fn placement_deployment(
     site: &Site,
     name: &str,
+    deployment_name: &str,
     model: &serde_yaml_ng::Mapping,
     placement: &serde_yaml_ng::Mapping,
     host: &str,
@@ -192,7 +193,7 @@ fn placement_deployment(
         .unwrap_or(1);
 
     Ok(json!({
-        "model_name": name,
+        "model_name": deployment_name,
         "litellm_params": {
             "model": format!("openai/{model_id}"),
             "api_base": gateway_url,
@@ -326,11 +327,31 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
                 }));
                 continue;
             }
+            let mut deployments: Vec<(&serde_yaml_ng::Mapping, String)> = Vec::new();
             for placement in site.placements(name) {
                 let backend_name = opt_yaml_str(placement, "backend").unwrap_or_default();
                 for host in resolve_placement_hosts(site, placement, &backend_name) {
-                    model_list.push(placement_deployment(site, name, model, placement, &host)?);
+                    deployments.push((placement, host));
                 }
+            }
+            for (index, (placement, host)) in deployments.iter().enumerate() {
+                // The first host is the default deployment (plain model name).
+                // Every other host gets an alias so the router can pin a
+                // request to the host the memory guard actually approved —
+                // litellm's least-busy would otherwise pick either one.
+                let deployment_name = if index == 0 {
+                    name.to_string()
+                } else {
+                    format!("{name}@{host}")
+                };
+                model_list.push(placement_deployment(
+                    site,
+                    name,
+                    &deployment_name,
+                    model,
+                    placement,
+                    host,
+                )?);
             }
         }
     }

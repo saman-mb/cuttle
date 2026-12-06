@@ -56,6 +56,9 @@ pub struct RouterConfig {
     /// Local-only mode: cloud deployments are not rendered and never routed.
     pub local_only: bool,
     pub cloud_models: std::collections::HashSet<String>,
+    /// Placement hosts per model, in declaration order. The first host is the
+    /// plain deployment name; later hosts are `model@host` aliases.
+    pub model_hosts: HashMap<String, Vec<String>>,
 }
 
 impl RouterConfig {
@@ -196,6 +199,25 @@ impl RouterConfig {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            model_hosts: v
+                .get("model_hosts")
+                .and_then(|x| x.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .map(|(k, val)| {
+                            let hosts = val
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|h| h.as_str().map(ToString::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (k.clone(), hosts)
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -544,18 +566,37 @@ impl RouterService {
         cfg.wait_ms.get("default").copied().unwrap_or(5000)
     }
 
-    async fn preflight(&self, cfg: &RouterConfig, model: &str) -> (bool, String) {
+    /// The deployment name to forward for `model` so litellm serves from the
+    /// host the guard approved. Multi-host models use `model@host`; the first
+    /// host is the plain name.
+    fn pinned_name(cfg: &RouterConfig, model: &str, host: Option<&str>) -> String {
+        let Some(host) = host else {
+            return model.to_string();
+        };
+        let multi = cfg
+            .model_hosts
+            .get(model)
+            .map(|hosts| hosts.len() > 1)
+            .unwrap_or(false);
+        if multi && cfg.model_hosts[model].first().map(String::as_str) != Some(host) {
+            format!("{model}@{host}")
+        } else {
+            model.to_string()
+        }
+    }
+
+    async fn preflight(&self, cfg: &RouterConfig, model: &str) -> (bool, String, Option<String>) {
         let in_tiers = cfg
             .tiers
             .values()
             .any(|members| members.iter().any(|m| m == model));
         if !in_tiers {
-            return (true, "not_in_tiers".to_string());
+            return (true, "not_in_tiers".to_string(), None);
         }
         let wait = Self::wait_for_cfg(cfg, model);
         if wait == 0 {
             self.counters.lock().unwrap().preflight_skip += 1;
-            return (true, "skip".to_string());
+            return (true, "skip".to_string(), None);
         }
         let start = Instant::now();
         let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
@@ -580,14 +621,27 @@ impl RouterService {
         match resp {
             Ok(r) if r.status() == reqwest::StatusCode::OK => {
                 self.counters.lock().unwrap().preflight_ensure += 1;
-                (true, "loaded".to_string())
+                let host = r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("host").and_then(|h| h.as_str()).map(ToString::to_string));
+                (true, "loaded".to_string(), host)
             }
-            Ok(r) => (false, format!("status_{}", r.status().as_u16())),
+            Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
+                let host = r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("host").and_then(|h| h.as_str()).map(ToString::to_string));
+                (true, "loading".to_string(), host)
+            }
+            Ok(r) => (false, format!("status_{}", r.status().as_u16()), None),
             Err(_) => {
                 if cfg.fail_open {
-                    (true, "fail_open".to_string())
+                    (true, "fail_open".to_string(), None)
                 } else {
-                    (false, "controller_unreachable".to_string())
+                    (false, "controller_unreachable".to_string(), None)
                 }
             }
         }
@@ -597,18 +651,22 @@ impl RouterService {
     /// names a model goes through the same controller `ensure` the auto path
     /// uses, so a second window cannot evict a serving model mid-stream.
     /// Returns the refusal response when the guard blocks the request.
-    async fn guard_explicit(&self, cfg: &RouterConfig, model: &str) -> Option<Response> {
+    async fn guard_explicit(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+    ) -> Result<Option<String>, Response> {
         let in_tiers = cfg
             .tiers
             .values()
             .any(|members| members.iter().any(|m| m == model));
         if !in_tiers {
-            return None;
+            return Ok(None);
         }
         let wait = Self::wait_for_cfg(cfg, model);
         if wait == 0 {
             self.counters.lock().unwrap().preflight_skip += 1;
-            return None;
+            return Ok(None);
         }
         let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
         let url = format!("{}/ensure", cfg.controller_url);
@@ -620,39 +678,46 @@ impl RouterService {
             .send()
             .await;
         self.counters.lock().unwrap().preflight_ensure += 1;
+        let host_of = |payload: &Value| {
+            payload
+                .get("host")
+                .and_then(|h| h.as_str())
+                .map(ToString::to_string)
+        };
         match resp {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => None,
+            Ok(r) if r.status() == reqwest::StatusCode::OK => {
+                let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                Ok(host_of(&payload))
+            }
             // Still loading on another placement: the forward waits it out.
-            Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => None,
+            Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
+                let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                Ok(host_of(&payload))
+            }
             Ok(r) => {
                 let status = r.status();
                 let payload = r.json::<Value>().await.unwrap_or_else(|_| {
                     json!({ "error": { "message": format!("controller refused {model}") } })
                 });
-                Some(
-                    (
-                        StatusCode::from_u16(status.as_u16())
-                            .unwrap_or(StatusCode::CONFLICT),
-                        Json(payload),
-                    )
-                        .into_response(),
+                Err((
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::CONFLICT),
+                    Json(payload),
                 )
+                    .into_response())
             }
-            Err(_) if cfg.fail_open => None,
-            Err(_) => Some(
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({
-                        "error": {
-                            "message": format!(
-                                "controller unreachable; cannot verify {model} fits memory"
-                            ),
-                            "type": "guard_unreachable",
-                        }
-                    })),
-                )
-                    .into_response(),
-            ),
+            Err(_) if cfg.fail_open => Ok(None),
+            Err(_) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": format!(
+                            "controller unreachable; cannot verify {model} fits memory"
+                        ),
+                        "type": "guard_unreachable",
+                    }
+                })),
+            )
+                .into_response()),
         }
     }
 
@@ -662,10 +727,22 @@ impl RouterService {
 
     /// Pick a model for the tier that can actually hold `need_tokens`.
     pub async fn pick_model_fit(&self, tier: &str, need_tokens: u64) -> Option<String> {
+        self.pick_model_fit_with_host(tier, need_tokens)
+            .await
+            .map(|(model, _)| model)
+    }
+
+    /// Pick a model and the host the controller approved for it.
+    pub async fn pick_model_fit_with_host(
+        &self,
+        tier: &str,
+        need_tokens: u64,
+    ) -> Option<(String, Option<String>)> {
         let cfg = self.config.read().await.clone();
         for model in tier_candidates(&cfg, tier, need_tokens) {
-            if self.preflight(&cfg, &model).await.0 {
-                return Some(model);
+            let (ok, _reason, host) = self.preflight(&cfg, &model).await;
+            if ok {
+                return Some((model, host));
             }
         }
         None
@@ -726,14 +803,16 @@ impl RouterService {
         let (tier, confidence) = self.classify(prompt).await;
         let cfg = self.config.read().await.clone();
         let need_tokens = estimate_tokens(prompt);
-        let mut model = self.pick_model_fit(&tier, need_tokens).await;
-        if model.is_none() {
+        let mut picked = self.pick_model_fit_with_host(&tier, need_tokens).await;
+        if picked.is_none() {
             if let Some(last_tier) = cfg.tier_order.last() {
                 if let Some(members) = cfg.tiers.get(last_tier) {
-                    model = members.last().cloned();
+                    picked = members.last().cloned().map(|m| (m, None));
                 }
             }
         }
+        let model = picked.as_ref().map(|(m, _)| m.clone());
+        let host = picked.as_ref().and_then(|(_, h)| h.clone());
         let wait_ms = model
             .as_deref()
             .map(|m| Self::wait_for_cfg(&cfg, m))
@@ -753,6 +832,7 @@ impl RouterService {
             "tier": tier,
             "confidence": conf_rounded,
             "model": model,
+            "host": host,
             "preflight": if model.is_some() { "ensure" } else { "unavailable" },
             "wait_ms": wait_ms,
             "fallbacks": fallbacks,
@@ -1071,13 +1151,23 @@ async fn handle_chat_completions(
                 }
             }
         }
-        let refusal = {
+        let pinned = {
             let cfg = st.router.config.read().await;
-            st.router.guard_explicit(&cfg, &model).await
+            match st.router.guard_explicit(&cfg, &model).await {
+                Ok(host) => {
+                    let pinned = RouterService::pinned_name(&cfg, &model, host.as_deref());
+                    (pinned != model).then_some(pinned)
+                }
+                Err(refusal) => {
+                    st.router.counters.lock().unwrap().guard_refusals += 1;
+                    return refusal;
+                }
+            }
         };
-        if let Some(refusal) = refusal {
-            st.router.counters.lock().unwrap().guard_refusals += 1;
-            return refusal;
+        if let Some(pinned) = pinned {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), json!(pinned));
+            }
         }
         st.router.counters.lock().unwrap().passthrough += 1;
         let node = st.router.config.read().await.node_for(&model);
@@ -1091,7 +1181,7 @@ async fn handle_chat_completions(
 
     st.router.counters.lock().unwrap().auto_routed += 1;
     let (tier, _conf) = st.router.classify(&prompt).await;
-    let Some(resolved) = st.router.pick_model_fit(&tier, need_tokens).await else {
+    let Some((resolved, host)) = st.router.pick_model_fit_with_host(&tier, need_tokens).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -1103,8 +1193,12 @@ async fn handle_chat_completions(
         )
             .into_response();
     };
+    let forwarded = {
+        let cfg = st.router.config.read().await;
+        RouterService::pinned_name(&cfg, &resolved, host.as_deref())
+    };
     if let Some(obj) = body.as_object_mut() {
-        obj.insert("model".into(), json!(resolved));
+        obj.insert("model".into(), json!(forwarded));
     }
     st.router
         .log_decision(&prompt, &tier, &resolved, "ensure", &[]);

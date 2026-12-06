@@ -536,3 +536,100 @@ async fn explicit_model_goes_through_the_memory_guard() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
 }
+
+#[tokio::test]
+async fn approved_host_pins_the_deployment() {
+    // The controller approved a host for the request; litellm must not be free
+    // to choose the other deployment. The router forwards `model@host` for
+    // non-default hosts, and the plain name for the first host.
+    let log_path = std::env::temp_dir().join(format!(
+        "cuttle-router-pin-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log_path);
+
+    // Upstream echoes the model name it received.
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            (StatusCode::OK, Json(json!({"echo_model": body["model"]})))
+        }),
+    );
+    let ul = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uport = ul.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(ul, upstream).await;
+    });
+
+    // Controller: first call approves the *second* host, later calls the first.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ctl = Router::new().route(
+        "/ensure",
+        post(move || {
+            let calls = calls.clone();
+            async move {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let host = if n == 0 { "h2" } else { "h1" };
+                (
+                    StatusCode::OK,
+                    Json(json!({"status": "loaded", "host": host})),
+                )
+            }
+        }),
+    );
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cport = cl.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(cl, ctl).await;
+    });
+
+    let mut cfg = router_config_fixture("", "");
+    cfg["controller_url"] = json!(format!("http://127.0.0.1:{cport}"));
+    cfg["model_hosts"] = json!({"mid": ["h1", "h2"]});
+
+    let _g = ENV_LOCK.lock().await;
+    std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+    let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
+
+    let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rport = rl.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(rl, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = |model: &'static str| {
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://127.0.0.1:{rport}/v1/chat/completions"))
+                .json(&json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Approved host is the second placement → alias.
+    let body = request("mid").await;
+    assert_eq!(body["echo_model"], "mid@h2", "{body}");
+
+    // Approved host is the first placement → plain name.
+    let body = request("mid").await;
+    assert_eq!(body["echo_model"], "mid", "{body}");
+
+    // A model with one host is never aliased, even if the controller reports one.
+    let body = request("small").await;
+    assert_eq!(body["echo_model"], "small", "{body}");
+}

@@ -215,6 +215,7 @@ pub fn routing_config(site: &Site) -> Value {
         .unwrap_or(Value::Null);
 
     let mut model_nodes = Map::new();
+    let mut model_hosts = Map::new();
     let mut contexts = Map::new();
     let mut cloud_models: Vec<Value> = Vec::new();
     let local_only = site
@@ -249,6 +250,22 @@ pub fn routing_config(site: &Site) -> Value {
                     }
                 });
             model_nodes.insert(model_name.to_string(), Value::String(host));
+            // Every placement host, in declaration order. The renderer names
+            // the first deployment plainly and aliases the rest `model@host`;
+            // the router uses this order to pin a request to the approved host.
+            let hosts: Vec<Value> = site
+                .placements(model_name)
+                .iter()
+                .filter_map(|p| p.get(YamlValue::from("host")).and_then(|v| v.as_str()))
+                .fold(Vec::new(), |mut acc, h| {
+                    if !acc.iter().any(|v: &Value| v.as_str() == Some(h)) {
+                        acc.push(Value::String(h.to_string()));
+                    }
+                    acc
+                });
+            if !hosts.is_empty() {
+                model_hosts.insert(model_name.to_string(), Value::Array(hosts));
+            }
 
             let declared = mv
                 .get(YamlValue::from("context"))
@@ -280,6 +297,7 @@ pub fn routing_config(site: &Site) -> Value {
         "decisioning_api_key": decisioning_api_key,
         "decisioning_api_key_env": decisioning_api_key_env,
         "model_nodes": Value::Object(model_nodes),
+        "model_hosts": Value::Object(model_hosts),
         "contexts": Value::Object(contexts),
         "local_only": Value::Bool(local_only),
         "cloud_models": Value::Array(cloud_models),

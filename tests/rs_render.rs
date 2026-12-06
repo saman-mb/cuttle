@@ -47,11 +47,25 @@ fn render_litellm_matches_python_contract() {
     assert!(names.contains("inkling-2-mini"));
     assert!(names.contains("cloud-qwen4-max"));
 
+    // Two placements, two distinct deployment names: the first host keeps the
+    // plain name, the second is a `model@host` alias the router can pin to.
     let qwen4: Vec<_> = model_list
         .iter()
-        .filter(|e| e["model_name"].as_str() == Some("qwen4-35b"))
+        .filter(|e| {
+            e["model_name"]
+                .as_str()
+                .is_some_and(|n| n == "qwen4-35b" || n.starts_with("qwen4-35b@"))
+        })
         .collect();
     assert_eq!(qwen4.len(), 2);
+    assert!(names.contains("qwen4-35b@framework"), "{names:?}");
+    assert_eq!(
+        model_list
+            .iter()
+            .filter(|e| e["model_name"].as_str() == Some("qwen4-35b"))
+            .count(),
+        1
+    );
 
     let fallbacks = config["litellm_settings"]["fallbacks"].as_array().unwrap();
     assert!(fallbacks
@@ -301,4 +315,64 @@ fn local_only_keeps_loopback_callbacks_and_drops_remote_ones() {
         "no LANGFUSE_HOST means litellm would default to the cloud"
     );
     let _ = site;
+}
+
+#[test]
+fn multi_host_model_gets_a_pinnable_alias_per_host() {
+    // Two placements for one model must not collapse into two deployments with
+    // the same name: litellm's least-busy would pick either one, ignoring the
+    // controller's memory-aware host choice. The first host keeps the plain
+    // name; later hosts get `model@host` so the router can pin.
+    let mut site = load_site(example("single-mac")).unwrap();
+    if let Some(root) = site.raw.as_mapping_mut() {
+        // Add a second host with an omlx backend.
+        let hosts = root
+            .get_mut(YamlValue::from("hosts"))
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap();
+        hosts.insert(
+            YamlValue::from("second"),
+            serde_yaml_ng::from_str(
+                "os: linux\nmemory_gb: 64\nbackend:\n  omlx:\n    gateway_url: http://10.0.0.51:8000/v1\n    control_url: http://10.0.0.51:8000\n",
+            )
+            .unwrap(),
+        );
+        // Give an existing model a second placement.
+        let models = root
+            .get_mut(YamlValue::from("models"))
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap();
+        let m = models
+            .get_mut(YamlValue::from("qwen4-35b"))
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap();
+        m.insert(
+            YamlValue::from("placements"),
+            serde_yaml_ng::from_str(
+                "- host: studio\n  backend: omlx\n  model_id: Qwen4-35B-A3B-oQ4e-mtp\n- host: second\n  backend: omlx\n  model_id: Qwen4-35B-A3B-oQ4e-mtp\n",
+            )
+            .unwrap(),
+        );
+    }
+    let cfg = render_litellm(&site).unwrap();
+    let names: Vec<&str> = cfg["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["model_name"].as_str())
+        .collect();
+    assert!(names.contains(&"qwen4-35b"), "{names:?}");
+    assert!(
+        names.contains(&"qwen4-35b@second"),
+        "later hosts need a distinct deployment name: {names:?}"
+    );
+    // Single-placement models are untouched: no aliases at all.
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("glm-4.7-flash")).count(),
+        1,
+        "{names:?}"
+    );
 }
