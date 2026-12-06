@@ -29,7 +29,7 @@ cuttle = "cuttle.cli:main"
 include = ["cuttle*"]
 
 [tool.setuptools.package-data]
-cuttle = ["harness/*.ts", "dashboard/templates/*.html", "dashboard/static/*", "dashboard/static/fonts/*"]
+cuttle = ["harness/*.ts", "dashboard/templates/*.html", "dashboard/static/*", "dashboard/static/fonts/*", "tui/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

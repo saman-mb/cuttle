@@ -226,3 +226,29 @@ def test_no_shadowing_of_textual_internals():
     own = {n for n in vars(CuttleTop) if not n.startswith("__") and n not in vars(App)}
     collisions = own & assigned
     assert not collisions, f"CuttleTop names Textual assigns on the instance: {collisions}"
+
+
+def test_every_package_data_file_is_declared():
+    """Regression: mascot_map.json (and any other non-Python data file the
+    package reads at runtime) must be covered by setuptools package-data —
+    the dev checkout always has it, an installed wheel doesn't, and the TUI
+    crashed with FileNotFoundError in the uv tool env."""
+    import fnmatch
+    import sys
+    import tomllib
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    data = tomllib.loads((root / "pyproject.toml").read_text())
+    globs = data["tool"]["setuptools"]["package-data"]["cuttle"]
+
+    pkg = root / "cuttle"
+    undeclared = [
+        str(rel.relative_to(pkg))
+        for rel in sorted(pkg.rglob("*"))
+        if rel.is_file()
+        and rel.suffix != ".py"
+        and "__pycache__" not in rel.parts
+        and not any(fnmatch.fnmatch(str(rel.relative_to(pkg)), g) for g in globs)
+    ]
+    assert not undeclared, f"data files not in package-data: {undeclared}"
