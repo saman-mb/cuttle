@@ -26,7 +26,8 @@ def test_install_writes_launchd_plist(fake_home):
     assert "<key>KeepAlive</key><true/>" in text
     assert "<string>daemon</string>" in text
     assert "<string>run</string>" in text
-    assert str(fake_home) in text  # WorkingDirectory
+    assert str(fake_home) in text  # WorkingDirectory + log paths absolute
+    assert "~/" not in text  # launchd never expands ~
 
 
 @pytest.mark.skipif(platform.system() != "Darwin", reason="macOS uninstall")

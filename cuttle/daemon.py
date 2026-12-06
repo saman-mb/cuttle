@@ -307,6 +307,7 @@ def _service_paths() -> tuple[Path, Path]:
 
 
 def _launchd_plist(cluster_dir: str, py: str) -> str:
+    logs = (Path.home() / ".cuttle" / "logs").resolve()
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -323,8 +324,8 @@ def _launchd_plist(cluster_dir: str, py: str) -> str:
     <key>WorkingDirectory</key><string>{cluster_dir}</string>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
-    <key>StandardOutPath</key><string>~/.cuttle/logs/cuttled.out</string>
-    <key>StandardErrorPath</key><string>~/.cuttle/logs/cuttled.err</string>
+    <key>StandardOutPath</key><string>{logs}/cuttled.out</string>
+    <key>StandardErrorPath</key><string>{logs}/cuttled.err</string>
 </dict>
 </plist>
 """
