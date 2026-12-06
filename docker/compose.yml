@@ -18,7 +18,7 @@ services:
       litellm:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/healthz', timeout=2)"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4000/healthz"]
       interval: 10s
       timeout: 3s
       retries: 6
@@ -58,7 +58,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/healthz', timeout=2)"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8099/healthz"]
       interval: 10s
       timeout: 3s
       retries: 6
@@ -97,7 +97,7 @@ services:
       router:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2)"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/"]
       interval: 10s
       timeout: 3s
       retries: 6

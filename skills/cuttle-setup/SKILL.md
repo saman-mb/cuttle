@@ -24,10 +24,10 @@ working cluster with the least destruction to what already exists.
 
 ## Steps
 
-1. **Install** (skip if `cuttle --version` works):
+1. **Install** (skip if `cuttle --version` and `litellm --version` work):
    ```bash
-   curl -LsSf https://astral.sh/uv/install.sh | sh
-   uv tool install --force cuttle --from "cuttle[native,tui] @ git+https://github.com/saman-mb/cuttle.git"
+   cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local --force
+   uv tool install 'litellm[proxy]'    # add --with 'langfuse>=4.7,<5' if cluster.yaml uses Langfuse callbacks
    ```
    Engines never ship with cuttle. If the user wants an engine they don't
    have, offer: Ollama (its official installer), or plain llama.cpp via

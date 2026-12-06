@@ -1,0 +1,1205 @@
+use chrono::{DateTime, NaiveDateTime, Utc};
+use futures_util::future::join_all;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, RwLock};
+
+use crate::controller::adapters::{adapter_for, Adapter, BackendActivity, BackendModel};
+use crate::proc;
+
+pub type PortBusyFn = Arc<dyn Fn(u16) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct ControllerConfig {
+    pub raw: Value,
+    pub models: Map<String, Value>,
+    pub idle_minutes: f64,
+    pub headroom_gb: f64,
+    pub sweep_seconds: f64,
+    pub wait_ms_default: u64,
+}
+
+impl ControllerConfig {
+    pub fn from_value(raw: Value) -> Self {
+        let models = raw
+            .get("models")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let idle_minutes = raw
+            .get("idle_minutes")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(15.0);
+        let headroom_gb = raw
+            .get("headroom_gb")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(8.0);
+        let sweep_seconds = raw
+            .get("sweep_seconds")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(60.0);
+        let wait_ms_default = raw
+            .get("wait_ms")
+            .and_then(|w| w.get("normal"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(6000);
+        Self {
+            raw,
+            models,
+            idle_minutes,
+            headroom_gb,
+            sweep_seconds,
+            wait_ms_default,
+        }
+    }
+}
+
+pub fn parse_ts(value: Option<&Value>) -> Option<f64> {
+    let val = value?;
+    if val.is_null() {
+        return None;
+    }
+    if let Some(n) = val.as_f64() {
+        return Some(n);
+    }
+    let s = val.as_str()?.trim();
+    if let Ok(n) = s.parse::<f64>() {
+        return Some(n);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp() as f64);
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).timestamp() as f64);
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).timestamp() as f64);
+    }
+    None
+}
+
+fn default_port_busy(port: u16) -> bool {
+    let Ok(out) = Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:ESTABLISHED"])
+        .output()
+    else {
+        return false;
+    };
+    !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+fn now_ts() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn is_supervised(placement: &Value) -> bool {
+    placement.get("kind").and_then(|v| v.as_str()) == Some("supervised")
+}
+
+fn supervised_name(placement: &Value) -> String {
+    let host = placement
+        .get("host")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let backend = placement
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    format!("{host}-{backend}")
+}
+
+pub struct Controller {
+    config: RwLock<ControllerConfig>,
+    client: reqwest::Client,
+    port_busy: PortBusyFn,
+    model_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl Controller {
+    pub fn new(config: Value) -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        Self {
+            config: RwLock::new(ControllerConfig::from_value(config)),
+            client,
+            port_busy: Arc::new(default_port_busy),
+            model_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_port_busy(config: Value, port_busy: PortBusyFn) -> Self {
+        let mut ctl = Self::new(config);
+        ctl.port_busy = port_busy;
+        ctl
+    }
+
+    pub async fn config_snapshot(&self) -> ControllerConfig {
+        self.config.read().await.clone()
+    }
+
+    pub async fn reload(&self, config: Value) {
+        let mut guard = self.config.write().await;
+        *guard = ControllerConfig::from_value(config);
+    }
+
+    async fn model_lock(&self, model: &str) -> Arc<Mutex<()>> {
+        let mut map = self.model_locks.lock().await;
+        map.entry(model.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn adapter_for(&self, placement: &Value) -> Box<dyn Adapter> {
+        if is_supervised(placement) {
+            return adapter_for("supervised");
+        }
+        let backend = placement
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("generic");
+        adapter_for(backend)
+    }
+
+    pub async fn state(&self) -> Value {
+        let cfg = self.config_snapshot().await;
+        let mut unique_backends: Vec<(String, Value)> = Vec::new();
+        let mut seen = HashSet::new();
+
+        for model in cfg.models.values() {
+            let Some(placements) = model.get("placements").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for p in placements {
+                let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                let key = format!("{host}/{backend}");
+                if seen.insert(key.clone()) {
+                    unique_backends.push((key, p.clone()));
+                }
+            }
+        }
+
+        let futs = unique_backends.into_iter().map(|(key, p)| {
+            let client = self.client.clone();
+            let adapter = self.adapter_for(&p);
+            let sup = is_supervised(&p);
+            let sup_name = supervised_name(&p);
+            let host = p
+                .get("host")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let backend = p
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let control_url = p
+                .get("control_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            async move {
+                let caps = adapter.capabilities();
+                let mut entry = Map::new();
+                entry.insert("host".into(), json!(host));
+                entry.insert("backend".into(), json!(backend.clone()));
+                entry.insert("control_url".into(), json!(control_url.clone()));
+                entry.insert("models".into(), json!([]));
+                entry.insert("error".into(), Value::Null);
+                entry.insert(
+                    "capabilities".into(),
+                    if sup {
+                        json!({"load": true, "unload": true, "supervise": true})
+                    } else {
+                        json!({
+                            "load": caps.supports_ensure,
+                            "unload": caps.supports_unload,
+                            "supervise": false,
+                        })
+                    },
+                );
+
+                if sup {
+                    let info = proc::adopt(&sup_name);
+                    match info {
+                        Some(i) => {
+                            entry.insert("pid".into(), json!(i.pid));
+                            let up = (now_ts() - i.started_ts).max(0.0) as i64;
+                            entry.insert("uptime_s".into(), json!(up));
+                        }
+                        None => {
+                            entry.insert("pid".into(), Value::Null);
+                            entry.insert("uptime_s".into(), json!(0));
+                        }
+                    }
+                }
+
+                match adapter.models(&client, &control_url).await {
+                    Ok(models) => {
+                        let loaded: Vec<Value> = models
+                            .into_iter()
+                            .filter(|m| m.loaded)
+                            .map(|m| {
+                                let gb = ((m.size_bytes as f64 / 1024_f64.powi(3)) * 10.0).round()
+                                    / 10.0;
+                                json!({ "id": m.id, "size_gb": gb })
+                            })
+                            .collect();
+                        entry.insert("models".into(), Value::Array(loaded));
+                    }
+                    Err(err) => {
+                        entry.insert("error".into(), json!(err.to_string()));
+                    }
+                }
+
+                if backend == "omlx" {
+                    if let Ok(act) = adapter.activity(&client, &control_url).await {
+                        if act.max_bytes > 0 {
+                            let used_gb =
+                                ((act.used_bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
+                            let max_gb =
+                                ((act.max_bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
+                            entry.insert("used_gb".into(), json!(used_gb));
+                            entry.insert("max_gb".into(), json!(max_gb));
+                        }
+                        entry.insert("active_requests".into(), json!(act.active_requests));
+                        entry.insert("pressure".into(), json!(act.pressure));
+                    }
+                }
+
+                (key, Value::Object(entry))
+            }
+        });
+
+        let results = join_all(futs).await;
+        let mut backends_map = Map::new();
+        for (k, v) in results {
+            backends_map.insert(k, v);
+        }
+
+        let mut models_out = Map::new();
+        for (name, m) in &cfg.models {
+            let mem = m.get("memory_gb").cloned().unwrap_or(Value::Null);
+            let cloud = m.get("cloud").and_then(|v| v.as_bool()).unwrap_or(false);
+            let placements_out: Vec<Value> = m
+                .get("placements")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|p| {
+                            let mut obj = Map::new();
+                            obj.insert("host".into(), p.get("host").cloned().unwrap_or(Value::Null));
+                            obj.insert(
+                                "backend".into(),
+                                p.get("backend").cloned().unwrap_or(Value::Null),
+                            );
+                            obj.insert(
+                                "model_id".into(),
+                                p.get("model_id").cloned().unwrap_or(Value::Null),
+                            );
+                            obj.insert(
+                                "manual".into(),
+                                json!(p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false)),
+                            );
+                            if let Some(k) = p.get("kind") {
+                                obj.insert("kind".into(), k.clone());
+                            }
+                            Value::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut m_entry = Map::new();
+            m_entry.insert("memory_gb".into(), mem);
+            if cloud {
+                m_entry.insert("cloud".into(), json!(true));
+            }
+            m_entry.insert("placements".into(), Value::Array(placements_out));
+            models_out.insert(name.clone(), Value::Object(m_entry));
+        }
+
+        json!({
+            "ts": now_ts(),
+            "idle_minutes": cfg.idle_minutes,
+            "headroom_gb": cfg.headroom_gb,
+            "backends": Value::Object(backends_map),
+            "models": Value::Object(models_out),
+        })
+    }
+
+    pub async fn ensure(
+        &self,
+        model: &str,
+        wait_ms: Option<u64>,
+        check_only: bool,
+    ) -> (u16, Value) {
+        let lock = self.model_lock(model).await;
+        let _guard = lock.lock().await;
+
+        let cfg = self.config_snapshot().await;
+        let Some(model_obj) = cfg.models.get(model) else {
+            return (404, json!({ "error": format!("unknown model {model}") }));
+        };
+        let wait = wait_ms.unwrap_or(cfg.wait_ms_default);
+        let placements = model_obj
+            .get("placements")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        if placements.is_empty() {
+            return (
+                200,
+                json!({ "model": model, "status": "cloud_or_unmanaged" }),
+            );
+        }
+
+        if check_only {
+            let mut errors = Vec::new();
+            for p in &placements {
+                let adapter = self.adapter_for(p);
+                let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+                let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                match adapter.available(&self.client, base).await {
+                    Ok(avail) => {
+                        if avail.iter().any(|id| id == model_id) {
+                            let loaded = adapter
+                                .models(&self.client, base)
+                                .await
+                                .map(|ms| ms.into_iter().any(|m| m.id == model_id && m.loaded))
+                                .unwrap_or(false);
+                            return (
+                                200,
+                                json!({
+                                    "model": model,
+                                    "backend": backend,
+                                    "status": if loaded { "loaded" } else { "available" },
+                                }),
+                            );
+                        }
+                    }
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            let mut detail = Map::new();
+            detail.insert("model".into(), json!(model));
+            detail.insert("status".into(), json!("unavailable"));
+            if !errors.is_empty() {
+                detail.insert("errors".into(), json!(errors));
+            }
+            return (409, Value::Object(detail));
+        }
+
+        for p in &placements {
+            if p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            if is_supervised(p) {
+                return self.ensure_supervised(p, wait).await;
+            }
+            let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+            let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+            let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+            if backend == "omlx" {
+                return self.ensure_omlx(p, model_id, wait, cfg.headroom_gb).await;
+            }
+            let adapter = self.adapter_for(p);
+            let avail = match adapter.available(&self.client, base).await {
+                Ok(a) => a,
+                Err(e) => {
+                    return (
+                        503,
+                        json!({ "model": model, "backend": backend, "error": e.to_string() }),
+                    )
+                }
+            };
+            if avail.iter().any(|id| id == model_id) {
+                let loaded = adapter
+                    .models(&self.client, base)
+                    .await
+                    .map(|ms| ms.into_iter().any(|m| m.id == model_id && m.loaded))
+                    .unwrap_or(false);
+                return (
+                    200,
+                    json!({
+                        "model": model,
+                        "backend": backend,
+                        "status": if loaded { "loaded" } else { "available" },
+                    }),
+                );
+            }
+            return (
+                409,
+                json!({
+                    "model": model,
+                    "backend": backend,
+                    "status": "unavailable",
+                    "error": format!("{backend} does not list model {model_id}"),
+                }),
+            );
+        }
+
+        (
+            409,
+            json!({
+                "model": model,
+                "status": "no_controllable_placement",
+                "error": "no backend can load this model",
+            }),
+        )
+    }
+
+    async fn ensure_supervised(&self, placement: &Value, wait_ms: u64) -> (u16, Value) {
+        let base = placement
+            .get("control_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let port = placement
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u16;
+        let model_id = placement
+            .get("model_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let backend = placement
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let cmd_template = placement
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let name = supervised_name(placement);
+        let sup = adapter_for("supervised");
+
+        let (avail, probe_ok) = match sup.available(&self.client, base).await {
+            Ok(a) => (a, true),
+            Err(_) => (Vec::new(), false),
+        };
+
+        if probe_ok && avail.iter().any(|id| id == model_id) {
+            let info = proc::adopt(&name);
+            return (
+                200,
+                json!({
+                    "model": model_id,
+                    "backend": backend,
+                    "status": "loaded",
+                    "pid": info.map(|i| i.pid),
+                }),
+            );
+        }
+
+        if proc::running(&name) && probe_ok && !avail.is_empty() {
+            if (self.port_busy)(port) {
+                return (
+                    409,
+                    json!({
+                        "model": model_id,
+                        "backend": backend,
+                        "error": "busy: live connections on the engine port; refusing to swap",
+                    }),
+                );
+            }
+            proc::stop(&name, Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        if !proc::running(&name) {
+            let expanded = cmd_template
+                .replace("{model_id}", model_id)
+                .replace("{port}", &port.to_string());
+            let Some(argv) = shlex::split(&expanded) else {
+                return (
+                    500,
+                    json!({
+                        "model": model_id,
+                        "backend": backend,
+                        "status": "failed",
+                        "error": format!("invalid supervised command syntax: {expanded}"),
+                    }),
+                );
+            };
+            if let Err(err) = proc::spawn(&name, &argv, None) {
+                return (
+                    500,
+                    json!({
+                        "model": model_id,
+                        "backend": backend,
+                        "status": "failed",
+                        "error": err.to_string(),
+                    }),
+                );
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(wait_ms.max(3000));
+        while Instant::now() < deadline {
+            if let Ok(list) = sup.available(&self.client, base).await {
+                if list.iter().any(|id| id == model_id) {
+                    proc::refresh_meta(&name);
+                    let info = proc::adopt(&name);
+                    return (
+                        200,
+                        json!({
+                            "model": model_id,
+                            "backend": backend,
+                            "status": "loaded",
+                            "pid": info.map(|i| i.pid),
+                        }),
+                    );
+                }
+            }
+            if !proc::running(&name) {
+                let tail = proc::log_tail(&name, 400);
+                return (
+                    500,
+                    json!({
+                        "model": model_id,
+                        "backend": backend,
+                        "status": "failed",
+                        "error": format!("engine process exited during startup: {tail}"),
+                    }),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        (
+            202,
+            json!({ "model": model_id, "backend": backend, "status": "loading" }),
+        )
+    }
+
+    async fn ensure_omlx(
+        &self,
+        placement: &Value,
+        model_id: &str,
+        wait_ms: u64,
+        headroom_gb: f64,
+    ) -> (u16, Value) {
+        let base = placement
+            .get("control_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let omlx = adapter_for("omlx");
+        let models = match omlx.models(&self.client, base).await {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    503,
+                    json!({ "model": model_id, "backend": "omlx", "error": e.to_string() }),
+                )
+            }
+        };
+        let Some(target) = models.iter().find(|m| m.id == model_id).cloned() else {
+            return (
+                404,
+                json!({ "model": model_id, "backend": "omlx", "error": "unknown model" }),
+            );
+        };
+        if target.loaded {
+            return (
+                200,
+                json!({ "model": model_id, "backend": "omlx", "status": "loaded" }),
+            );
+        }
+        if target.loading {
+            return (
+                202,
+                json!({ "model": model_id, "backend": "omlx", "status": "loading" }),
+            );
+        }
+
+        let act = match omlx.activity(&self.client, base).await {
+            Ok(a) => a,
+            Err(e) => {
+                return (
+                    503,
+                    json!({ "model": model_id, "backend": "omlx", "error": e.to_string() }),
+                )
+            }
+        };
+        let ceiling = act.max_bytes;
+        let mut evicted: Vec<String> = Vec::new();
+        let busy_models = active_model_ids(&act);
+
+        let solo = ceiling > 0 && (target.size_bytes as f64) > (ceiling as f64) * 0.6;
+        let headroom_bytes = (headroom_gb * 1024_f64.powi(3)) as u64;
+
+        if solo {
+            if !busy_models.is_empty() {
+                return (
+                    409,
+                    json!({
+                        "model": model_id,
+                        "backend": "omlx",
+                        "error": "busy: solo model requires all memory; other models have active requests",
+                        "busy_models": busy_models,
+                    }),
+                );
+            }
+            for m in &models {
+                if m.loaded && m.id != model_id && !m.pinned && !m.is_default
+                    && omlx.unload(&self.client, base, &m.id).await.is_ok()
+                {
+                    evicted.push(m.id.clone());
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } else if ceiling > 0 {
+            let total_needed = act
+                .used_bytes
+                .saturating_add(target.size_bytes)
+                .saturating_add(headroom_bytes);
+            if total_needed > ceiling {
+                if !busy_models.is_empty() {
+                    return (
+                        409,
+                        json!({
+                            "model": model_id,
+                            "backend": "omlx",
+                            "error": "busy: active requests on other models; cannot evict",
+                            "busy_models": busy_models,
+                        }),
+                    );
+                }
+                let mut candidates: Vec<BackendModel> = models
+                    .iter()
+                    .filter(|m| m.loaded && m.id != model_id && !m.pinned && !m.is_default)
+                    .cloned()
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    let ta = parse_ts(a.last_access.as_ref()).unwrap_or(0.0);
+                    let tb = parse_ts(b.last_access.as_ref()).unwrap_or(0.0);
+                    ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut used = act.used_bytes;
+                for m in candidates {
+                    if used
+                        .saturating_add(target.size_bytes)
+                        .saturating_add(headroom_bytes)
+                        <= ceiling
+                    {
+                        break;
+                    }
+                    if omlx.unload(&self.client, base, &m.id).await.is_ok() {
+                        used = used.saturating_sub(m.size_bytes);
+                        evicted.push(m.id);
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = omlx.load(&self.client, base, model_id).await {
+            return (
+                500,
+                json!({
+                    "model": model_id,
+                    "backend": "omlx",
+                    "status": "failed",
+                    "evicted": evicted,
+                    "error": e.to_string(),
+                }),
+            );
+        }
+
+        let end = Instant::now() + Duration::from_millis(wait_ms);
+        while Instant::now() < end {
+            if let Ok(cur_models) = omlx.models(&self.client, base).await {
+                if let Some(cur) = cur_models.into_iter().find(|m| m.id == model_id) {
+                    if cur.loaded {
+                        return (
+                            200,
+                            json!({
+                                "model": model_id,
+                                "backend": "omlx",
+                                "status": "loaded",
+                                "evicted": evicted,
+                                "solo": solo,
+                            }),
+                        );
+                    }
+                    if !cur.loading {
+                        return (
+                            500,
+                            json!({
+                                "model": model_id,
+                                "backend": "omlx",
+                                "status": "failed",
+                                "evicted": evicted,
+                                "solo": solo,
+                            }),
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        (
+            202,
+            json!({
+                "model": model_id,
+                "backend": "omlx",
+                "status": "loading",
+                "evicted": evicted,
+                "solo": solo,
+            }),
+        )
+    }
+
+    pub async fn unload(&self, model: &str) -> (u16, Value) {
+        let lock = self.model_lock(model).await;
+        let _guard = lock.lock().await;
+
+        let cfg = self.config_snapshot().await;
+        let Some(model_obj) = cfg.models.get(model) else {
+            return (404, json!({ "error": format!("unknown model {model}") }));
+        };
+        let placements = model_obj
+            .get("placements")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        for p in &placements {
+            let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+            let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+            let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+
+            if is_supervised(p) {
+                let name = supervised_name(p);
+                if !proc::running(&name) {
+                    return (200, json!({ "model": model, "status": "not_loaded" }));
+                }
+                let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                if (self.port_busy)(port) {
+                    return (
+                        409,
+                        json!({
+                            "model": model,
+                            "error": "busy: live connections on the engine port; refusing to unload",
+                        }),
+                    );
+                }
+                proc::stop(&name, Duration::from_secs(10));
+                return (
+                    200,
+                    json!({ "model": model, "status": "unloaded", "backend": backend }),
+                );
+            }
+
+            let adapter = adapter_for(backend);
+            if !adapter.capabilities().supports_unload {
+                continue;
+            }
+
+            if backend != "omlx" {
+                let models = match adapter.models(&self.client, base).await {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        return (
+                            503,
+                            json!({
+                                "model": model,
+                                "error": format!("cannot verify model state; refusing to unload ({e})"),
+                            }),
+                        )
+                    }
+                };
+                if !models.iter().any(|m| m.loaded && m.id == model_id) {
+                    return (200, json!({ "model": model, "status": "not_loaded" }));
+                }
+                return match adapter.unload(&self.client, base, model_id).await {
+                    Ok(()) => (
+                        200,
+                        json!({ "model": model, "status": "unloaded", "backend": backend }),
+                    ),
+                    Err(e) => (500, json!({ "model": model, "error": e.to_string() })),
+                };
+            }
+
+            // oMLX fail-closed busy check
+            let models = match adapter.models(&self.client, base).await {
+                Ok(ms) => ms,
+                Err(e) => {
+                    return (
+                        503,
+                        json!({
+                            "model": model,
+                            "error": format!("cannot verify model is idle; refusing to unload ({e})"),
+                        }),
+                    )
+                }
+            };
+            if !models.iter().any(|m| m.loaded && m.id == model_id) {
+                return (
+                    200,
+                    json!({ "model": model, "status": "not_loaded", "backend": "omlx" }),
+                );
+            }
+            let act = match adapter.activity(&self.client, base).await {
+                Ok(a) => a,
+                Err(e) => {
+                    return (
+                        503,
+                        json!({
+                            "model": model,
+                            "error": format!("cannot verify model is idle; refusing to unload ({e})"),
+                        }),
+                    )
+                }
+            };
+            let per_model = act
+                .raw
+                .get("models")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|am| am.get("id").and_then(|v| v.as_str()) == Some(model_id))
+                });
+            match per_model {
+                Some(am) => {
+                    let reqs = am
+                        .get("active_requests")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if reqs > 0 {
+                        return (
+                            409,
+                            json!({
+                                "model": model,
+                                "error": "busy: model has active requests; refusing to unload",
+                                "active_requests": reqs,
+                            }),
+                        );
+                    }
+                }
+                None => {
+                    if act.active_requests > 0 {
+                        return (
+                            409,
+                            json!({
+                                "model": model,
+                                "error": "busy: global active requests present; refusing to unload",
+                                "active_requests": act.active_requests,
+                            }),
+                        );
+                    }
+                }
+            }
+
+            return match adapter.unload(&self.client, base, model_id).await {
+                Ok(()) => (200, json!({ "model": model, "status": "unloaded" })),
+                Err(e) => (500, json!({ "model": model, "error": e.to_string() })),
+            };
+        }
+
+        (
+            409,
+            json!({
+                "model": model,
+                "error": "no controllable placement: backend cannot unload models",
+            }),
+        )
+    }
+
+    pub async fn sweep(&self, idle_minutes: Option<f64>) -> Value {
+        let cfg = self.config_snapshot().await;
+        let idle = idle_minutes.unwrap_or(cfg.idle_minutes);
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut unloaded: Vec<Value> = Vec::new();
+        let now = now_ts();
+        let id_map = build_id_map(&cfg.models);
+
+        for model in cfg.models.values() {
+            let Some(placements) = model.get("placements").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for p in placements {
+                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+                if !seen.insert((backend.to_string(), base.to_string())) {
+                    continue;
+                }
+                if is_supervised(p) {
+                    continue;
+                }
+                let adapter = adapter_for(backend);
+                if !adapter.capabilities().supports_unload {
+                    continue;
+                }
+
+                if backend == "llama_swap" {
+                    match adapter.models(&self.client, base).await {
+                        Ok(ms) => {
+                            for m in ms {
+                                if !m.loaded {
+                                    continue;
+                                }
+                                match adapter.unload(&self.client, base, &m.id).await {
+                                    Ok(()) => {
+                                        let (name, mem) = id_map
+                                            .get(&(backend.to_string(), m.id.clone()))
+                                            .cloned()
+                                            .unwrap_or_else(|| (m.id.clone(), Value::Null));
+                                        unloaded.push(json!({
+                                            "id": m.id,
+                                            "model": name,
+                                            "memory_gb": mem,
+                                            "reason": "swappable",
+                                        }));
+                                    }
+                                    Err(e) => unloaded.push(json!({ "id": m.id, "error": e.to_string() })),
+                                }
+                            }
+                        }
+                        Err(e) => unloaded.push(json!({ "backend": base, "error": e.to_string() })),
+                    }
+                    continue;
+                }
+
+                if backend != "omlx" {
+                    continue;
+                }
+
+                let act = match adapter.activity(&self.client, base).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        unloaded.push(json!({ "backend": base, "error": e.to_string() }));
+                        continue;
+                    }
+                };
+                let busy_ids = active_model_ids(&act);
+                if !busy_ids.is_empty() {
+                    continue;
+                }
+                match adapter.models(&self.client, base).await {
+                    Ok(ms) => {
+                        for m in ms {
+                            if !m.loaded || m.pinned || m.is_default {
+                                continue;
+                            }
+                            if busy_ids.iter().any(|b| b == &m.id) {
+                                continue;
+                            }
+                            if let Some(ts) = parse_ts(m.last_access.as_ref()) {
+                                if now - ts > idle * 60.0 {
+                                    match adapter.unload(&self.client, base, &m.id).await {
+                                        Ok(()) => {
+                                            let (name, mem) = id_map
+                                                .get(&(backend.to_string(), m.id.clone()))
+                                                .cloned()
+                                                .unwrap_or_else(|| (m.id.clone(), Value::Null));
+                                            unloaded.push(json!({
+                                                "id": m.id,
+                                                "model": name,
+                                                "memory_gb": mem,
+                                                "idle_s": (now - ts) as i64,
+                                            }));
+                                        }
+                                        Err(e) => unloaded.push(json!({ "id": m.id, "error": e.to_string() })),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => unloaded.push(json!({ "backend": base, "error": e.to_string() })),
+                }
+            }
+        }
+
+        json!({ "unloaded": unloaded, "idle_minutes": idle })
+    }
+
+    pub async fn unload_all(&self) -> Value {
+        let cfg = self.config_snapshot().await;
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut unloaded: Vec<Value> = Vec::new();
+        let mut busy: Vec<Value> = Vec::new();
+        let mut skipped: Vec<Value> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        let id_map = build_id_map(&cfg.models);
+
+        for model in cfg.models.values() {
+            let Some(placements) = model.get("placements").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for p in placements {
+                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+                if !seen.insert((backend.to_string(), base.to_string())) {
+                    continue;
+                }
+
+                if is_supervised(p) {
+                    let proc_name = supervised_name(p);
+                    if !proc::running(&proc_name) {
+                        continue;
+                    }
+                    let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    let (site_name, site_mem) = id_map
+                        .get(&(backend.to_string(), model_id.to_string()))
+                        .cloned()
+                        .unwrap_or_else(|| (model_id.to_string(), Value::Null));
+                    if (self.port_busy)(port) {
+                        busy.push(json!({
+                            "id": model_id,
+                            "model": site_name,
+                            "reason": "live connections on the engine port",
+                        }));
+                        continue;
+                    }
+                    proc::stop(&proc_name, Duration::from_secs(10));
+                    unloaded.push(json!({
+                        "id": model_id,
+                        "model": site_name,
+                        "memory_gb": site_mem,
+                        "backend": backend,
+                    }));
+                    continue;
+                }
+
+                let adapter = adapter_for(backend);
+                if !adapter.capabilities().supports_unload {
+                    continue;
+                }
+
+                let loaded: Vec<BackendModel> = match adapter.models(&self.client, base).await {
+                    Ok(ms) => ms.into_iter().filter(|m| m.loaded).collect(),
+                    Err(e) => {
+                        errors.push(json!({ "backend": base, "error": e.to_string() }));
+                        continue;
+                    }
+                };
+
+                let mut active: HashMap<String, u64> = HashMap::new();
+                if backend == "omlx" {
+                    match adapter.activity(&self.client, base).await {
+                        Ok(act) => {
+                            if let Some(arr) = act.raw.get("models").and_then(|v| v.as_array()) {
+                                for am in arr {
+                                    if let Some(id) = am.get("id").and_then(|v| v.as_str()) {
+                                        let reqs = am
+                                            .get("active_requests")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0);
+                                        active.insert(id.to_string(), reqs);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            errors.push(json!({ "backend": base, "error": e.to_string() }));
+                            continue;
+                        }
+                    }
+                }
+
+                for m in loaded {
+                    let (name, site_mem) = id_map
+                        .get(&(backend.to_string(), m.id.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| (m.id.clone(), Value::Null));
+                    let mem = if m.size_bytes > 0 {
+                        let gb = ((m.size_bytes as f64 / 1024_f64.powi(3)) * 100.0).round() / 100.0;
+                        json!(gb)
+                    } else {
+                        site_mem
+                    };
+                    if backend == "omlx" && (m.pinned || m.is_default) {
+                        skipped.push(json!({
+                            "id": m.id,
+                            "model": name,
+                            "reason": if m.pinned { "pinned" } else { "default" },
+                        }));
+                        continue;
+                    }
+                    let active_reqs = active.get(&m.id).copied().unwrap_or(0);
+                    if active_reqs > 0 {
+                        busy.push(json!({
+                            "id": m.id,
+                            "model": name,
+                            "active_requests": active_reqs,
+                        }));
+                        continue;
+                    }
+                    match adapter.unload(&self.client, base, &m.id).await {
+                        Ok(()) => unloaded.push(json!({
+                            "id": m.id,
+                            "model": name,
+                            "memory_gb": mem,
+                            "backend": backend,
+                        })),
+                        Err(e) => errors.push(json!({
+                            "id": m.id,
+                            "model": name,
+                            "error": e.to_string(),
+                        })),
+                    }
+                }
+            }
+        }
+
+        let freed: f64 = unloaded
+            .iter()
+            .filter_map(|u| u.get("memory_gb").and_then(|v| v.as_f64()))
+            .sum();
+        let freed_gb = if freed == 0.0 {
+            0.0
+        } else {
+            (freed * 100.0).round() / 100.0
+        };
+        json!({
+            "unloaded": unloaded,
+            "busy": busy,
+            "skipped": skipped,
+            "errors": errors,
+            "freed_gb": freed_gb,
+        })
+    }
+}
+
+fn active_model_ids(act: &BackendActivity) -> Vec<String> {
+    act.raw
+        .get("models")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|am| am.get("active_requests").and_then(|v| v.as_u64()).unwrap_or(0) > 0)
+                .filter_map(|am| am.get("id").and_then(|v| v.as_str()).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_id_map(models: &Map<String, Value>) -> HashMap<(String, String), (String, Value)> {
+    let mut id_map = HashMap::new();
+    for (name, model) in models {
+        let mem = model.get("memory_gb").cloned().unwrap_or(Value::Null);
+        if let Some(placements) = model.get("placements").and_then(|v| v.as_array()) {
+            for p in placements {
+                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                id_map.insert(
+                    (backend.to_string(), model_id.to_string()),
+                    (name.clone(), mem.clone()),
+                );
+            }
+        }
+    }
+    id_map
+}

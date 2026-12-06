@@ -1,0 +1,398 @@
+use axum::{
+    extract::State,
+    http::{Method, StatusCode, Uri},
+    response::IntoResponse,
+    routing::any,
+    Json, Router,
+};
+use cuttle::controller::{make_router, Controller};
+use cuttle::proc;
+use cuttle::render::render_controller;
+use cuttle::schema::load_and_validate;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::TcpListener as StdTcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn free_port() -> u16 {
+    StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[derive(Default)]
+struct MockEngine {
+    routes: HashMap<(String, String), (StatusCode, Value)>,
+    unloads: Vec<String>,
+    loads: Vec<String>,
+}
+
+async fn start_mock(state: Arc<Mutex<MockEngine>>) -> String {
+    async fn handler(
+        State(st): State<Arc<Mutex<MockEngine>>>,
+        method: Method,
+        uri: Uri,
+    ) -> impl IntoResponse {
+        let path = uri.path().to_string();
+        let mut g = st.lock().unwrap();
+        if method == Method::POST {
+            if let Some(id) = path.strip_prefix("/api/models/unload/") {
+                g.unloads.push(id.to_string());
+                return (StatusCode::OK, "ok").into_response();
+            }
+            if let Some(rest) = path.strip_prefix("/admin/api/models/") {
+                if let Some(id) = rest.strip_suffix("/unload") {
+                    g.unloads.push(id.to_string());
+                    return (StatusCode::OK, Json(json!({"ok": true}))).into_response();
+                }
+                if let Some(id) = rest.strip_suffix("/load") {
+                    g.loads.push(id.to_string());
+                    return (StatusCode::OK, Json(json!({"ok": true}))).into_response();
+                }
+            }
+        }
+        if method == Method::GET && path == "/admin/api/models" && !g.loads.is_empty() {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "models": [
+                        {"id": "small", "loaded": false, "actual_size": 10 * 1024u64.pow(3)},
+                        {"id": "solo", "loaded": false, "is_loading": true, "actual_size": 180 * 1024u64.pow(3)}
+                    ]
+                })),
+            )
+                .into_response();
+        }
+        if let Some((code, body)) = g.routes.get(&(method.to_string(), path)) {
+            (*code, Json(body.clone())).into_response()
+        } else {
+            (StatusCode::NOT_FOUND, Json(json!({}))).into_response()
+        }
+    }
+    let app = Router::new()
+        .route("/{*rest}", any(handler))
+        .with_state(state);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+fn single_mac_controller() -> Controller {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("single-mac")
+        .join("cluster.yaml");
+    let site = load_and_validate(path).unwrap();
+    Controller::new(render_controller(&site).unwrap())
+}
+
+#[tokio::test]
+async fn unknown_model_resilient_state_and_cloud_skip() {
+    let ctl = single_mac_controller();
+    let (code, _) = ctl.ensure("does-not-exist", None, false).await;
+    assert_eq!(code, 404);
+
+    let st = ctl.state().await;
+    assert!(st["backends"].is_object());
+
+    let (code2, body2) = ctl.ensure("cloud-glm-5.3", None, false).await;
+    assert_eq!(code2, 200);
+    assert_eq!(body2["status"], "cloud_or_unmanaged");
+}
+
+#[tokio::test]
+async fn llama_swap_unload_sweep_and_generic_ensure() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/running".into()),
+        (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
+    );
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/v1/models".into()),
+        (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+    );
+    let base = start_mock(st.clone()).await;
+
+    let make = |backend: &str, manual: bool| {
+        Controller::new(json!({
+            "models": {
+                "m": {
+                    "memory_gb": 1,
+                    "placements": [{
+                        "host": "h",
+                        "backend": backend,
+                        "model_id": "m",
+                        "control_url": base,
+                        "manual": manual,
+                    }]
+                }
+            },
+            "idle_minutes": 15,
+            "headroom_gb": 8,
+            "wait_ms": {"normal": 1000},
+        }))
+    };
+
+    let (code, body) = make("llama_swap", false).unload("m").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "unloaded");
+    assert_eq!(st.lock().unwrap().unloads, vec!["m"]);
+
+    // Idempotent when not loaded
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/running".into()),
+        (StatusCode::OK, json!({"running": []})),
+    );
+    let (code, body) = make("llama_swap", false).unload("m").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "not_loaded");
+
+    // Manual backend refuses
+    let (code, body) = make("mtplx", true).unload("m").await;
+    assert_eq!(code, 409);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("no controllable placement"));
+
+    // State exposes capabilities
+    let state = make("llama_swap", false).state().await;
+    assert_eq!(
+        state["backends"]["h/llama_swap"]["capabilities"],
+        json!({"load": false, "unload": true, "supervise": false})
+    );
+
+    // ensure accepts available on llama_swap, generic, unknown
+    for b in ["llama_swap", "generic", "some-unknown-engine"] {
+        let (c, p) = make(b, false).ensure("m", None, false).await;
+        assert_eq!(c, 200);
+        assert_eq!(p["status"], "available");
+    }
+
+    // sweep evicts swappable
+    st.lock().unwrap().unloads.clear();
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/running".into()),
+        (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
+    );
+    let sw = make("llama_swap", false).sweep(None).await;
+    assert_eq!(sw["unloaded"][0]["model"], "m");
+    assert_eq!(st.lock().unwrap().unloads, vec!["m"]);
+}
+
+#[tokio::test]
+async fn omlx_unload_all_and_fail_closed_busy_and_sweep() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    let old_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        - 3600.0;
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/admin/api/models".into()),
+        (
+            StatusCode::OK,
+            json!({
+                "models": [
+                    {"id": "A", "loaded": true, "actual_size": 10 * 1024u64.pow(3)},
+                    {"id": "B", "loaded": true, "actual_size": 10 * 1024u64.pow(3), "last_access": old_ts},
+                    {"id": "C", "loaded": true, "pinned": true},
+                    {"id": "D", "loaded": true, "is_default": true}
+                ]
+            }),
+        ),
+    );
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/admin/api/activity".into()),
+        (
+            StatusCode::OK,
+            json!({
+                "active_models": {
+                    "total_active_requests": 2,
+                    "models": [{"id": "A", "active_requests": 2}]
+                }
+            }),
+        ),
+    );
+    let base = start_mock(st.clone()).await;
+
+    let make_m = |mid: &str| {
+        json!({
+            "memory_gb": 10,
+            "placements": [{
+                "host": "h",
+                "backend": "omlx",
+                "model_id": mid,
+                "control_url": base,
+            }]
+        })
+    };
+    let ctl = Controller::new(json!({
+        "models": {"a": make_m("A"), "b": make_m("B"), "c": make_m("C"), "d": make_m("D")},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    // Busy model A refuses unload with 409
+    let (code, _) = ctl.unload("a").await;
+    assert_eq!(code, 409);
+
+    // unload_all skips A (busy) and C/D (pinned/default), unloads B
+    let res = ctl.unload_all().await;
+    assert_eq!(st.lock().unwrap().unloads, vec!["B"]);
+    assert_eq!(res["freed_gb"], 10.0);
+    assert_eq!(res["busy"][0]["id"], "A");
+    assert_eq!(res["skipped"].as_array().unwrap().len(), 2);
+
+    // When zero active requests, sweep evicts B (idle > 15m)
+    st.lock().unwrap().unloads.clear();
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/admin/api/activity".into()),
+        (
+            StatusCode::OK,
+            json!({"active_models": {"total_active_requests": 0, "models": []}}),
+        ),
+    );
+    let sw = ctl.sweep(None).await;
+    assert_eq!(sw["unloaded"][0]["id"], "B");
+}
+
+#[tokio::test]
+async fn omlx_ensure_solo_model_evicts_and_loads() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "small", "loaded": true, "actual_size": 10 * 1024u64.pow(3)},
+                        {"id": "solo", "loaded": false, "actual_size": 180 * 1024u64.pow(3)}
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": 10 * 1024u64.pow(3),
+                        "model_memory_max": 200 * 1024u64.pow(3),
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    let ctl = Controller::new(json!({
+        "models": {
+            "solo": {
+                "memory_gb": 180,
+                "placements": [{"host": "h", "backend": "omlx", "model_id": "solo", "control_url": base}]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 500},
+    }));
+
+    let (code, body) = ctl.ensure("solo", Some(100), false).await;
+    assert_eq!(code, 202);
+    assert_eq!(body["solo"], true);
+    assert_eq!(body["evicted"], json!(["small"]));
+    assert_eq!(st.lock().unwrap().loads, vec!["solo"]);
+}
+
+#[tokio::test]
+async fn supervised_ensure_busy_guard_unload_and_http_routes() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+
+    let srv = dir.path().join("srv");
+    std::fs::create_dir_all(srv.join("v1")).unwrap();
+    std::fs::write(
+        srv.join("v1/models"),
+        serde_json::to_string(&json!({"data": [{"id": "test-model"}]})).unwrap(),
+    )
+    .unwrap();
+    let port = free_port();
+    let command = format!(
+        "python3 -m http.server {{port}} --directory {:?}",
+        srv.to_string_lossy()
+    );
+
+    let ctl = Arc::new(Controller::new(json!({
+        "models": {
+            "sup-model": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "studio",
+                    "backend": "llama_cpp",
+                    "kind": "supervised",
+                    "model_id": "test-model",
+                    "control_url": format!("http://127.0.0.1:{port}/v1"),
+                    "gateway_url": format!("http://127.0.0.1:{port}/v1"),
+                    "manual": false,
+                    "command": command,
+                    "port": port,
+                    "readiness_path": "/v1/models",
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 6000},
+    })));
+
+    // Exercise HTTP router too
+    let app = make_router(ctl.clone(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = client
+        .post(format!(
+            "http://127.0.0.1:{ctl_port}/ensure?model=sup-model&wait_ms=15000"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "loaded");
+    assert!(proc::alive("studio-llama_cpp"));
+
+    // Open a live TCP connection -> unload refuses with 409
+    let conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (code, body) = ctl.unload("sup-model").await;
+    assert_eq!(code, 409, "{body}");
+    drop(conn);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (code, body) = ctl.unload("sup-model").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "unloaded");
+    assert!(!proc::alive("studio-llama_cpp"));
+}

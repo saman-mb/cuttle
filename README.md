@@ -11,8 +11,8 @@
 <p align="center">
   <a href="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB.svg" alt="Python 3.11+"></a>
-  <img src="https://img.shields.io/badge/status-v0.2-orange.svg" alt="Status: v0.2">
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.82%2B-orange.svg" alt="Rust"></a>
+  <img src="https://img.shields.io/badge/status-v0.3-orange.svg" alt="Status: v0.3">
 </p>
 
 <p align="center"><strong>Serve local LLMs at home — across every machine you own.</strong></p>
@@ -31,9 +31,9 @@ prompt is, placed on the machine with room to spare, and signed with the
 optional.
 
 <p align="center">
-  <img src="docs/assets/tui-demo.gif" alt="cuttle top TUI: fleet table, animated cuttlefish mascot with chromatophore waves, command palette fuzzy-filtered to a sweep, live against a real cluster" width="100%">
+  <img src="docs/assets/tui-demo.gif" alt="cuttle top Rust TUI: compact fleet strip, models-first workspace, animated Chromatophore Activity Ribbon during live model loads, live routing decisions drawer, fuzzy command palette, and shortcuts help" width="100%">
 </p>
-<p align="center"><em><code>cuttle top</code> against a live cluster — load on demand, palette (<code>^p</code>) fuzzy-filtered to an idle sweep.</em></p>
+<p align="center"><em><code>cuttle top</code> against a live cluster — Chromatophore ribbon during model load, live routing decisions, <code>:</code> fuzzy palette, and responsive fleet inspector.</em></p>
 
 ## Why cuttle
 
@@ -66,23 +66,22 @@ cuttled (native user service — launchd / systemd; no Docker required)
 clients: cuttle top (TUI) · cuttle <cmd> --json (CLI) · cuttle dashboard (web)
 ```
 
-One Python install, one daemon, no root, no containers. Docker remains
+One static Rust binary, one daemon, no root, no containers. Docker remains
 available as optional packaging (`docker/compose.yml`) for container-first
 users; it is not the runtime.
 
 ## Sixty seconds to first token
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh   # or: brew install uv
-uv tool install --from "git+https://github.com/saman-mb/cuttle.git" "cuttle[native]"
-cuttle up --init                                  # probe + auto-config + start
+cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
+uv tool install 'litellm[proxy]'    # upstream proxy used by cuttled (add --with 'langfuse>=4.7,<5' if Langfuse callbacks are enabled)
+cuttle up --init                    # probe + auto-config + start
 ```
 
 No engines at all? Cloud-only is a first-class mode — an example cluster with
 zero hosts ships in [`examples/cloud-only/`](examples/cloud-only/cluster.yaml).
 
-Plain `pip install .` from a clone into any Python 3.11+ works too; `cuttle top` needs
-the `tui` extra, `up` needs `native`.
+Building from a local clone: `cargo install --path . --root ~/.local --force`.
 
 ## Supported engines
 
@@ -163,15 +162,15 @@ roadmap.
 
 - Agent data-plane proxy for loopback-only engines on remote nodes.
 - Windows native service install.
-- One-file installer packaging (`uv tool install cuttle` is the blessed path today).
+- Single-binary release downloads (zero-install curl/brew).
 - A shared model catalog with RAM-fit estimates in the TUI.
 
 ## Status
 
-v0.2 — the native stack, supervised engines, decisioning, TUI, and node
-enrollment are running in production on a two-machine home cluster
-(M5 Ultra Studio + AMD Framework). 146 tests, CI on Linux and macOS.
-Full guide: [docs/install.md](docs/install.md).
+v0.3 — single static Rust binary (`ratatui` + `tachyonfx` TUI, `axum`
+control plane, `cuttled` supervisor). Running in production on a
+two-machine home cluster (M5 Ultra Studio + AMD Framework). Full guide:
+[docs/install.md](docs/install.md).
 
 ## License
 

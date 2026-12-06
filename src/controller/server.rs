@@ -1,0 +1,230 @@
+use anyhow::{anyhow, Result};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+use crate::controller::runtime::Controller;
+use crate::daemon::shutdown_signal;
+use crate::render::render_controller;
+use crate::schema::load_and_validate;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub controller: Arc<Controller>,
+    pub site_path: Option<PathBuf>,
+}
+
+pub fn build_config(site_path: Option<&Path>, config_path: Option<&Path>) -> Result<Value> {
+    if let Some(cfg) = config_path {
+        let text = fs::read_to_string(cfg)?;
+        return Ok(serde_json::from_str(&text)?);
+    }
+    let site_p = site_path.ok_or_else(|| anyhow!("one of site_path or config_path is required"))?;
+    let site = load_and_validate(site_p)?;
+    render_controller(&site)
+}
+
+#[derive(Deserialize)]
+struct EnsureQuery {
+    model: Option<String>,
+    wait_ms: Option<u64>,
+    mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UnloadQuery {
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SweepQuery {
+    idle_minutes: Option<f64>,
+}
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+async fn handle_reload(State(state): State<AppState>) -> impl IntoResponse {
+    let Some(site_path) = &state.site_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "controller started without --site" })),
+        );
+    };
+    match build_config(Some(site_path), None) {
+        Ok(cfg) => {
+            state.controller.reload(cfg).await;
+            (StatusCode::OK, Json(json!({ "ok": true })))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_state(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.controller.state().await))
+}
+
+async fn handle_ensure(
+    State(state): State<AppState>,
+    Query(q): Query<EnsureQuery>,
+) -> impl IntoResponse {
+    let Some(model) = q.model.filter(|m| !m.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "model required" })),
+        );
+    };
+    let check_only = q.mode.as_deref() == Some("check");
+    let (code, payload) = state
+        .controller
+        .ensure(&model, q.wait_ms, check_only)
+        .await;
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(payload))
+}
+
+async fn handle_unload(
+    State(state): State<AppState>,
+    Query(q): Query<UnloadQuery>,
+) -> impl IntoResponse {
+    let Some(model) = q.model.filter(|m| !m.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "model required" })),
+        );
+    };
+    let (code, payload) = state.controller.unload(&model).await;
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(payload))
+}
+
+async fn handle_sweep(
+    State(state): State<AppState>,
+    Query(q): Query<SweepQuery>,
+) -> impl IntoResponse {
+    let payload = state.controller.sweep(q.idle_minutes).await;
+    (StatusCode::OK, Json(payload))
+}
+
+async fn handle_unload_all(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.controller.unload_all().await))
+}
+
+async fn dial_back(url: String) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(&url)
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+async fn handle_node_join(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let Some(site_path) = &state.site_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "controller started without --site" })),
+        );
+    };
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid JSON body" })),
+                )
+            }
+        }
+    };
+    let (code, payload) = crate::nodes::handle_join(site_path, &parsed, dial_back).await;
+    if code == 200 {
+        if let Ok(cfg) = build_config(Some(site_path), None) {
+            state.controller.reload(cfg).await;
+        }
+    }
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(payload))
+}
+
+pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> Router {
+    let state = AppState {
+        controller,
+        site_path,
+    };
+    Router::new()
+        .route("/", get(healthz))
+        .route("/healthz", get(healthz))
+        .route("/reload", get(handle_reload).post(handle_reload))
+        .route("/state", get(handle_state))
+        .route("/ensure", get(handle_ensure).post(handle_ensure))
+        .route("/unload", get(handle_unload).post(handle_unload))
+        .route("/sweep", get(handle_sweep).post(handle_sweep))
+        .route("/unload-all", get(handle_unload_all).post(handle_unload_all))
+        .route("/node/join", get(handle_node_join).post(handle_node_join))
+        .with_state(state)
+}
+
+pub async fn run_server(
+    controller: Arc<Controller>,
+    host: &str,
+    port: u16,
+    sweep_seconds: Option<f64>,
+    site_path: Option<PathBuf>,
+) -> Result<()> {
+    let seconds = match sweep_seconds {
+        Some(s) => s,
+        None => controller.config_snapshot().await.sweep_seconds,
+    };
+    let sweeper_ctl = controller.clone();
+    tokio::spawn(async move {
+        let dur = Duration::from_secs_f64(seconds.max(1.0));
+        loop {
+            tokio::time::sleep(dur).await;
+            let res = sweeper_ctl.sweep(None).await;
+            if res
+                .get("unloaded")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                println!("sweep: {res}");
+            }
+        }
+    });
+
+    let addr = format!("{host}:{port}");
+    let listener = TcpListener::bind(&addr).await?;
+    println!("cuttle controller on {host}:{port} (sweep {seconds}s)");
+    let app = make_router(controller, site_path);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}

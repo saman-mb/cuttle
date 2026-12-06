@@ -1,0 +1,554 @@
+use serde_yaml_ng::{Mapping, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+use crate::nodes::match_hosts;
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct SiteError(pub String);
+
+#[derive(Debug, Clone)]
+pub struct Site {
+    pub path: PathBuf,
+    pub raw: Value,
+}
+
+impl Site {
+    pub fn from_value(path: impl Into<PathBuf>, raw: Value) -> Result<Self, SiteError> {
+        if !raw.is_mapping() {
+            return Err(SiteError("site file must be a YAML mapping".into()));
+        }
+        Ok(Self {
+            path: path.into(),
+            raw,
+        })
+    }
+
+    pub fn root(&self) -> Option<&Mapping> {
+        self.raw.as_mapping()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.root()?.get(Value::from(key))
+    }
+
+    pub fn hosts_map(&self) -> Option<&Mapping> {
+        self.get("hosts")?.as_mapping()
+    }
+
+    pub fn models_map(&self) -> Option<&Mapping> {
+        self.get("models")?.as_mapping()
+    }
+
+    pub fn routing_map(&self) -> Option<&Mapping> {
+        self.get("routing")?.as_mapping()
+    }
+
+    pub fn gateway_map(&self) -> Option<&Mapping> {
+        self.get("gateway")?.as_mapping()
+    }
+
+    pub fn placements(&self, model: &str) -> Vec<&Mapping> {
+        let Some(models) = self.models_map() else {
+            return Vec::new();
+        };
+        let Some(m) = models.get(Value::from(model)).and_then(|v| v.as_mapping()) else {
+            return Vec::new();
+        };
+        let Some(seq) = m.get(Value::from("placements")).and_then(|v| v.as_sequence()) else {
+            return Vec::new();
+        };
+        seq.iter().filter_map(|v| v.as_mapping()).collect()
+    }
+
+    pub fn host_backend(&self, host: &str, backend: &str) -> Option<&Mapping> {
+        self.hosts_map()?
+            .get(Value::from(host))?
+            .as_mapping()?
+            .get(Value::from("backend"))?
+            .as_mapping()?
+            .get(Value::from(backend))?
+            .as_mapping()
+    }
+}
+
+pub fn load_site(path: impl AsRef<Path>) -> Result<Site, SiteError> {
+    let p = path.as_ref();
+    if !p.exists() {
+        return Err(SiteError(format!("site file not found: {}", p.display())));
+    }
+    let text = fs::read_to_string(p)
+        .map_err(|e| SiteError(format!("cannot read {}: {e}", p.display())))?;
+    let raw: Value = serde_yaml_ng::from_str(&text)
+        .map_err(|e| SiteError(format!("YAML parse error: {e}")))?;
+    Site::from_value(p, raw)
+}
+
+fn get_str<'a>(map: &'a Mapping, key: &str) -> Option<&'a str> {
+    map.get(Value::from(key)).and_then(|v| v.as_str())
+}
+
+fn get_f64(map: &Mapping, key: &str) -> Option<f64> {
+    map.get(Value::from(key)).and_then(|v| v.as_f64())
+}
+
+fn get_bool(map: &Mapping, key: &str) -> bool {
+    map.get(Value::from(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn format_num(v: f64) -> String {
+    if (v.fract()).abs() < 1e-9 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+pub fn validate_site(site: &Site) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(root) = site.root() else {
+        errors.push("<root>: site file must be a YAML mapping".into());
+        return errors;
+    };
+
+    // Required top-level keys
+    for req in ["version", "hosts", "models", "routing"] {
+        if !root.contains_key(Value::from(req)) {
+            errors.push(format!("<root>: '{req}' is a required property"));
+        }
+    }
+
+    if let Some(ver) = root.get(Value::from("version")) {
+        let ok = ver.as_i64().is_some_and(|n| n == 1 || n == 2)
+            || ver.as_u64().is_some_and(|n| n == 1 || n == 2);
+        if !ok {
+            errors.push("version: must be 1 or 2".into());
+        }
+    }
+
+    if let Some(name) = root.get(Value::from("name")) {
+        if !name.is_string() {
+            errors.push("name: must be a string".into());
+        }
+    }
+
+    if let Some(dec_val) = root.get(Value::from("decisioning")) {
+        match dec_val.as_mapping() {
+            None => errors.push("decisioning: must be an object".into()),
+            Some(dec) => {
+                match get_str(dec, "model") {
+                    Some(s) if !s.is_empty() => {}
+                    _ => errors.push("decisioning: 'model' is required and must be non-empty".into()),
+                }
+                match get_str(dec, "base_url") {
+                    Some(s) if !s.is_empty() => {}
+                    _ => errors.push("decisioning: 'base_url' is required and must be non-empty".into()),
+                }
+                if let Some(method) = dec.get(Value::from("method")) {
+                    if !matches!(method.as_str(), Some("structured" | "heuristic")) {
+                        errors.push("decisioning.method: must be 'structured' or 'heuristic'".into());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cls_val) = root.get(Value::from("classifier")) {
+        match cls_val.as_mapping() {
+            None => errors.push("classifier: must be an object".into()),
+            Some(cls) => {
+                if get_str(cls, "provider").is_none() {
+                    errors.push("classifier: 'provider' is required".into());
+                }
+                if get_str(cls, "id").is_none() {
+                    errors.push("classifier: 'id' is required".into());
+                }
+            }
+        }
+    }
+
+    if let Some(gw_val) = root.get(Value::from("gateway")) {
+        if !gw_val.is_mapping() {
+            errors.push("gateway: must be an object".into());
+        }
+    }
+
+    // hosts
+    let hosts_map = match root.get(Value::from("hosts")) {
+        Some(v) => match v.as_mapping() {
+            Some(m) => Some(m),
+            None => {
+                errors.push("hosts: must be an object".into());
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Some(hosts) = hosts_map {
+        for (h_key, h_val) in hosts {
+            let h_name = h_key.as_str().unwrap_or("<non-string>");
+            let Some(h_map) = h_val.as_mapping() else {
+                errors.push(format!("hosts.{h_name}: must be an object"));
+                continue;
+            };
+            if get_str(h_map, "os").is_none() {
+                errors.push(format!("hosts.{h_name}: 'os' is required"));
+            }
+            match get_f64(h_map, "memory_gb") {
+                Some(m) if m > 0.0 => {}
+                Some(_) => errors.push(format!("hosts.{h_name}.memory_gb: must be > 0")),
+                None => errors.push(format!("hosts.{h_name}: 'memory_gb' is required")),
+            }
+            if let Some(c_val) = h_map.get(Value::from("ceiling_gb")) {
+                match c_val.as_f64() {
+                    Some(c) if c > 0.0 => {}
+                    _ => errors.push(format!("hosts.{h_name}.ceiling_gb: must be > 0")),
+                }
+            }
+            if let Some(labels) = h_map.get(Value::from("labels")) {
+                match labels.as_mapping() {
+                    None => errors.push(format!("hosts.{h_name}.labels: must be an object")),
+                    Some(lm) => {
+                        for (lk, lv) in lm {
+                            if !lv.is_string() {
+                                let lks = lk.as_str().unwrap_or("?");
+                                errors.push(format!("hosts.{h_name}.labels.{lks}: must be a string"));
+                            }
+                        }
+                    }
+                }
+            }
+            match h_map.get(Value::from("backend")).and_then(|v| v.as_mapping()) {
+                None => errors.push(format!("hosts.{h_name}: 'backend' mapping is required")),
+                Some(backends) if backends.is_empty() => {
+                    errors.push(format!("hosts.{h_name}.backend: must have at least one backend"));
+                }
+                Some(backends) => {
+                    for (b_key, b_val) in backends {
+                        let b_name = b_key.as_str().unwrap_or("?");
+                        let Some(b_map) = b_val.as_mapping() else {
+                            errors.push(format!("hosts.{h_name}.backend.{b_name}: must be an object"));
+                            continue;
+                        };
+                        if get_str(b_map, "gateway_url").is_none() {
+                            errors.push(format!(
+                                "hosts.{h_name}.backend.{b_name}: 'gateway_url' is required"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // models
+    let models_map = match root.get(Value::from("models")) {
+        Some(v) => match v.as_mapping() {
+            Some(m) if m.is_empty() => {
+                errors.push("models: must have at least one model".into());
+                None
+            }
+            Some(m) => Some(m),
+            None => {
+                errors.push("models: must be an object".into());
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Some(models) = models_map {
+        for (m_key, m_val) in models {
+            let m_name = m_key.as_str().unwrap_or("?");
+            let Some(m_map) = m_val.as_mapping() else {
+                errors.push(format!("models.{m_name}: must be an object"));
+                continue;
+            };
+            if let Some(mem_val) = m_map.get(Value::from("memory_gb")) {
+                match mem_val.as_f64() {
+                    Some(x) if x > 0.0 => {}
+                    _ => errors.push(format!("models.{m_name}.memory_gb: must be > 0")),
+                }
+            }
+            if let Some(cp_val) = m_map.get(Value::from("cloud_params")) {
+                match cp_val.as_mapping() {
+                    None => errors.push(format!("models.{m_name}.cloud_params: must be an object")),
+                    Some(cp) => {
+                        if get_str(cp, "model").is_none() {
+                            errors.push(format!("models.{m_name}.cloud_params: 'model' is required"));
+                        }
+                        if get_str(cp, "api_base").is_none() {
+                            errors.push(format!("models.{m_name}.cloud_params: 'api_base' is required"));
+                        }
+                    }
+                }
+            }
+            if let Some(p_val) = m_map.get(Value::from("placements")) {
+                match p_val.as_sequence() {
+                    None => errors.push(format!("models.{m_name}.placements: must be an array")),
+                    Some(seq) => {
+                        for (i, item) in seq.iter().enumerate() {
+                            let where_str = format!("models.{m_name}.placements[{i}]");
+                            let Some(pmap) = item.as_mapping() else {
+                                errors.push(format!("{where_str}: must be an object"));
+                                continue;
+                            };
+                            if get_str(pmap, "backend").is_none() {
+                                errors.push(format!("{where_str}: 'backend' is required"));
+                            }
+                            if get_str(pmap, "model_id").is_none() {
+                                errors.push(format!("{where_str}: 'model_id' is required"));
+                            }
+                            if let Some(sel) = pmap.get(Value::from("select")) {
+                                if !sel.is_mapping() {
+                                    errors.push(format!("{where_str}.select: must be an object"));
+                                }
+                            } else if get_str(pmap, "host").is_none() {
+                                errors.push(format!("{where_str}: 'host' is required when 'select' is absent"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // routing structural check
+    let routing_map = match root.get(Value::from("routing")) {
+        Some(v) => match v.as_mapping() {
+            Some(m) => {
+                if !m.contains_key(Value::from("tiers")) {
+                    errors.push("routing: 'tiers' is a required property".into());
+                } else if let Some(t) = m.get(Value::from("tiers")).and_then(|v| v.as_mapping()) {
+                    for (tk, tv) in t {
+                        let tname = tk.as_str().unwrap_or("?");
+                        match tv.as_sequence() {
+                            None => errors.push(format!("routing.tiers.{tname}: must be an array")),
+                            Some(arr) => {
+                                for (idx, item) in arr.iter().enumerate() {
+                                    if !item.is_string() {
+                                        errors.push(format!(
+                                            "routing.tiers.{tname}[{idx}]: must be a string"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    errors.push("routing.tiers: must be an object".into());
+                }
+                if let Some(fb) = m.get(Value::from("fallbacks")) {
+                    match fb.as_mapping() {
+                        None => errors.push("routing.fallbacks: must be an object".into()),
+                        Some(fb_map) => {
+                            for (fk, fv) in fb_map {
+                                let fname = fk.as_str().unwrap_or("?");
+                                match fv.as_sequence() {
+                                    None => errors.push(format!("routing.fallbacks.{fname}: must be an array")),
+                                    Some(arr) => {
+                                        for (idx, item) in arr.iter().enumerate() {
+                                            if !item.is_string() {
+                                                errors.push(format!(
+                                                    "routing.fallbacks.{fname}[{idx}]: must be a string"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(m)
+            }
+            None => {
+                errors.push("routing: must be an object".into());
+                None
+            }
+        },
+        None => None,
+    };
+
+    if !errors.is_empty() {
+        return errors;
+    }
+
+    // Semantic checks (matching schema.py lines 217-290)
+    let hosts = hosts_map.expect("validated");
+    let models = models_map.expect("validated");
+    let routing = routing_map.expect("validated");
+
+    for (h_key, h_val) in hosts {
+        let host_name = h_key.as_str().unwrap_or("?");
+        if let Some(backends) = h_val
+            .as_mapping()
+            .and_then(|h| h.get(Value::from("backend")))
+            .and_then(|b| b.as_mapping())
+        {
+            for (b_key, b_val) in backends {
+                let backend_name = b_key.as_str().unwrap_or("?");
+                if let Some(b_map) = b_val.as_mapping() {
+                    if get_str(b_map, "kind") == Some("supervised") {
+                        let has_cmd = get_str(b_map, "command").is_some_and(|s| !s.is_empty());
+                        if !has_cmd {
+                            errors.push(format!(
+                                "hosts.{host_name}.backend.{backend_name}: supervised backend needs command"
+                            ));
+                        }
+                        let has_port = b_map
+                            .get(Value::from("port"))
+                            .and_then(|v| v.as_i64())
+                            .is_some_and(|p| p > 0);
+                        if !has_port {
+                            errors.push(format!(
+                                "hosts.{host_name}.backend.{backend_name}: supervised backend needs port"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (m_key, m_val) in models {
+        let model_name = m_key.as_str().unwrap_or("?");
+        let Some(model) = m_val.as_mapping() else {
+            continue;
+        };
+        if get_bool(model, "cloud") {
+            if model.get(Value::from("cloud_params")).is_none() {
+                errors.push(format!("models.{model_name}: cloud model needs cloud_params"));
+            }
+            continue;
+        }
+        let Some(placements) = model.get(Value::from("placements")).and_then(|v| v.as_sequence())
+        else {
+            errors.push(format!(
+                "models.{model_name}: non-cloud model needs placements"
+            ));
+            continue;
+        };
+        if placements.is_empty() {
+            errors.push(format!(
+                "models.{model_name}: non-cloud model needs placements"
+            ));
+            continue;
+        }
+        for (i, p_val) in placements.iter().enumerate() {
+            let where_str = format!("models.{model_name}.placements[{i}]");
+            let Some(placement) = p_val.as_mapping() else {
+                continue;
+            };
+            let backend = get_str(placement, "backend").unwrap_or("");
+            if let Some(select) = placement.get(Value::from("select")).and_then(|v| v.as_mapping()) {
+                let matched = match_hosts(site, select);
+                if matched.is_empty() {
+                    errors.push(format!("{where_str}: no host matches select {select:?}"));
+                    continue;
+                }
+                let has_backend = matched.iter().any(|h| {
+                    hosts
+                        .get(Value::from(h.as_str()))
+                        .and_then(|v| v.as_mapping())
+                        .and_then(|m| m.get(Value::from("backend")))
+                        .and_then(|b| b.as_mapping())
+                        .is_some_and(|bm| bm.contains_key(Value::from(backend)))
+                });
+                if !has_backend {
+                    errors.push(format!(
+                        "{where_str}: no host matching select {select:?} has backend '{backend}'"
+                    ));
+                }
+                continue;
+            }
+
+            let host = get_str(placement, "host").unwrap_or("");
+            let Some(host_map) = hosts.get(Value::from(host)).and_then(|v| v.as_mapping()) else {
+                errors.push(format!("{where_str}: unknown host '{host}'"));
+                continue;
+            };
+            let has_backend = host_map
+                .get(Value::from("backend"))
+                .and_then(|b| b.as_mapping())
+                .is_some_and(|bm| bm.contains_key(Value::from(backend)));
+            if !has_backend {
+                errors.push(format!(
+                    "{where_str}: host '{host}' has no backend '{backend}'"
+                ));
+            }
+            if let Some(mem) = get_f64(model, "memory_gb") {
+                let ceiling = get_f64(host_map, "ceiling_gb")
+                    .or_else(|| get_f64(host_map, "memory_gb"))
+                    .unwrap_or(f64::INFINITY);
+                if mem > ceiling {
+                    errors.push(format!(
+                        "{where_str}: model memory {} GB exceeds host '{host}' ceiling {} GB",
+                        format_num(mem),
+                        format_num(ceiling),
+                    ));
+                }
+            }
+            if backend == "llama_swap" && get_str(placement, "model_file").is_none_or(|s| s.is_empty()) {
+                errors.push(format!(
+                    "{where_str}: llama_swap placement needs model_file"
+                ));
+            }
+        }
+    }
+
+    let model_names: HashSet<&str> = models.keys().filter_map(|k| k.as_str()).collect();
+    if let Some(tiers) = routing.get(Value::from("tiers")).and_then(|v| v.as_mapping()) {
+        for (tk, tv) in tiers {
+            let tier = tk.as_str().unwrap_or("?");
+            if let Some(chain) = tv.as_sequence() {
+                for item in chain {
+                    if let Some(name) = item.as_str() {
+                        if !model_names.contains(name) {
+                            errors.push(format!("routing.tiers.{tier}: unknown model '{name}'"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(fallbacks) = routing
+        .get(Value::from("fallbacks"))
+        .and_then(|v| v.as_mapping())
+    {
+        for (fk, fv) in fallbacks {
+            let name = fk.as_str().unwrap_or("?");
+            if !model_names.contains(name) {
+                errors.push(format!("routing.fallbacks.{name}: unknown model"));
+            }
+            if let Some(chain) = fv.as_sequence() {
+                for item in chain {
+                    if let Some(target) = item.as_str() {
+                        if !model_names.contains(target) {
+                            errors.push(format!(
+                                "routing.fallbacks.{name}: unknown fallback '{target}'"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+pub fn load_and_validate(path: impl AsRef<Path>) -> Result<Site, SiteError> {
+    let site = load_site(path)?;
+    let errors = validate_site(&site);
+    if !errors.is_empty() {
+        return Err(SiteError(errors.join("\n")));
+    }
+    Ok(site)
+}

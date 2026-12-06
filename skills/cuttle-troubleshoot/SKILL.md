@@ -20,7 +20,7 @@ curl -s localhost:4000/healthz | jq .   # decisioning: "up" / "down (heuristic f
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `port 4000/4001/8099 in use by another process` | Another server owns the port (a stale child, a foreign app) | `cuttle down` first; if it persists, find the owner (`lsof -nP -iTCP:<port>`) — never kill what you didn't start; change `gateway.port`/`litellm_port`/`controller_port` in cluster.yaml instead |
-| `litellm is not installed` | Missing `[native]` extra | `pip install "cuttle[native]"` or reinstall with extras |
+| `litellm is not installed` / callback import error | Standalone `litellm` binary missing or missing callback extra | `uv tool install 'litellm[proxy]'` (add `--with 'langfuse>=4.7,<5'` if `litellm_settings` uses `langfuse`) |
 | `cuttle-litellm down` but `:4001` answers | Stale meta after a manual kill | `cuttle down && cuttle up` — adoption fixes the record |
 | 401 from the gateway | Key mismatch (fresh installs generate a random `sk-cuttle-…` key in cluster.yaml) | Read `gateway.master_key` from cluster.yaml; don't hardcode `sk-local-gateway` |
 | Supervised engine "failed during startup" | Command/binary/model problem | Read `~/.cuttle/run/<host>-<backend>.log` tail; the error carries it |

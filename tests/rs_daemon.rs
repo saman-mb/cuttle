@@ -1,0 +1,224 @@
+use cuttle::daemon::{
+    cluster_ports, default_children, ensure_master_key, install_service_with_ctl, load_env_file,
+    port_in_use, record_cluster_path, resolve_cluster_path, service_paths,
+    uninstall_service_with_ctl, Child, Daemon,
+};
+use cuttle::proc;
+use std::net::TcpListener;
+use std::sync::Mutex;
+use tempfile::TempDir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn setup_env() -> (std::sync::MutexGuard<'static, ()>, TempDir) {
+    let g = ENV_LOCK.lock().unwrap();
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    std::env::set_var("HOME", dir.path());
+    (g, dir)
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn stub_child(name: &str) -> Child {
+    let port = free_port();
+    let py = std::env::current_dir()
+        .unwrap()
+        .join(".venv/bin/python")
+        .to_string_lossy()
+        .into_owned();
+    let bin = if std::path::Path::new(&py).exists() {
+        py
+    } else {
+        "python3".to_string()
+    };
+    let mut c = Child::new(
+        name,
+        vec![bin, "-m".into(), "http.server".into(), port.to_string()],
+        port,
+    );
+    c.health_path = "/".into();
+    c
+}
+
+#[test]
+fn start_adopt_status_stop_children() {
+    let (_g, _dir) = setup_env();
+    let a = stub_child("stub-a");
+    let b = stub_child("stub-b");
+    let d = Daemon::new("/nonexistent", Some(vec![a.clone(), b.clone()]), "rendered");
+
+    let res = d.start_children(15.0);
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert_eq!(res.started, vec!["stub-a", "stub-b"]);
+    assert!(proc::alive("stub-a") && proc::alive("stub-b"));
+
+    let pid_before = proc::adopt("stub-a").unwrap().pid;
+    let res2 = d.start_children(15.0);
+    assert_eq!(res2.adopted, vec!["stub-a", "stub-b"]);
+    assert_eq!(proc::adopt("stub-a").unwrap().pid, pid_before);
+
+    let st = d.status();
+    assert!(st.children["stub-a"].alive);
+    assert!(st.children["stub-a"].healthy);
+
+    let stopped = d.stop_children();
+    assert_eq!(stopped.stopped.len(), 2);
+    assert!(!proc::alive("stub-a") && !proc::alive("stub-b"));
+}
+
+#[test]
+fn children_survive_exec_rewrites() {
+    let (_g, _dir) = setup_env();
+    let port = free_port();
+    let mut c = Child::new(
+        "stub-shim",
+        vec![
+            "bash".into(),
+            "-c".into(),
+            format!("exec python3 -m http.server {port}"),
+        ],
+        port,
+    );
+    c.health_path = "/".into();
+    let d = Daemon::new("/nonexistent", Some(vec![c]), "rendered");
+    let res = d.start_children(15.0);
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(d.status().children["stub-shim"].alive);
+    let stopped = d.stop_children();
+    assert_eq!(stopped.stopped, vec!["stub-shim"]);
+    assert!(!proc::running("stub-shim"));
+}
+
+#[test]
+fn missing_binary_and_port_collision_return_clear_errors() {
+    let (_g, _dir) = setup_env();
+    let missing = Child::new(
+        "stub-missing",
+        vec!["/nonexistent/binary-x".into()],
+        free_port(),
+    );
+    let d = Daemon::new("/nonexistent", Some(vec![missing]), "rendered");
+    let res = d.start_children(2.0);
+    let err = res.error.unwrap();
+    assert!(err.contains("/nonexistent/binary-x"));
+
+    let a = stub_child("stub-col");
+    let listener = TcpListener::bind(("127.0.0.1", a.port)).unwrap();
+    let d2 = Daemon::new("/nonexistent", Some(vec![a.clone()]), "rendered");
+    let res2 = d2.start_children(2.0);
+    let err2 = res2.error.unwrap();
+    assert!(err2.contains(&a.port.to_string()));
+    assert!(!proc::alive("stub-col"));
+    drop(listener);
+}
+
+#[test]
+fn port_in_use_detects_listener() {
+    let port = free_port();
+    assert!(!port_in_use(port));
+    let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    assert!(port_in_use(port));
+    drop(l);
+}
+
+#[test]
+fn ensure_master_key_generates_and_keeps_existing() {
+    let (_g, dir) = setup_env();
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(
+        &path,
+        "version: 2\ngateway:\n  port: 4000\nhosts: {}\nmodels: {}\nrouting: {}\n",
+    )
+    .unwrap();
+    let key = ensure_master_key(&path).unwrap();
+    assert!(key.starts_with("sk-cuttle-"));
+    assert_eq!(ensure_master_key(&path).unwrap(), key);
+    assert!(dir.path().join("backups").exists());
+}
+
+#[test]
+fn cluster_ports_default_children_and_env_file() {
+    let (_g, dir) = setup_env();
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(
+        &path,
+        "version: 2\ngateway:\n  port: 4100\n  controller_port: 8199\n  litellm_port: 4101\n  master_key: sk-x\n",
+    )
+    .unwrap();
+    assert_eq!(cluster_ports(Some(&path)), (4100, 8199, 4101));
+    assert_eq!(
+        cluster_ports(Some(&dir.path().join("missing.yaml"))),
+        (4000, 8099, 4001)
+    );
+    let children = default_children(&path, dir.path(), 4100, 8199, 4101);
+    let litellm = children
+        .iter()
+        .find(|c| c.name == "cuttle-litellm")
+        .unwrap();
+    assert_eq!(
+        litellm.env.get("LITELLM_MASTER_KEY").map(String::as_str),
+        Some("sk-x")
+    );
+
+    let env_file = dir.path().join(".env");
+    std::fs::write(&env_file, "CLOUD_KEY=abc\n# comment\nEMPTY_LINE_OK=yes\n").unwrap();
+    let env = load_env_file(&env_file);
+    assert_eq!(env.get("CLOUD_KEY").map(String::as_str), Some("abc"));
+    assert_eq!(env.get("EMPTY_LINE_OK").map(String::as_str), Some("yes"));
+}
+
+#[test]
+fn resolve_cluster_path_prefers_cwd_then_recorded() {
+    let (_g, dir) = setup_env();
+    let orig_cwd = std::env::current_dir().unwrap();
+
+    let cluster_dir = dir.path().join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    let cluster_file = cluster_dir.join("cluster.yaml");
+    std::fs::write(&cluster_file, "version: 2\n").unwrap();
+    record_cluster_path(&cluster_file).unwrap();
+
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::env::set_current_dir(&other).unwrap();
+    let resolved = resolve_cluster_path().unwrap();
+    // cwd has no cluster.yaml -> recorded cluster used
+    assert_eq!(
+        std::fs::canonicalize(resolved).unwrap(),
+        std::fs::canonicalize(&cluster_file).unwrap()
+    );
+
+    // cwd has cluster.yaml -> cwd wins
+    std::fs::write(other.join("cluster.yaml"), "version: 2\n").unwrap();
+    let resolved2 = resolve_cluster_path().unwrap();
+    assert_eq!(
+        std::fs::canonicalize(resolved2).unwrap(),
+        std::fs::canonicalize(other.join("cluster.yaml")).unwrap()
+    );
+
+    std::env::set_current_dir(orig_cwd).unwrap();
+}
+
+#[test]
+fn service_install_and_uninstall_renders_without_touching_launchctl() {
+    let (_g, dir) = setup_env();
+    let cluster = dir.path().join("cluster.yaml");
+    std::fs::write(&cluster, "version: 2\n").unwrap();
+
+    assert_eq!(install_service_with_ctl(&cluster, false).unwrap(), 0);
+    let (svc_path, _) = service_paths();
+    let text = std::fs::read_to_string(&svc_path).unwrap();
+    assert!(text.contains("daemon"));
+    assert!(text.contains("run"));
+    assert!(!text.contains("~/"));
+
+    assert_eq!(uninstall_service_with_ctl(false).unwrap(), 0);
+    assert!(!svc_path.exists());
+}

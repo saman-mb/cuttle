@@ -1,0 +1,231 @@
+use cuttle::nodes::match_hosts;
+use cuttle::schema::{load_and_validate, load_site, validate_site, Site};
+use serde_yaml_ng::{Mapping, Value};
+use std::path::PathBuf;
+use tempfile::TempDir;
+
+const VALID_V2: &str = r#"
+version: 2
+name: v2-test
+decisioning:
+  model: GLM-4.7-Flash-4bit
+  base_url: http://127.0.0.1:8000/v1
+hosts:
+  studio:
+    os: macos
+    memory_gb: 256
+    labels: {gpu: apple-m5-ultra, role: heavy}
+    backend:
+      llama_cpp:
+        kind: supervised
+        gateway_url: http://127.0.0.1:8010/v1
+        command: llama-server --model {model_id} --port {port}
+        port: 8010
+        readiness_path: /v1/models
+models:
+  glm-4.7-flash:
+    memory_gb: 16.5
+    placements:
+      - {host: studio, backend: llama_cpp, model_id: glm-4.7-flash.gguf}
+routing:
+  tiers:
+    trivial: [glm-4.7-flash]
+    normal: [glm-4.7-flash]
+  fallbacks: {}
+  policy: {idle_minutes: 15, headroom_gb: 8, default_tier: normal}
+"#;
+
+fn write_cluster(dir: &TempDir, body: &str) -> PathBuf {
+    let p = dir.path().join("cluster.yaml");
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+#[test]
+fn v2_with_decisioning_and_supervised_backend_validates() {
+    let dir = TempDir::new().unwrap();
+    let site = load_and_validate(write_cluster(&dir, VALID_V2)).unwrap();
+    assert_eq!(site.get("version").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(
+        site.get("decisioning")
+            .and_then(|d| d.as_mapping())
+            .and_then(|m| m.get(Value::from("model")))
+            .and_then(|v| v.as_str()),
+        Some("GLM-4.7-Flash-4bit")
+    );
+    let backend = site.host_backend("studio", "llama_cpp").unwrap();
+    assert_eq!(
+        backend.get(Value::from("kind")).and_then(|v| v.as_str()),
+        Some("supervised")
+    );
+    assert_eq!(
+        backend.get(Value::from("port")).and_then(|v| v.as_i64()),
+        Some(8010)
+    );
+}
+
+#[test]
+fn decisioning_without_model_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let body = VALID_V2.replace("  model: GLM-4.7-Flash-4bit\n", "");
+    let err = load_and_validate(write_cluster(&dir, &body)).unwrap_err();
+    assert!(err.0.to_lowercase().contains("decisioning"));
+}
+
+#[test]
+fn decisioning_requires_base_url() {
+    let dir = TempDir::new().unwrap();
+    let body = VALID_V2.replace("  base_url: http://127.0.0.1:8000/v1\n", "");
+    assert!(load_and_validate(write_cluster(&dir, &body)).is_err());
+}
+
+#[test]
+fn supervised_backend_requires_command_and_port() {
+    let dir = TempDir::new().unwrap();
+    let body = VALID_V2
+        .replace("        command: llama-server --model {model_id} --port {port}\n", "")
+        .replace("        port: 8010\n", "");
+    let err = load_and_validate(write_cluster(&dir, &body)).unwrap_err();
+    assert!(err.0.to_lowercase().contains("command"));
+}
+
+#[test]
+fn v1_still_validates_for_migration() {
+    let dir = TempDir::new().unwrap();
+    let body = r#"
+version: 1
+name: v1-test
+hosts:
+  studio:
+    os: macos
+    memory_gb: 256
+    backend:
+      llama_cpp:
+        gateway_url: http://127.0.0.1:8010/v1
+models:
+  glm-4.7-flash:
+    memory_gb: 16.5
+    placements:
+      - {host: studio, backend: llama_cpp, model_id: glm-4.7-flash.gguf}
+routing:
+  tiers:
+    trivial: [glm-4.7-flash]
+    normal: [glm-4.7-flash]
+  fallbacks: {}
+  policy: {idle_minutes: 15, headroom_gb: 8, default_tier: normal}
+"#;
+    let site = load_and_validate(write_cluster(&dir, body)).unwrap();
+    assert_eq!(site.get("version").and_then(|v| v.as_i64()), Some(1));
+}
+
+#[test]
+fn cloud_only_site_validates() {
+    let yaml = r#"
+version: 1
+hosts: {}
+models:
+  cloud-x:
+    cloud: true
+    cloud_params:
+      model: x
+      api_base: https://example.invalid/v1
+      api_key_env: X_KEY
+routing:
+  tiers:
+    normal: [cloud-x]
+"#;
+    let val: Value = serde_yaml_ng::from_str(yaml).unwrap();
+    let site = Site::from_value("site.yaml", val).unwrap();
+    assert!(validate_site(&site).is_empty());
+}
+
+#[test]
+fn all_shipped_examples_validate() {
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut count = 0;
+    for entry in std::fs::read_dir(&examples_dir).unwrap() {
+        let path = entry.unwrap().path().join("cluster.yaml");
+        if path.exists() {
+            let site = load_and_validate(&path)
+                .unwrap_or_else(|e| panic!("{} failed: {e}", path.display()));
+            assert_eq!(site.get("version").and_then(|v| v.as_i64()), Some(2));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 5);
+}
+
+#[test]
+fn select_matches_hosts_and_numeric_comparisons() {
+    let dir = TempDir::new().unwrap();
+    let cluster = r#"
+version: 2
+name: nodes-test
+hosts:
+  bigbox:
+    os: linux
+    memory_gb: 128
+    labels: {gpu: vulkan, role: heavy}
+    backend:
+      llama_swap: {gateway_url: "http://10.0.0.9:8080/v1"}
+  laptop:
+    os: macos
+    memory_gb: 32
+    labels: {gpu: apple, role: light}
+    backend:
+      ollama: {gateway_url: "http://127.0.0.1:11434/v1"}
+models:
+  big-model:
+    memory_gb: 60
+    placements:
+      - select: {gpu: vulkan, memory_gb: ">=96"}
+        backend: llama_swap
+        model_id: big
+  small-model:
+    memory_gb: 2
+    placements:
+      - select: {role: light}
+        backend: ollama
+        model_id: small
+routing:
+  tiers: {normal: [small-model], heavy: [big-model]}
+  fallbacks: {}
+  policy: {default_tier: normal}
+"#;
+    let site = load_and_validate(write_cluster(&dir, cluster)).unwrap();
+
+    let mut sel1 = Mapping::new();
+    sel1.insert(Value::from("gpu"), Value::from("vulkan"));
+    assert_eq!(match_hosts(&site, &sel1), vec!["bigbox"]);
+
+    let mut sel2 = Mapping::new();
+    sel2.insert(Value::from("memory_gb"), Value::from(">=96"));
+    assert_eq!(match_hosts(&site, &sel2), vec!["bigbox"]);
+
+    let mut sel3 = Mapping::new();
+    sel3.insert(Value::from("memory_gb"), Value::from("<64"));
+    assert_eq!(match_hosts(&site, &sel3), vec!["laptop"]);
+
+    let mut sel4 = Mapping::new();
+    sel4.insert(Value::from("gpu"), Value::from("vulkan"));
+    sel4.insert(Value::from("role"), Value::from("light"));
+    assert!(match_hosts(&site, &sel4).is_empty());
+
+    // Ensure unmatched select fails validation
+    let bad_cluster = cluster.replace(">=96", ">=512");
+    let bad_site = load_site(write_cluster(&dir, &bad_cluster)).unwrap();
+    let errs = validate_site(&bad_site);
+    assert!(!errs.is_empty());
+}
+
+#[test]
+fn unknown_model_in_tiers_and_ceiling_exceeded_fail() {
+    let dir = TempDir::new().unwrap();
+    let bad = VALID_V2.replace("16.5", "300");
+    let errs = validate_site(&load_site(write_cluster(&dir, &bad)).unwrap());
+    assert!(errs.iter().any(|e| e.contains("ceiling")));
+
+    let bad2 = VALID_V2.replace("normal: [glm-4.7-flash]", "normal: [missing-model]");
+    let errs2 = validate_site(&load_site(write_cluster(&dir, &bad2)).unwrap());
+    assert!(errs2.iter().any(|e| e.contains("unknown model")));
+}

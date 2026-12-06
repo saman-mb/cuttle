@@ -1,0 +1,354 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub argv: Vec<String>,
+    pub started_ts: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProcMeta {
+    pid: u32,
+    argv: Vec<String>,
+    started_ts: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pgid: Option<i32>,
+}
+
+pub fn home_dir() -> PathBuf {
+    if let Some(h) = std::env::var_os("HOME") {
+        if !h.is_empty() {
+            return PathBuf::from(h);
+        }
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn expand_tilde(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    if p == "~" {
+        return home_dir();
+    }
+    PathBuf::from(p)
+}
+
+pub fn run_dir() -> PathBuf {
+    if let Ok(val) = std::env::var("CUTTLE_RUN_DIR") {
+        if !val.trim().is_empty() {
+            return expand_tilde(val.trim());
+        }
+    }
+    home_dir().join(".cuttle").join("run")
+}
+
+fn meta_path(name: &str) -> PathBuf {
+    run_dir().join(format!("{name}.json"))
+}
+
+fn log_path(name: &str) -> PathBuf {
+    run_dir().join(format!("{name}.log"))
+}
+
+fn read_meta(name: &str) -> Option<ProcMeta> {
+    let text = fs::read_to_string(meta_path(name)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn recorded_pid(name: &str) -> Option<u32> {
+    read_meta(name).map(|m| m.pid)
+}
+
+fn now_ts() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn refresh_pid(pid_u32: u32) -> Option<(System, Pid)> {
+    let pid = Pid::from_u32(pid_u32);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    if sys.process(pid).is_some() {
+        Some((sys, pid))
+    } else {
+        None
+    }
+}
+
+fn is_alive_non_zombie(pid_u32: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // Reap if it happens to be a direct child of this process that already exited
+        let _ = nix::sys::wait::waitpid(
+            nix::unistd::Pid::from_raw(pid_u32 as i32),
+            Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+        );
+    }
+    let Some((sys, pid)) = refresh_pid(pid_u32) else {
+        return false;
+    };
+    let Some(proc_) = sys.process(pid) else {
+        return false;
+    };
+    proc_.status() != ProcessStatus::Zombie
+}
+
+fn live_cmdline(pid_u32: u32) -> Option<Vec<String>> {
+    #[cfg(unix)]
+    {
+        let _ = nix::sys::wait::waitpid(
+            nix::unistd::Pid::from_raw(pid_u32 as i32),
+            Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+        );
+    }
+    let (sys, pid) = refresh_pid(pid_u32)?;
+    let proc_ = sys.process(pid)?;
+    if proc_.status() == ProcessStatus::Zombie {
+        return None;
+    }
+    let cmd: Vec<String> = proc_
+        .cmd()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    if cmd.is_empty() {
+        None
+    } else {
+        Some(cmd)
+    }
+}
+
+#[cfg(unix)]
+fn group_id(pid_u32: u32) -> Option<i32> {
+    nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid_u32 as i32)))
+        .ok()
+        .map(|p| p.as_raw())
+}
+
+#[cfg(not(unix))]
+fn group_id(_pid_u32: u32) -> Option<i32> {
+    None
+}
+
+fn live_process_matches(meta: &ProcMeta) -> bool {
+    let Some(cmd) = live_cmdline(meta.pid) else {
+        return false;
+    };
+    if cmd.len() <= 1 || meta.argv.len() <= 1 {
+        return false;
+    }
+    let live_args = cmd[1..].join(" ");
+    let rec_args = meta.argv[1..].join(" ");
+    !rec_args.is_empty() && rec_args == live_args
+}
+
+pub fn spawn(
+    name: &str,
+    argv: &[String],
+    env: Option<&HashMap<String, String>>,
+) -> Result<ProcInfo> {
+    anyhow::ensure!(!argv.is_empty(), "argv must not be empty");
+    let rdir = run_dir();
+    fs::create_dir_all(&rdir)?;
+    let lpath = log_path(name);
+    let log_out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lpath)
+        .with_context(|| format!("open log {}", lpath.display()))?;
+    let log_err = log_out.try_clone()?;
+
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+
+    if let Some(extra) = env {
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+    }
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid().map_err(std::io::Error::other)?;
+            Ok(())
+        });
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {} ({})", name, argv[0]))?;
+    let pid = child.id();
+    let started_ts = now_ts();
+    let info = ProcInfo {
+        pid,
+        argv: argv.to_vec(),
+        started_ts,
+    };
+    let meta = ProcMeta {
+        pid,
+        argv: info.argv.clone(),
+        started_ts,
+        pgid: if cfg!(unix) { Some(pid as i32) } else { None },
+    };
+    fs::write(meta_path(name), serde_json::to_string(&meta)?)?;
+    Ok(info)
+}
+
+pub fn running(name: &str) -> bool {
+    let Some(meta) = read_meta(name) else {
+        return false;
+    };
+    is_alive_non_zombie(meta.pid)
+}
+
+pub fn running_pid(pid: u32) -> bool {
+    is_alive_non_zombie(pid)
+}
+
+pub fn owned(name: &str) -> bool {
+    let Some(meta) = read_meta(name) else {
+        return false;
+    };
+    if !is_alive_non_zombie(meta.pid) {
+        return false;
+    }
+    if let Some(pgid) = meta.pgid {
+        return group_id(meta.pid) == Some(pgid);
+    }
+    live_process_matches(&meta)
+}
+
+pub fn refresh_meta(name: &str) -> Option<ProcInfo> {
+    let mut meta = read_meta(name)?;
+    let live = live_cmdline(meta.pid)?;
+    meta.argv = live.clone();
+    if let Ok(json) = serde_json::to_string(&meta) {
+        let _ = fs::write(meta_path(name), json);
+    }
+    Some(ProcInfo {
+        pid: meta.pid,
+        argv: live,
+        started_ts: meta.started_ts,
+    })
+}
+
+pub fn adopt(name: &str) -> Option<ProcInfo> {
+    let meta = read_meta(name)?;
+    if !live_process_matches(&meta) {
+        return None;
+    }
+    Some(ProcInfo {
+        pid: meta.pid,
+        argv: meta.argv,
+        started_ts: meta.started_ts,
+    })
+}
+
+pub fn alive(name: &str) -> bool {
+    adopt(name).is_some()
+}
+
+pub fn stop(name: &str, timeout: Duration) -> bool {
+    if let Some(meta) = read_meta(name) {
+        let is_alive = is_alive_non_zombie(meta.pid);
+        let ours = if is_alive {
+            if let Some(pgid) = meta.pgid {
+                group_id(meta.pid) == Some(pgid)
+            } else {
+                live_process_matches(&meta)
+            }
+        } else {
+            false
+        };
+
+        if ours {
+            #[cfg(unix)]
+            {
+                use nix::sys::signal::{kill, killpg, Signal};
+                use nix::unistd::Pid as NixPid;
+                let nix_pid = NixPid::from_raw(meta.pid as i32);
+                if let Some(pg) = group_id(meta.pid) {
+                    if killpg(NixPid::from_raw(pg), Signal::SIGTERM).is_err() {
+                        let _ = kill(nix_pid, Signal::SIGTERM);
+                    }
+                } else {
+                    let _ = kill(nix_pid, Signal::SIGTERM);
+                }
+
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline && is_alive_non_zombie(meta.pid) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if is_alive_non_zombie(meta.pid) {
+                    if let Some(pg) = group_id(meta.pid) {
+                        if killpg(NixPid::from_raw(pg), Signal::SIGKILL).is_err() {
+                            let _ = kill(nix_pid, Signal::SIGKILL);
+                        }
+                    } else {
+                        let _ = kill(nix_pid, Signal::SIGKILL);
+                    }
+                    let kill_deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < kill_deadline && is_alive_non_zombie(meta.pid) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(meta_path(name));
+    }
+    !running(name)
+}
+
+pub fn processes() -> HashMap<String, ProcInfo> {
+    let mut out = HashMap::new();
+    let Ok(entries) = fs::read_dir(run_dir()) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Some(info) = adopt(stem) {
+                    out.insert(stem.to_string(), info);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn log_tail(name: &str, max_bytes: usize) -> String {
+    let path = log_path(name);
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+pub fn check_binary_exists(bin: &str) -> bool {
+    let p = Path::new(bin);
+    p.exists() || which::which(bin).is_ok()
+}

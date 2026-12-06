@@ -13,3 +13,4 @@ rendered/
 /backups/*
 !/backups/.gitkeep
 .DS_Store
+/target

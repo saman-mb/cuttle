@@ -7,7 +7,7 @@ here is a hosted service.
 
 ## 1. The shape of it
 
-One Python daemon — `cuttled` — owns a small control plane of three
+One single-binary Rust daemon — `cuttled` — owns a small control plane of three
 supervised processes:
 
 - **router `:4000`** — the only thing your clients talk to. OpenAI-compatible,

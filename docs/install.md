@@ -5,14 +5,13 @@ natively under the `cuttled` daemon — no Docker required, no root.
 
 ## Paths
 
-- **Blessed:** uv (brings its own Python):
+- **From source (Rust):**
   ```bash
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  uv tool install --from "git+https://github.com/saman-mb/cuttle.git" "cuttle[native]"
+  cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
+  uv tool install 'litellm[proxy]'    # add --with 'langfuse>=4.7,<5' if Langfuse callbacks are enabled
   cuttle up --init
   ```
-- **Plain Python** (3.11+): clone the repo, `pip install -e ".[native,tui]"`,
-  run `cuttle` from the venv.
+- **Local clone:** `cargo install --path . --root ~/.local --force` (`~/.local/bin` on `PATH`).
 - **Cloud-only, zero engines:** start from
   [`examples/cloud-only/cluster.yaml`](../examples/cloud-only/cluster.yaml) —
   two commands to a working endpoint.
@@ -85,7 +84,7 @@ from the TUI/CLI, or `POST /unload-all`.
 ```bash
 cuttle down
 cuttle daemon uninstall
-uv tool uninstall cuttle   # or remove the venv
+rm -f ~/.local/bin/cuttle
 ```
 
 Engines, model files, and `cluster.yaml` are yours; cuttle never removes
@@ -96,7 +95,7 @@ them.
 | Symptom | Fix |
 |---|---|
 | `port 4000/4001/8099 in use by another process` | Another server owns the port; stop it or set `gateway.port` / `litellm_port` / `controller_port` in `cluster.yaml`. |
-| `litellm is not installed` | `pip install "cuttle[native]"`. |
+| `litellm is not installed` / callback import error | `uv tool install 'litellm[proxy]'` (or `uv tool install --with 'langfuse>=4.7,<5' 'litellm[proxy]'` when Langfuse callbacks are enabled). |
 | A supervised engine did not start | Read its log: `~/.cuttle/run/<host>-<backend>.log`. |
 | `no cluster.yaml here and none recorded` | Run from your cluster directory, or `cuttle up --init` for a fresh one. |
 | Decisioning shows `down (heuristic fallback)` | The configured decisioning model is unreachable; routing still works via the heuristic. |

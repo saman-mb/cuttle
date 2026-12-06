@@ -1,0 +1,233 @@
+use serde_json::{json, Map, Value};
+use serde_yaml_ng::Value as YamlValue;
+
+use crate::schema::Site;
+
+pub fn tier_description(tier: &str) -> &'static str {
+    match tier {
+        "trivial" => {
+            "A fast local model answers fully: simple factual questions, status checks, single commands, mechanical follow-ups."
+        }
+        "normal" => {
+            "The default local coding tier handles it: routine code edits, running apps and tests, installs, configuration, standard multi-step tasks, ordinary debugging."
+        }
+        "heavy" => {
+            "A frontier model is needed: architecture and design decisions, strategy, research synthesis, deep cross-file debugging, high-stakes judgment."
+        }
+        "extreme" => {
+            "Only the hardest problems: novel architecture, ambiguous high-stakes judgment, very deep cross-repo debugging, long-horizon planning. Use rarely."
+        }
+        _ => "Pick the smallest tier that handles this request fully.",
+    }
+}
+
+fn model_summary(name: &str, model: Option<&serde_yaml_ng::Mapping>) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = model {
+        if let Some(mem) = m.get(YamlValue::from("memory_gb")) {
+            if let Some(f) = mem.as_f64() {
+                if (f.fract()).abs() < 1e-9 {
+                    parts.push(format!("{} GB", f as i64));
+                } else {
+                    parts.push(format!("{f} GB"));
+                }
+            }
+        }
+        if m.get(YamlValue::from("cloud")).and_then(|v| v.as_bool()) == Some(true) {
+            parts.push("cloud".to_string());
+        }
+    }
+    if parts.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} ({})", parts.join(", "))
+    }
+}
+
+pub fn autogen_criteria(site: &Site) -> Map<String, Value> {
+    let mut criteria = Map::new();
+    let Some(tiers) = site
+        .routing_map()
+        .and_then(|r| r.get(YamlValue::from("tiers")))
+        .and_then(|v| v.as_mapping())
+    else {
+        return criteria;
+    };
+    let models = site.models_map();
+
+    for (tk, tv) in tiers {
+        let Some(tier) = tk.as_str() else { continue };
+        let Some(members) = tv.as_sequence() else {
+            continue;
+        };
+        let names: Vec<&str> = members.iter().filter_map(|v| v.as_str()).collect();
+        if names.is_empty() {
+            continue;
+        }
+        let summaries: Vec<String> = names
+            .iter()
+            .map(|m| {
+                let model = models
+                    .and_then(|mm| mm.get(YamlValue::from(*m)))
+                    .and_then(|v| v.as_mapping());
+                model_summary(m, model)
+            })
+            .collect();
+        let fleet = if summaries.len() <= 2 {
+            summaries.join(" and ")
+        } else {
+            let last = summaries.last().unwrap();
+            format!("{} and {last}", summaries[..summaries.len() - 1].join(", "))
+        };
+        let desc = tier_description(tier);
+        criteria.insert(
+            tier.to_string(),
+            Value::String(format!("Tier '{tier}' contains {fleet}. {desc}")),
+        );
+    }
+    criteria
+}
+
+fn opt_str(map: Option<&serde_yaml_ng::Mapping>, key: &str) -> String {
+    map.and_then(|m| m.get(YamlValue::from(key)))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn routing_config(site: &Site) -> Value {
+    let routing = site.routing_map();
+    let policy = routing
+        .and_then(|r| r.get(YamlValue::from("policy")))
+        .and_then(|v| v.as_mapping());
+    let tiers_yaml = routing
+        .and_then(|r| r.get(YamlValue::from("tiers")))
+        .and_then(|v| v.as_mapping());
+
+    let user_criteria = routing
+        .and_then(|r| r.get(YamlValue::from("criteria")))
+        .and_then(|v| v.as_mapping());
+    let criteria: Map<String, Value> = match user_criteria {
+        Some(uc) if !uc.is_empty() => uc
+            .iter()
+            .filter_map(|(k, v)| {
+                let ks = k.as_str()?;
+                let vs = serde_json::to_value(v).ok()?;
+                Some((ks.to_string(), vs))
+            })
+            .collect(),
+        _ => autogen_criteria(site),
+    };
+
+    let mut wait_map = Map::new();
+    let wait_yaml = policy
+        .and_then(|p| p.get(YamlValue::from("wait_ms")))
+        .and_then(|v| v.as_mapping());
+    let wait_default = wait_yaml
+        .and_then(|w| w.get(YamlValue::from("default")))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(5000);
+    wait_map.insert("default".into(), json!(wait_default));
+    if let Some(wy) = wait_yaml {
+        for (k, v) in wy {
+            if let (Some(ks), Some(vi)) = (k.as_str(), v.as_i64()) {
+                if ks != "default" {
+                    wait_map.insert(ks.to_string(), json!(vi));
+                }
+            }
+        }
+    }
+
+    let mut tier_order: Vec<String> = Vec::new();
+    let mut tiers_out = Map::new();
+    if let Some(ty) = tiers_yaml {
+        for (k, v) in ty {
+            let Some(tier) = k.as_str() else { continue };
+            tier_order.push(tier.to_string());
+            let members: Vec<String> = v
+                .as_sequence()
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            tiers_out.insert(tier.to_string(), json!(members));
+        }
+    }
+
+    let mut default_tier = policy
+        .and_then(|p| p.get(YamlValue::from("default_tier")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("normal")
+        .to_string();
+    if !tier_order.is_empty() && !tier_order.iter().any(|t| t == &default_tier) {
+        let idx = (tier_order.len() / 2).min(tier_order.len() - 1);
+        default_tier = tier_order[idx].clone();
+    }
+
+    let decisioning = site.get("decisioning").and_then(|v| v.as_mapping());
+    let legacy = site.get("classifier").and_then(|v| v.as_mapping());
+
+    let decisioning_url = {
+        let u = opt_str(decisioning, "base_url");
+        if !u.is_empty() {
+            u
+        } else {
+            opt_str(legacy, "base_url")
+        }
+    };
+    let decisioning_model = {
+        let m = opt_str(decisioning, "model");
+        if !m.is_empty() {
+            m
+        } else {
+            opt_str(legacy, "id")
+        }
+    };
+    let decisioning_api_key = opt_str(decisioning, "api_key");
+    let decisioning_api_key_env = opt_str(decisioning, "api_key_env");
+
+    let controller_url = site
+        .gateway_map()
+        .and_then(|g| g.get(YamlValue::from("controller_url")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("http://127.0.0.1:8099")
+        .to_string();
+
+    let overflow = policy
+        .and_then(|p| p.get(YamlValue::from("overflow")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("last")
+        .to_string();
+    let hysteresis_confidence = policy
+        .and_then(|p| p.get(YamlValue::from("hysteresis_confidence")))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.6);
+    let fail_open = policy
+        .and_then(|p| p.get(YamlValue::from("fail_open")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let dec_val = decisioning
+        .and_then(|m| serde_json::to_value(m).ok())
+        .or_else(|| legacy.and_then(|m| serde_json::to_value(m).ok()))
+        .unwrap_or(Value::Null);
+
+    json!({
+        "tier_order": tier_order,
+        "tiers": Value::Object(tiers_out),
+        "criteria": Value::Object(criteria),
+        "decisioning": dec_val,
+        "default_tier": default_tier,
+        "overflow": overflow,
+        "hysteresis_confidence": hysteresis_confidence,
+        "fail_open": fail_open,
+        "wait_ms": Value::Object(wait_map),
+        "controller_url": controller_url,
+        "decisioning_url": decisioning_url,
+        "decisioning_model": decisioning_model,
+        "decisioning_api_key": decisioning_api_key,
+        "decisioning_api_key_env": decisioning_api_key_env,
+    })
+}

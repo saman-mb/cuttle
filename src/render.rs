@@ -1,0 +1,566 @@
+use anyhow::{anyhow, Result};
+use serde_json::{json, Map, Value as JsonValue};
+use serde_yaml_ng::Value as YamlValue;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::nodes::match_hosts;
+use crate::schema::Site;
+
+fn yaml_to_json(v: &YamlValue) -> JsonValue {
+    serde_json::to_value(v).unwrap_or(JsonValue::Null)
+}
+
+fn opt_yaml_str(map: &serde_yaml_ng::Mapping, key: &str) -> Option<String> {
+    map.get(YamlValue::from(key))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+fn opt_yaml_bool(map: &serde_yaml_ng::Mapping, key: &str) -> bool {
+    map.get(YamlValue::from(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn resolve_placement_hosts(site: &Site, placement: &serde_yaml_ng::Mapping, backend: &str) -> Vec<String> {
+    if let Some(h) = opt_yaml_str(placement, "host") {
+        return vec![h];
+    }
+    if let Some(select) = placement
+        .get(YamlValue::from("select"))
+        .and_then(|v| v.as_mapping())
+    {
+        return match_hosts(site, select)
+            .into_iter()
+            .filter(|h| site.host_backend(h, backend).is_some())
+            .take(1)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn placement_deployment(
+    site: &Site,
+    name: &str,
+    model: &serde_yaml_ng::Mapping,
+    placement: &serde_yaml_ng::Mapping,
+    host: &str,
+) -> Result<JsonValue> {
+    let backend_name = opt_yaml_str(placement, "backend")
+        .ok_or_else(|| anyhow!("placement for {name} missing backend"))?;
+    let backend = site
+        .host_backend(host, &backend_name)
+        .ok_or_else(|| anyhow!("unknown host/backend {host}/{backend_name}"))?;
+
+    let mut info = Map::new();
+    info.insert(
+        "id".into(),
+        JsonValue::String(format!("{name}-{host}-{backend_name}")),
+    );
+    if opt_yaml_bool(model, "embedding") {
+        info.insert("mode".into(), JsonValue::String("embedding".into()));
+    }
+    if opt_yaml_bool(model, "vision") {
+        info.insert("supports_vision".into(), JsonValue::Bool(true));
+    }
+
+    let model_id = opt_yaml_str(placement, "model_id").unwrap_or_else(|| name.to_string());
+    let gateway_url = opt_yaml_str(backend, "gateway_url")
+        .ok_or_else(|| anyhow!("backend {host}/{backend_name} missing gateway_url"))?;
+    let api_key = opt_yaml_str(backend, "api_key").unwrap_or_else(|| "local".to_string());
+    let max_parallel = backend
+        .get(YamlValue::from("max_parallel"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1);
+
+    Ok(json!({
+        "model_name": name,
+        "litellm_params": {
+            "model": format!("openai/{model_id}"),
+            "api_base": gateway_url,
+            "api_key": api_key,
+            "max_parallel_requests": max_parallel,
+        },
+        "model_info": JsonValue::Object(info),
+    }))
+}
+
+pub fn render_litellm(site: &Site) -> Result<JsonValue> {
+    let mut model_list = Vec::new();
+    if let Some(models) = site.models_map() {
+        for (k, v) in models {
+            let Some(name) = k.as_str() else { continue };
+            let Some(model) = v.as_mapping() else { continue };
+            if opt_yaml_bool(model, "cloud") {
+                let cp = model
+                    .get(YamlValue::from("cloud_params"))
+                    .and_then(|c| c.as_mapping())
+                    .ok_or_else(|| anyhow!("cloud model {name} missing cloud_params"))?;
+                let cp_model = opt_yaml_str(cp, "model").unwrap_or_default();
+                let api_base = opt_yaml_str(cp, "api_base").unwrap_or_default();
+                let api_key_env =
+                    opt_yaml_str(cp, "api_key_env").unwrap_or_else(|| "API_KEY".to_string());
+
+                let mut params = Map::new();
+                params.insert("model".into(), JsonValue::String(format!("openai/{cp_model}")));
+                params.insert("api_base".into(), JsonValue::String(api_base));
+                params.insert(
+                    "api_key".into(),
+                    JsonValue::String(format!("os.environ/{api_key_env}")),
+                );
+                if let Some(eh) = cp.get(YamlValue::from("extra_headers")) {
+                    let j = yaml_to_json(eh);
+                    if !j.is_null() {
+                        params.insert("extra_headers".into(), j);
+                    }
+                }
+                model_list.push(json!({
+                    "model_name": name,
+                    "litellm_params": JsonValue::Object(params),
+                    "model_info": {"id": format!("{name}-cloud")},
+                }));
+                continue;
+            }
+            for placement in site.placements(name) {
+                let backend_name = opt_yaml_str(placement, "backend").unwrap_or_default();
+                for host in resolve_placement_hosts(site, placement, &backend_name) {
+                    model_list.push(placement_deployment(site, name, model, placement, &host)?);
+                }
+            }
+        }
+    }
+
+    let gateway = site.gateway_map();
+    let router_settings = gateway
+        .and_then(|g| g.get(YamlValue::from("router_settings")))
+        .map(yaml_to_json)
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| {
+            json!({
+                "routing_strategy": "least-busy",
+                "num_retries": 2,
+                "allowed_fails": 2,
+                "cooldown_time": 30,
+                "timeout": 600,
+            })
+        });
+
+    let mut litellm_settings = gateway
+        .and_then(|g| g.get(YamlValue::from("litellm_settings")))
+        .map(yaml_to_json)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    litellm_settings
+        .entry("drop_params")
+        .or_insert(JsonValue::Bool(true));
+
+    if let Some(routing) = site.routing_map() {
+        if let Some(fallbacks) = routing
+            .get(YamlValue::from("fallbacks"))
+            .and_then(|v| v.as_mapping())
+        {
+            if !fallbacks.is_empty() {
+                let list: Vec<JsonValue> = fallbacks
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let ks = k.as_str()?;
+                        let mut m = Map::new();
+                        m.insert(ks.to_string(), yaml_to_json(v));
+                        Some(JsonValue::Object(m))
+                    })
+                    .collect();
+                litellm_settings.insert("fallbacks".into(), JsonValue::Array(list));
+            }
+        }
+        if let Some(ctx_fb) = routing
+            .get(YamlValue::from("context_window_fallbacks"))
+            .and_then(|v| v.as_mapping())
+        {
+            if !ctx_fb.is_empty() {
+                let list: Vec<JsonValue> = ctx_fb
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let ks = k.as_str()?;
+                        let mut m = Map::new();
+                        m.insert(ks.to_string(), yaml_to_json(v));
+                        Some(JsonValue::Object(m))
+                    })
+                    .collect();
+                litellm_settings.insert("context_window_fallbacks".into(), JsonValue::Array(list));
+            }
+        }
+    }
+
+    Ok(json!({
+        "model_list": model_list,
+        "router_settings": router_settings,
+        "litellm_settings": JsonValue::Object(litellm_settings),
+    }))
+}
+
+fn yaml_scalar_to_flag_str(v: &YamlValue) -> Option<String> {
+    match v {
+        YamlValue::String(s) => Some(s.clone()),
+        YamlValue::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn cmd_for_placement(
+    backend: &serde_yaml_ng::Mapping,
+    placement: &serde_yaml_ng::Mapping,
+) -> Result<String> {
+    let launcher = opt_yaml_str(backend, "launcher")
+        .ok_or_else(|| anyhow!("backend needs a launcher to render llama-swap"))?;
+    let model_file = opt_yaml_str(placement, "model_file")
+        .ok_or_else(|| anyhow!("llama_swap placement missing model_file"))?;
+    let mut parts = vec![launcher, "-m".to_string(), model_file];
+    if let Some(ctx) = placement.get(YamlValue::from("context")) {
+        if let Some(s) = yaml_scalar_to_flag_str(ctx) {
+            parts.push("-c".to_string());
+            parts.push(s);
+        }
+    }
+    if let Some(flags) = placement
+        .get(YamlValue::from("flags"))
+        .and_then(|v| v.as_mapping())
+    {
+        for (k, v) in flags {
+            let Some(key) = k.as_str() else { continue };
+            let flag = if key.starts_with('-') {
+                key.to_string()
+            } else {
+                format!("--{key}")
+            };
+            if v.as_bool() == Some(true) {
+                parts.push(flag);
+            } else if v.as_bool() != Some(false) && !v.is_null() {
+                if let Some(s) = yaml_scalar_to_flag_str(v) {
+                    parts.push(flag);
+                    parts.push(s);
+                }
+            }
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+pub fn render_llama_swap(site: &Site, host: &str) -> Result<Option<JsonValue>> {
+    let Some(backend) = site.host_backend(host, "llama_swap") else {
+        return Ok(None);
+    };
+
+    let mut models = Map::new();
+    let mut model_order = Vec::new();
+    let mut embeds = Vec::new();
+    let mut embed_set = HashSet::new();
+
+    if let Some(site_models) = site.models_map() {
+        for (k, v) in site_models {
+            let Some(name) = k.as_str() else { continue };
+            let Some(model) = v.as_mapping() else { continue };
+            if opt_yaml_bool(model, "cloud") {
+                continue;
+            }
+            for placement in site.placements(name) {
+                if opt_yaml_str(placement, "backend").as_deref() != Some("llama_swap") {
+                    continue;
+                }
+                let hosts = resolve_placement_hosts(site, placement, "llama_swap");
+                if !hosts.iter().any(|h| h == host) {
+                    continue;
+                }
+                let key = opt_yaml_str(placement, "model_id").unwrap_or_else(|| name.to_string());
+                let cmd = cmd_for_placement(backend, placement)?;
+                let model_file = opt_yaml_str(placement, "model_file").unwrap_or_default();
+                let quoted_file = serde_json::to_string(&model_file)?;
+                let stop = format!("pkill -f {quoted_file}");
+                model_order.push(key.clone());
+                models.insert(key.clone(), json!({ "cmd": cmd, "cmdStop": stop }));
+                if opt_yaml_bool(model, "embedding") {
+                    embed_set.insert(key.clone());
+                    embeds.push(key);
+                }
+            }
+        }
+    }
+
+    let timeout = backend
+        .get(YamlValue::from("health_check_timeout"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(900);
+
+    let groups = if !embeds.is_empty() {
+        let chat_members: Vec<String> = model_order
+            .into_iter()
+            .filter(|m| !embed_set.contains(m))
+            .collect();
+        json!({
+            "chat": {
+                "swap": true,
+                "exclusive": true,
+                "members": chat_members,
+            },
+            "embeddings": {
+                "swap": false,
+                "exclusive": false,
+                "persistent": true,
+                "members": embeds,
+            }
+        })
+    } else {
+        json!({
+            "chat": {
+                "swap": true,
+                "exclusive": true,
+                "members": model_order,
+            }
+        })
+    };
+
+    Ok(Some(json!({
+        "healthCheckTimeout": timeout,
+        "logLevel": "info",
+        "models": JsonValue::Object(models),
+        "groups": groups,
+    })))
+}
+
+pub fn render_controller(site: &Site) -> Result<JsonValue> {
+    let policy = site
+        .routing_map()
+        .and_then(|r| r.get(YamlValue::from("policy")))
+        .and_then(|v| v.as_mapping());
+
+    let mut models = Map::new();
+    if let Some(site_models) = site.models_map() {
+        for (k, v) in site_models {
+            let Some(name) = k.as_str() else { continue };
+            let Some(model) = v.as_mapping() else { continue };
+            let mem = model
+                .get(YamlValue::from("memory_gb"))
+                .map(yaml_to_json)
+                .unwrap_or(JsonValue::Null);
+            if opt_yaml_bool(model, "cloud") {
+                models.insert(
+                    name.to_string(),
+                    json!({
+                        "memory_gb": mem,
+                        "cloud": true,
+                        "placements": [],
+                    }),
+                );
+                continue;
+            }
+            let mut placements = Vec::new();
+            for p in site.placements(name) {
+                let backend_name = opt_yaml_str(p, "backend").unwrap_or_default();
+                for host in resolve_placement_hosts(site, p, &backend_name) {
+                    let Some(backend) = site.host_backend(&host, &backend_name) else {
+                        continue;
+                    };
+                    let gateway_url = opt_yaml_str(backend, "gateway_url").unwrap_or_default();
+                    let control_url = opt_yaml_str(backend, "control_url")
+                        .unwrap_or_else(|| gateway_url.clone());
+                    let model_id =
+                        opt_yaml_str(p, "model_id").unwrap_or_else(|| name.to_string());
+                    let manual = opt_yaml_bool(backend, "manual");
+                    let mut rendered = Map::new();
+                    rendered.insert("host".into(), JsonValue::String(host));
+                    rendered.insert("backend".into(), JsonValue::String(backend_name.clone()));
+                    rendered.insert("model_id".into(), JsonValue::String(model_id));
+                    rendered.insert("control_url".into(), JsonValue::String(control_url));
+                    rendered.insert("gateway_url".into(), JsonValue::String(gateway_url));
+                    rendered.insert("manual".into(), JsonValue::Bool(manual));
+                    if opt_yaml_str(backend, "kind").as_deref() == Some("supervised") {
+                        rendered.insert("kind".into(), JsonValue::String("supervised".into()));
+                        rendered.insert(
+                            "command".into(),
+                            JsonValue::String(opt_yaml_str(backend, "command").unwrap_or_default()),
+                        );
+                        let port = backend
+                            .get(YamlValue::from("port"))
+                            .map(yaml_to_json)
+                            .unwrap_or(JsonValue::Null);
+                        rendered.insert("port".into(), port);
+                        rendered.insert(
+                            "readiness_path".into(),
+                            JsonValue::String(
+                                opt_yaml_str(backend, "readiness_path")
+                                    .unwrap_or_else(|| "/v1/models".into()),
+                            ),
+                        );
+                    }
+                    placements.push(JsonValue::Object(rendered));
+                }
+            }
+            models.insert(
+                name.to_string(),
+                json!({
+                    "memory_gb": mem,
+                    "placements": placements,
+                }),
+            );
+        }
+    }
+
+    let idle_minutes = policy
+        .and_then(|p| p.get(YamlValue::from("idle_minutes")))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(15.0);
+    let headroom_gb = policy
+        .and_then(|p| p.get(YamlValue::from("headroom_gb")))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(8.0);
+    let sweep_seconds = policy
+        .and_then(|p| p.get(YamlValue::from("sweep_seconds")))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(60.0);
+    let preflight = policy
+        .and_then(|p| p.get(YamlValue::from("preflight")))
+        .map(yaml_to_json)
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| json!({}));
+    let wait_ms = policy
+        .and_then(|p| p.get(YamlValue::from("wait_ms")))
+        .map(yaml_to_json)
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| json!({}));
+    let tiers = site
+        .routing_map()
+        .and_then(|r| r.get(YamlValue::from("tiers")))
+        .map(yaml_to_json)
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| json!({}));
+
+    Ok(json!({
+        "idle_minutes": idle_minutes,
+        "headroom_gb": headroom_gb,
+        "sweep_seconds": sweep_seconds,
+        "preflight": preflight,
+        "wait_ms": wait_ms,
+        "tiers": tiers,
+        "models": JsonValue::Object(models),
+    }))
+}
+
+pub fn render_opencode(site: &Site) -> JsonValue {
+    let gateway = site.gateway_map();
+    let key = gateway
+        .and_then(|g| opt_yaml_str(g, "master_key"))
+        .unwrap_or_else(|| "sk-local-gateway".to_string());
+    let port = gateway
+        .and_then(|g| g.get(YamlValue::from("port")))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(4000);
+
+    let mut models = Map::new();
+    if let Some(site_models) = site.models_map() {
+        for (k, _) in site_models {
+            let Some(name) = k.as_str() else { continue };
+            models.insert(
+                name.to_string(),
+                json!({
+                    "name": name,
+                    "reasoning": true,
+                    "attachment": true,
+                    "tool_call": true,
+                    "temperature": true,
+                    "limit": {"context": 1048576, "output": 32768},
+                    "cost": {"input": 0, "output": 0},
+                }),
+            );
+        }
+    }
+
+    json!({
+        "provider": {
+            "litellm": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "LiteLLM Gateway",
+                "options": {
+                    "baseURL": format!("http://127.0.0.1:{port}/v1"),
+                    "apiKey": key,
+                },
+                "models": JsonValue::Object(models),
+            }
+        }
+    })
+}
+
+pub fn render_pi(site: &Site) -> JsonValue {
+    let gateway = site.gateway_map();
+    let key = gateway
+        .and_then(|g| opt_yaml_str(g, "master_key"))
+        .unwrap_or_else(|| "sk-local-gateway".to_string());
+
+    let mut models = Vec::new();
+    if let Some(site_models) = site.models_map() {
+        for (k, _) in site_models {
+            let Some(name) = k.as_str() else { continue };
+            models.push(json!({
+                "id": name,
+                "name": name,
+                "contextWindow": 1048576,
+                "maxTokens": 32768,
+                "input": ["text", "image"],
+                "reasoning": true,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            }));
+        }
+    }
+
+    json!({
+        "providers": {
+            "gateway": {
+                "name": "Local Gateway (LiteLLM)",
+                "baseUrl": "http://localhost:4000/v1",
+                "api": "openai-completions",
+                "apiKey": key,
+                "authHeader": true,
+                "models": models,
+            }
+        }
+    })
+}
+
+pub fn render_all(site: &Site, outdir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
+    let out = outdir.as_ref();
+    fs::create_dir_all(out)?;
+    let mut written = Vec::new();
+
+    let write_yaml = |name: &str, val: &JsonValue, written: &mut Vec<PathBuf>| -> Result<()> {
+        let path = out.join(name);
+        let text = serde_yaml_ng::to_string(val)?;
+        fs::write(&path, text)?;
+        written.push(path);
+        Ok(())
+    };
+
+    let write_json = |name: &str, val: &JsonValue, written: &mut Vec<PathBuf>| -> Result<()> {
+        let path = out.join(name);
+        let mut text = serde_json::to_string_pretty(val)?;
+        text.push('\n');
+        fs::write(&path, text)?;
+        written.push(path);
+        Ok(())
+    };
+
+    write_yaml("litellm.yaml", &render_litellm(site)?, &mut written)?;
+    if let Some(hosts) = site.hosts_map() {
+        for (h_key, _) in hosts {
+            if let Some(host) = h_key.as_str() {
+                if let Some(doc) = render_llama_swap(site, host)? {
+                    write_yaml(&format!("llama-swap.{host}.yaml"), &doc, &mut written)?;
+                }
+            }
+        }
+    }
+    write_json("controller.json", &render_controller(site)?, &mut written)?;
+    write_json("harness-opencode.json", &render_opencode(site), &mut written)?;
+    write_json("harness-pi.json", &render_pi(site), &mut written)?;
+
+    Ok(written)
+}

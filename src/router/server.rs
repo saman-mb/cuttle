@@ -1,0 +1,799 @@
+use anyhow::Result;
+use axum::{
+    body::Body,
+    extract::{OriginalUri, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{any, get, post},
+    Json, Router as AxumRouter,
+};
+use futures_util::TryStreamExt;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+
+use crate::daemon::shutdown_signal;
+use crate::router::config::routing_config;
+use crate::schema::load_and_validate;
+
+pub const HEAVY_KEYWORDS: &[&str] = &[
+    "architect",
+    "design",
+    "strateg",
+    "research",
+    "refactor",
+    "migrat",
+    "synthesi",
+    "trade-off",
+    "cross-repo",
+    "novel",
+];
+
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    pub controller_url: String,
+    pub decisioning_url: String,
+    pub decisioning_model: String,
+    pub decisioning_api_key: String,
+    pub decisioning_api_key_env: String,
+    pub tier_order: Vec<String>,
+    pub tiers: HashMap<String, Vec<String>>,
+    pub criteria: HashMap<String, String>,
+    pub default_tier: String,
+    pub wait_ms: HashMap<String, u64>,
+    pub fail_open: bool,
+}
+
+impl RouterConfig {
+    pub fn from_value(v: &Value) -> Self {
+        let env_str = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
+        let val_str = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+
+        let controller_url = env_str("CONTROLLER_URL")
+            .unwrap_or_else(|| val_str("controller_url"))
+            .trim_end_matches('/')
+            .to_string();
+        let decisioning_url = env_str("DECISIONING_URL")
+            .unwrap_or_else(|| {
+                let d = val_str("decisioning_url");
+                if !d.is_empty() {
+                    d
+                } else {
+                    val_str("classifier_url")
+                }
+            })
+            .trim_end_matches('/')
+            .to_string();
+        let decisioning_model = {
+            let d = val_str("decisioning_model");
+            if !d.is_empty() {
+                d
+            } else {
+                val_str("classifier_model")
+            }
+        };
+
+        let tier_order = v
+            .get("tier_order")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let tiers = v
+            .get("tiers")
+            .and_then(|x| x.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, arr)| {
+                        let members = arr
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (k.clone(), members)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let criteria = v
+            .get("criteria")
+            .and_then(|x| x.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| Some((k.clone(), val.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let wait_ms = v
+            .get("wait_ms")
+            .and_then(|x| x.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| Some((k.clone(), val.as_u64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            controller_url,
+            decisioning_url,
+            decisioning_model,
+            decisioning_api_key: val_str("decisioning_api_key"),
+            decisioning_api_key_env: val_str("decisioning_api_key_env"),
+            tier_order,
+            tiers,
+            criteria,
+            default_tier: val_str("default_tier"),
+            wait_ms,
+            fail_open: v
+                .get("fail_open")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    requests_total: u64,
+    auto_routed: u64,
+    passthrough: u64,
+    preflight_ensure: u64,
+    preflight_skip: u64,
+    fallbacks_used: u64,
+}
+
+pub struct RouterService {
+    pub config: RwLock<RouterConfig>,
+    pub litellm_url: String,
+    pub port: u16,
+    api_client: reqwest::Client,
+    proxy_client: reqwest::Client,
+    counters: Mutex<Counters>,
+    preflight_latencies: Mutex<Vec<f64>>,
+    decisioning_state: Mutex<Option<String>>,
+    pub decision_log_path: PathBuf,
+}
+
+impl RouterService {
+    pub fn new(config: Value, litellm_url: impl Into<String>, port: u16) -> Self {
+        let api_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .expect("api_client");
+        // No total request timeout for long-running streaming LLM generations!
+        let proxy_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .expect("proxy_client");
+        let log_path = std::env::var("CUTTLE_DECISION_LOG")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/cuttle-decisions.jsonl"));
+
+        Self {
+            config: RwLock::new(RouterConfig::from_value(&config)),
+            litellm_url: litellm_url.into().trim_end_matches('/').to_string(),
+            port,
+            api_client,
+            proxy_client,
+            counters: Mutex::new(Counters::default()),
+            preflight_latencies: Mutex::new(Vec::new()),
+            decisioning_state: Mutex::new(None),
+            decision_log_path: log_path,
+        }
+    }
+
+    pub async fn apply_config(&self, config: Value) {
+        let mut guard = self.config.write().await;
+        *guard = RouterConfig::from_value(&config);
+    }
+
+    pub async fn decisioning_key(&self) -> String {
+        let cfg = self.config.read().await;
+        if !cfg.decisioning_api_key.is_empty() {
+            return cfg.decisioning_api_key.clone();
+        }
+        if !cfg.decisioning_api_key_env.is_empty() {
+            return std::env::var(&cfg.decisioning_api_key_env).unwrap_or_default();
+        }
+        String::new()
+    }
+
+    pub async fn set_decisioning_credentials(&self, api_key: String, api_key_env: String) {
+        let mut cfg = self.config.write().await;
+        cfg.decisioning_api_key = api_key;
+        cfg.decisioning_api_key_env = api_key_env;
+    }
+
+    fn heuristic(cfg: &RouterConfig, prompt: &str) -> String {
+        let text = prompt.to_lowercase();
+        let words = text.split_whitespace().count();
+        let live: Vec<&String> = cfg
+            .tier_order
+            .iter()
+            .filter(|t| cfg.tiers.get(*t).is_some_and(|m| !m.is_empty()))
+            .collect();
+        if HEAVY_KEYWORDS.iter().any(|k| text.contains(k)) || words > 120 {
+            for name in ["extreme", "heavy"] {
+                if live.iter().any(|t| t.as_str() == name) {
+                    return name.to_string();
+                }
+            }
+            return live
+                .last()
+                .map(|s| (*s).clone())
+                .unwrap_or_else(|| cfg.default_tier.clone());
+        }
+        if words <= 5 {
+            return live
+                .first()
+                .map(|s| (*s).clone())
+                .unwrap_or_else(|| cfg.default_tier.clone());
+        }
+        cfg.default_tier.clone()
+    }
+
+    async fn classify_structured(&self, cfg: &RouterConfig, prompt: &str) -> Option<(String, f64)> {
+        let mut lines: Vec<String> = cfg
+            .criteria
+            .iter()
+            .map(|(tier, desc)| format!("- {tier}: {desc}"))
+            .collect();
+        lines.sort();
+        let criteria_text = lines.join("\n");
+        let snippet: String = prompt.chars().take(1600).collect();
+        let instruction = format!(
+            "Classify the user request into exactly one tier. Pick the smallest tier that can handle it fully.\nCriteria:\n{criteria_text}\nRespond with JSON only: {{\"tier\": \"<tier name>\", \"confidence\": <number 0..1>}}"
+        );
+        let url = format!("{}/chat/completions", cfg.decisioning_url);
+        let key = self.decisioning_key().await;
+
+        let mut req = self
+            .api_client
+            .post(&url)
+            .timeout(Duration::from_secs(8))
+            .json(&json!({
+                "model": cfg.decisioning_model,
+                "messages": [{
+                    "role": "user",
+                    "content": format!("{instruction}\n\nUser request: {snippet}"),
+                }],
+                "response_format": {"type": "json_object"},
+                "max_tokens": 60,
+                "temperature": 0,
+            }));
+        if !key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {key}"));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(_) | Err(_) => {
+                *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+                return None;
+            }
+        };
+        let data: Value = match resp.json().await {
+            Ok(d) => d,
+            Err(_) => {
+                *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+                return None;
+            }
+        };
+        let content = data
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let parsed: Value = match serde_json::from_str(content) {
+            Ok(p) => p,
+            Err(_) => {
+                *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+                return None;
+            }
+        };
+        let tier = parsed
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let confidence = parsed
+            .get("confidence")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.7);
+        if cfg.criteria.contains_key(&tier) {
+            *self.decisioning_state.lock().unwrap() = Some("up".to_string());
+            return Some((tier, confidence));
+        }
+        for name in cfg.criteria.keys() {
+            if tier.contains(name.as_str()) {
+                *self.decisioning_state.lock().unwrap() = Some("up".to_string());
+                return Some((name.clone(), confidence));
+            }
+        }
+        *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+        None
+    }
+
+    pub async fn classify(&self, prompt: &str) -> (String, f64) {
+        let cfg = self.config.read().await.clone();
+        if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {
+            if let Some(hit) = self.classify_structured(&cfg, prompt).await {
+                return hit;
+            }
+        }
+        (Self::heuristic(&cfg, prompt), 0.5)
+    }
+
+    pub async fn decisioning_status(&self) -> String {
+        let cfg = self.config.read().await;
+        if cfg.decisioning_url.is_empty() || cfg.decisioning_model.is_empty() {
+            return "heuristic".to_string();
+        }
+        let state = self.decisioning_state.lock().unwrap().clone();
+        if state.as_deref() == Some("down") {
+            "down (heuristic fallback)".to_string()
+        } else {
+            "up".to_string()
+        }
+    }
+
+    pub async fn wait_for(&self, model: &str) -> u64 {
+        let cfg = self.config.read().await;
+        Self::wait_for_cfg(&cfg, model)
+    }
+
+    fn wait_for_cfg(cfg: &RouterConfig, model: &str) -> u64 {
+        if let Some(&w) = cfg.wait_ms.get(model) {
+            return w;
+        }
+        for tier in &cfg.tier_order {
+            if cfg
+                .tiers
+                .get(tier)
+                .is_some_and(|members| members.iter().any(|m| m == model))
+            {
+                if let Some(&w) = cfg.wait_ms.get(tier) {
+                    return w;
+                }
+            }
+        }
+        cfg.wait_ms.get("default").copied().unwrap_or(5000)
+    }
+
+    async fn preflight(&self, cfg: &RouterConfig, model: &str) -> (bool, String) {
+        let in_tiers = cfg
+            .tiers
+            .values()
+            .any(|members| members.iter().any(|m| m == model));
+        if !in_tiers {
+            return (true, "not_in_tiers".to_string());
+        }
+        let wait = Self::wait_for_cfg(cfg, model);
+        if wait == 0 {
+            self.counters.lock().unwrap().preflight_skip += 1;
+            return (true, "skip".to_string());
+        }
+        let start = Instant::now();
+        let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
+        let url = format!("{}/ensure", cfg.controller_url);
+        let resp = self
+            .api_client
+            .post(&url)
+            .query(&[("model", model), ("wait_ms", &wait.to_string())])
+            .timeout(Duration::from_secs_f64(timeout_s))
+            .send()
+            .await;
+
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        {
+            let mut lats = self.preflight_latencies.lock().unwrap();
+            lats.push(elapsed_ms);
+            if lats.len() > 100 {
+                lats.remove(0);
+            }
+        }
+
+        match resp {
+            Ok(r) if r.status() == reqwest::StatusCode::OK => {
+                self.counters.lock().unwrap().preflight_ensure += 1;
+                (true, "loaded".to_string())
+            }
+            Ok(r) => (false, format!("status_{}", r.status().as_u16())),
+            Err(_) => {
+                if cfg.fail_open {
+                    (true, "fail_open".to_string())
+                } else {
+                    (false, "controller_unreachable".to_string())
+                }
+            }
+        }
+    }
+
+    pub async fn pick_model(&self, tier: &str) -> Option<String> {
+        let cfg = self.config.read().await.clone();
+        if let Some(members) = cfg.tiers.get(tier) {
+            for model in members {
+                if self.preflight(&cfg, model).await.0 {
+                    return Some(model.clone());
+                }
+            }
+        }
+        let idx = cfg
+            .tier_order
+            .iter()
+            .position(|t| t == tier)
+            .unwrap_or(0);
+        for t in cfg.tier_order.iter().skip(idx + 1) {
+            if let Some(members) = cfg.tiers.get(t) {
+                for model in members {
+                    if self.preflight(&cfg, model).await.0 {
+                        self.counters.lock().unwrap().fallbacks_used += 1;
+                        return Some(model.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn log_decision(
+        &self,
+        prompt: &str,
+        tier: &str,
+        model: &str,
+        preflight: &str,
+        fallbacks: &[String],
+    ) {
+        let mut hasher = Sha256::new();
+        hasher.update(prompt.as_bytes());
+        let hash_hex = hex::encode(hasher.finalize());
+        let prompt_hash = &hash_hex[..16.min(hash_hex.len())];
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let entry = json!({
+            "ts": ts,
+            "prompt_hash": prompt_hash,
+            "tier": tier,
+            "model": model,
+            "preflight": preflight,
+            "fallbacks": fallbacks,
+        });
+        if let Ok(mut fh) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.decision_log_path)
+        {
+            let _ = writeln!(fh, "{entry}");
+        }
+    }
+
+    pub async fn route(&self, prompt: &str) -> Value {
+        let (tier, confidence) = self.classify(prompt).await;
+        let cfg = self.config.read().await.clone();
+        let mut model = self.pick_model(&tier).await;
+        if model.is_none() {
+            if let Some(last_tier) = cfg.tier_order.last() {
+                if let Some(members) = cfg.tiers.get(last_tier) {
+                    model = members.last().cloned();
+                }
+            }
+        }
+        let wait_ms = model
+            .as_deref()
+            .map(|m| Self::wait_for_cfg(&cfg, m))
+            .unwrap_or(0);
+        let fallbacks: Vec<String> = cfg
+            .tiers
+            .get(&tier)
+            .map(|ms| {
+                ms.iter()
+                    .filter(|m| model.as_deref() != Some(m.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let conf_rounded = (confidence * 1000.0).round() / 1000.0;
+        json!({
+            "tier": tier,
+            "confidence": conf_rounded,
+            "model": model,
+            "preflight": if model.is_some() { "ensure" } else { "unavailable" },
+            "wait_ms": wait_ms,
+            "fallbacks": fallbacks,
+        })
+    }
+
+    pub async fn health(&self) -> Value {
+        let cfg = self.config.read().await.clone();
+        let mut latencies = self.preflight_latencies.lock().unwrap().clone();
+        latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = if latencies.is_empty() {
+            0.0
+        } else {
+            latencies[latencies.len() / 2]
+        };
+        let p95 = if latencies.is_empty() {
+            0.0
+        } else {
+            let idx = ((latencies.len() as f64) * 0.95) as usize;
+            latencies[idx.min(latencies.len() - 1)]
+        };
+        let dec = self.decisioning_status().await;
+        let classifier = if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {
+            "up"
+        } else {
+            "heuristic"
+        };
+        let c = self.counters.lock().unwrap();
+        json!({
+            "status": "ok",
+            "requests_total": c.requests_total,
+            "auto_routed": c.auto_routed,
+            "passthrough": c.passthrough,
+            "preflight_ensure": c.preflight_ensure,
+            "preflight_skip": c.preflight_skip,
+            "fallbacks_used": c.fallbacks_used,
+            "preflight_p50_ms": (p50 * 10.0).round() / 10.0,
+            "preflight_p95_ms": (p95 * 10.0).round() / 10.0,
+            "classifier": classifier,
+            "decisioning": dec,
+            "decisioning_state": dec,
+            "tiers": cfg.tier_order,
+        })
+    }
+}
+
+pub fn extract_last_user(messages: &[Value]) -> String {
+    for m in messages.iter().rev() {
+        if m.get("role").and_then(|v| v.as_str()) == Some("user") {
+            match m.get("content") {
+                Some(Value::String(s)) => return s.clone(),
+                Some(Value::Array(arr)) => {
+                    let parts: Vec<&str> = arr
+                        .iter()
+                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                        .collect();
+                    return parts.join(" ");
+                }
+                _ => return String::new(),
+            }
+        }
+    }
+    String::new()
+}
+
+#[derive(Clone)]
+struct AppState {
+    router: Arc<RouterService>,
+    site_path: Option<PathBuf>,
+}
+
+async fn handle_route(State(st): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
+    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+    let res = st.router.route(prompt).await;
+    (StatusCode::OK, Json(res))
+}
+
+async fn handle_healthz(State(st): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(st.router.health().await))
+}
+
+async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
+    let Some(site_path) = &st.site_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "router started without --site" })),
+        );
+    };
+    let site = match load_and_validate(site_path) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.0 }))),
+    };
+    st.router.apply_config(routing_config(&site)).await;
+    let tiers = st.router.config.read().await.tier_order.clone();
+    (StatusCode::OK, Json(json!({ "ok": true, "tiers": tiers })))
+}
+
+async fn forward_chat(
+    req_headers: &HeaderMap,
+    body: &Value,
+    router: &RouterService,
+    extra_headers: Option<&[(&str, &str)]>,
+) -> Response {
+    let url = format!("{}/v1/chat/completions", router.litellm_url);
+    let mut req = router
+        .proxy_client
+        .post(&url)
+        .header("Content-Type", "application/json");
+    if let Some(auth) = req_headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        req = req.header("Authorization", auth);
+    }
+    if let Some(extras) = extra_headers {
+        for (k, v) in extras {
+            req = req.header(*k, *v);
+        }
+    }
+    stream_upstream_response(req.json(body).send().await, extra_headers).await
+}
+
+async fn stream_upstream_response(
+    upstream_res: Result<reqwest::Response, reqwest::Error>,
+    extra_headers: Option<&[(&str, &str)]>,
+) -> Response {
+    let upstream = match upstream_res {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": { "message": format!("upstream error: {e}") } })),
+            )
+                .into_response()
+        }
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut resp_headers = HeaderMap::new();
+    for (k, v) in upstream.headers() {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "transfer-encoding" | "content-encoding" | "content-length"
+        ) {
+            continue;
+        }
+        resp_headers.append(k.clone(), v.clone());
+    }
+    if let Some(extras) = extra_headers {
+        for (k, v) in extras {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                resp_headers.insert(hn, hv);
+            }
+        }
+    }
+    let stream = upstream
+        .bytes_stream()
+        .map_err(std::io::Error::other);
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = resp_headers;
+    resp
+}
+
+async fn handle_chat_completions(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    st.router.counters.lock().unwrap().requests_total += 1;
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if model != "auto" {
+        st.router.counters.lock().unwrap().passthrough += 1;
+        return forward_chat(&headers, &body, &st.router, None).await;
+    }
+
+    st.router.counters.lock().unwrap().auto_routed += 1;
+    let empty = Vec::new();
+    let msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    let prompt = extract_last_user(msgs);
+    let (tier, _conf) = st.router.classify(&prompt).await;
+    let Some(resolved) = st.router.pick_model(&tier).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "message": "no model available from auto-routing",
+                    "type": "routing_error",
+                }
+            })),
+        )
+            .into_response();
+    };
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("model".into(), json!(resolved));
+    }
+    st.router
+        .log_decision(&prompt, &tier, &resolved, "ensure", &[]);
+    forward_chat(&headers, &body, &st.router, Some(&[("x-served-model", &resolved)])).await
+}
+
+async fn handle_passthrough(
+    State(st): State<AppState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let url = format!("{}{}", st.router.litellm_url, pq);
+    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+    let mut req = st.router.proxy_client.request(req_method, &url);
+    for h in ["authorization", "content-type", "accept"] {
+        if let Some(val) = headers.get(h) {
+            req = req.header(h, val);
+        }
+    }
+    if matches!(method, Method::POST | Method::PUT | Method::PATCH) && !body.is_empty() {
+        req = req.body(body.to_vec());
+    }
+    stream_upstream_response(req.send().await, None).await
+}
+
+pub fn create_app(
+    config: Value,
+    litellm_url: impl Into<String>,
+    port: u16,
+    site_path: Option<PathBuf>,
+) -> (AxumRouter, Arc<RouterService>) {
+    let router = Arc::new(RouterService::new(config, litellm_url, port));
+    let state = AppState {
+        router: router.clone(),
+        site_path,
+    };
+    let app = AxumRouter::new()
+        .route("/route", post(handle_route))
+        .route("/healthz", get(handle_healthz))
+        .route("/reload", post(handle_reload))
+        .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/{*tail}", any(handle_passthrough))
+        .with_state(state);
+    (app, router)
+}
+
+pub async fn run_router(
+    config: Value,
+    litellm_url: &str,
+    host: &str,
+    port: u16,
+    site_path: Option<PathBuf>,
+) -> Result<()> {
+    let (app, _) = create_app(config, litellm_url, port, site_path);
+    let listener = TcpListener::bind(format!("{host}:{port}")).await?;
+    println!("cuttle router on {host}:{port} → {litellm_url}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
