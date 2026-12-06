@@ -26,7 +26,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "probe",
-        description: "re-probe fleet backends & refresh health now",
+        description: "re-probe backends & refresh health now",
     },
     CommandDef {
         name: "reload",

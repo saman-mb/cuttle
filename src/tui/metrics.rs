@@ -305,16 +305,20 @@ fn render_wide(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: Rect) {
     render_speedometer(app, sp, frame, left[0]);
     render_waveform(app, sp, frame, left[1]);
 
+    // Three cards across only when the right column is wide enough for the
+    // peak copy; otherwise 2x3 cards get the breathing room 120-col terminals lack.
+    let per_row = if cols[1].width >= 78 { 3 } else { 2 };
+    let kpi_h = if per_row == 3 { 8 } else { 12 };
     let node_h = (app.view.nodes.len().max(1) as u16 * 4 + 2).min(cols[1].height / 2);
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(8),
+            Constraint::Length(kpi_h),
             Constraint::Length(node_h),
             Constraint::Min(3),
         ])
         .split(cols[1]);
-    render_kpis(app, sp, frame, right[0], 3);
+    render_kpis(app, sp, frame, right[0], per_row, true);
     render_nodes_full(app, frame, right[1]);
     render_feed(app, sp, frame, right[2]);
 }
@@ -350,7 +354,7 @@ fn render_narrow(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: Rect)
     render_header(app, sp, frame, rows[0]);
     render_speedometer(app, sp, frame, rows[1]);
     if kpi_h > 0 {
-        render_kpis(app, sp, frame, rows[2], 2);
+        render_kpis(app, sp, frame, rows[2], 2, false);
     }
     if wave_h > 0 {
         render_waveform(app, sp, frame, rows[3]);
@@ -760,14 +764,21 @@ fn kpis(app: &CuttleApp, sp: &Spotlight) -> Vec<Kpi> {
     ]
 }
 
-fn render_kpis(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: Rect, per_row: usize) {
+fn render_kpis(
+    app: &CuttleApp,
+    sp: &Spotlight,
+    frame: &mut Frame,
+    area: Rect,
+    per_row: usize,
+    all: bool,
+) {
     let d = app.depth;
-    let all = kpis(app, sp);
-    let cards: Vec<&Kpi> = if per_row == 2 {
-        // Split-pane: the four that matter most.
-        vec![&all[0], &all[1], &all[2], &all[3]]
+    let all_kpis = kpis(app, sp);
+    let cards: Vec<&Kpi> = if all {
+        all_kpis.iter().collect()
     } else {
-        all.iter().collect()
+        // Split-pane: the four that matter most.
+        vec![&all_kpis[0], &all_kpis[1], &all_kpis[2], &all_kpis[3]]
     };
     let rows_n = cards.len().div_ceil(per_row);
     let row_rects = Layout::default()

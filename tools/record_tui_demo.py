@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record the 7-beat v0.4 cuttle top Rust TUI showcase to docs/assets/tui-demo-v0.4.cast."""
+"""Record the 8-beat v0.4 cuttle top Rust TUI showcase, including the fullscreen metrics cockpit, to docs/assets/tui-demo-v0.4.cast."""
 
 from __future__ import annotations
 
@@ -26,8 +26,8 @@ ROUTER_PORT = int(os.environ.get("CUTTLE_ROUTER_PORT", "4000"))
 CUTTLE_BIN = os.environ.get("CUTTLE_BIN", shutil.which("cuttle") or "/Users/saman/.local/bin/cuttle")
 MASTER_KEY = os.environ.get("CUTTLE_MASTER_KEY", "sk-local-gateway")
 
-WIDTH, HEIGHT = 120, 34
-TOTAL_S = 34.0
+WIDTH, HEIGHT = 168, 42
+TOTAL_S = 42.0
 
 # 7 scripted beats: (timestamp_secs, action_or_bytes)
 KEYS: list[tuple[float, str]] = [
@@ -61,10 +61,14 @@ KEYS: list[tuple[float, str]] = [
     (27.8, "s"),
     (28.1, "w"),
     (29.0, "\r"),
-    # Beat 7 (29.8-34.0s): Help modal '?' -> Esc -> quit
-    (30.2, "?"),
-    (32.2, "\x1b"),
-    (33.2, "q"),
+    # Beat 7 (29.8-36.6s): [m] fullscreen metrics cockpit, bench, live dial & waveform
+    (29.8, "m"),
+    (30.4, "b"),       # Bench spotlight -> KPI/history update, toast
+    (36.2, "\x1b"),    # Back to the dashboard
+    # Beat 8 (36.6-42.0s): Help modal '?' -> Esc -> quit
+    (37.0, "?"),
+    (39.0, "\x1b"),
+    (40.0, "q"),
 ]
 
 
@@ -133,6 +137,7 @@ def main() -> None:
     t0 = time.monotonic()
     ki = 0
     fired_streams = False
+    fired_cockpit_stream = False
 
     try:
         while True:
@@ -142,6 +147,17 @@ def main() -> None:
             if ki < len(KEYS) and now >= KEYS[ki][0]:
                 os.write(master, KEYS[ki][1].encode())
                 ki += 1
+            if not fired_cockpit_stream and now >= 29.9:
+                fired_cockpit_stream = True
+                threading.Thread(
+                    target=_fire_stream,
+                    args=(
+                        "qwen4-35b",
+                        "Write a detailed technical explanation of KV caching in LLM inference, with concrete examples.",
+                        900,
+                    ),
+                    daemon=True,
+                ).start()
             if not fired_streams and now >= 8.3:
                 fired_streams = True
                 threading.Thread(
@@ -182,7 +198,7 @@ def main() -> None:
         "height": HEIGHT,
         "timestamp": int(time.time()),
         "env": {"TERM": "xterm-256color", "SHELL": "/bin/zsh"},
-        "title": "cuttle top v0.4 — Live Telemetry, Per-Node tok/s & Cluster Vitals",
+        "title": "cuttle top v0.4 — Live Telemetry, Metrics Cockpit & Cluster Vitals",
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with OUT.open("w") as f:

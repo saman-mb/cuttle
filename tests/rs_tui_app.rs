@@ -135,7 +135,7 @@ fn mouse_clicks_rows_tabs_buttons_and_responsive_layout() {
         .unwrap();
     let txt_wide = buffer_text(&term);
     assert!(txt_wide.contains("[1] Inspector"));
-    assert!(txt_wide.contains("Fleet (2)"));
+    assert!(txt_wide.contains("Backends (2)"));
     assert!(txt_wide.contains("Models (3)"));
 
     // Click row 2 of Models table
@@ -681,7 +681,7 @@ fn wide_layout_fills_space_with_dense_columns_cluster_vitals_and_live_traffic() 
     assert!(txt.contains("PEAK"));
     assert!(txt.contains("KV%"));
     assert!(txt.contains("IDLE"));
-    assert!(txt.contains("Cluster & Nodes (2/2)"));
+    assert!(txt.contains("Machines (2/2) · Cluster"));
     assert!(txt.contains("Live Traffic"));
     assert!(txt.contains("↑195"));
     assert!(txt.contains("91%"));
@@ -785,7 +785,7 @@ fn metrics_cockpit_toggle_spotlight_and_responsive_layouts() {
     // Split-pane and ultra-compact must render without panics and keep key info.
     // Taller split panes fill the leftover rows with a compact recent feed and
     // keep the 5-minute waveform; ultra-compact panes stay on the core readout.
-    for (w, h) in [(68u16, 38u16), (56, 28), (52, 22), (40, 12)] {
+    for (w, h) in [(120u16, 34u16), (68, 38), (56, 28), (52, 22), (40, 12)] {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
         let s = buffer_text(&t);
@@ -793,6 +793,10 @@ fn metrics_cockpit_toggle_spotlight_and_responsive_layouts() {
         if h >= 20 {
             assert!(s.contains("STREAMS · KV"), "{w}x{h}: {s}");
             assert!(s.contains("studio"), "{w}x{h}: {s}");
+        }
+        if w == 120 {
+            assert!(s.contains("RANGE"), "120x34: {s}");
+            assert!(s.contains("peak qwen4-35b @ studio"), "120x34: {s}");
         }
         if h >= 28 {
             assert!(s.contains("DECODE TOK/S"), "{w}x{h}: {s}");

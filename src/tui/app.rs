@@ -1137,7 +1137,7 @@ impl CuttleApp {
 
     fn render_fleet(&mut self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
-        let title = format!(" Fleet ({}) ", self.view.backends.len());
+        let title = format!(" Backends ({}) ", self.view.backends.len());
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -2402,11 +2402,11 @@ impl CuttleApp {
             .unwrap_or_default();
         let title = if cv.mem_total_gb > 0.0 {
             format!(
-                " Cluster & Nodes ({}/{}) · RAM {:.0}/{:.0}G{gpu_hdr} ",
+                " Machines ({}/{}) · Cluster · RAM {:.0}/{:.0}G{gpu_hdr} ",
                 cv.nodes_online, cv.nodes_total, cv.mem_used_gb, cv.mem_total_gb
             )
         } else {
-            format!(" Cluster & Nodes ({}/{}) ", cv.nodes_online, cv.nodes_total)
+            format!(" Machines ({}/{}) · Cluster ", cv.nodes_online, cv.nodes_total)
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -2644,12 +2644,12 @@ impl CuttleApp {
                 let b = block.title(" Shortcuts & Mouse ");
                 let text = vec![
                     Line::from("  ↑/↓ or j/k    Move selection in focused pane"),
-                    Line::from("  Tab           Cycle focus (Models → Fleet → Drawer)"),
+                    Line::from("  Tab           Cycle focus (Models → Backends → Drawer)"),
                     Line::from("  1..5          Inspector / Decisions / Events / Live / Nodes"),
                     Line::from("  Enter / l     Load selected model"),
                     Line::from("  u / z         Unload model / Undo within 5s"),
                     Line::from("  b / t         Bench selected model tok/s / Route test"),
-                    Line::from("  s / p / r     Sweep idle / Probe fleet / Reload config"),
+                    Line::from("  s / p / r     Sweep idle / Probe backends / Reload config"),
                     Line::from("  d             Toggle Routing Decisions tab"),
                     Line::from("  m             Fullscreen metrics cockpit (↑↓ spotlight)"),
                     Line::from("  :             Fuzzy command palette"),
@@ -3418,7 +3418,7 @@ fn action_label(action: &AppAction) -> String {
         AppAction::Unload(m) => format!("unloading {m}"),
         AppAction::Sweep => "sweeping idle models".to_string(),
         AppAction::UnloadAll => "unloading all models".to_string(),
-        AppAction::Probe => "probing fleet".to_string(),
+        AppAction::Probe => "probing backends".to_string(),
         AppAction::Reload => "reloading config".to_string(),
         AppAction::Bench(m) => format!("benching {m}"),
         AppAction::RouteTest(_) => "testing route".to_string(),
