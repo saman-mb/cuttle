@@ -1,6 +1,6 @@
 [package]
 name = "cuttle-local-llm"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Cuttle: local LLM orchestrator for heterogeneous home clusters. One OpenAI-compatible address across every machine you own."
