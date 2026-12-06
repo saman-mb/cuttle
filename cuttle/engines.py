@@ -77,18 +77,31 @@ def install_llama_cpp(
 
     out_dir = Path(target_dir) if target_dir else engines_dir() / "llama-cpp"
     out_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        archive = zipfile.ZipFile(__import__("io").BytesIO(blob))
-    except zipfile.BadZipFile as exc:
-        raise EngineFetchError("downloaded release is not a valid zip") from exc
-    member = next(
-        (n for n in archive.namelist() if n.rstrip("/").endswith("llama-server")),
-        None,
-    )
-    if not member:
-        raise EngineFetchError("no llama-server binary in the release archive")
+    member_path = None
+    if name.endswith(".zip"):
+        try:
+            archive = zipfile.ZipFile(__import__("io").BytesIO(blob))
+        except zipfile.BadZipFile as exc:
+            raise EngineFetchError("downloaded release is not a valid zip") from exc
+        candidates = [n for n in archive.namelist() if n.rstrip("/").endswith("llama-server")]
+        if not candidates:
+            raise EngineFetchError("no llama-server binary in the release archive")
+        member_path = candidates[0]
+        blob_member = archive.read(member_path)
+    else:
+        import tarfile
+
+        try:
+            tar = tarfile.open(fileobj=__import__("io").BytesIO(blob), mode="r:*")
+        except tarfile.TarError as exc:
+            raise EngineFetchError("downloaded release is not a valid archive") from exc
+        candidates = [m for m in tar.getmembers() if m.name.rstrip("/").endswith("llama-server") and m.isfile()]
+        if not candidates:
+            raise EngineFetchError("no llama-server binary in the release archive")
+        member = candidates[0]
+        blob_member = tar.extractfile(member).read()
     target = out_dir / "llama-server"
-    target.write_bytes(archive.read(member))
+    target.write_bytes(blob_member)
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return str(target)
 

@@ -12,32 +12,51 @@ from cuttle import engines
 
 def test_asset_for_platform_macos_arm64():
     assets = [
-        {"name": "llama-5.0.0-bin-macos-arm64.zip"},
-        {"name": "llama-5.0.0-bin-ubuntu-x64.zip"},
-        {"name": "llama-5.0.0-bin-win-x64.zip"},
+        {"name": "llama-b13024-bin-macos-arm64.tar.gz"},
+        {"name": "llama-b13024-bin-macos-x64.tar.gz"},
+        {"name": "llama-b13024-bin-ubuntu-x64.tar.gz"},
+        {"name": "cudart-llama-b13024-bin-ubuntu-cuda-12.8-x64.tar.gz"},
     ]
-    assert engines._pick_asset(assets, "darwin", "arm64") == "llama-5.0.0-bin-macos-arm64.zip"
+    assert engines._pick_asset(assets, "darwin", "arm64") == "llama-b13024-bin-macos-arm64.tar.gz"
+
+
+def test_asset_prefers_plain_build_over_cuda_variant():
+    assets = [
+        {"name": "llama-b13024-bin-ubuntu-cuda-12.8-x64.tar.gz"},
+        {"name": "llama-b13024-bin-ubuntu-x64.tar.gz"},
+        {"name": "cudart-llama-b13024-bin-ubuntu-cuda-12.8-x64.tar.gz"},
+        {"name": "llama-b13024-bin-linux-arm64-snapdragon.tar.gz"},
+    ]
+    assert engines._pick_asset(assets, "linux", "x86_64") == "llama-b13024-bin-ubuntu-x64.tar.gz"
 
 
 def test_asset_for_platform_linux_x86_64():
     assets = [
-        {"name": "llama-5.0.0-bin-macos-arm64.zip"},
-        {"name": "llama-5.0.0-bin-ubuntu-x64.zip"},
+        {"name": "llama-b13024-bin-macos-arm64.tar.gz"},
+        {"name": "llama-b13024-bin-ubuntu-x64.tar.gz"},
     ]
-    assert engines._pick_asset(assets, "linux", "x86_64") == "llama-5.0.0-bin-ubuntu-x64.zip"
+    assert engines._pick_asset(assets, "linux", "x86_64") == "llama-b13024-bin-ubuntu-x64.tar.gz"
 
 
 def test_asset_missing_raises_clear_error():
     with pytest.raises(engines.EngineFetchError) as exc:
-        engines._pick_asset([{"name": "llama-5.0.0-bin-win-x64.zip"}], "darwin", "arm64")
+        engines._pick_asset([{"name": "llama-b13024-bin-win-x64.tar.gz"}], "darwin", "arm64")
     assert "no llama.cpp release binary for darwin/arm64" in str(exc.value)
 
 
-def _fake_zip() -> bytes:
+def _fake_archive() -> bytes:
+    import tarfile
+
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("llama-server", "#!/bin/sh\n# fake engine\n")
-        z.writestr("README.md", "not an executable")
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        for name, body in (
+            ("build/bin/llama-server", b"#!/bin/sh\n# fake engine\n"),
+            ("build/bin/README.md", b"not an executable"),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            t.addfile(info, io.BytesIO(body))
+    buf.seek(0)
     return buf.getvalue()
 
 
@@ -45,17 +64,13 @@ def test_install_extracts_only_the_server_binary(tmp_path, monkeypatch):
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     captured = {}
 
-    def fake_latest(fetch=None):
-        assets = [{"name": "llama-5.0.0-bin-macos-arm64.zip", "browser_download_url": "http://x/z.zip"}]
-        return assets[0], fake_latest  # noqa
-
     def fake_download(url: str) -> bytes:
-        return _fake_zip()
+        return _fake_archive()
 
     path = engines.install_llama_cpp(
         target_dir=str(tmp_path),
-        pick_asset=lambda assets, s, m: "llama-5.0.0-bin-macos-arm64.zip",
-        latest_release=lambda: {"assets": [{"name": "llama-5.0.0-bin-macos-arm64.zip", "browser_download_url": "http://x/z.zip"}]},
+        pick_asset=lambda assets, s, m: "llama-b13024-bin-macos-arm64.tar.gz",
+        latest_release=lambda: {"assets": [{"name": "llama-b13024-bin-macos-arm64.tar.gz", "browser_download_url": "http://x/z.tgz"}]},
         download=fake_download,
     )
     server = Path(path)
@@ -72,8 +87,8 @@ def test_install_failure_is_a_clear_error(tmp_path):
     with pytest.raises(engines.EngineFetchError) as exc:
         engines.install_llama_cpp(
             target_dir=str(tmp_path),
-            pick_asset=lambda assets, s, m: "llama-5.0.0-bin-macos-arm64.zip",
-            latest_release=lambda: {"assets": [{"name": "llama-5.0.0-bin-macos-arm64.zip", "browser_download_url": "http://x/z.zip"}]},
+            pick_asset=lambda assets, s, m: "llama-b13024-bin-macos-arm64.tar.gz",
+            latest_release=lambda: {"assets": [{"name": "llama-b13024-bin-macos-arm64.tar.gz", "browser_download_url": "http://x/z.tgz"}]},
             download=boom,
         )
     assert "network down" in str(exc.value)
