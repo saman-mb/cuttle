@@ -30,6 +30,11 @@ prompt is, placed on the machine with room to spare, and signed with the
 (`cuttle top`) and a headless CLI drive everything; a web dashboard is
 optional.
 
+<p align="center">
+  <img src="docs/assets/tui-demo.gif" alt="cuttle top TUI: fleet table, animated cuttlefish mascot with chromatophore waves, command palette fuzzy-filtered to a sweep, live against a real cluster" width="100%">
+</p>
+<p align="center"><em><code>cuttle top</code> against a live cluster — load on demand, palette (<code>^p</code>) fuzzy-filtered to an idle sweep.</em></p>
+
 ## Why cuttle
 
 Local models ship in formats that engines don't equally support: MLX builds
