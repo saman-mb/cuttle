@@ -432,6 +432,24 @@ def _cmd_agent(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_engine(args: argparse.Namespace) -> int:
+    from .engines import EngineFetchError, install_llama_cpp, supervised_command
+
+    if args.engine_cmd != "install":
+        return 1
+    try:
+        path = install_llama_cpp()
+    except EngineFetchError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"installed {path}")
+    print()
+    print("supervised backend entry for cluster.yaml:")
+    print(f'  command: \'{supervised_command(path)}\'')
+    print("point a model's placement at this backend and cuttle will boot it on demand.")
+    return 0
+
+
 def _cmd_daemon(args: argparse.Namespace) -> int:
     from .daemon import Daemon, install_service, resolve_cluster_path, uninstall_service
 
@@ -525,6 +543,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="show daemon children and backend health")
     p.add_argument("--cluster", help="path to cluster.yaml (default: ./cluster.yaml, then the recorded cluster)")
     p.set_defaults(func=_cmd_status)
+
+    p = sub.add_parser("engine", help="engine helpers")
+    esub = p.add_subparsers(dest="engine_cmd", required=True)
+    esub.add_parser("install", help="fetch the official llama.cpp llama-server binary for supervised backends")
+    p.set_defaults(func=_cmd_engine)
 
     p = sub.add_parser("node", help="manage cluster nodes")
     nsub = p.add_subparsers(dest="node_cmd", required=True)
