@@ -290,8 +290,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
             mark = "down"
         pid = info["pid"] or "-"
         print(f"  {name:<18} {mark:<9} pid {pid}  port {info['port']}")
+    from .daemon import cluster_ports
+
+    _router, controller_port, _litellm = cluster_ports(cluster)
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8099/state", timeout=3) as resp:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{controller_port}/state", timeout=3
+        ) as resp:
             ctl = _json.load(resp)
         loaded = sum(
             len(b.get("models", [])) for b in ctl.get("backends", {}).values()

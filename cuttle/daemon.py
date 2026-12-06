@@ -131,6 +131,21 @@ def default_children(
     ]
 
 
+def cluster_ports(cluster_path: str | None) -> tuple[int, int, int]:
+    """(router, controller, litellm) ports from cluster.yaml; defaults."""
+    router, controller, litellm = 4000, 8099, 4001
+    if cluster_path and Path(cluster_path).exists():
+        try:
+            data = yaml.safe_load(Path(cluster_path).read_text()) or {}
+            gateway = data.get("gateway") or {}
+            router = int(gateway.get("port", router))
+            controller = int(gateway.get("controller_port", controller))
+            litellm = int(gateway.get("litellm_port", litellm))
+        except (OSError, yaml.YAMLError, TypeError, ValueError):
+            pass
+    return router, controller, litellm
+
+
 class Daemon:
     def __init__(
         self,
@@ -139,9 +154,17 @@ class Daemon:
         rendered_dir: str = "rendered",
     ):
         self.cluster_path = cluster_path
-        self.children = children if children is not None else default_children(
-            cluster_path, rendered_dir
-        )
+        if children is not None:
+            self.children = children
+        else:
+            router_port, controller_port, litellm_port = cluster_ports(cluster_path)
+            self.children = default_children(
+                cluster_path,
+                rendered_dir,
+                router_port=router_port,
+                controller_port=controller_port,
+                litellm_port=litellm_port,
+            )
 
     # ---- lifecycle ----------------------------------------------------
     def start_children(self, wait_s: float = 25.0) -> dict:

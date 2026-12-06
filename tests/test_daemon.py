@@ -168,6 +168,22 @@ def test_ensure_master_key_keeps_existing(tmp_path):
     assert ensure_master_key(str(path)) == "sk-my-key"
 
 
+def test_daemon_reads_ports_from_cluster(tmp_path):
+    from cuttle.daemon import Daemon, cluster_ports
+
+    path = tmp_path / "cluster.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {"version": 2, "gateway": {"port": 4100, "controller_port": 8199, "litellm_port": 4101}}
+        )
+    )
+    assert cluster_ports(str(path)) == (4100, 8199, 4101)
+    d = Daemon(str(path))
+    by_port = {c.port: c.name for c in d.children}
+    assert by_port == {8199: "cuttle-controller", 4101: "cuttle-litellm", 4100: "cuttle-router"}
+    assert cluster_ports(str(tmp_path / "missing.yaml")) == (4000, 8099, 4001)
+
+
 def test_default_children_pass_master_key_to_litellm(tmp_path):
     from cuttle.daemon import default_children
 
