@@ -68,6 +68,26 @@ pub enum Commands {
     Status {
         #[arg(long)]
         cluster: Option<PathBuf>,
+        /// Machine-readable output for agents and scripts
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load, unload, and list models
+    Model {
+        #[command(subcommand)]
+        cmd: ModelCmd,
+    },
+    /// Evict idle models from backends that report idle telemetry
+    Sweep {
+        #[arg(long)]
+        idle_minutes: Option<f64>,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+    /// Reload controller and router config after a change
+    Reload {
+        #[arg(long)]
+        cluster: Option<PathBuf>,
     },
     /// The cuttle agent skills
     Skills {
@@ -203,6 +223,31 @@ pub enum SkillsCmd {
     Install {
         #[arg(long)]
         dest: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ModelCmd {
+    /// Load a model on demand (preflight; may evict idle models)
+    Load {
+        name: String,
+        #[arg(long)]
+        wait_ms: Option<u64>,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+    /// Unload a model (refuses with 409 while requests are live)
+    Unload {
+        name: String,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+    /// List configured models, placements, context, and memory
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
     },
 }
 
@@ -376,7 +421,23 @@ async fn dispatch(cmd: Commands) -> i32 {
             println!("inference engines (your model servers) are left running by design");
             0
         }
-        Commands::Status { cluster } => cmd_status(cluster).await,
+        Commands::Status { cluster, json } => cmd_status(cluster, json).await,
+        Commands::Model { cmd } => match cmd {
+            ModelCmd::Load {
+                name,
+                wait_ms,
+                cluster,
+            } => cmd_model_op(Op::Ensure, &name, wait_ms, cluster).await,
+            ModelCmd::Unload { name, cluster } => {
+                cmd_model_op(Op::Unload, &name, None, cluster).await
+            }
+            ModelCmd::List { json, cluster } => cmd_model_list(json, cluster),
+        },
+        Commands::Sweep {
+            idle_minutes,
+            cluster,
+        } => cmd_sweep(idle_minutes, cluster).await,
+        Commands::Reload { cluster } => cmd_reload(cluster).await,
         Commands::Skills { cmd } => match cmd {
             SkillsCmd::List => {
                 for name in skill_names() {
@@ -854,6 +915,13 @@ async fn cmd_up(
     explicit: Option<PathBuf>,
 ) -> i32 {
     let cluster_path = explicit
+        .or_else(|| {
+            // In a repo, the repo copy is the source of truth: `up --init`
+            // writes ./cluster.yaml, not the home fallback.
+            (init && in_git_worktree())
+                .then(|| std::env::current_dir().ok().map(|d| d.join("cluster.yaml")))
+                .flatten()
+        })
         .or_else(resolve_cluster_path)
         .unwrap_or_else(default_cluster_path);
 
@@ -1022,7 +1090,7 @@ async fn cmd_up(
     0
 }
 
-async fn cmd_status(explicit: Option<PathBuf>) -> i32 {
+async fn cmd_status(explicit: Option<PathBuf>, json_out: bool) -> i32 {
     let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
         eprintln!(
             "error: no cluster.yaml here and none recorded.\n\
@@ -1032,6 +1100,46 @@ async fn cmd_status(explicit: Option<PathBuf>) -> i32 {
     };
     let daemon = Daemon::new(&cluster, None, "rendered");
     let state = daemon.status();
+
+    let (_, controller_port, _) = cluster_ports(Some(&cluster));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .expect("status client");
+    let ctl = match client
+        .get(format!("http://127.0.0.1:{controller_port}/state"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+        _ => None,
+    };
+
+    if json_out {
+        let mut children = serde_json::Map::new();
+        for (name, info) in &state.children {
+            children.insert(
+                name.clone(),
+                serde_json::json!({
+                    "alive": info.alive,
+                    "healthy": info.healthy,
+                    "pid": info.pid,
+                    "port": info.port,
+                }),
+            );
+        }
+        let out = serde_json::json!({
+            "cluster": state.cluster,
+            "children": Value::Object(children),
+            "controller": ctl,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&out) {
+            println!("{text}");
+        }
+        return 0;
+    }
+
     println!("cluster: {}", state.cluster);
     let mut keys: Vec<&String> = state.children.keys().collect();
     keys.sort();
@@ -1054,66 +1162,278 @@ async fn cmd_status(explicit: Option<PathBuf>) -> i32 {
         );
     }
 
-    let (_, controller_port, _) = cluster_ports(Some(&cluster));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .expect("status client");
-    match client
-        .get(format!("http://127.0.0.1:{controller_port}/state"))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(ctl) = resp.json::<Value>().await {
-                let backends = ctl.get("backends").and_then(|v| v.as_object());
-                let bcount = backends.map(|m| m.len()).unwrap_or(0);
-                let loaded: usize = backends
-                    .map(|m| {
-                        m.values()
-                            .filter_map(|b| b.get("models").and_then(|x| x.as_array()).map(|a| a.len()))
-                            .sum()
-                    })
-                    .unwrap_or(0);
-                println!("  backends reporting: {bcount}, models loaded: {loaded}");
-                if let Some(bmap) = backends {
-                    for (k, b) in bmap {
-                        let err = b
-                            .get("error")
-                            .filter(|v| !v.is_null())
-                            .and_then(|v| v.as_str());
-                        if let Some(e) = err {
-                            let sup = b
-                                .get("capabilities")
-                                .and_then(|c| c.get("supervise"))
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if e.contains("refused") || e.contains("unreachable") {
-                                let note = if sup {
-                                    "supervised, starts on demand"
-                                } else {
-                                    "not running"
-                                };
-                                println!("    {k}: {note}");
+    match ctl {
+        Some(ctl) => {
+            let backends = ctl.get("backends").and_then(|v| v.as_object());
+            let bcount = backends.map(|m| m.len()).unwrap_or(0);
+            let loaded: usize = backends
+                .map(|m| {
+                    m.values()
+                        .filter_map(|b| b.get("models").and_then(|x| x.as_array()).map(|a| a.len()))
+                        .sum()
+                })
+                .unwrap_or(0);
+            println!("  backends reporting: {bcount}, models loaded: {loaded}");
+            if let Some(bmap) = backends {
+                for (k, b) in bmap {
+                    let err = b
+                        .get("error")
+                        .filter(|v| !v.is_null())
+                        .and_then(|v| v.as_str());
+                    if let Some(e) = err {
+                        let sup = b
+                            .get("capabilities")
+                            .and_then(|c| c.get("supervise"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if e.contains("refused") || e.contains("unreachable") {
+                            let note = if sup {
+                                "supervised, starts on demand"
                             } else {
-                                println!("    {k}: unreachable ({e})");
-                            }
+                                "not running"
+                            };
+                            println!("    {k}: {note}");
                         } else {
-                            let n = b
-                                .get("models")
-                                .and_then(|v| v.as_array())
-                                .map(|a| a.len())
-                                .unwrap_or(0);
-                            println!("    {k}: {n} loaded");
+                            println!("    {k}: unreachable ({e})");
                         }
+                    } else {
+                        let n = b
+                            .get("models")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        println!("    {k}: {n} loaded");
                     }
                 }
             }
         }
-        _ => {
+        None => {
             println!("  controller state unavailable (is the stack up? run `cuttle up`)");
         }
+    }
+    0
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Ensure,
+    Unload,
+}
+
+async fn cmd_model_op(
+    op: Op,
+    name: &str,
+    wait_ms: Option<u64>,
+    explicit: Option<PathBuf>,
+) -> i32 {
+    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
+        eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
+        return 1;
+    };
+    let (_, controller_port, _) = cluster_ports(Some(&cluster));
+    let path = match op {
+        Op::Ensure => {
+            let mut q = format!(
+                "/ensure?model={}",
+                urlencoding::encode(name)
+            );
+            if let Some(w) = wait_ms {
+                q.push_str(&format!("&wait_ms={w}"));
+            }
+            q
+        }
+        Op::Unload => format!("/unload?model={}", urlencoding::encode(name)),
+    };
+    let url = format!("http://127.0.0.1:{controller_port}{path}");
+    let client = match reqwest::Client::builder().no_proxy().build() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match client.post(&url).timeout(Duration::from_secs(180)).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                    println!("{pretty}");
+                }
+            } else if !body.is_empty() {
+                println!("{body}");
+            }
+            if status.is_success() {
+                0
+            } else {
+                eprintln!("controller returned HTTP {}", status.as_u16());
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("error: controller unreachable ({e}) — is the stack up? run `cuttle up`");
+            1
+        }
+    }
+}
+
+async fn cmd_sweep(idle_minutes: Option<f64>, explicit: Option<PathBuf>) -> i32 {
+    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
+        eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
+        return 1;
+    };
+    let (_, controller_port, _) = cluster_ports(Some(&cluster));
+    let mut path = String::from("/sweep");
+    if let Some(m) = idle_minutes {
+        path.push_str(&format!("?idle_minutes={m}"));
+    }
+    let url = format!("http://127.0.0.1:{controller_port}{path}");
+    let client = match reqwest::Client::builder().no_proxy().build() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match client.post(&url).timeout(Duration::from_secs(180)).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(v) => {
+                if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                    println!("{pretty}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        Ok(resp) => {
+            eprintln!("controller returned HTTP {}", resp.status().as_u16());
+            1
+        }
+        Err(e) => {
+            eprintln!("error: controller unreachable ({e}) — is the stack up?");
+            1
+        }
+    }
+}
+
+async fn cmd_reload(explicit: Option<PathBuf>) -> i32 {
+    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
+        eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
+        return 1;
+    };
+    let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
+    let client = match reqwest::Client::builder().no_proxy().build() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut ok = true;
+    for (label, url) in [
+        (
+            "controller",
+            format!("http://127.0.0.1:{controller_port}/reload"),
+        ),
+        ("router", format!("http://127.0.0.1:{router_port}/reload")),
+    ] {
+        match client.post(&url).timeout(Duration::from_secs(60)).send().await {
+            Ok(resp) if resp.status().is_success() => println!("{label}: reloaded"),
+            Ok(resp) => {
+                eprintln!("{label}: HTTP {}", resp.status().as_u16());
+                ok = false;
+            }
+            Err(e) => {
+                eprintln!("{label}: unreachable ({e})");
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
+    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
+        eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
+        return 1;
+    };
+    let site = match load_and_validate(&cluster) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(models) = site.models_map() {
+        for (key, value) in models {
+            let Some(name) = key.as_str() else { continue };
+            let Some(model) = value.as_mapping() else {
+                continue;
+            };
+            let cloud = model
+                .get(serde_yaml_ng::Value::from("cloud"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let memory = model
+                .get(serde_yaml_ng::Value::from("memory_gb"))
+                .and_then(|v| v.as_f64());
+            let mut placements = Vec::new();
+            for p in site.placements(name) {
+                placements.push(serde_json::json!({
+                    "host": p.get(serde_yaml_ng::Value::from("host")).and_then(|v| v.as_str()),
+                    "backend": p.get(serde_yaml_ng::Value::from("backend")).and_then(|v| v.as_str()),
+                    "model_id": p.get(serde_yaml_ng::Value::from("model_id")).and_then(|v| v.as_str()),
+                    "context": p.get(serde_yaml_ng::Value::from("context")).and_then(|v| v.as_u64()),
+                }));
+            }
+            out.push(serde_json::json!({
+                "name": name,
+                "cloud": cloud,
+                "memory_gb": memory,
+                "placements": placements,
+            }));
+        }
+    }
+    if json_out {
+        if let Ok(text) = serde_json::to_string_pretty(&Value::Array(out)) {
+            println!("{text}");
+        }
+        return 0;
+    }
+    for m in out {
+        let name = m["name"].as_str().unwrap_or("?");
+        let mem = m["memory_gb"]
+            .as_f64()
+            .map(|v| format!("{v} GB"))
+            .unwrap_or_else(|| "-".to_string());
+        if m["cloud"].as_bool() == Some(true) {
+            println!("{name:<24} cloud");
+            continue;
+        }
+        let placements: Vec<String> = m["placements"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        Some(format!(
+                            "{}/{}:{}",
+                            p["host"].as_str()?,
+                            p["backend"].as_str()?,
+                            p["model_id"].as_str().unwrap_or("?")
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!("{name:<24} {mem:<10} {}", placements.join(", "));
     }
     0
 }
@@ -1415,8 +1735,25 @@ async fn cmd_dashboard(
 /// Cloud-only starter used by `cuttle up --init --cloud`.
 const CLOUD_ONLY: &str = include_str!("../examples/cloud-only/cluster.yaml");
 
-fn site_or_default(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
-    explicit.or_else(resolve_cluster_path).ok_or_else(|| {
+/// True when the current directory is inside a git worktree. Used so
+/// `up --init` writes `./cluster.yaml` in a config repo rather than the
+/// per-user default.
+fn in_git_worktree() -> bool {
+    let mut dir = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+    loop {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        if !dir.pop() {
+            return false;
+        }
+    }
+}
+
+fn site_or_default(explicit: Option<PathBuf>) -> Result<PathBuf, String> {    explicit.or_else(resolve_cluster_path).ok_or_else(|| {
         format!(
             "no cluster.yaml found — run `cuttle up --init` (it creates {})",
             default_cluster_path().display()

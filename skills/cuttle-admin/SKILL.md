@@ -6,15 +6,17 @@ description: Operate a running cuttle cluster — load/unload models, run sweeps
 # cuttle administration
 
 The cluster is live. Every action below is safe to run; guards protect you.
+Use the CLI — never curl the controller, never hand-edit config as a first move.
 
 ## Read first
 
 ```bash
-cuttle status            # children + backend health, from any directory
-cuttle top --plain       # one text snapshot (no TUI)
-cuttle doctor cluster.yaml
-curl -s localhost:4000/healthz | jq .
-curl -s localhost:8099/state | jq .   # loaded models, memory, supervised pids
+cuttle status            # children + backend health
+cuttle status --json     # the same, machine-readable, for your decisions
+cuttle doctor            # gateway, backends, declared vs actual context
+cuttle top --plain       # one text snapshot
+cuttle model list        # models, placements, memory, context
+cuttle route --prompt "refactor this module"
 ```
 
 State words are honest: `serving`, `on demand` (supervised, not started —
@@ -24,17 +26,17 @@ correct, not an error), `down`, `busy`.
 
 ```bash
 # Load a model on demand (preflight; evicts idle models to make room)
-curl -s -X POST "localhost:8099/ensure?model=<name>&wait_ms=60000"
+cuttle model load <name> --wait-ms 60000
 
-# Unload (refuses with 409 if requests are live — that is the guard working)
-curl -s -X POST "localhost:8099/unload?model=<name>"
+# Unload (refuses while requests are live — that is the guard working)
+cuttle model unload <name>
 
 # Idle sweep (only engines with idle telemetry: oMLX, llama-swap)
-curl -s -X POST "localhost:8099/sweep?idle_minutes=15"
+cuttle sweep --idle-minutes 15
 
-# Reload config after an edit (validate first!)
-cuttle validate cluster.yaml
-curl -s -X POST localhost:8099/reload
+# Reload controller and router config after a validated change
+cuttle validate
+cuttle reload
 ```
 
 In the TUI (`cuttle top`): `l` load · `u` unload · `z` undo (5s) · `s` sweep ·
@@ -45,16 +47,21 @@ In the TUI (`cuttle top`): `l` load · `u` unload · `z` undo (5s) · `s` sweep 
 - **Never work around a 409.** "busy" means live requests; retry later or
   pick another model. Do not pkill engine processes.
 - **Supervised engines stay loaded** (no idle telemetry). Unload them
-  explicitly when the user wants the RAM; check `cuttle top` first.
-- **Config edits:** validate → backup exists → `POST /reload`. If models,
-  hosts, or placements changed, LiteLLM must restart: `cuttle down && cuttle up`
+  explicitly when the user wants the RAM; check `cuttle status` first.
+- **Config changes:** `cuttle validate` → `cuttle reload`. If hosts, models,
+  or placements changed, `cuttle up` re-renders and restarts children
   (seconds; engines keep running — nothing reloads weights).
-- If a model's memory doesn't fit the host, cuttle refuses at selection time.
-  Fix `memory_gb` in cluster.yaml, don't force.
+- **Context is a first-class check.** If `doctor` says an engine runs a
+  smaller window than declared, fix the declaration (or raise the engine's
+  setting) before sending long prompts; otherwise the router refuses them.
+- If a model does not fit the host, cuttle refuses at selection time. Fix
+  `memory_gb` in the placement, don't force.
 
 ## What you cannot do safely
 
-- Don't edit cluster.yaml while another cuttle command is writing it.
+- Don't edit `cluster.yaml` while another cuttle command is writing it.
 - Don't stop `cuttled` children by pid — `cuttle down` is the only clean path.
-- Don't remove a node with `cuttle node remove` while placements target it —
-  it refuses; move the placements first.
+- Don't remove a node (`cuttle node remove <name>`) while placements target
+  it — it refuses; move the placements first.
+- Don't disable fallbacks or raise retries to "make it work" — that is the
+  model-swap storm cuttle is designed to prevent.

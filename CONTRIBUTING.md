@@ -47,6 +47,18 @@ the next version that does.
    version, and the `test` job (including `cargo publish --dry-run`) must pass
    first.
 
+## Changing the CLI
+
+The agent skills (`skills/*/SKILL.md`) and `INSTALL_PROMPT` in `src/skills.rs`
+are the contract an agent follows. When you add, rename, or remove a command:
+
+1. Land the command.
+2. Update the skills and the prompt to use it. Never teach a shell bypass:
+   no `curl` against the controller, no `mkdir` for setup, no explicit
+   `cluster.yaml` argument on commands that resolve it themselves.
+3. Run `cargo test --test rs_skills`. It fails on unknown commands, `curl`,
+   `mkdir`, or explicit cluster paths in the contract.
+
 ## Code of conduct
 
 Be decent. Harassment or gatekeeping is not welcome.

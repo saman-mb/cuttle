@@ -6,63 +6,98 @@ description: Install and configure a cuttle local LLM cluster on this machine �
 # cuttle setup
 
 You are setting up cuttle — a native control plane that routes, loads, and
-evicts models across the user's own inference engines. Your job: get a
-working cluster with the least destruction to what already exists.
+evicts models across the user's own inference engines. Your job: a working
+cluster with the least destruction to what already exists.
 
 ## Non-negotiable rules
 
-- **Adopt, never clobber.** If engines are already running (Ollama, LM Studio,
-  vLLM, oMLX, llama-swap — `cuttle probe` finds them), connect to them. Never
-  reinstall, reconfigure, or kill a running engine.
-- **No guesses on user-owned state.** Editing cluster.yaml, harness configs,
-  or networking → show the change, get a yes, then back up before writing.
-- **Every write goes through cuttle.** `cuttle up` validates and backs up
-  before applying. Never hand-edit configs you haven't validated
-  (`cuttle validate`).
-- One command twice must be safe: `up` adopts running children; re-running
-  anything must not duplicate or reset.
+- **Use the CLI.** Every step below has a `cuttle` command. If a command
+  exists, run it; never hand-edit `cluster.yaml` as the first move.
+- **Adopt, never clobber.** `cuttle probe` finds running engines. Connect to
+  them. Never reinstall, reconfigure, or kill a running engine.
+- **No guesses on user-owned state.** Show the change, get a yes, then apply.
+  `cuttle up` validates and backs up before writing.
+- **Stop on a refusal.** A 409 (busy, memory ceiling, context too long) is the
+  guard working. Report it; do not work around it.
+- One command twice must be safe. `cuttle up` adopts running children.
 
 ## Steps
 
-1. **Install** (skip if `cuttle --version` and `litellm --version` work):
+1. **Install** (skip what already works):
    ```bash
-   cargo install cuttle-local-llm --root ~/.local --force   # binary is `cuttle`
-   uv tool install 'litellm[proxy]'    # add --with 'langfuse>=4.7,<5' if cluster.yaml uses Langfuse callbacks
+   cargo install cuttle-local-llm --root ~/.local
+   uv tool install 'litellm[proxy]'
    ```
-   Engines never ship with cuttle. If the user wants an engine they don't
-   have, offer: Ollama (its official installer), or plain llama.cpp via
-   `cuttle engine install` (fetches the official binary, prints the
-   supervised command line).
-
-2. **Detect and start:**
+   Before the package carries the fix you need, use the git source:
    ```bash
-   cuttle probe                 # what hardware + engines exist
-   cd <target-dir> && cuttle up --init
+   cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
    ```
-   `--init` writes a starter cluster.yaml from the probe (localhost URLs).
-   No engines detected and no cloud key? Say so and stop — do not invent
-   models. A cloud-only cluster (zero hosts) is valid.
+   The binary is `cuttle`; `~/.local/bin` must be on `PATH`.
 
-3. **Review the config with the user** — models, tiers, memory_gb values.
-   `memory_gb` must match reality; wrong values break the eviction guards.
-
-4. **Verify, then report:**
+2. **Engines are the user's choice.** Detect what exists:
    ```bash
-   cuttle status                # all children up
-   cuttle doctor cluster.yaml   # every backend OK (supervised = "on demand")
-   curl -s -H "Authorization: Bearer <key>" localhost:4000/v1/models
+   cuttle probe
    ```
-   Finish with a completion through `model: "auto"` and read the
-   `x-served-model` header back to the user. Report what was detected,
-   adopted, created, and changed — nothing hidden.
+   If there are none, offer one and install it:
+   ```bash
+   cuttle engine install
+   ```
+   (llama.cpp's `llama-server`; Ollama and LM Studio have their own installers.)
+   No local engines wanted? A cloud-only cluster is one command:
+   ```bash
+   cuttle up --init --cloud
+   ```
 
-5. **Optional:** `cuttle daemon install` (auto-start at login),
-   `cuttle harness install pi --site cluster.yaml` (wire harnesses — back up
-   first), `cuttle top` (the TUI).
+3. **First run.** One command creates the config, renders, starts the stack,
+   and installs the user service:
+   ```bash
+   cuttle up --init
+   ```
+   The starter lands in `~/.cuttle/cluster.yaml`, or `./cluster.yaml` inside a
+   git worktree so the config stays versioned. `--no-daemon` skips the service.
 
-## Adding another machine
+4. **Verify, then report.** No paths, no curl:
+   ```bash
+   cuttle status
+   cuttle doctor
+   cuttle route --prompt "refactor this module"
+   ```
+   `doctor` checks the gateway, every backend, and each declared context
+   against what the engine actually runs.
 
-On the coordinator: `cuttle node add` prints a single-use token. On the new
-machine: `cuttle agent join <url> --token <t> --name <n>`, then
-`cuttle agent run --token <t>`. Enrollment verifies the coordinator can dial
-the machine back; a failure is a clear message, not a half-joined node.
+5. **Add machines.** On the coordinator:
+   ```bash
+   cuttle node add
+   ```
+   Run the printed join command on the new machine, then keep the agent up:
+   ```bash
+   cuttle agent join http://<coordinator>:8099 --token <t> --name <node>
+   cuttle agent run --token <t>
+   ```
+   The token is single-use and expires in 10 minutes. The coordinator dials the
+   agent back before writing anything. Start the node's engine before joining so
+   it is detected; unusual ports need a manual backend entry.
+
+6. **Models.** Every placement should declare `context` (the engine's real
+   window), and `memory_gb` should match the weights. Then:
+   ```bash
+   cuttle validate
+   cuttle up
+   ```
+   Model authoring commands are being added; until then, a placement edit is
+   the one place a YAML change is expected — validate after it.
+
+7. **Harness.** Point the user's agent harness at the gateway:
+   ```bash
+   cuttle harness install pi --site cluster.yaml
+   ```
+   Other harnesses use `http://localhost:4000/v1` with the key printed by
+   `cuttle up`. `cuttle install-prompt` installs these skills into the detected
+   harness directories.
+
+## Finish with
+
+An auditable report: what was detected, adopted, created, and changed — and
+the one real `model: "auto"` completion the harness served, with the
+`x-served-model` header read back. If something is missing (engine, key,
+decision), say so and stop. Do not invent.

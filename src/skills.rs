@@ -16,19 +16,21 @@ procedures and the rules:
   - skills/cuttle-troubleshoot/SKILL.md (diagnosis, recovery)
 
 The rules, which override convenience:
-1. Adopt, never clobber: if inference engines are already running
-   (`cuttle probe` finds them), connect to them. Never reinstall,
-   reconfigure, or kill a running engine, and never edit user-owned configs
-   without showing the change and getting a yes.
-2. Every config write goes through cuttle (validate → backup → reload).
-3. Never work around a safety refusal (409 busy, memory ceiling). Report it.
-4. Re-running any command must be safe.
+1. Use the cuttle CLI. Do not curl the gateway or controller, and do not
+   hand-edit cluster.yaml as a first move — every step has a command.
+2. Adopt, never clobber: `cuttle probe` lists the engines already running;
+   connect to them. Never reinstall, reconfigure, or kill an engine, and never
+   edit user-owned configs without showing the change and getting a yes.
+3. Every config write goes through cuttle (validate, backup, apply).
+4. Never work around a safety refusal (409 busy, memory ceiling, context too
+   long). Report it instead.
+5. Re-running any command must be safe.
 
-Steps: ensure `cuttle` is installed (native binary via `cargo install --path .`
-or release binary) and `litellm` is on PATH (`uv tool install 'litellm[proxy]'`),
-run `cuttle up --init`, review cluster.yaml with the user, then verify:
-`cuttle status`, `cuttle doctor cluster.yaml`, and one real completion via
-`model: \"auto\"` — read the `x-served-model` header back.
+Steps: ensure `cuttle` and `litellm` are on PATH, run `cuttle up --init`,
+review what it created with the user, then verify with `cuttle doctor`,
+`cuttle status`, and one real completion with `model: \"auto\"` through the
+gateway — from a harness or `cuttle gateway` in the browser. Read the
+`x-served-model` header back and name the model that actually answered.
 
 Finish with an auditable report: what was detected, adopted, created, and
 changed. If anything is missing (an engine, a key, a decision), say so and

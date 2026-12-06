@@ -43,8 +43,9 @@ itself.
 5. Prints the endpoint, the key, and `cuttle down` to stop.
 6. Installs the `cuttled` user service (launchd/systemd) unless `--no-daemon`.
 
-The starter lands in `~/.cuttle/cluster.yaml` when there is no
-`./cluster.yaml`; no directory setup is needed. `doctor`, `validate`,
+The starter lands in `~/.cuttle/cluster.yaml` for a machine with no config
+repo; inside a git worktree, `up --init` writes `./cluster.yaml` so the
+cluster stays versioned. No directory setup is needed. `doctor`, `validate`,
 `render`, `route`, `status`, `top` and `gateway` take no path argument —
 resolution is `$CUTTLE_CLUSTER` → `./cluster.yaml` → the recorded cluster →
 `~/.cuttle/cluster.yaml`.

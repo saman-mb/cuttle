@@ -1,51 +1,63 @@
 ---
 name: cuttle-troubleshoot
-description: Diagnose a broken or misbehaving cuttle cluster — use when the gateway errors, models won't load, backends show down, or the user reports the cluster feels broken.
+description: Diagnose and recover a cuttle cluster — a child is down, a port is taken, routing falls back, a model will not load, or an enrollment fails. Use when the user reports that cuttle is broken, slow, or not routing.
 ---
 
 # cuttle troubleshooting
 
-Work symptom → cause → fix. Read commands are always safe.
+Diagnose with the CLI, change nothing until you know the cause.
 
-## Quick triage
+## Evidence first
 
 ```bash
-cuttle status
-cuttle doctor cluster.yaml
-curl -s localhost:4000/healthz | jq .   # decisioning: "up" / "down (heuristic fallback)" / "heuristic"
+cuttle status --json     # children, ports, controller state
+cuttle doctor            # gateway, every backend, declared vs actual context
+cuttle model list        # what is configured, where it should run
+cuttle top --plain       # loaded models, memory, supervised pids
 ```
 
-## Symptom table
+Logs live in `~/.cuttle/logs/` and `~/.cuttle/run/<child>.log`. Read them;
+never restart blindly.
 
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| `port 4000/4001/8099 in use by another process` | Another server owns the port (a stale child, a foreign app) | `cuttle down` first; if it persists, find the owner (`lsof -nP -iTCP:<port>`) — never kill what you didn't start; change `gateway.port`/`litellm_port`/`controller_port` in cluster.yaml instead |
-| `litellm is not installed` / callback import error | Standalone `litellm` binary missing or missing callback extra | `uv tool install 'litellm[proxy]'` (add `--with 'langfuse>=4.7,<5'` if `litellm_settings` uses `langfuse`) |
-| `cuttle-litellm down` but `:4001` answers | Stale meta after a manual kill | `cuttle down && cuttle up` — adoption fixes the record |
-| 401 from the gateway | Key mismatch (fresh installs generate a random `sk-cuttle-…` key in cluster.yaml) | Read `gateway.master_key` from cluster.yaml; don't hardcode `sk-local-gateway` |
-| Supervised engine "failed during startup" | Command/binary/model problem | Read `~/.cuttle/run/<host>-<backend>.log` tail; the error carries it |
-| `down (heuristic fallback)` on decisioning | Decisioning model unreachable | Routing still works (heuristic). Check `decisioning.base_url`/model; for cloud check the api_key_env |
-| Backend `down` that should be up | Engine not running (or machine off) | For supervised: expected until first request. For others: start the engine, cuttle adopts it |
-| `model` memory exceeds host ceiling | `memory_gb` in cluster.yaml is wrong | Fix the value — the refusal at selection time is the guard working |
-| Half the fleet missing in `status` | Wrong directory (commands use ./cluster.yaml or the recorded cluster) | Run from the cluster dir, or check `~/.cuttle/cluster-path` |
+## Symptoms → action
 
-## Log locations
+- **`cuttle up` says no inference engine detected.** Install one
+  (`cuttle engine install` for llama.cpp, the vendor installer for Ollama or
+  LM Studio), or use `cuttle up --init --cloud`.
+- **Port 4000 / 4001 / 8099 in use.** Another server owns it. Change
+  `gateway.port`, `litellm_port` or `controller_port`, then `cuttle up`.
+  Do not kill the other process.
+- **A backend is unreachable.** Start that engine. Supervised backends show
+  `on demand` and start on first use — that is correct, not an error.
+- **`doctor` reports an engine context smaller than declared.** The model will
+  reject real prompts. Unload it (`cuttle model unload <name>`), raise the
+  engine's context to match the placement, then `cuttle model load <name>`.
+  This is the cause of a model that "loads, then fails, then reloads".
+- **`409 busy`.** Live requests hold the model or the memory. Retry later, or
+  route to another model. Report it — do not work around it.
+- **A model will not fit.** The placement's `memory_gb` exceeds the host's
+  ceiling. Correct `memory_gb` or choose another host; do not force.
+- **Routing keeps switching models.** Check that a solo model's fallbacks are
+  cloud-only (rendered that way by `cuttle up`) and that `num_retries` is not
+  raised. A cold load plus a retry is a swap storm.
+- **Enrollment fails.** The join token is single-use, expires in 10 minutes,
+  and the coordinator must be able to dial the agent back. Ensure `cuttle
+  agent run --token <t>` is live on the node, then issue a fresh token with
+  `cuttle node add`. Check the two machines share a network; use the
+  tailscale or `.local` address if the raw IP is wrong.
+- **The gateway does not answer.** `cuttle status`; if children are down,
+  `cuttle up`. If it is up but slow, check `cuttle top --plain` for a backend
+  stuck loading.
+- **A decisioning model is down.** Routing still works on the heuristic; no
+  action required unless the user wants classifier accuracy back.
 
-- Daemon + children: `~/.cuttle/logs/`, `~/.cuttle/run/<child>.log`
-- Supervised engines: `~/.cuttle/run/<host>-<backend>.log`
-- Router decisions: `/tmp/cuttle-decisions.jsonl` (or `$CUTTLE_DECISION_LOG`)
+## Recovery
 
-## Recovery patterns
+```bash
+cuttle down          # stop children; engines keep running by design
+cuttle up            # adopt or restart; re-renders config
+cuttle daemon install    # refresh the user service after a binary upgrade
+```
 
-- **Everything weird at once:** `cuttle down && cuttle up` (seconds; engines
-  keep serving — a restart never reloads model weights).
-- **Daemon dead, engines alive:** correct state; engines are detached by
-  design. `cuttle up` re-adopts them.
-- **Service gone after reboot:** `cuttle daemon install` (launchd/systemd;
-  Linux needs `loginctl enable-linger`).
-
-## Escalation facts to gather
-
-`cuttle doctor` output, the tail of the relevant log, `cuttle status`, and
-the exact command + error. Don't guess past the symptom table — report what
-you found instead.
+Never delete `cluster.yaml` to "reset" — it is the user's cluster. Back it up
+first. Never remove model files or engine configs.
