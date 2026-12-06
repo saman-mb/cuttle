@@ -32,9 +32,10 @@ prompt is, placed on the machine with room to spare, and signed with the
 optional.
 
 <p align="center">
-  <img src="docs/assets/tui-demo-v0.4-metrics.gif" alt="cuttle top Rust TUI: fullscreen metrics cockpit with a live cluster tok/s dial, 5-minute waveform, per-node vitals and live streams, plus backends, models, routing decisions and fuzzy command palette" width="100%">
+  <a href="docs/assets/tui-demo-v0.4-metrics.mp4"><img src="docs/assets/tui-demo-v0.4-metrics.gif" alt="cuttle top Rust TUI: fullscreen metrics cockpit with a live cluster tok/s dial, 5-minute waveform, per-node vitals and live streams, plus backends, models, routing decisions and fuzzy command palette" width="100%"></a>
 </p>
 <p align="center"><em><code>cuttle top</code> against a live cluster — one dial aggregating every in-flight stream, a 5-minute waveform, per-node vitals, live traffic, and the <code>[m]</code> cockpit alongside the <code>:</code> palette.</em></p>
+<p align="center"><a href="docs/assets/tui-demo-v0.4-metrics.mp4">▶ Watch the 43-second demo as MP4</a></p>
 
 ## Why cuttle
 
