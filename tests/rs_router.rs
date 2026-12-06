@@ -183,6 +183,7 @@ async fn auto_route_sse_streaming_injects_x_served_model() {
     {
         let _g = ENV_LOCK.lock().await;
         std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
+        std::env::set_var("CUTTLE_STATS_PATH", "none");
     }
 
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);

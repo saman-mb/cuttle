@@ -322,7 +322,12 @@ pub fn collect_local_vitals(host: &str, cfg_chip: Option<&str>, cfg_mem_gb: Opti
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("ioreg")
+        let ioreg_bin = if std::path::Path::new("/usr/sbin/ioreg").exists() {
+            "/usr/sbin/ioreg"
+        } else {
+            "ioreg"
+        };
+        if let Ok(out) = std::process::Command::new(ioreg_bin)
             .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
             .output()
         {
@@ -337,7 +342,12 @@ pub fn collect_local_vitals(host: &str, cfg_chip: Option<&str>, cfg_mem_gb: Opti
                 vitals.gpu_mem_total_gb = vitals.mem_total_gb;
             }
         }
-        if let Ok(out) = std::process::Command::new("sysctl")
+        let sysctl_bin = if std::path::Path::new("/usr/sbin/sysctl").exists() {
+            "/usr/sbin/sysctl"
+        } else {
+            "sysctl"
+        };
+        if let Ok(out) = std::process::Command::new(sysctl_bin)
             .args(["-n", "kern.memorystatus_vm_pressure_level"])
             .output()
         {
