@@ -241,6 +241,18 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: HarnessCmd,
     },
+    /// Upgrade the cuttle binary from a GitHub release
+    Upgrade {
+        /// Install a specific version (e.g. 0.5.0)
+        #[arg(long)]
+        version: Option<String>,
+        /// Report whether a newer release exists; download nothing
+        #[arg(long)]
+        check: bool,
+        /// Restore the previous binary saved by the last upgrade
+        #[arg(long)]
+        rollback: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1277,6 +1289,58 @@ async fn dispatch(cmd: Commands) -> i32 {
                 0
             }
         },
+        Commands::Upgrade {
+            version,
+            check,
+            rollback,
+        } => cmd_upgrade(version, check, rollback).await,
+    }
+}
+
+async fn cmd_upgrade(version: Option<String>, check: bool, rollback: bool) -> i32 {
+    use crate::upgrade::{self, Options, Report, Settings};
+
+    if rollback && (check || version.is_some()) {
+        eprintln!("error: --rollback cannot be combined with --check or --version");
+        return 1;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: cannot locate the running binary: {e}");
+            return 1;
+        }
+    };
+    let opts = Options {
+        version,
+        check,
+        rollback,
+    };
+    let settings = Settings::from_env();
+    match upgrade::run(&opts, &exe, upgrade::VERSION, &settings).await {
+        Ok(Report::UpToDate { current }) => {
+            println!("cuttle {current} is up to date");
+            0
+        }
+        Ok(Report::NewerAvailable { current, latest }) => {
+            println!("cuttle {current} → {latest} available (run `cuttle upgrade`)");
+            0
+        }
+        Ok(Report::Installed { from, to, backup }) => {
+            println!("upgraded cuttle {from} → {to}");
+            println!("previous binary: {}", backup.display());
+            println!("a running stack keeps using the old code until `cuttle apply`");
+            0
+        }
+        Ok(Report::RolledBack { restored, version }) => {
+            println!("restored {} (cuttle {version})", restored.display());
+            println!("a running stack keeps using the old code until `cuttle apply`");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
     }
 }
 

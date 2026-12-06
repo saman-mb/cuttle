@@ -81,6 +81,20 @@ Langfuse stays). `cuttle doctor` audits that the rendered config carries no
 off-box endpoint. The guarantee is in the rendered config itself, not a
 runtime promise.
 
+## Maintenance
+
+```bash
+cuttle upgrade             # latest release: checksum-verified, then swapped in
+cuttle upgrade --check     # is a newer release available?
+cuttle upgrade --version 0.5.0
+cuttle upgrade --rollback  # restore cuttle.prev from the last upgrade
+cuttle apply               # restart the children on the new binary
+```
+
+`upgrade` refuses to touch a cargo install — update those with
+`cargo install cuttle-local-llm --force`. A running stack keeps the old code
+until `cuttle apply`.
+
 ## Rules
 
 - **Never work around a 409.** "busy" means live requests; retry later or

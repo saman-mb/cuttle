@@ -12,6 +12,8 @@ natively under the `cuttled` daemon — no Docker required, no root.
   cuttle up --init
   ```
 - **Unreleased (git):** `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
+- **Prebuilt binary (no Rust):** download the release archive for your
+  platform — see [Prebuilt binary](#prebuilt-binary-no-rust-toolchain).
 - **Local clone:** `cargo install --path . --root ~/.local --force` (`~/.local/bin` on `PATH`).
 - **Cloud-only, zero engines:** start from
   [`examples/cloud-only/cluster.yaml`](../examples/cloud-only/cluster.yaml) —
@@ -154,7 +156,49 @@ The agent listens on `0.0.0.0:8100` by design — the coordinator must be able
 to reach it. It is token-gated; keep it on your LAN or tailnet, not the open
 internet.
 
+## Prebuilt binary (no Rust toolchain)
+
+CI attaches a binary to every GitHub release. There is no hosted installer
+script; fetch the archive for your platform directly:
+
+| Platform | Archive |
+|---|---|
+| macOS (Apple silicon) | `cuttle-<version>-aarch64-apple-darwin.tar.gz` |
+| Linux x86_64 | `cuttle-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 | `cuttle-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+
+For example, on macOS arm64 with 0.5.0:
+
+```bash
+curl -fsSLO https://github.com/saman-mb/cuttle/releases/download/v0.5.0/cuttle-0.5.0-aarch64-apple-darwin.tar.gz
+curl -fsSLO https://github.com/saman-mb/cuttle/releases/download/v0.5.0/SHA256SUMS
+grep cuttle-0.5.0-aarch64-apple-darwin.tar.gz SHA256SUMS | shasum -a 256 -c -
+tar xzf cuttle-0.5.0-aarch64-apple-darwin.tar.gz
+mv cuttle ~/.local/bin/        # or /usr/local/bin
+```
+
+Use `sha256sum -c -` instead of `shasum -a 256 -c -` on Linux, and swap the
+archive name for your target. The archive contains the single `cuttle`
+binary; nothing else is required. Prebuilt installs upgrade with
+`cuttle upgrade` below.
+
 ## Upgrades
+
+A prebuilt install self-replaces:
+
+```bash
+cuttle upgrade                 # latest release; checksum-verified before swapping
+cuttle upgrade --check         # is a newer release available?
+cuttle upgrade --version 0.5.0 # pin a version
+cuttle upgrade --rollback      # restore the previous binary (cuttle.prev)
+cuttle apply                   # restart children on the new binary
+```
+
+`upgrade` backs up the current binary as `cuttle.prev`, verifies the
+downloaded checksum and runs the new binary with `--version` before the
+atomic rename. A running stack keeps the old code until `cuttle apply`.
+
+A cargo install is left alone: update it the cargo way.
 
 ```bash
 cargo install cuttle-local-llm --root ~/.local --force   # or --git for unreleased

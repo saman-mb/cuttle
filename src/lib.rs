@@ -16,4 +16,5 @@ pub mod router;
 pub mod schema;
 pub mod skills;
 pub mod tui;
+pub mod upgrade;
 pub mod vitals;
