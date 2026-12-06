@@ -433,6 +433,12 @@ class Controller:
                 if (backend, base) in seen:
                     continue
                 seen.add((backend, base))
+
+                # Supervised engines have no idle telemetry: they are never
+                # idle-swept (kept loaded by design; unload via API).
+                if self._is_supervised(placement):
+                    continue
+
                 adapter = self._adapter(backend)
                 if not adapter or not getattr(adapter, "SUPPORTS_UNLOAD", False):
                     continue
@@ -502,6 +508,37 @@ class Controller:
                 if (backend, base) in seen:
                     continue
                 seen.add((backend, base))
+
+                if self._is_supervised(placement):
+                    # Supervised engines: process stop, busy-guarded. They
+                    # are excluded from idle sweeps (no idle telemetry) but
+                    # unload_all must free them.
+                    proc_name = self._supervised_name(placement)
+                    if not proc.running(proc_name):
+                        continue
+                    site_name, site_mem = id_map.get(
+                        (backend, placement["model_id"]), (placement["model_id"], None)
+                    )
+                    if self._port_busy(int(placement["port"])):
+                        busy.append(
+                            {
+                                "id": placement["model_id"],
+                                "model": site_name,
+                                "reason": "live connections on the engine port",
+                            }
+                        )
+                        continue
+                    proc.stop(proc_name)
+                    unloaded.append(
+                        {
+                            "id": placement["model_id"],
+                            "model": site_name,
+                            "memory_gb": site_mem,
+                            "backend": backend,
+                        }
+                    )
+                    continue
+
                 adapter = self._adapter(backend)
                 if not getattr(adapter, "SUPPORTS_UNLOAD", False):
                     continue

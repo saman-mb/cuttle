@@ -97,6 +97,27 @@ def test_unload_refused_while_connection_live(engine):
     assert not proc.alive(PROC_NAME)
 
 
+def test_unload_all_stops_supervised_engines(engine):
+    c = make_controller(engine)
+    c.ensure("sup-model", wait_ms=15000)
+    result = c.unload_all()
+    assert any(u.get("model") == "sup-model" for u in result["unloaded"]), result
+    assert not proc.alive(PROC_NAME)
+
+
+def test_unload_all_keeps_busy_supervised_engine(engine):
+    c = make_controller(engine)
+    c.ensure("sup-model", wait_ms=15000)
+    client = socket.socket()
+    client.connect(("127.0.0.1", engine["port"]))
+    try:
+        result = c.unload_all()
+        assert any(b.get("model") == "sup-model" for b in result["busy"]), result
+        assert proc.alive(PROC_NAME)
+    finally:
+        client.close()
+
+
 def test_unload_when_down_reports_not_loaded(engine):
     c = make_controller(engine)
     code, body = c.unload("sup-model")
