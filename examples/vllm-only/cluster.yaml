@@ -1,0 +1,38 @@
+version: 2
+name: vllm-only
+
+# A single vLLM box: self-managed — vLLM serves what it was launched with.
+# cuttle routes to it and health-checks it; there is no load/unload API.
+
+gateway:
+  port: 4000
+
+decisioning:
+  model: meta-llama/Llama-3.1-8B
+  base_url: http://127.0.0.1:8000/v1
+
+hosts:
+  primary:
+    os: linux
+    gpu: nvidia
+    memory_gb: 96
+    backend:
+      vllm:
+        gateway_url: http://127.0.0.1:8000/v1
+        control_url: http://127.0.0.1:8000
+
+models:
+  llama-3.1-8b:
+    memory_gb: 18
+    placements:
+      - {host: primary, backend: vllm, model_id: meta-llama/Llama-3.1-8B}
+
+routing:
+  tiers:
+    trivial: [llama-3.1-8b]
+    normal: [llama-3.1-8b]
+    heavy: [llama-3.1-8b]
+  fallbacks: {}
+  policy:
+    default_tier: normal
+    wait_ms: {default: 5000}

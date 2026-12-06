@@ -13,12 +13,12 @@ from cuttle.dashboard.config import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-SITE = ROOT / "examples" / "single-mac" / "site.yaml"
+SITE = ROOT / "examples" / "single-mac" / "cluster.yaml"
 
 
 def test_read_and_validate_example():
     cfg = read_config(str(SITE))
-    assert cfg["data"]["version"] == 1
+    assert cfg["data"]["version"] == 2
     assert "yaml" in cfg
 
 

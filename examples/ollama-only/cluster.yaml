@@ -1,0 +1,46 @@
+version: 2
+name: ollama-only
+
+# The minimum viable cluster: one machine, one Ollama.
+# cuttle routes to it, reads what's resident (/api/ps), and can unload
+# explicitly (keep_alive=0). Nothing else to install.
+
+gateway:
+  port: 4000
+
+decisioning:
+  # Any cheap OpenAI-compatible model can judge prompt tiers. Point this at
+  # your smallest local model, or a cheap cloud model.
+  model: llama3.2:latest
+  base_url: http://127.0.0.1:11434/v1
+
+hosts:
+  primary:
+    os: macos
+    memory_gb: 64
+    backend:
+      ollama:
+        gateway_url: http://127.0.0.1:11434/v1
+        control_url: http://127.0.0.1:11434
+
+models:
+  llama3.2:
+    memory_gb: 3
+    placements:
+      - {host: primary, backend: ollama, model_id: llama3.2:latest}
+  qwen4-coder:
+    memory_gb: 10
+    placements:
+      - {host: primary, backend: ollama, model_id: qwen4-coder:latest}
+
+routing:
+  tiers:
+    trivial: [llama3.2]
+    normal: [qwen4-coder]
+    heavy: [qwen4-coder]
+  fallbacks:
+    llama3.2: [qwen4-coder]
+    qwen4-coder: [llama3.2]
+  policy:
+    default_tier: normal
+    wait_ms: {default: 5000, trivial: 2000}

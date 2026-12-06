@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _site():
-    return load_and_validate(str(ROOT / "examples" / "single-mac" / "site.yaml"))
+    return load_and_validate(str(ROOT / "examples" / "single-mac" / "cluster.yaml"))
 
 
 def test_pi_config_is_thin():

@@ -1,0 +1,42 @@
+version: 2
+name: cloud-only
+
+# No engines, no models on disk: cuttle as a tiered cloud router.
+# Two commands to a working cluster — the empty-tank path.
+
+gateway:
+  port: 4000
+
+hosts: {}
+
+decisioning:
+  model: gpt-4o-mini
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
+
+models:
+  cloud-small:
+    cloud: true
+    cloud_params:
+      model: gpt-4o-mini
+      api_base: https://api.openai.com/v1
+      api_key_env: OPENAI_API_KEY
+  cloud-big:
+    cloud: true
+    cloud_params:
+      model: gpt-4o
+      api_base: https://api.openai.com/v1
+      api_key_env: OPENAI_API_KEY
+
+routing:
+  tiers:
+    trivial: [cloud-small]
+    normal: [cloud-small]
+    heavy: [cloud-big]
+    extreme: [cloud-big]
+  fallbacks:
+    cloud-small: [cloud-big]
+  policy:
+    default_tier: normal
+    fail_open: true
+    wait_ms: {default: 0}

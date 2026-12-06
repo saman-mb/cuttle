@@ -10,7 +10,7 @@ from cuttle.dashboard.config import ConfigError, read_config
 from cuttle.dashboard.server import Dashboard
 
 ROOT = Path(__file__).resolve().parents[1]
-SITE = ROOT / "examples" / "single-mac" / "site.yaml"
+SITE = ROOT / "examples" / "single-mac" / "cluster.yaml"
 
 LLAMA_SITE = """\
 version: 1

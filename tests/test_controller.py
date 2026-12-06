@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _controller():
-    site = load_and_validate(str(ROOT / "examples" / "single-mac" / "site.yaml"))
+    site = load_and_validate(str(ROOT / "examples" / "single-mac" / "cluster.yaml"))
     return Controller(render_controller(site))
 
 
