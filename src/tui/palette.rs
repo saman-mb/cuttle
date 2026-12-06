@@ -61,8 +61,12 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "dry-run auto-routing prompt test [t]",
     },
     CommandDef {
+        name: "dashboard",
+        description: "open the cuttle web dashboard in your browser",
+    },
+    CommandDef {
         name: "gateway",
-        description: "open the gateway web UI in your browser",
+        description: "open gateway OpenAPI /docs in your browser",
     },
     CommandDef {
         name: "help",

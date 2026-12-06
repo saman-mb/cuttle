@@ -20,11 +20,11 @@ use ratatui::{Frame, Terminal};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::stdout;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::daemon::{cluster_ports, resolve_cluster_path};
+use crate::daemon::{cluster_ports, load_env_file, resolve_cluster_path};
 use crate::tui::chromatophore::ChromatophoreRibbon;
 use crate::tui::decisions::{default_log_path, read_recent_decisions, DecisionEntry};
 use crate::tui::effects::EffectsEngine;
@@ -64,6 +64,7 @@ pub enum AppAction {
     Bench(String),
     RouteTest(String),
     OpenGateway,
+    OpenDashboard,
 }
 
 #[derive(Debug, Clone)]
@@ -377,10 +378,8 @@ impl CuttleApp {
 
     fn execute_palette_cmd(&mut self, name: &str) -> Option<AppAction> {
         match name {
-            "load" => self.selected_model().map(|m| AppAction::Load(m.name.clone())),
-            "unload" => self
-                .selected_model()
-                .map(|m| AppAction::Unload(m.name.clone())),
+            "load" => self.request_load_selected(),
+            "unload" => self.request_unload_selected(),
             "sweep" => Some(AppAction::Sweep),
             "probe" => Some(AppAction::Probe),
             "unload-all" => {
@@ -389,27 +388,23 @@ impl CuttleApp {
             }
             "reload" => Some(AppAction::Reload),
             "inspector" => {
-                self.drawer_tab = DrawerTab::Inspector;
+                self.set_drawer_tab(DrawerTab::Inspector, false);
                 None
             }
             "decisions" => {
-                self.drawer_tab = DrawerTab::Decisions;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Decisions, true);
                 None
             }
             "events" => {
-                self.drawer_tab = DrawerTab::Events;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Events, true);
                 None
             }
             "live" => {
-                self.drawer_tab = DrawerTab::Live;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Live, true);
                 None
             }
             "nodes" => {
-                self.drawer_tab = DrawerTab::Nodes;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Nodes, true);
                 None
             }
             "bench" => self.selected_model().map(|m| AppAction::Bench(m.name.clone())),
@@ -422,6 +417,7 @@ impl CuttleApp {
                 });
                 None
             }
+            "dashboard" => Some(AppAction::OpenDashboard),
             "gateway" => Some(AppAction::OpenGateway),
             "help" => {
                 self.modal = Some(Modal::Help);
@@ -433,6 +429,40 @@ impl CuttleApp {
             }
             _ => None,
         }
+    }
+
+    fn set_drawer_tab(&mut self, tab: DrawerTab, open_narrow: bool) {
+        if self.drawer_tab != tab {
+            self.drawer_tab = tab;
+            self.drawer_scroll = 0;
+        }
+        if open_narrow {
+            self.narrow_drawer_open = true;
+        }
+    }
+
+    fn request_load_selected(&mut self) -> Option<AppAction> {
+        let Some(m) = self.selected_model().cloned() else {
+            self.set_toast(ToastLevel::Warn, "no model selected");
+            return None;
+        };
+        if m.backend == "cloud" {
+            self.set_toast(ToastLevel::Ok, "cloud models are always available (b to bench)");
+            return None;
+        }
+        Some(AppAction::Load(m.name))
+    }
+
+    fn request_unload_selected(&mut self) -> Option<AppAction> {
+        let Some(m) = self.selected_model().cloned() else {
+            self.set_toast(ToastLevel::Warn, "no model selected");
+            return None;
+        };
+        if m.backend == "cloud" {
+            self.set_toast(ToastLevel::Warn, "cloud models cannot be unloaded locally");
+            return None;
+        }
+        Some(AppAction::Unload(m.name))
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AppAction> {
@@ -480,7 +510,21 @@ impl CuttleApp {
                         });
                         return None;
                     }
-                    KeyCode::Char(c) => {
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if !pending {
+                            query.clear();
+                        }
+                        self.modal = Some(Modal::RouteTest {
+                            query,
+                            pending,
+                            result,
+                            error,
+                        });
+                        return None;
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
                         if !pending {
                             query.push(c);
                         }
@@ -541,7 +585,14 @@ impl CuttleApp {
                         self.modal = Some(Modal::Palette { query, selected: 0 });
                         return None;
                     }
-                    KeyCode::Char(c) => {
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        query.clear();
+                        self.modal = Some(Modal::Palette { query, selected: 0 });
+                        return None;
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
                         query.push(c);
                         self.modal = Some(Modal::Palette { query, selected: 0 });
                         return None;
@@ -608,27 +659,23 @@ impl CuttleApp {
                 None
             }
             KeyCode::Char('1') => {
-                self.drawer_tab = DrawerTab::Inspector;
+                self.set_drawer_tab(DrawerTab::Inspector, false);
                 None
             }
             KeyCode::Char('2') => {
-                self.drawer_tab = DrawerTab::Decisions;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Decisions, true);
                 None
             }
             KeyCode::Char('3') => {
-                self.drawer_tab = DrawerTab::Events;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Events, true);
                 None
             }
             KeyCode::Char('4') => {
-                self.drawer_tab = DrawerTab::Live;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Live, true);
                 None
             }
             KeyCode::Char('5') => {
-                self.drawer_tab = DrawerTab::Nodes;
-                self.narrow_drawer_open = true;
+                self.set_drawer_tab(DrawerTab::Nodes, true);
                 None
             }
             KeyCode::Char('b') => match self.selected_model() {
@@ -650,16 +697,22 @@ impl CuttleApp {
             KeyCode::Char('d') => {
                 if self.drawer_tab == DrawerTab::Decisions && self.narrow_drawer_open {
                     self.narrow_drawer_open = false;
-                    self.drawer_tab = DrawerTab::Inspector;
+                    self.set_drawer_tab(DrawerTab::Inspector, false);
                 } else {
-                    self.drawer_tab = DrawerTab::Decisions;
-                    self.narrow_drawer_open = true;
+                    self.set_drawer_tab(DrawerTab::Decisions, true);
                 }
                 None
             }
             KeyCode::Enter => {
                 if self.focus == FocusPane::Models {
                     if let Some(m) = self.selected_model().cloned() {
+                        if m.backend == "cloud" {
+                            self.set_toast(
+                                ToastLevel::Ok,
+                                "cloud models are always available (b to bench)",
+                            );
+                            return None;
+                        }
                         if m.is_loaded {
                             self.set_toast(ToastLevel::Ok, format!("{} already loaded", m.name));
                             return None;
@@ -671,20 +724,8 @@ impl CuttleApp {
                 }
                 None
             }
-            KeyCode::Char('l') => match self.selected_model() {
-                Some(m) => Some(AppAction::Load(m.name.clone())),
-                None => {
-                    self.set_toast(ToastLevel::Warn, "no model selected");
-                    None
-                }
-            },
-            KeyCode::Char('u') => match self.selected_model() {
-                Some(m) => Some(AppAction::Unload(m.name.clone())),
-                None => {
-                    self.set_toast(ToastLevel::Warn, "no model selected");
-                    None
-                }
-            },
+            KeyCode::Char('l') => self.request_load_selected(),
+            KeyCode::Char('u') => self.request_unload_selected(),
             KeyCode::Char('z') => {
                 let Some((model, ts)) = self.last_unloaded.take() else {
                     self.set_toast(ToastLevel::Warn, "nothing to undo");
@@ -749,7 +790,7 @@ impl CuttleApp {
                 // Drawer tabs
                 for &(tab, rect) in &self.layout.drawer_tabs {
                     if in_rect(rect) {
-                        self.drawer_tab = tab;
+                        self.set_drawer_tab(tab, false);
                         self.focus = FocusPane::Drawer;
                         return None;
                     }
@@ -788,6 +829,13 @@ impl CuttleApp {
                                     <= Duration::from_millis(DOUBLE_CLICK_MS)
                             {
                                 self.last_click = None;
+                                if m.backend == "cloud" {
+                                    self.set_toast(
+                                        ToastLevel::Ok,
+                                        "cloud models are always available (b to bench)",
+                                    );
+                                    return None;
+                                }
                                 return if m.is_loaded {
                                     Some(AppAction::Unload(m.name))
                                 } else {
@@ -848,8 +896,36 @@ impl CuttleApp {
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
                 .split(chunks[2]);
-            self.render_models(frame, body[0]);
-            self.render_drawer(frame, body[1]);
+
+            let models_needed = (self.view.models.len() as u16 + 3).clamp(6, body[0].height);
+            let has_cluster_data = !self.view.nodes.is_empty()
+                || self.view.cluster_vitals.mem_total_gb > 0.0
+                || !self.view.telemetry.cluster_tps_history.is_empty();
+            if body[0].height >= models_needed + 8 && has_cluster_data {
+                let left_parts = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(models_needed.min(body[0].height.saturating_sub(8))),
+                        Constraint::Min(8),
+                    ])
+                    .split(body[0]);
+                self.render_models(frame, left_parts[0]);
+                self.render_cluster_vitals_pane(frame, left_parts[1]);
+            } else {
+                self.render_models(frame, body[0]);
+            }
+
+            if self.drawer_tab == DrawerTab::Inspector && body[1].height >= 28 {
+                let live_h = (body[1].height.saturating_sub(19)).clamp(7, 13);
+                let right_parts = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(19), Constraint::Length(live_h)])
+                    .split(body[1]);
+                self.render_drawer(frame, right_parts[0]);
+                self.render_live_mini_pane(frame, right_parts[1]);
+            } else {
+                self.render_drawer(frame, body[1]);
+            }
             self.render_footer(frame, chunks[3]);
         }
 
@@ -1083,7 +1159,29 @@ impl CuttleApp {
         let inner = block.inner(area);
         self.layout.models_body = inner;
 
-        let header = Row::new(["", "MODEL", "SIZE", "BACKEND", "TOK/S", "STATUS"]).style(
+        let w = inner.width;
+        let show_node = w >= 76;
+        let show_peak = w >= 65;
+        let show_kv = w >= 90;
+        let show_idle = w >= 90;
+
+        let mut hdr_cells = vec!["", "MODEL"];
+        if show_node {
+            hdr_cells.push("NODE");
+        }
+        hdr_cells.extend(["SIZE", "BACKEND", "TOK/S"]);
+        if show_peak {
+            hdr_cells.push("PEAK");
+        }
+        if show_kv {
+            hdr_cells.push("KV%");
+        }
+        if show_idle {
+            hdr_cells.push("IDLE");
+        }
+        hdr_cells.push("STATUS");
+
+        let header = Row::new(hdr_cells).style(
             Style::default()
                 .fg(color_or_reset(Token::Muted, d))
                 .bg(color_or_reset(Token::Abyss, d))
@@ -1154,29 +1252,96 @@ impl CuttleApp {
                     m.backend_state.clone()
                 };
 
-                Row::new(vec![
+                let mut cells = vec![
                     Cell::from(dot).style(Style::default().fg(st_col)),
                     Cell::from(m.name.clone()).style(Style::default().fg(color_or_reset(Token::Text, d))),
-                    Cell::from(mem_str).style(Style::default().fg(color_or_reset(Token::Muted, d))),
+                ];
+                if show_node {
+                    cells.push(
+                        Cell::from(m.host.clone()).style(Style::default().fg(color_or_reset(
+                            if is_active { Token::Text } else { Token::Muted },
+                            d,
+                        ))),
+                    );
+                }
+                cells.push(Cell::from(mem_str).style(Style::default().fg(color_or_reset(Token::Muted, d))));
+                cells.push(
                     Cell::from(m.backend.clone())
                         .style(Style::default().fg(color_or_reset(Token::Biolume, d))),
-                    Cell::from(tps_text).style(tps_style),
-                    Cell::from(status_str).style(Style::default().fg(st_col)),
-                ])
+                );
+                cells.push(Cell::from(tps_text).style(tps_style));
+                if show_peak {
+                    let pk = m
+                        .telemetry
+                        .max_tps
+                        .map(|v| format!("↑{v:.0}"))
+                        .unwrap_or_else(|| "-".to_string());
+                    let pk_tok = if m.telemetry.max_tps.is_some() {
+                        Token::Violet
+                    } else {
+                        Token::Muted
+                    };
+                    cells.push(Cell::from(pk).style(Style::default().fg(color_or_reset(pk_tok, d))));
+                }
+                if show_kv {
+                    let kv = m
+                        .telemetry
+                        .cache_hit_pct
+                        .map(|v| format!("{v:.0}%"))
+                        .unwrap_or_else(|| "-".to_string());
+                    cells.push(
+                        Cell::from(kv).style(Style::default().fg(color_or_reset(
+                            if m.telemetry.cache_hit_pct.is_some() {
+                                Token::Biolume
+                            } else {
+                                Token::Muted
+                            },
+                            d,
+                        ))),
+                    );
+                }
+                if show_idle {
+                    let (idle_txt, idle_tok) = if m.is_loaded {
+                        match m.telemetry.eviction_remaining_s {
+                            Some(rem) => (
+                                format_duration_short(rem),
+                                if rem < 120.0 { Token::Gold } else { Token::Muted },
+                            ),
+                            None => ("-".to_string(), Token::Muted),
+                        }
+                    } else {
+                        ("-".to_string(), Token::Muted)
+                    };
+                    cells.push(
+                        Cell::from(idle_txt).style(Style::default().fg(color_or_reset(idle_tok, d))),
+                    );
+                }
+                cells.push(Cell::from(status_str).style(Style::default().fg(st_col)));
+                Row::new(cells)
             })
             .collect();
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(2),
-                Constraint::Min(15),
-                Constraint::Length(8),
-                Constraint::Length(10),
-                Constraint::Length(10),
-                Constraint::Length(11),
-            ],
-        )
+        let mut constraints = vec![Constraint::Length(2), Constraint::Min(15)];
+        if show_node {
+            constraints.push(Constraint::Length(9));
+        }
+        constraints.extend([
+            Constraint::Length(8),
+            Constraint::Length(10),
+            Constraint::Length(10),
+        ]);
+        if show_peak {
+            constraints.push(Constraint::Length(7));
+        }
+        if show_kv {
+            constraints.push(Constraint::Length(5));
+        }
+        if show_idle {
+            constraints.push(Constraint::Length(7));
+        }
+        constraints.push(Constraint::Length(11));
+
+        let table = Table::new(rows, constraints)
         .header(header)
         .block(block)
         .row_highlight_style(
@@ -1659,21 +1824,32 @@ impl CuttleApp {
             )));
         }
 
-        let model_name = selected_model
-            .as_ref()
-            .map(|m| m.name.clone())
-            .unwrap_or_default();
         let buttons: Vec<(AppAction, &str, Token)> = if fleet_mode {
             vec![
                 (AppAction::Probe, "[p] Probe", Token::Biolume),
                 (AppAction::Sweep, "[s] Sweep", Token::Chroma),
                 (AppAction::Reload, "[r] Reload", Token::Muted),
             ]
+        } else if let Some(m) = selected_model.as_ref() {
+            if m.backend == "cloud" {
+                vec![
+                    (AppAction::Bench(m.name.clone()), "[b] Bench", Token::Violet),
+                    (AppAction::Probe, "[p] Probe", Token::Biolume),
+                    (AppAction::Sweep, "[s] Sweep", Token::Biolume),
+                    (AppAction::Reload, "[r] Reload", Token::Muted),
+                ]
+            } else {
+                vec![
+                    (AppAction::Load(m.name.clone()), "[l] Load", Token::Chroma),
+                    (AppAction::Unload(m.name.clone()), "[u] Unload", Token::Gold),
+                    (AppAction::Bench(m.name.clone()), "[b] Bench", Token::Violet),
+                    (AppAction::Probe, "[p] Probe", Token::Biolume),
+                    (AppAction::Sweep, "[s] Sweep", Token::Biolume),
+                    (AppAction::Reload, "[r] Reload", Token::Muted),
+                ]
+            }
         } else {
             vec![
-                (AppAction::Load(model_name.clone()), "[l] Load", Token::Chroma),
-                (AppAction::Unload(model_name.clone()), "[u] Unload", Token::Gold),
-                (AppAction::Bench(model_name), "[b] Bench", Token::Violet),
                 (AppAction::Probe, "[p] Probe", Token::Biolume),
                 (AppAction::Sweep, "[s] Sweep", Token::Biolume),
                 (AppAction::Reload, "[r] Reload", Token::Muted),
@@ -1823,13 +1999,22 @@ impl CuttleApp {
 
     fn render_events(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
+        if self.events.is_empty() {
+            frame.render_widget(
+                Paragraph::new(" No events recorded yet.")
+                    .style(Style::default().fg(color_or_reset(Token::Muted, d))),
+                area,
+            );
+            return;
+        }
         let max_rows = area.height as usize;
-        let total = self.events.len();
-        let skip = total.saturating_sub(max_rows);
+        let start = self.drawer_scroll.min(self.events.len().saturating_sub(1));
         let lines: Vec<Line> = self
             .events
             .iter()
-            .skip(skip)
+            .rev()
+            .skip(start)
+            .take(max_rows)
             .map(|e| {
                 Line::from(Span::styled(
                     format!(" {e}"),
@@ -1869,38 +2054,7 @@ impl CuttleApp {
                 Style::default().fg(color_or_reset(Token::Muted, d)),
             )));
         } else {
-            for s in &tel.active_streams {
-                let tps_s = s
-                    .live_tps
-                    .map(|t| format!("{t:.1} t/s"))
-                    .unwrap_or_else(|| s.phase.clone());
-                let tier_s = s
-                    .tier
-                    .as_deref()
-                    .map(|t| format!(" [{t}]"))
-                    .unwrap_or_default();
-                let ttft_s = s
-                    .ttft_ms
-                    .map(|ms| format!(" TTFT {ms:.0}ms"))
-                    .unwrap_or_default();
-                let tok = if s.phase == "streaming" { Token::Chroma } else { Token::Gold };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {glyph} "),
-                        Style::default()
-                            .fg(color_or_reset(tok, d))
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{}@{} ", s.model, s.node),
-                        Style::default().fg(color_or_reset(Token::Text, d)),
-                    ),
-                    Span::styled(
-                        format!("{tps_s} · {} tok{ttft_s}{tier_s}", s.completion_tokens),
-                        Style::default().fg(color_or_reset(tok, d)),
-                    ),
-                ]));
-            }
+            self.append_active_stream_lines(&mut lines, glyph, d);
         }
 
         lines.push(Line::from(""));
@@ -1916,37 +2070,361 @@ impl CuttleApp {
                 Style::default().fg(color_or_reset(Token::Muted, d)),
             )));
         } else {
-            for r in &tel.recent_requests {
-                let tps_s = r
-                    .tps
-                    .map(|t| format!("{t:.1} t/s"))
-                    .unwrap_or_else(|| format!("{:.0}ms", r.duration_ms));
-                let kv_s = r
-                    .cache_hit_pct
-                    .filter(|&p| p > 0.0)
-                    .map(|p| format!(" KV {p:.0}%"))
-                    .unwrap_or_default();
-                let status_tok = if r.status < 400 { Token::Text } else { Token::Magma };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", r.time_str),
-                        Style::default().fg(color_or_reset(Token::Muted, d)),
-                    ),
-                    Span::styled(
-                        format!("{}@{} ", r.model, r.node),
-                        Style::default().fg(color_or_reset(status_tok, d)),
-                    ),
-                    Span::styled(
-                        format!("{tps_s} ({}t){kv_s}", r.completion_tokens),
-                        Style::default().fg(color_or_reset(Token::Biolume, d)),
-                    ),
-                ]));
-            }
+            self.append_recent_request_lines(&mut lines, d, usize::MAX);
         }
 
         let start = self.drawer_scroll.min(lines.len().saturating_sub(1));
         let visible: Vec<Line> = lines.into_iter().skip(start).collect();
         frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
+    }
+
+    fn append_active_stream_lines(&self, lines: &mut Vec<Line<'static>>, glyph: &str, d: ColorDepth) {
+        for s in &self.view.telemetry.active_streams {
+            let tps_s = s
+                .live_tps
+                .map(|t| format!("{t:.1} t/s"))
+                .unwrap_or_else(|| s.phase.clone());
+            let tier_s = s
+                .tier
+                .as_deref()
+                .map(|t| format!(" [{t}]"))
+                .unwrap_or_default();
+            let ttft_s = s
+                .ttft_ms
+                .map(|ms| format!(" TTFT {ms:.0}ms"))
+                .unwrap_or_default();
+            let tok = if s.phase == "streaming" {
+                Token::Chroma
+            } else {
+                Token::Gold
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {glyph} "),
+                    Style::default()
+                        .fg(color_or_reset(tok, d))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}@{} ", s.model, s.node),
+                    Style::default().fg(color_or_reset(Token::Text, d)),
+                ),
+                Span::styled(
+                    format!("{tps_s} · {} tok{ttft_s}{tier_s}", s.completion_tokens),
+                    Style::default().fg(color_or_reset(tok, d)),
+                ),
+            ]));
+        }
+    }
+
+    fn append_recent_request_lines(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        d: ColorDepth,
+        limit: usize,
+    ) {
+        for r in self.view.telemetry.recent_requests.iter().take(limit) {
+            let tps_s = r
+                .tps
+                .map(|t| format!("{t:.1} t/s"))
+                .unwrap_or_else(|| format!("{:.0}ms", r.duration_ms));
+            let kv_s = r
+                .cache_hit_pct
+                .filter(|&p| p > 0.0)
+                .map(|p| format!(" KV {p:.0}%"))
+                .unwrap_or_default();
+            let status_tok = if r.status < 400 {
+                Token::Text
+            } else {
+                Token::Magma
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", r.time_str),
+                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                ),
+                Span::styled(
+                    format!("{}@{} ", r.model, r.node),
+                    Style::default().fg(color_or_reset(status_tok, d)),
+                ),
+                Span::styled(
+                    format!("{tps_s} ({}t){kv_s}", r.completion_tokens),
+                    Style::default().fg(color_or_reset(Token::Biolume, d)),
+                ),
+            ]));
+        }
+    }
+
+    fn render_live_mini_pane(&self, frame: &mut Frame, area: Rect) {
+        let d = self.depth;
+        let tel = &self.view.telemetry;
+        let title = if tel.active_count > 0 {
+            format!(
+                " Live Traffic · ⚡{} active · {:.1} t/s ",
+                tel.active_count, tel.cluster_live_tps
+            )
+        } else {
+            " Live Traffic · idle ".to_string()
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(color_or_reset(
+                if tel.active_count > 0 {
+                    Token::Chroma
+                } else {
+                    Token::BorderDim
+                },
+                d,
+            )))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(color_or_reset(
+                        if tel.active_count > 0 {
+                            Token::Chroma
+                        } else {
+                            Token::Text
+                        },
+                        d,
+                    ))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height < 2 || inner.width < 10 {
+            return;
+        }
+        let pulse_alt = !self.reduced_motion && ((self.pulse_phase as i32) % 2 == 1);
+        let glyph = if pulse_alt { "✦" } else { "⚡" };
+        let mut lines = Vec::new();
+        if !tel.active_streams.is_empty() {
+            self.append_active_stream_lines(&mut lines, glyph, d);
+        }
+        if tel.recent_requests.is_empty() && tel.active_streams.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No recent requests — press b to bench or t to route-test.",
+                Style::default().fg(color_or_reset(Token::Muted, d)),
+            )));
+        } else {
+            self.append_recent_request_lines(&mut lines, d, inner.height as usize);
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+
+    fn node_card_lines(&self, nv: &crate::vitals::NodeVitals, d: ColorDepth) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let (glyph, col, state_txt) = if nv.online {
+            ("●", Token::Chroma, nv.source.as_str())
+        } else {
+            ("○", Token::Magma, "offline")
+        };
+        let chip_s = nv
+            .chip
+            .as_deref()
+            .or(nv.gpu_name.as_deref())
+            .unwrap_or(&nv.os);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {glyph} "), Style::default().fg(color_or_reset(col, d))),
+            Span::styled(
+                format!("{:<10} ", nv.host),
+                Style::default()
+                    .fg(color_or_reset(Token::Text, d))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{chip_s} ({state_txt})"),
+                Style::default().fg(color_or_reset(Token::Biolume, d)),
+            ),
+        ]));
+        if !nv.online {
+            if let Some(mem) = nv.mem_total_gb {
+                lines.push(Line::from(Span::styled(
+                    format!("   configured {:.0} GB · {} · offline", mem, nv.os),
+                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                )));
+            }
+            return lines;
+        }
+        if nv.gpu_util_pct.is_some() || nv.gpu_mem_total_gb.is_some() {
+            let gp = nv.gpu_util_pct.unwrap_or(0.0);
+            let bar = ratio_bar(gp, 100.0, 6);
+            let mem_s = match (nv.gpu_mem_used_gb, nv.gpu_mem_total_gb) {
+                (Some(u), Some(t)) if t > 0.0 => format!(" · {u:.1}/{t:.0}G"),
+                (Some(u), None) => format!(" · {u:.1}G"),
+                _ => String::new(),
+            };
+            let therm = match (nv.gpu_temp_c, nv.gpu_power_w) {
+                (Some(tc), Some(pw)) => format!(" · {tc:.0}°C · {pw:.1}W"),
+                (Some(tc), None) => format!(" · {tc:.0}°C"),
+                (None, Some(pw)) => format!(" · {pw:.1}W"),
+                _ => String::new(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled("   GPU ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                Span::styled(
+                    format!("[{bar}] {gp:>3.0}%{mem_s}{therm}"),
+                    Style::default().fg(color_or_reset(Token::Text, d)),
+                ),
+            ]));
+        }
+        if let (Some(u), Some(t)) = (nv.mem_used_gb, nv.mem_total_gb.filter(|&x| x > 0.0)) {
+            let bar = ratio_bar(u, t, 6);
+            let swap_s = nv
+                .swap_used_gb
+                .filter(|&s| s > 0.0)
+                .map(|s| format!(" · swp {s:.1}G"))
+                .unwrap_or_default();
+            let pres_s = nv
+                .mem_pressure
+                .as_deref()
+                .map(|p| format!(" · {p}"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled("   RAM ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                Span::styled(
+                    format!("[{bar}] {u:.1}/{t:.0}G{swap_s}{pres_s}"),
+                    Style::default().fg(color_or_reset(Token::Text, d)),
+                ),
+            ]));
+        }
+        if nv.cpu_pct.is_some() || nv.load_1m.is_some() {
+            let cp = nv.cpu_pct.unwrap_or(0.0);
+            let bar = ratio_bar(cp, 100.0, 6);
+            let load_s = nv
+                .load_1m
+                .map(|l| format!(" · ld {l:.2}"))
+                .unwrap_or_default();
+            let core_s = nv
+                .cpu_cores
+                .map(|c| format!(" · {c}c"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled("   CPU ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                Span::styled(
+                    format!("[{bar}] {cp:>3.0}%{load_s}{core_s}"),
+                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                ),
+            ]));
+        }
+        lines
+    }
+
+    fn render_cluster_vitals_pane(&self, frame: &mut Frame, area: Rect) {
+        let d = self.depth;
+        let cv = &self.view.cluster_vitals;
+        let tel = &self.view.telemetry;
+        let gpu_hdr = cv
+            .avg_gpu_pct
+            .map(|g| format!(" · GPU {g:.0}%"))
+            .unwrap_or_default();
+        let title = if cv.mem_total_gb > 0.0 {
+            format!(
+                " Cluster & Nodes ({}/{}) · RAM {:.0}/{:.0}G{gpu_hdr} ",
+                cv.nodes_online, cv.nodes_total, cv.mem_used_gb, cv.mem_total_gb
+            )
+        } else {
+            format!(" Cluster & Nodes ({}/{}) ", cv.nodes_online, cv.nodes_total)
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(color_or_reset(Token::BorderDim, d)))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(color_or_reset(Token::Biolume, d))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height < 4 || inner.width < 20 {
+            return;
+        }
+
+        let has_spark = !tel.cluster_tps_history.is_empty() && inner.height >= 10;
+        let top_rows: u16 = if has_spark { 3 } else { 1 };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(top_rows), Constraint::Min(3)])
+            .split(inner);
+
+        if has_spark {
+            let sub = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Length(2)])
+                .split(chunks[0]);
+            let pwr_s = cv
+                .total_gpu_power_w
+                .map(|w| format!(" · GPU {w:.1}W"))
+                .unwrap_or_default();
+            let tps_lbl = if tel.active_count > 0 {
+                format!(" ⚡ {} active · {:.1} t/s cluster{pwr_s}", tel.active_count, tel.cluster_live_tps)
+            } else {
+                format!(
+                    " Cluster GPU {:.1}/{:.0} GB · CPU {:.0}%{pwr_s}",
+                    cv.gpu_mem_used_gb,
+                    cv.gpu_mem_total_gb,
+                    cv.avg_cpu_pct.unwrap_or(0.0)
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    tps_lbl,
+                    Style::default().fg(color_or_reset(
+                        if tel.active_count > 0 { Token::Chroma } else { Token::Muted },
+                        d,
+                    )),
+                )),
+                sub[0],
+            );
+            frame.render_widget(
+                Sparkline::default()
+                    .data(&tel.cluster_tps_history)
+                    .style(Style::default().fg(color_or_reset(Token::Biolume, d))),
+                sub[1],
+            );
+        } else {
+            let summary = format!(
+                " RAM {:.1}/{:.0} GB · GPU {:.1}/{:.0} GB · CPU {:.0}%",
+                cv.mem_used_gb,
+                cv.mem_total_gb,
+                cv.gpu_mem_used_gb,
+                cv.gpu_mem_total_gb,
+                cv.avg_cpu_pct.unwrap_or(0.0)
+            );
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    summary,
+                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                )),
+                chunks[0],
+            );
+        }
+
+        let nodes_area = chunks[1];
+        if self.view.nodes.is_empty() {
+            return;
+        }
+        if inner.width >= 66 && self.view.nodes.len() >= 2 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(nodes_area);
+            for (i, nv) in self.view.nodes.iter().take(2).enumerate() {
+                let card = self.node_card_lines(nv, d);
+                frame.render_widget(Paragraph::new(card).wrap(Wrap { trim: false }), cols[i]);
+            }
+        } else {
+            let mut card_lines = Vec::new();
+            for nv in &self.view.nodes {
+                card_lines.extend(self.node_card_lines(nv, d));
+            }
+            frame.render_widget(
+                Paragraph::new(card_lines).wrap(Wrap { trim: false }),
+                nodes_area,
+            );
+        }
     }
 
     fn render_nodes(&self, frame: &mut Frame, area: Rect) {
@@ -2034,102 +2512,7 @@ impl CuttleApp {
         } else {
             for nv in &self.view.nodes {
                 lines.push(Line::from(""));
-                let (glyph, col, state_txt) = if nv.online {
-                    ("●", Token::Chroma, nv.source.as_str())
-                } else {
-                    ("○", Token::Magma, "offline")
-                };
-                let chip_s = nv
-                    .chip
-                    .as_deref()
-                    .or(nv.gpu_name.as_deref())
-                    .unwrap_or(&nv.os);
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {glyph} "), Style::default().fg(color_or_reset(col, d))),
-                    Span::styled(
-                        format!("{:<10} ", nv.host),
-                        Style::default()
-                            .fg(color_or_reset(Token::Text, d))
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{chip_s} ({state_txt})"),
-                        Style::default().fg(color_or_reset(Token::Biolume, d)),
-                    ),
-                ]));
-                if !nv.online {
-                    if let Some(mem) = nv.mem_total_gb {
-                        lines.push(Line::from(Span::styled(
-                            format!("   configured {:.0} GB · {} · waiting for probe", mem, nv.os),
-                            Style::default().fg(color_or_reset(Token::Muted, d)),
-                        )));
-                    }
-                    continue;
-                }
-
-                if nv.gpu_util_pct.is_some() || nv.gpu_mem_total_gb.is_some() {
-                    let gp = nv.gpu_util_pct.unwrap_or(0.0);
-                    let bar = ratio_bar(gp, 100.0, 6);
-                    let mem_s = match (nv.gpu_mem_used_gb, nv.gpu_mem_total_gb) {
-                        (Some(u), Some(t)) if t > 0.0 => format!(" · {u:.1}/{t:.0}G"),
-                        (Some(u), None) => format!(" · {u:.1}G"),
-                        _ => String::new(),
-                    };
-                    let therm = match (nv.gpu_temp_c, nv.gpu_power_w) {
-                        (Some(tc), Some(pw)) => format!(" · {tc:.0}°C · {pw:.1}W"),
-                        (Some(tc), None) => format!(" · {tc:.0}°C"),
-                        (None, Some(pw)) => format!(" · {pw:.1}W"),
-                        _ => String::new(),
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled("   GPU ", Style::default().fg(color_or_reset(Token::Muted, d))),
-                        Span::styled(
-                            format!("[{bar}] {gp:>3.0}%{mem_s}{therm}"),
-                            Style::default().fg(color_or_reset(Token::Text, d)),
-                        ),
-                    ]));
-                }
-
-                if let (Some(u), Some(t)) = (nv.mem_used_gb, nv.mem_total_gb.filter(|&x| x > 0.0)) {
-                    let bar = ratio_bar(u, t, 6);
-                    let swap_s = nv
-                        .swap_used_gb
-                        .filter(|&s| s > 0.0)
-                        .map(|s| format!(" · swp {s:.1}G"))
-                        .unwrap_or_default();
-                    let pres_s = nv
-                        .mem_pressure
-                        .as_deref()
-                        .map(|p| format!(" · {p}"))
-                        .unwrap_or_default();
-                    lines.push(Line::from(vec![
-                        Span::styled("   RAM ", Style::default().fg(color_or_reset(Token::Muted, d))),
-                        Span::styled(
-                            format!("[{bar}] {u:.1}/{t:.0}G{swap_s}{pres_s}"),
-                            Style::default().fg(color_or_reset(Token::Text, d)),
-                        ),
-                    ]));
-                }
-
-                if nv.cpu_pct.is_some() || nv.load_1m.is_some() {
-                    let cp = nv.cpu_pct.unwrap_or(0.0);
-                    let bar = ratio_bar(cp, 100.0, 6);
-                    let load_s = nv
-                        .load_1m
-                        .map(|l| format!(" · load {l:.2}"))
-                        .unwrap_or_default();
-                    let core_s = nv
-                        .cpu_cores
-                        .map(|c| format!(" · {c}c"))
-                        .unwrap_or_default();
-                    lines.push(Line::from(vec![
-                        Span::styled("   CPU ", Style::default().fg(color_or_reset(Token::Muted, d))),
-                        Span::styled(
-                            format!("[{bar}] {cp:>3.0}%{load_s}{core_s}"),
-                            Style::default().fg(color_or_reset(Token::Muted, d)),
-                        ),
-                    ]));
-                }
+                lines.extend(self.node_card_lines(nv, d));
             }
         }
 
@@ -2395,15 +2778,84 @@ async fn fetch_telemetry(client: &reqwest::Client, router_port: u16) -> Value {
     }
 }
 
-async fn run_bench_request(
+pub fn resolve_gateway_key(cluster: Option<&Path>) -> Option<String> {
+    for env_key in ["CUTTLE_MASTER_KEY", "LITELLM_MASTER_KEY"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let path = cluster?;
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text) {
+            if let Some(mk) = doc
+                .get("gateway")
+                .and_then(|g| g.get("master_key"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(mk.to_string());
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        let env_map = load_env_file(dir.join(".env"));
+        if let Some(mk) = env_map
+            .get("LITELLM_MASTER_KEY")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(mk.to_string());
+        }
+    }
+    None
+}
+
+pub async fn run_bench_request(
     client: &reqwest::Client,
+    controller_port: u16,
     router_port: u16,
+    api_key: Option<&str>,
     model: &str,
 ) -> BenchResult {
     let time_str = Local::now().format("%H:%M:%S").to_string();
+    if controller_port > 0 {
+        let ensure_url = format!(
+            "http://127.0.0.1:{controller_port}/ensure?model={}&wait_ms=60000",
+            urlencoding::encode(model)
+        );
+        if let Ok(er) = client
+            .post(&ensure_url)
+            .timeout(Duration::from_secs(65))
+            .send()
+            .await
+        {
+            if !er.status().is_success() && er.status().as_u16() != 404 {
+                let err_msg = er
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(ToString::to_string))
+                    .unwrap_or_else(|| "ensure failed".into());
+                return BenchResult {
+                    model: model.to_string(),
+                    ttft_ms: None,
+                    tps: None,
+                    tokens: 0,
+                    ok: false,
+                    error: Some(err_msg),
+                    time_str,
+                };
+            }
+        }
+    }
+
     let url = format!("http://127.0.0.1:{router_port}/v1/chat/completions");
     let start = Instant::now();
-    let resp = client
+    let mut req = client
         .post(&url)
         .timeout(Duration::from_secs(75))
         .json(&json!({
@@ -2413,9 +2865,11 @@ async fn run_bench_request(
             "max_tokens": 64,
             "temperature": 0,
             "messages": [{"role": "user", "content": "Count from 1 to 20 separated by commas."}],
-        }))
-        .send()
-        .await;
+        }));
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {k}"));
+    }
+    let resp = req.send().await;
 
     let resp = match resp {
         Ok(r) if r.status().is_success() => r,
@@ -2479,16 +2933,34 @@ async fn run_bench_request(
                 continue;
             };
             if let Some(delta) = val.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta")) {
-                let has_tok = delta.get("content").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
-                    || delta.get("reasoning_content").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
-                    || delta.get("tool_calls").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
-                if has_tok {
+                let text_chars = delta
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0)
+                    + delta
+                        .get("reasoning_content")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                if text_chars > 0 {
+                    first_token.get_or_insert_with(Instant::now);
+                    tokens += if text_chars <= 8 {
+                        1
+                    } else {
+                        (text_chars as u64).div_ceil(4)
+                    };
+                } else if delta
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|a| !a.is_empty())
+                {
                     first_token.get_or_insert_with(Instant::now);
                     tokens += 1;
                 }
             }
             if let Some(comp) = val.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64()) {
-                tokens = tokens.max(comp);
+                tokens = comp;
                 if comp > 0 {
                     first_token.get_or_insert_with(Instant::now);
                 }
@@ -2499,6 +2971,7 @@ async fn run_bench_request(
     let ttft_ms = first_token.map(|ft| (ft.duration_since(start).as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
     let decode_secs = first_token
         .map(|ft| ft.elapsed().as_secs_f64())
+        .filter(|&s| s >= 0.02)
         .unwrap_or_else(|| start.elapsed().as_secs_f64());
     let tps = if tokens > 0 && decode_secs >= 0.02 {
         Some(((tokens as f64 / decode_secs) * 10.0).round() / 10.0)
@@ -2566,6 +3039,7 @@ async fn run_action(
     client: &reqwest::Client,
     controller_port: u16,
     router_port: u16,
+    api_key: Option<&str>,
     action: AppAction,
     work_id: u64,
     tx: mpsc::Sender<AppEvent>,
@@ -2794,7 +3268,8 @@ async fn run_action(
             }
         }
         AppAction::Bench(model) => {
-            let result = run_bench_request(client, router_port, &model).await;
+            let result =
+                run_bench_request(client, controller_port, router_port, api_key, &model).await;
             AppEvent::BenchDone { work_id, result }
         }
         AppAction::RouteTest(prompt) => {
@@ -2802,12 +3277,12 @@ async fn run_action(
             AppEvent::RouteTestDone { work_id, result }
         }
         AppAction::OpenGateway => {
-            let url = format!("http://127.0.0.1:{router_port}/ui/");
+            let url = format!("http://127.0.0.1:{router_port}/docs");
             match crate::cli::open_in_browser(&url) {
                 Ok(()) => AppEvent::ActionDone {
                     work_id,
                     level: ToastLevel::Ok,
-                    log_msg: format!("opened gateway {url}"),
+                    log_msg: format!("opened gateway docs {url}"),
                     toast_msg: format!("opened {url}"),
                     unloaded_model: None,
                     trigger_refresh: false,
@@ -2817,6 +3292,34 @@ async fn run_action(
                     level: ToastLevel::Err,
                     log_msg: format!("gateway open failed: {e}"),
                     toast_msg: "browser launch failed".into(),
+                    unloaded_model: None,
+                    trigger_refresh: false,
+                },
+            }
+        }
+        AppAction::OpenDashboard => {
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "cuttle".to_string());
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("dashboard")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            match cmd.spawn() {
+                Ok(_) => AppEvent::ActionDone {
+                    work_id,
+                    level: ToastLevel::Ok,
+                    log_msg: "opened cuttle dashboard".into(),
+                    toast_msg: "opened dashboard".into(),
+                    unloaded_model: None,
+                    trigger_refresh: false,
+                },
+                Err(e) => AppEvent::ActionDone {
+                    work_id,
+                    level: ToastLevel::Err,
+                    log_msg: format!("dashboard open failed: {e}"),
+                    toast_msg: "dashboard launch failed".into(),
                     unloaded_model: None,
                     trigger_refresh: false,
                 },
@@ -2836,7 +3339,8 @@ fn action_label(action: &AppAction) -> String {
         AppAction::Reload => "reloading config".to_string(),
         AppAction::Bench(m) => format!("benching {m}"),
         AppAction::RouteTest(_) => "testing route".to_string(),
-        AppAction::OpenGateway => "opening gateway UI".to_string(),
+        AppAction::OpenGateway => "opening gateway docs".to_string(),
+        AppAction::OpenDashboard => "opening dashboard".to_string(),
     }
 }
 
@@ -2929,6 +3433,7 @@ fn restore_terminal() {
 pub async fn run_top() -> Result<i32> {
     let cluster = resolve_cluster_path().unwrap_or_else(|| PathBuf::from("cluster.yaml"));
     let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
+    let api_key = resolve_gateway_key(Some(&cluster));
     let cluster_name = cluster
         .parent()
         .and_then(|p| p.file_name())
@@ -2977,6 +3482,7 @@ pub async fn run_top() -> Result<i32> {
 
     let mut events = EventStream::new();
     let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
+    let poll_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(250));
     let telemetry_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let mut frame_tick = tokio::time::interval(Duration::from_millis(33));
@@ -2997,14 +3503,17 @@ pub async fn run_top() -> Result<i32> {
                 app.tick(Duration::from_millis(33));
             }
             _ = poll_tick.tick() => {
-                let tx_p = tx.clone();
-                let c_p = client.clone();
-                let lp_p = log_path.clone();
-                tokio::spawn(async move {
-                    let (ctl, health) = fetch_state(&c_p, controller_port, router_port).await;
-                    let decisions = read_recent_decisions(&lp_p, 30);
-                    let _ = tx_p.send(AppEvent::PollResult { ctl, health, decisions }).await;
-                });
+                if let Ok(permit) = poll_sem.clone().try_acquire_owned() {
+                    let tx_p = tx.clone();
+                    let c_p = client.clone();
+                    let lp_p = log_path.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let (ctl, health) = fetch_state(&c_p, controller_port, router_port).await;
+                        let decisions = read_recent_decisions(&lp_p, 30);
+                        let _ = tx_p.send(AppEvent::PollResult { ctl, health, decisions }).await;
+                    });
+                }
             }
             _ = telemetry_tick.tick() => {
                 if let Ok(permit) = telemetry_sem.clone().try_acquire_owned() {
@@ -3116,7 +3625,16 @@ pub async fn run_top() -> Result<i32> {
                     let work_id = app.ribbon.push(action_label(&action));
                     let tx_a = tx.clone();
                     let c_a = client.clone();
-                    tokio::spawn(run_action_task(c_a, controller_port, router_port, action, work_id, tx_a));
+                    let key_a = api_key.clone();
+                    tokio::spawn(run_action_task(
+                        c_a,
+                        controller_port,
+                        router_port,
+                        key_a,
+                        action,
+                        work_id,
+                        tx_a,
+                    ));
                 }
             }
         }
@@ -3130,11 +3648,21 @@ async fn run_action_task(
     client: reqwest::Client,
     controller_port: u16,
     router_port: u16,
+    api_key: Option<String>,
     action: AppAction,
     work_id: u64,
     tx: mpsc::Sender<AppEvent>,
 ) {
-    run_action(&client, controller_port, router_port, action, work_id, tx).await;
+    run_action(
+        &client,
+        controller_port,
+        router_port,
+        api_key.as_deref(),
+        action,
+        work_id,
+        tx,
+    )
+    .await;
 }
 
 pub async fn print_plain() -> Result<i32> {

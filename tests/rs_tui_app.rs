@@ -1,4 +1,6 @@
-use cuttle::tui::app::{AppAction, CuttleApp, DrawerTab, FocusPane};
+use cuttle::tui::app::{
+    resolve_gateway_key, run_bench_request, AppAction, CuttleApp, DrawerTab, FocusPane, Modal,
+};
 use cuttle::tui::decisions::DecisionEntry;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
@@ -484,4 +486,203 @@ fn live_telemetry_nodes_vitals_bench_route_and_gateway_actions() {
         app.handle_key(key(KeyCode::Enter)),
         Some(AppAction::OpenGateway)
     );
+}
+
+#[test]
+fn hardening_scroll_reset_ctrl_u_cloud_guard_and_key_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cluster = tmp.path().join("cluster.yaml");
+    std::fs::write(
+        &cluster,
+        "version: 2\ngateway:\n  port: 4000\n  master_key: sk-yaml-test\nhosts: {}\nmodels: {}\n",
+    )
+    .unwrap();
+    // Temporarily unset env vars only if not set globally, or test file reading via explicit cluster
+    if std::env::var_os("CUTTLE_MASTER_KEY").is_none()
+        && std::env::var_os("LITELLM_MASTER_KEY").is_none()
+    {
+        assert_eq!(
+            resolve_gateway_key(Some(&cluster)).as_deref(),
+            Some("sk-yaml-test")
+        );
+        let cluster_no_key = tmp.path().join("cluster2.yaml");
+        std::fs::write(&cluster_no_key, "version: 2\nname: x\nhosts: {}\nmodels: {}\n").unwrap();
+        std::fs::write(tmp.path().join(".env"), "LITELLM_MASTER_KEY=sk-env-file\n").unwrap();
+        assert_eq!(
+            resolve_gateway_key(Some(&cluster_no_key)).as_deref(),
+            Some("sk-env-file")
+        );
+    }
+
+    let mut app = CuttleApp::new("test-cluster", false);
+    let ctl = json!({
+        "backends": {
+            "studio/omlx": {
+                "host": "studio", "backend": "omlx", "models": [], "error": null,
+                "capabilities": {"load": true, "unload": true, "supervise": false},
+            }
+        },
+        "models": {
+            "cloud-x": {"cloud": true, "placements": []},
+            "local-m": {"memory_gb": 16.0, "placements": [{"host": "studio", "backend": "omlx", "model_id": "m", "manual": false}]},
+        }
+    });
+    app.apply_poll(ctl, json!({"decisioning": "up"}), vec![]);
+
+    // Cloud model is index 0: l/u/Enter are guarded and Inspector omits Load/Unload
+    assert_eq!(app.selected_model().unwrap().name, "cloud-x");
+    assert!(app.handle_key(key(KeyCode::Char('l'))).is_none());
+    assert!(app.handle_key(key(KeyCode::Char('u'))).is_none());
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+
+    let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    term.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let cloud_txt = buffer_text(&term);
+    assert!(!cloud_txt.contains("[l] Load"));
+    assert!(cloud_txt.contains("[b] Bench"));
+
+    // Scroll reset on drawer tab switch
+    app.drawer_scroll = 9;
+    app.handle_key(key(KeyCode::Char('4')));
+    assert_eq!(app.drawer_scroll, 0);
+
+    // Ctrl+A ignored, Ctrl+U clears RouteTest & Palette
+    app.handle_key(key(KeyCode::Char('t')));
+    app.handle_key(key(KeyCode::Char('a')));
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Char('b')));
+    if let Some(Modal::RouteTest { ref query, .. }) = app.modal {
+        assert_eq!(query, "ab");
+    } else {
+        panic!("expected RouteTest modal");
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    if let Some(Modal::RouteTest { ref query, .. }) = app.modal {
+        assert_eq!(query, "");
+    }
+    app.handle_key(key(KeyCode::Esc));
+
+    // Events render newest first and respect scroll
+    for i in 1..=6 {
+        app.push_event(format!("evt-{i}"));
+    }
+    app.handle_key(key(KeyCode::Char('3')));
+    term.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let ev_txt = buffer_text(&term);
+    let pos_6 = ev_txt.find("evt-6").unwrap();
+    let pos_1 = ev_txt.find("evt-1").unwrap();
+    assert!(pos_6 < pos_1, "events must render newest first");
+}
+
+#[tokio::test]
+async fn bench_request_sends_bearer_token_to_auth_enforcing_router() {
+    use axum::{
+        body::Body,
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Router,
+    };
+    use futures_util::stream;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|headers: HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer sk-secret-bench" {
+                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            }
+            let chunks = vec![
+                Ok::<_, Infallible>(axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"one two three four\"}}]}\n\n",
+                )),
+                Ok::<_, Infallible>(axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":24}}\n\ndata: [DONE]\n\n",
+                )),
+            ];
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream::iter(chunks)),
+            )
+                .into_response()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    // Without key -> 401
+    let fail = run_bench_request(&client, 0, port, None, "glm-4.7-flash").await;
+    assert!(!fail.ok);
+    assert!(fail.error.unwrap().contains("401"));
+
+    // With Bearer key -> 200 OK with exact 24 tokens
+    let ok = run_bench_request(&client, 0, port, Some("sk-secret-bench"), "glm-4.7-flash").await;
+    assert!(ok.ok, "expected ok, got {:?}", ok.error);
+    assert_eq!(ok.tokens, 24);
+    assert!(ok.ttft_ms.is_some());
+}
+
+#[test]
+fn wide_layout_fills_space_with_dense_columns_cluster_vitals_and_live_traffic() {
+    let mut app = CuttleApp::new("test-cluster", false);
+    let ctl = json!({
+        "backends": {
+            "studio/omlx": {
+                "host": "studio", "backend": "omlx",
+                "models": [{"id": "Qwen4", "size_gb": 34.0, "idle_seconds": 600.0}],
+                "used_gb": 34.0, "max_gb": 256.0, "error": null,
+                "capabilities": {"load": true, "unload": true, "supervise": false},
+            }
+        },
+        "models": {
+            "qwen4-35b": {
+                "memory_gb": 34.0,
+                "placements": [{"host": "studio", "backend": "omlx", "model_id": "Qwen4", "manual": false}],
+            }
+        },
+        "nodes": {
+            "studio": {
+                "host": "studio", "os": "macos", "chip": "Apple M5 Ultra", "online": true,
+                "source": "local", "cpu_pct": 12.0, "cpu_cores": 30, "mem_used_gb": 80.0,
+                "mem_total_gb": 256.0, "gpu_util_pct": 40.0, "gpu_mem_used_gb": 40.0, "gpu_mem_total_gb": 256.0
+            },
+            "framework": {
+                "host": "framework", "os": "linux", "chip": "gfx1151", "online": true,
+                "source": "ssh", "cpu_pct": 4.0, "cpu_cores": 32, "mem_used_gb": 10.0,
+                "mem_total_gb": 124.0, "gpu_util_pct": 0.0, "gpu_mem_used_gb": 1.0,
+                "gpu_mem_total_gb": 124.0, "gpu_temp_c": 29.0, "gpu_power_w": 15.0
+            }
+        }
+    });
+    app.apply_poll(ctl, json!({"decisioning": "up"}), vec![]);
+    app.apply_telemetry_json(json!({
+        "active_count": 1,
+        "cluster_live_tps": 170.0,
+        "cluster_tps_history": [0, 80, 170],
+        "active_streams": [{"id": 1, "model": "qwen4-35b", "node": "studio", "phase": "streaming", "live_tps": 170.0, "completion_tokens": 30}],
+        "recent_requests": [{"id": 0, "ts": 1796552000.0, "model": "qwen4-35b", "node": "studio", "tps": 165.0, "completion_tokens": 48, "cache_hit_pct": 91.0, "status": 200}],
+        "models": {"qwen4-35b": {"active_streams": 1, "live_tps": 170.0, "phase": "streaming", "avg_tps": 165.0, "max_tps": 195.0, "max_tps_node": "studio", "cache_hit_pct": 91.0}}
+    }));
+
+    let mut term = Terminal::new(TestBackend::new(168, 42)).unwrap();
+    term.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let txt = buffer_text(&term);
+    assert!(txt.contains("NODE"));
+    assert!(txt.contains("PEAK"));
+    assert!(txt.contains("KV%"));
+    assert!(txt.contains("IDLE"));
+    assert!(txt.contains("Cluster & Nodes (2/2)"));
+    assert!(txt.contains("Live Traffic"));
+    assert!(txt.contains("↑195"));
+    assert!(txt.contains("91%"));
 }
