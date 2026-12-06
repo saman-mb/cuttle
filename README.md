@@ -12,213 +12,151 @@
   <a href="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB.svg" alt="Python 3.11+"></a>
-  <img src="https://img.shields.io/badge/status-v0.1-orange.svg" alt="Status: v0.1">
+  <img src="https://img.shields.io/badge/status-v0.2-orange.svg" alt="Status: v0.2">
 </p>
 
-<p align="center"><strong>Site-as-code for heterogeneous home LLM clusters.</strong></p>
+<p align="center"><strong>Serve local LLMs at home — across every machine you own.</strong></p>
 
-One `site.yaml` describing your hosts, models, placements and routing policy.
-`cuttle` renders the configs for the tools you already run — LiteLLM,
-llama-swap, oMLX, MTPLX — and adds what those tools lack: auto-routing with
-tier classification, model preflight, idle eviction, and a dashboard.
+cuttle turns the machines in your house into one local LLM serving cluster.
+Point it at whatever already runs your models — Ollama, vLLM, llama.cpp,
+LM Studio, oMLX, llama-swap, MTPLX, or any OpenAI-compatible URL — on your
+Mac, your Linux box, or several of them at once. It loads a model the moment
+a request needs it, sweeps it back out when it doesn't, and hands your whole
+fleet a single address: `http://localhost:4000/v1`.
 
-> Early v0.1 — the renderer, controller, router, and dashboard are functional.
+Send `model: "auto"` and the right model answers — tiered by how hard your
+prompt is, placed on the machine with room to spare, and signed with the
+`x-served-model` header so there's never a silent substitute. A TUI
+(`cuttle top`) and a headless CLI drive everything; a web dashboard is
+optional.
 
-## Why
+## Why cuttle
 
-Home labs increasingly mix an Apple Silicon box (MLX/oMLX), an AMD Strix Halo
-box (llama.cpp Vulkan), maybe an NVIDIA card, and a cloud fallback. The big
-projects solve pieces: LiteLLM routes, llama-swap swaps on one host, oMLX
-manages memory on one host, LocalAI/GPUStack target clusters or NVIDIA.
+Local models ship in formats that engines don't equally support: MLX builds
+for Apple Silicon, GGUF quants for llama.cpp and its derivatives, safetensors
+for vLLM. Whichever engine you run, some models aren't published for it — or
+the quant you want isn't. So you end up running several.
 
-**Nobody packages the whole concept for a heterogeneous home cluster.**
-`cuttle` is that layer: declarative, runtime-agnostic, Docker-deployable,
-with explicit fallbacks and no silent model substitutions.
+Each is a separate server with its own port, its own model directory, and its
+own memory usage, and none coordinate: nothing tells you which machine has
+room, nothing unloads what's idle, every client has to be told which engine
+is awake.
 
-## What it is not
+cuttle is the coordination layer: it routes each request to an engine that
+can serve it, loads models on demand, frees memory when idle, and gives every
+client one URL that doesn't change.
 
-- Not an inference engine — bring oMLX, llama.cpp, llama-swap, Ollama, vLLM.
-- Not a new gateway — the rendered stack uses LiteLLM behind our router.
-- Not Kubernetes — one compose file, no control plane.
-
-## Architecture
+## Anatomy
 
 ```
-client ──► router :4000 ──► litellm :4001 ──► backends
-              │
-              ├── model: "auto" → classify (Kev) → preflight → forward
-              ├── POST /route → decision only (Pi extension calls this)
-              ├── everything else → passthrough to litellm
-              └── GET /healthz → counters + latency
+cuttled (native user service — launchd / systemd; no Docker required)
+ ├─ router        :4000   OpenAI-compatible · model:"auto" · streaming
+ ├─ controller    :8099   lifecycle: ensure / unload / idle sweep / guards
+ ├─ litellm       :4001   upstream gateway (supervised subprocess)
+ └─ engines               your inference servers — supervised where they
+                          lack an admin API, adopted if cuttle spawned them
 
-controller :8099 ──► oMLX / llama-swap / MTPLX (lifecycle: load/unload/idle)
-
-dashboard :8080 ──► memory map · model actions · route test · activity feed
+clients: cuttle top (TUI) · cuttle <cmd> --json (CLI) · cuttle dashboard (web)
 ```
 
-Both paths are independent and optional: use `model: auto` on the gateway
-for every OpenAI client, or install the Pi extension for session stickiness,
-or both, or neither.
+One Python install, one daemon, no root, no containers. Docker remains
+available as optional packaging (`docker/compose.yml`) for container-first
+users; it is not the runtime.
 
-## Requirements
-
-- Python 3.11+
-- Docker with Compose v2 (Docker Desktop on macOS/Windows; Docker Engine + the compose plugin on Linux)
-- At least one inference backend, running and reachable from Docker: oMLX, llama.cpp / llama-swap, Ollama, vLLM, LM Studio, or MTPLX. A cloud-only site works too.
-- Optional: a Kev-9B classifier on `:9931`. Without it, auto-routing falls back to the default tier.
-
-## Quickstart
-
-**Full guide: [docs/install.md](docs/install.md)** — prerequisites, manual path,
-cloud-only, multiple machines, networking, troubleshooting, upgrades.
+## Sixty seconds to first token
 
 ```bash
-git clone https://github.com/saman-mb/cuttle
-cd cuttle
-
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e .
-
-cuttle up
+curl -LsSf https://astral.sh/uv/install.sh | sh   # or: brew install uv
+uv tool install --from "git+https://github.com/saman-mb/cuttle.git" "cuttle[native]"
+cuttle up --init                                  # probe + auto-config + start
 ```
 
-`up` is the one-command path: it detects this machine and its running backends,
-writes `site.yaml`, renders the stack, copies the LiteLLM config, creates
-`.env`, starts Docker Compose with health checks, then runs `doctor` and prints
-the dashboard URL.
+No engines at all? Cloud-only is a first-class mode — an example cluster with
+zero hosts ships in [`examples/cloud-only/`](examples/cloud-only/cluster.yaml).
 
-If `site.yaml` already exists, `up` uses it. Editing models or placements later
-still needs LiteLLM restarted (the dashboard Settings view warns you):
+Plain `pip install .` from a clone into any Python 3.11+ works too; `cuttle top` needs
+the `tui` extra, `up` needs `native`.
 
-```bash
-docker compose -f docker/compose.yml restart litellm
-```
+## Supported engines
 
-### Manual path
-
-If you want each step separately:
-
-```bash
-cuttle probe > site.yaml      # inspect/edit the generated file
-cuttle validate site.yaml
-cuttle render site.yaml --out rendered
-cp rendered/litellm.yaml docker/litellm.yaml
-cp .env.example .env              # add cloud API keys if needed
-docker compose -f docker/compose.yml up -d --build
-cuttle doctor site.yaml
-open http://localhost:8080
-```
-
-Then:
-
-```bash
-# Auto-routing for any OpenAI client
-curl -s -H "Authorization: Bearer sk-local-gateway" \
-  -H "Content-Type: application/json" \
-  localhost:4000/v1/chat/completions \
-  -d '{"model":"auto","messages":[{"role":"user","content":"Say OK"}]}'
-
-# See where a prompt would land
-cuttle route site.yaml --prompt "fix this failing test"
-
-# Optional: Pi extension for session stickiness
-cuttle harness install pi --site site.yaml
-```
-
-## Editing configuration
-
-The dashboard's **Settings** view edits `site.yaml` in place:
-
-- **Routing tiers** — which models belong to trivial / normal / heavy / extreme.
-- **Policy** — idle eviction minutes, memory headroom, default tier.
-- **Advanced** — the full `site.yaml`, with validation and timestamped backups.
-
-Saves are validated first, written with a backup in `backups/`, then the router and controller reload automatically. Model, host, or placement changes need LiteLLM restarted as well:
-
-```bash
-docker compose -f docker/compose.yml restart litellm
-```
-
-The dashboard is bound to `127.0.0.1` and writes only `site.yaml`.
-
-## Commands
-
-| Command | Purpose |
-|---|---|
-| `probe` | Detect OS/chip/RAM/backends → starter `site.yaml` |
-| `up` | Probe, render, and start the whole stack |
-| `down` | Stop the stack |
-| `status` | Show stack container status |
-| `validate <site>` | Schema + memory-ceiling checks |
-| `render <site> --out DIR` | Emit LiteLLM/llama-swap/controller/harness configs |
-| `doctor <site>` | Check gateway and backend health |
-| `controller --site <site>` | Run the lifecycle controller on `:8099` |
-| `router <site>` | Run the auto-routing proxy on `:4000` |
-| `dashboard --site <site>` | Run the cluster dashboard on `:8080` |
-| `route <site> --prompt "…"` | Show where a prompt would be routed |
-| `harness install pi --site <site>` | Install the Pi router extension |
-
-## Troubleshooting
-
-| Symptom | Fix |
-|---|---|
-| Dashboard says **controller offline** | `docker compose -f docker/compose.yml ps` and `logs dashboard`. The compose file already points the dashboard at `http://cuttle-controller:8099`. |
-| Dashboard is empty / no machines | The controller cannot reach a backend. Backends on the same machine must be reachable as `host.docker.internal`, not `localhost`, from containers. |
-| Router always picks the default tier | The classifier is not reachable from inside the router container. Set `CLASSIFIER_URL` for the router, e.g. `CLASSIFIER_URL=http://host.docker.internal:9931/v1` on macOS/Windows. Without a classifier this is expected and harmless. |
-| Cloud models return 401 | Put the provider key in `.env` (see `.env.example`) and restart: `docker compose -f docker/compose.yml up -d`. |
-| `docker compose` says port is already allocated | Change the host side of `4000`, `4001`, `8080`, or `8099` in `docker/compose.yml`. |
-| Settings save fails | The dashboard needs `site.yaml` mounted read-write and a writable backups directory; the provided compose file mounts both. |
-| Model loads but requests 404 | The `model_id` in `site.yaml` must match the backend's own model id. Fix it, then `cuttle render` and restart LiteLLM. |
-
-## Upgrading
-
-```bash
-git pull
-. .venv/bin/activate && pip install -e .
-cuttle render site.yaml --out rendered
-cp rendered/litellm.yaml docker/litellm.yaml
-docker compose -f docker/compose.yml up -d --build
-```
-
-Stop with `docker compose -f docker/compose.yml down`. Add `-v` only if you also want to delete the LiteLLM Postgres volume.
-
-## Routing
-
-Four fixed tiers, same for everyone — **trivial → normal → heavy → extreme**.
-Model membership is yours. Everything else derives from your fleet.
-
-| Level | You write | What happens |
+| Engine | Lifecycle | Notes |
 |---|---|---|
-| 0 | nothing | Auto-derive from model sizes + cloud flags |
-| 1 | `tiers: {normal: [qwen4-35b], heavy: [cloud-glm-5.3]}` | Names fixed, membership yours |
-| 2 | Add `criteria`, `wait_ms`, `overflow` | Only when `route` shows something you don't like |
+| oMLX | managed | full admin API: load, unload, memory map, idle telemetry |
+| llama-swap | managed | swaps models itself; cuttle sweeps it |
+| Ollama | self-managed | `/api/ps` residency, explicit unload via `keep_alive=0` |
+| LM Studio | self-managed | JIT loads; TTL; explicit REST unload |
+| vLLM | self-managed | serves what it was launched with |
+| llama.cpp, MTPLX, any process | **supervised** | cuttle spawns/stops the engine process — engines without admin APIs get full lifecycle for the first time |
+| anything OpenAI-compatible | generic | health-checked, routed; unknown names never fail validation |
+| cloud | routing | any OpenAI-compatible provider as fallback or sole tier |
 
-Preflight is controller-owned: oMLX models get `ensure` (evict + load),
-llama-swap/MTPLX get `check` (read-only), cloud gets `skip`. The router never
-configures backend mechanics.
+Engine binaries are never bundled or forced: cuttle detects what's running
+(`cuttle probe`) and adopts it. It only fetches llama.cpp release binaries
+for supervised engines that ask for them.
 
-Responses from `model: auto` carry an **`x-served-model`** header — you always
-know which model actually served the request. No silent substitutions.
+## Safety
 
-## Repo layout
+- Never unloads a model with active requests; never stops a supervised engine with live connections (409).
+- Solo models (>60% of a host's memory) require the whole machine — cuttle evicts everything else first, or refuses.
+- Every auto-routed response carries `x-served-model`.
+- A crashed daemon never orphans an engine: processes are detached with pidfiles and re-adopted, never reloaded.
+- The router binds loopback; nothing is reachable from your network unless you expose it.
 
+## The cluster file
+
+`cluster.yaml` is the single source of truth — every UI writes through
+validate → backup → reload.
+
+```yaml
+version: 2
+hosts:
+  studio:
+    os: macos
+    memory_gb: 256
+    backend:
+      omlx: {gateway_url: "http://127.0.0.1:8000/v1"}
+models:
+  qwen4-35b:
+    memory_gb: 34
+    placements:
+      - {host: studio, backend: omlx, model_id: Qwen4-35B-A3B-oQ4e-mtp}
+routing:
+  tiers: {trivial: [glm-4.7-flash], normal: [qwen4-35b]}
 ```
-cuttle/                CLI, schema, renderer, probe, doctor
-cuttle/controller/     lifecycle service + adapters (omlx, llama-swap, mtplx)
-cuttle/router/         auto-routing proxy + classifier + decision log
-cuttle/dashboard/      web dashboard (memory map, actions, activity feed)
-cuttle/harness/        Pi extension installer + templates
-examples/              single-mac, mac-plus-strix-halo
-docker/                controller/router/dashboard images + compose
-docs/                  installation, adapter contract, hardware notes, routing
-tests/                 schema, golden renders, controller/router unit tests
+
+Placements target a host by name or by capability labels
+(`select: {gpu: vulkan, memory_gb: ">=96"}`) — clusters survive renames and
+move between machines. Shipped examples: [`ollama-only`](examples/ollama-only/cluster.yaml),
+[`vllm-only`](examples/vllm-only/cluster.yaml), [`cloud-only`](examples/cloud-only/cluster.yaml).
+
+## Nodes
+
+```bash
+cuttle node add          # prints a single-use join token + one-liner
+# on the other machine:
+cuttle agent join http://10.0.0.30:8099 --token <t> --name framework
+cuttle agent run --token <t>
 ```
 
-## Status / roadmap
+Enrollment only counts after the coordinator dials the agent back — no
+half-joined nodes. Each node carries capability labels; placements select by
+label instead of host name. Backends on other machines route by URL today;
+the agent data-plane proxy (engine traffic through the agent) is on the
+roadmap.
 
-- v0.1: schema + renderer + controller + router + dashboard
-- v0.2: deeper Ollama/vLLM lifecycle (keep_alive, load/unload), planner intelligence, benchmark catalog
-- v0.3: multi-arch images, community example gallery
+## Where it's going
+
+- Agent data-plane proxy for loopback-only engines on remote nodes.
+- Windows native service install.
+- One-file installer packaging (`uv tool install cuttle` is the blessed path today).
+- A shared model catalog with RAM-fit estimates in the TUI.
+
+## Status
+
+v0.2 — the native stack, supervised engines, decisioning, TUI, and node
+enrollment are running in production on a two-machine home cluster
+(M5 Ultra Studio + AMD Framework). 146 tests, CI on Linux and macOS.
+Full guide: [docs/install.md](docs/install.md).
 
 ## License
 
