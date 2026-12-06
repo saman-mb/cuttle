@@ -90,13 +90,15 @@ cluster with the least destruction to what already exists.
    tiers and fallbacks too. Commands validate before writing and back up first;
    an invalid edit is refused and changes nothing.
 
-7. **Harness.** Point the user's agent harness at the gateway:
+7. **Harness.** One command configures every detected harness — no URL, no
+   key:
    ```bash
-   cuttle harness install pi --site cluster.yaml
+   cuttle harness install
+   cuttle harness status
    ```
-   Other harnesses use `http://localhost:4000/v1` with the key printed by
-   `cuttle up`. `cuttle install-prompt` installs these skills into the detected
-   harness directories.
+   It merges the provider into OpenCode and Pi, backs up first, and verifies
+   the gateway. Restart the harness and select model `auto`; a cold `auto`
+   completion is the end-to-end check.
 
 ## Finish with
 

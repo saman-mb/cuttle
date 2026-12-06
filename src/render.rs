@@ -643,6 +643,18 @@ pub fn render_opencode(site: &Site) -> JsonValue {
             );
         }
     }
+    models.insert(
+        "auto".to_string(),
+        json!({
+            "name": "auto",
+            "reasoning": true,
+            "attachment": true,
+            "tool_call": true,
+            "temperature": true,
+            "limit": {"context": 1048576, "output": 32768},
+            "cost": {"input": 0, "output": 0},
+        }),
+    );
 
     json!({
         "provider": {

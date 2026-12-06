@@ -1,4 +1,4 @@
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::Value;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
@@ -390,18 +390,14 @@ pub enum DaemonCmd {
     Uninstall,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-pub enum HarnessTarget {
-    Pi,
-}
-
 #[derive(Subcommand)]
 pub enum HarnessCmd {
-    /// Install a harness integration
+    /// Configure detected harnesses (or one named target)
     Install {
-        target: HarnessTarget,
+        /// pi, opencode, or all (default: all detected)
+        target: Option<String>,
         #[arg(long)]
-        site: PathBuf,
+        site: Option<PathBuf>,
         #[arg(long)]
         pi_agent_dir: Option<PathBuf>,
         #[arg(long)]
@@ -409,11 +405,16 @@ pub enum HarnessCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Uninstall a harness integration
+    /// Remove one harness integration (or all)
     Uninstall {
-        target: HarnessTarget,
+        target: Option<String>,
         #[arg(long)]
         pi_agent_dir: Option<PathBuf>,
+    },
+    /// Show which harnesses are detected and configured
+    Status {
+        #[arg(long)]
+        site: Option<PathBuf>,
     },
 }
 
@@ -993,58 +994,206 @@ async fn dispatch(cmd: Commands) -> i32 {
         }
         Commands::Harness { cmd } => match cmd {
             HarnessCmd::Install {
-                target: HarnessTarget::Pi,
+                target,
                 site,
                 pi_agent_dir,
                 no_set_default,
                 dry_run,
             } => {
-                let s = match load_and_validate(&site) {
+                let site_path = match site_or_default(site) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                let s = match load_and_validate(&site_path) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("error: {e}");
                         return 1;
                     }
                 };
-                match install_pi(&s, pi_agent_dir.as_deref(), !no_set_default, dry_run) {
-                    Ok(res) => {
-                        for a in res.actions {
-                            println!("{a}");
+                let target = target.unwrap_or_else(|| "all".to_string());
+                if !matches!(target.as_str(), "all" | "pi" | "opencode") {
+                    eprintln!("error: unknown harness '{target}' — use pi, opencode, or all");
+                    return 1;
+                }
+                let want_pi = target == "all" || target == "pi";
+                let want_opencode = target == "all" || target == "opencode";
+                let pi_present = pi_agent_dir.is_some()
+                    || crate::proc::home_dir().join(".pi").join("agent").exists();
+                let opencode_present = crate::harness::opencode::detected();
+                let mut installed_any = false;
+                let mut code = 0;
+
+                if want_pi && (pi_present || target == "pi") {
+                    match install_pi(&s, pi_agent_dir.as_deref(), !no_set_default, dry_run) {
+                        Ok(res) => {
+                            for a in res.actions {
+                                println!("{a}");
+                            }
+                            for b in res.backups {
+                                println!("backup {b}");
+                            }
+                            println!("pi        virtual model {}", res.virtual_model);
+                            installed_any = true;
                         }
-                        for b in res.backups {
-                            println!("backup {b}");
+                        Err(e) => {
+                            eprintln!("error: pi: {e}");
+                            code = 1;
                         }
-                        println!("installed virtual model: {}", res.virtual_model);
-                        if !dry_run {
-                            println!("restart Pi (or start a new session) to load the extension");
-                        }
-                        0
                     }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        1
+                } else if target == "pi" {
+                    eprintln!("error: Pi not detected (~/.pi/agent missing); pass --pi-agent-dir");
+                    code = 1;
+                }
+
+                if want_opencode && (opencode_present || target == "opencode") {
+                    match crate::harness::opencode::install(&s, None, dry_run) {
+                        Ok(res) => {
+                            for a in res.actions {
+                                println!("{a}");
+                            }
+                            for b in res.backups {
+                                println!("backup {}", b.display());
+                            }
+                            println!("opencode  {}  (model: auto)", res.url);
+                            installed_any = true;
+                        }
+                        Err(e) => {
+                            eprintln!("error: opencode: {e}");
+                            code = 1;
+                        }
+                    }
+                } else if target == "opencode" {
+                    eprintln!("error: OpenCode config not detected (~/.config/opencode)");
+                    code = 1;
+                }
+
+                if !installed_any && code == 0 {
+                    println!("no harness detected — nothing to configure");
+                }
+
+                let port = s
+                    .gateway_map()
+                    .and_then(|g| g.get(serde_yaml_ng::Value::from("port")))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4000);
+                let key = s
+                    .gateway_map()
+                    .and_then(|g| g.get(serde_yaml_ng::Value::from("master_key")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .ok();
+                if let Some(client) = client {
+                    let url = format!("http://127.0.0.1:{port}/v1/models");
+                    let mut req = client.get(url);
+                    if !key.is_empty() {
+                        req = req.header("Authorization", format!("Bearer {key}"));
+                    }
+                    if req.send().await.is_ok_and(|r| r.status().is_success()) {
+                        println!("verified  gateway :{port} answers (model: auto)");
+                    } else {
+                        println!("note      gateway :{port} is not answering yet — run `cuttle up`");
                     }
                 }
+                if installed_any && !dry_run && code == 0 {
+                    println!("restart the harness to pick up the provider");
+                }
+                code
             }
             HarnessCmd::Uninstall {
-                target: HarnessTarget::Pi,
+                target,
                 pi_agent_dir,
-            } => match uninstall_pi(pi_agent_dir.as_deref()) {
-                Ok(res) => {
-                    if res.actions.is_empty() {
-                        println!("nothing to uninstall");
-                    } else {
-                        for a in res.actions {
-                            println!("{a}");
+            } => {
+                let target = target.unwrap_or_else(|| "all".to_string());
+                let mut code = 0;
+                if target == "all" || target == "pi" {
+                    match uninstall_pi(pi_agent_dir.as_deref()) {
+                        Ok(res) => {
+                            if res.actions.is_empty() {
+                                println!("pi: nothing to uninstall");
+                            } else {
+                                for a in res.actions {
+                                    println!("{a}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("error: pi: {e}");
+                            code = 1;
                         }
                     }
-                    0
                 }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
+                if target == "all" || target == "opencode" {
+                    match crate::harness::opencode::uninstall(None) {
+                        Ok(true) => println!("opencode: provider removed"),
+                        Ok(false) => println!("opencode: nothing to uninstall"),
+                        Err(e) => {
+                            eprintln!("error: opencode: {e}");
+                            code = 1;
+                        }
+                    }
                 }
-            },
+                code
+            }
+            HarnessCmd::Status { site } => {
+                let site_path = match site_or_default(site) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                let s = match load_and_validate(&site_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                let pi_present = crate::proc::home_dir().join(".pi").join("agent").exists();
+                let oc_present = crate::harness::opencode::detected();
+                let oc_configured = std::fs::read_to_string(
+                    crate::harness::opencode::config_path(),
+                )
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("provider")
+                        .and_then(|p| p.get("litellm"))
+                        .is_some()
+                        .then_some(())
+                })
+                .is_some();
+                println!(
+                    "pi        {}",
+                    if pi_present { "detected" } else { "not detected" }
+                );
+                println!(
+                    "opencode  {}",
+                    if oc_configured {
+                        "configured"
+                    } else if oc_present {
+                        "detected, not configured"
+                    } else {
+                        "not detected"
+                    }
+                );
+                let port = s
+                    .gateway_map()
+                    .and_then(|g| g.get(serde_yaml_ng::Value::from("port")))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4000);
+                println!("gateway   http://127.0.0.1:{port}/v1  (model: auto)");
+                0
+            }
         },
     }
 }
