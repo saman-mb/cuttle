@@ -7,32 +7,32 @@ Video: [`docs/assets/tui-demo-v0.4-metrics.mp4`](assets/tui-demo-v0.4-metrics.mp
 Copy the post below as plain text.
 
 ```text
-I have three inference engines, two machines, and one GPU budget. Every client still had to know which engine was awake.
+Got a couple of computers at home and a growing pile of local models? Actually putting them to work together — networking the machines, splitting the models, keeping track of what's loaded — sounds like a weekend of yak-shaving. Most home labs stop at the first port conflict.
 
-So I built Cuttle.
+I built Cuttle to make that the easy part.
 
-WHAT
-Cuttle is a local LLM orchestrator: one OpenAI-compatible address for every model server you already run — oMLX, llama.cpp / llama-swap, MTPLX, Ollama, LM Studio, vLLM, or any OpenAI-compatible URL.
+What it does
+Cuttle is a local LLM orchestrator. It turns the model servers you already run — Ollama, LM Studio, llama.cpp, vLLM, oMLX, MTPLX, or anything that speaks the OpenAI API — into one address your apps can point at.
 
-Send model:"auto" and it routes by difficulty, places the request on a machine with room, and signs the response with x-served-model so there is never a silent substitute.
+Send model:"auto" in a request and it picks a model that fits the prompt, runs it on the machine with enough room, wakes it up if it's asleep, and tells you which model answered. No silent substitutions.
 
-WHY
-Local models are fragmented on purpose: MLX builds for Apple Silicon, GGUF for llama.cpp, safetensors for vLLM. No engine serves everything, so you end up running several. Each has its own port, model directory, memory budget, and load/unload rules — and none coordinate.
+Why it exists
+Local models are messy. Every engine has its own format, its own way of loading models, and its own idea of how much memory it can use. A model that runs on your Mac may not run on your Linux box, so you end up running several engines — each with its own port and none of them talking to each other.
 
-The gap was never another inference engine. It was the coordination layer: load a model when a request needs it, sweep it when it doesn't, and keep one URL that never changes.
+Cuttle is the coordination layer: load a model when it's needed, free it when it's idle, and keep one address that never changes. The goal isn't another engine — it's the layer that makes the engines you already have feel like one machine. You shouldn't need a Kubernetes cluster in your closet to run a few models.
 
-HOW
-One Rust binary and a native daemon (launchd / systemd). No Docker, no root. It adopts engines that are already running, supervises the ones without admin APIs, and adds routing, lifecycle, telemetry, and a full-screen TUI.
+How it works
+One Rust binary that runs as a normal background service — launchd on macOS, systemd on Linux. No Docker, no root. It works with engines that are already running, starts and stops the ones that can't manage themselves, and adds routing, model lifecycle, live metrics, and a full-screen TUI.
 
-It also ships skills that teach coding agents to install, operate, and repair the cluster.
+It also ships instructions that teach coding agents to install, run, and fix the cluster.
 
   cargo install cuttle-local-llm
   cuttle up --init
 
 Repo: github.com/saman-mb/cuttle
 
-DEMO
-The 43-second clip below is cuttle top against my live cluster: two requests streaming in parallel, one dial aggregating every in-flight token/s, a 5-minute waveform, per-node vitals, and live traffic. Press [m] for the cockpit.
+Demo
+The 43 seconds below are cuttle top on my own cluster: two requests running in parallel, one dial showing the total tokens per second across every live request, a five-minute graph, per-machine health, and live traffic. Press [m] for the full-screen cockpit.
 
 #LocalLLM #Rust #AIInfra #OpenSource
 ```
