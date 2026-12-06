@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#179ED1"/>
+    </marker>
+    <marker id="arrowGold" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#D9A441"/>
+    </marker>
+    <linearGradient id="daemonGlow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#131A2E"/>
+      <stop offset="1" stop-color="#0B1020"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="560" fill="#0B1020"/>
+
+  <!-- title -->
+  <text x="480" y="34" text-anchor="middle" fill="#E8EEF6" font-size="19" font-weight="600">cuttle — the native control plane</text>
+  <text x="480" y="54" text-anchor="middle" fill="#7A8699" font-size="12">one daemon, three faces, your engines</text>
+
+  <!-- clients column -->
+  <g>
+    <rect x="30" y="120" width="150" height="58" rx="10" fill="#131A2E" stroke="#179ED1" stroke-width="1.5"/>
+    <text x="105" y="145" text-anchor="middle" fill="#E8EEF6" font-size="13" font-weight="600">TUI</text>
+    <text x="105" y="163" text-anchor="middle" fill="#8FA3B8" font-size="11">cuttle top</text>
+
+    <rect x="30" y="196" width="150" height="58" rx="10" fill="#131A2E" stroke="#179ED1" stroke-width="1.5"/>
+    <text x="105" y="221" text-anchor="middle" fill="#E8EEF6" font-size="13" font-weight="600">CLI</text>
+    <text x="105" y="239" text-anchor="middle" fill="#8FA3B8" font-size="11">cuttle &lt;cmd&gt; --json</text>
+
+    <rect x="30" y="272" width="150" height="58" rx="10" fill="#131A2E" stroke="#179ED1" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="105" y="297" text-anchor="middle" fill="#E8EEF6" font-size="13" font-weight="600">Web dashboard</text>
+    <text x="105" y="315" text-anchor="middle" fill="#8FA3B8" font-size="11">cuttle dashboard (optional)</text>
+  </g>
+  <text x="105" y="104" text-anchor="middle" fill="#D9A441" font-size="11" letter-spacing="2">CLIENTS</text>
+
+  <!-- cuttled container -->
+  <rect x="260" y="90" width="330" height="380" rx="14" fill="url(#daemonGlow)" stroke="#10A26C" stroke-width="1.5"/>
+  <text x="425" y="118" text-anchor="middle" fill="#10A26C" font-size="14" font-weight="700" letter-spacing="1">cuttled</text>
+  <text x="425" y="136" text-anchor="middle" fill="#7A8699" font-size="10.5">user service · launchd / systemd · supervises + respawns</text>
+
+  <!-- router -->
+  <g>
+    <rect x="300" y="160" width="250" height="66" rx="10" fill="#131A2E" stroke="#179ED1" stroke-width="1.8"/>
+    <text x="425" y="186" text-anchor="middle" fill="#E8EEF6" font-size="13.5" font-weight="600">router</text>
+    <text x="425" y="205" text-anchor="middle" fill="#8FA3B8" font-size="11">model:"auto" · tiers · streaming</text>
+    <text x="425" y="220" text-anchor="middle" fill="#179ED1" font-size="11" font-family="Menlo, monospace">:4000 — the front door</text>
+  </g>
+
+  <!-- litellm -->
+  <g>
+    <rect x="300" y="252" width="250" height="66" rx="10" fill="#131A2E" stroke="#8FA3B8" stroke-width="1.5"/>
+    <text x="425" y="278" text-anchor="middle" fill="#E8EEF6" font-size="13.5" font-weight="600">litellm</text>
+    <text x="425" y="297" text-anchor="middle" fill="#8FA3B8" font-size="11">upstream gateway · fallbacks</text>
+    <text x="425" y="312" text-anchor="middle" fill="#8FA3B8" font-size="11" font-family="Menlo, monospace">:4001 — internal, supervised subprocess</text>
+  </g>
+
+  <!-- controller -->
+  <g>
+    <rect x="300" y="344" width="250" height="66" rx="10" fill="#131A2E" stroke="#179ED1" stroke-width="1.8"/>
+    <text x="425" y="370" text-anchor="middle" fill="#E8EEF6" font-size="13.5" font-weight="600">controller</text>
+    <text x="425" y="389" text-anchor="middle" fill="#8FA3B8" font-size="11">ensure · unload · idle sweep · guards</text>
+    <text x="425" y="404" text-anchor="middle" fill="#179ED1" font-size="11" font-family="Menlo, monospace">:8099 — lifecycle API</text>
+  </g>
+
+  <!-- client → router -->
+  <path d="M 180 149 C 230 149, 250 180, 298 190" fill="none" stroke="#179ED1" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 180 225 C 230 225, 250 210, 298 203" fill="none" stroke="#179ED1" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 180 301 C 230 301, 250 240, 298 200" fill="none" stroke="#179ED1" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+  <!-- router → litellm → engines -->
+  <path d="M 425 226 L 425 250" fill="none" stroke="#179ED1" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- engines column -->
+  <text x="790" y="104" text-anchor="middle" fill="#D9A441" font-size="11" letter-spacing="2">YOUR ENGINES</text>
+  <g font-size="12">
+    <rect x="680" y="130" width="230" height="52" rx="10" fill="#131A2E" stroke="#10A26C" stroke-width="1.5"/>
+    <text x="795" y="152" text-anchor="middle" fill="#E8EEF6">oMLX · llama-swap</text>
+    <text x="795" y="170" text-anchor="middle" fill="#10A26C" font-size="10.5">managed — admin API</text>
+
+    <rect x="680" y="198" width="230" height="52" rx="10" fill="#131A2E" stroke="#179ED1" stroke-width="1.5"/>
+    <text x="795" y="220" text-anchor="middle" fill="#E8EEF6">Ollama · LM Studio · vLLM</text>
+    <text x="795" y="238" text-anchor="middle" fill="#179ED1" font-size="10.5">self-managed — loads on request</text>
+
+    <rect x="680" y="266" width="230" height="52" rx="10" fill="#131A2E" stroke="#D9A441" stroke-width="1.5"/>
+    <text x="795" y="288" text-anchor="middle" fill="#E8EEF6">llama-server · MTPLX · any process</text>
+    <text x="795" y="306" text-anchor="middle" fill="#D9A441" font-size="10.5">supervised — cuttle owns the process</text>
+
+    <rect x="680" y="334" width="230" height="52" rx="10" fill="#131A2E" stroke="#8FA3B8" stroke-width="1.2" stroke-dasharray="5 3"/>
+    <text x="795" y="356" text-anchor="middle" fill="#E8EEF6">cloud (OpenAI-compatible)</text>
+    <text x="795" y="374" text-anchor="middle" fill="#8FA3B8" font-size="10.5">routing only — the fallback tiers</text>
+  </g>
+
+  <path d="M 552 285 C 620 285, 630 170, 678 156" fill="none" stroke="#179ED1" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 552 285 C 620 285, 630 224, 678 224" fill="none" stroke="#179ED1" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M 552 285 C 620 285, 630 292, 678 292" fill="none" stroke="#179ED1" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M 552 285 C 620 285, 630 360, 678 360" fill="none" stroke="#179ED1" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+  <!-- controller → engines (lifecycle) -->
+  <path d="M 552 377 C 620 377, 640 500, 700 500 L 795 500 L 795 390" fill="none" stroke="#D9A441" stroke-width="1.6" marker-end="url(#arrowGold)"/>
+  <text x="700" y="492" text-anchor="middle" fill="#D9A441" font-size="10.5">lifecycle: load · unload · supervise</text>
+
+  <!-- cluster.yaml -->
+  <g>
+    <rect x="300" y="438" width="250" height="34" rx="8" fill="#131A2E" stroke="#10A26C" stroke-width="1.2"/>
+    <text x="425" y="460" text-anchor="middle" fill="#10A26C" font-size="12" font-family="Menlo, monospace">cluster.yaml — source of truth</text>
+  </g>
+  <path d="M 425 436 L 425 412" fill="none" stroke="#10A26C" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <!-- footer note -->
+  <text x="480" y="540" text-anchor="middle" fill="#5B6878" font-size="10.5">all control-plane ports bind 127.0.0.1 — nothing is exposed unless you choose to</text>
+</svg>

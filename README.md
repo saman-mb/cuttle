@@ -48,6 +48,8 @@ client one URL that doesn't change.
 
 ## Anatomy
 
+**Full guide with diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).**
+
 ```
 cuttled (native user service — launchd / systemd; no Docker required)
  ├─ router        :4000   OpenAI-compatible · model:"auto" · streaming
@@ -79,6 +81,13 @@ the `tui` extra, `up` needs `native`.
 
 ## Supported engines
 
+Three lifecycle words, decided by what the engine itself can do — cuttle
+uses each engine's native mechanism, never forces its own:
+
+- **managed** — the engine has an admin API; cuttle calls it to load, unload, and read memory.
+- **self-managed** — the engine loads models on request by itself; cuttle routes, reads state, and can ask it to unload.
+- **supervised** — the engine has no API at all; cuttle owns its *process*: starts it, health-waits, stops it (guarded), and re-adopts it after crashes instead of reloading weights.
+
 | Engine | Lifecycle | Notes |
 |---|---|---|
 | oMLX | managed | full admin API: load, unload, memory map, idle telemetry |
@@ -97,6 +106,7 @@ for supervised engines that ask for them.
 ## Safety
 
 - Never unloads a model with active requests; never stops a supervised engine with live connections (409).
+- When the guard refuses — say a big model can't fit because everything is busy — the client is never stalled or failed outright: `model:auto` falls through to the next servable model in the tier chain, then upward (to cloud if configured). The response's `x-served-model` header tells the truth about what answered.
 - Solo models (>60% of a host's memory) require the whole machine — cuttle evicts everything else first, or refuses.
 - Every auto-routed response carries `x-served-model`.
 - A crashed daemon never orphans an engine: processes are detached with pidfiles and re-adopted, never reloaded.
