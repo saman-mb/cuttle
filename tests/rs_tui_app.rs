@@ -818,4 +818,7 @@ fn big_digit_font_and_dial_ceiling() {
     assert_eq!(cuttle::tui::metrics::dial_ceiling(43.0, 0.0), 100.0);
     assert_eq!(cuttle::tui::metrics::dial_ceiling(175.0, 184.6), 300.0);
     assert_eq!(cuttle::tui::metrics::dial_ceiling(0.0, 0.0), 100.0);
+    assert_eq!(cuttle::tui::metrics::history_title(0), "TOK/S · NO RUNS YET");
+    assert_eq!(cuttle::tui::metrics::history_title(1), "TOK/S · LAST RUN");
+    assert_eq!(cuttle::tui::metrics::history_title(2), "TOK/S · LAST 2 RUNS");
 }

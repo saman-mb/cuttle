@@ -201,7 +201,7 @@ fn model_spotlight(app: &CuttleApp, m: &ModelRow) -> Spotlight {
         mem_total_gb: node.and_then(|n| n.gpu_mem_total_gb.or(n.mem_total_gb)),
         gpu_pct: node.and_then(|n| n.gpu_util_pct),
         history: mt.tps_history.clone(),
-        history_title: format!("TOK/S · LAST {} RUNS", mt.tps_history.len().max(1)),
+        history_title: history_title(mt.tps_history.len()),
         range_min: hist_min.map(|v| v as f64),
         range_max: hist_max.map(|v| v as f64),
         tokens: mt.completion_tokens,
@@ -221,6 +221,14 @@ pub fn bench_target(app: &CuttleApp) -> Option<String> {
         .find(|m| m.is_loaded)
         .or_else(|| models.first())
         .map(|m| m.name.clone())
+}
+
+pub fn history_title(runs: usize) -> String {
+    match runs {
+        0 => "TOK/S · NO RUNS YET".to_string(),
+        1 => "TOK/S · LAST RUN".to_string(),
+        n => format!("TOK/S · LAST {n} RUNS"),
+    }
 }
 
 /// Smallest "nice" dial ceiling that leaves ~15% headroom.
@@ -831,22 +839,45 @@ fn render_waveform(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: Rec
         let mid = Rect::new(parts[0].x, parts[0].y + parts[0].height / 2, parts[0].width, 1);
         frame.render_widget(msg, mid);
     } else {
-        let n = data.len().max(2) as f64 - 1.0;
+        let single = data.len() == 1;
+        let n = if single {
+            1.0
+        } else {
+            (data.len() - 1).max(1) as f64
+        };
+        let bounds = if single {
+            [0.0, 1.0]
+        } else {
+            [-0.5, n + 0.5]
+        };
+        let x_of = |i: usize| if single { 0.5 } else { i as f64 };
         let nonzero: Vec<f64> = data.iter().copied().filter(|v| *v > 0.0).collect();
         let avg = if nonzero.is_empty() {
             0.0
         } else {
             nonzero.iter().sum::<f64>() / nonzero.len() as f64
         };
+        let dots: Vec<(f64, f64)> = data
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v > 0.0)
+            .map(|(i, v)| (x_of(i), *v))
+            .collect();
+        let avg_pts: Vec<(f64, f64)> = (0..=20)
+            .map(|i| {
+                let x = bounds[0] + (bounds[1] - bounds[0]) * i as f64 / 20.0;
+                (x, avg)
+            })
+            .collect();
         let canvas = Canvas::default()
             .marker(Marker::Braille)
-            .x_bounds([0.0, n])
+            .x_bounds(bounds)
             .y_bounds([0.0, y_max])
             .background_color(c(Token::Ink, d))
             .paint(move |ctx| {
                 for (i, v) in data.iter().enumerate() {
                     if *v > 0.0 {
-                        let x = i as f64;
+                        let x = x_of(i);
                         ctx.draw(&CLine {
                             x1: x,
                             y1: 0.0,
@@ -856,22 +887,26 @@ fn render_waveform(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: Rec
                         });
                     }
                 }
-                for w in data.windows(2).enumerate() {
-                    let (i, pair) = w;
+                for (i, pair) in data.windows(2).enumerate() {
                     ctx.draw(&CLine {
-                        x1: i as f64,
+                        x1: x_of(i),
                         y1: pair[0],
-                        x2: i as f64 + 1.0,
+                        x2: x_of(i + 1),
                         y2: pair[1],
                         color: c(Token::Chroma, d),
                     });
                 }
+                if !dots.is_empty() {
+                    ctx.draw(&Points {
+                        coords: &dots,
+                        color: c(Token::Text, d),
+                    });
+                }
                 if avg > 0.0 {
-                    let pts: Vec<(f64, f64)> = (0..=(n as usize))
-                        .step_by(2)
-                        .map(|x| (x as f64, avg))
-                        .collect();
-                    ctx.draw(&Points { coords: &pts, color: c(Token::Gold, d) });
+                    ctx.draw(&Points {
+                        coords: &avg_pts,
+                        color: c(Token::Gold, d),
+                    });
                 }
             });
         frame.render_widget(canvas, parts[0]);
