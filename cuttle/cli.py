@@ -420,47 +420,47 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_daemon)
 
     p = sub.add_parser("validate", help="validate cluster.yaml")
-    p.add_argument("site")
+    p.add_argument("site", help="path to cluster.yaml")
     p.set_defaults(func=_cmd_validate)
 
-    p = sub.add_parser("render", help="render configs from cluster.yaml")
-    p.add_argument("site")
-    p.add_argument("--out", default="rendered")
+    p = sub.add_parser("render", help="render configs (litellm/controller/harness) from cluster.yaml")
+    p.add_argument("site", help="path to cluster.yaml")
+    p.add_argument("--out", default="rendered", help="output directory (default ./rendered)")
     p.set_defaults(func=_cmd_render)
 
     p = sub.add_parser("doctor", help="check gateway and backend health")
-    p.add_argument("site")
+    p.add_argument("site", help="path to cluster.yaml")
     p.set_defaults(func=_cmd_doctor)
 
-    p = sub.add_parser("controller", help="run the lifecycle controller")
-    p.add_argument("--site")
-    p.add_argument("--config")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8099)
-    p.add_argument("--sweep-seconds", type=float)
+    p = sub.add_parser("controller", help="run the lifecycle controller (normally started by cuttled)")
+    p.add_argument("--site", help="path to cluster.yaml (config rendered from it)")
+    p.add_argument("--config", help="path to a rendered controller.json instead of --site")
+    p.add_argument("--host", default="127.0.0.1", help="bind address")
+    p.add_argument("--port", type=int, default=8099, help="listen port")
+    p.add_argument("--sweep-seconds", type=float, help="idle sweep interval in seconds (default 60)")
     p.set_defaults(func=_cmd_controller)
 
-    p = sub.add_parser("route", help="show where a prompt would be routed")
-    p.add_argument("site")
-    p.add_argument("--prompt", required=True)
-    p.add_argument("--litellm", default="http://127.0.0.1:4000")
-    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("route", help="show where a prompt would be routed (no completion)")
+    p.add_argument("site", help="path to cluster.yaml")
+    p.add_argument("--prompt", required=True, help="the prompt to classify")
+    p.add_argument("--litellm", default="http://127.0.0.1:4000", help="gateway URL for placement checks")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_route)
 
-    p = sub.add_parser("router", help="run the auto-routing proxy")
-    p.add_argument("site")
-    p.add_argument("--litellm", default="http://127.0.0.1:4001")
-    p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=4000)
+    p = sub.add_parser("router", help="run the auto-routing proxy (normally started by cuttled)")
+    p.add_argument("site", help="path to cluster.yaml")
+    p.add_argument("--litellm", default="http://127.0.0.1:4001", help="upstream LiteLLM URL")
+    p.add_argument("--host", default="0.0.0.0", help="bind address")
+    p.add_argument("--port", type=int, default=4000, help="listen port")
     p.set_defaults(func=_cmd_router)
 
-    p = sub.add_parser("dashboard", help="run the cluster dashboard")
-    p.add_argument("--site")
-    p.add_argument("--controller-url", default="http://127.0.0.1:8099")
-    p.add_argument("--litellm-url", default="http://127.0.0.1:4000")
-    p.add_argument("--router-url", default="http://127.0.0.1:4000")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8080)
+    p = sub.add_parser("dashboard", help="run the web dashboard (optional)")
+    p.add_argument("--site", help="path to cluster.yaml (enables settings editing)")
+    p.add_argument("--controller-url", default="http://127.0.0.1:8099", help="controller API URL")
+    p.add_argument("--litellm-url", default="http://127.0.0.1:4000", help="gateway URL")
+    p.add_argument("--router-url", default="http://127.0.0.1:4000", help="router URL")
+    p.add_argument("--host", default="127.0.0.1", help="bind address")
+    p.add_argument("--port", type=int, default=8080, help="listen port")
     p.set_defaults(func=_cmd_dashboard)
 
     p = sub.add_parser("harness", help="install harness integrations")
@@ -483,6 +483,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    if not argv:
+        parser.print_help()
+        print(
+            "\nquick start:   cuttle up --init   (fresh cluster here)  ·  "
+            "cuttle status   (see the running stack)"
+        )
+        return 0
     args = parser.parse_args(argv)
     return args.func(args)
 
