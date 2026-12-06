@@ -84,7 +84,7 @@ def test_unknown_backend_falls_back_to_generic(monkeypatch):
     monkeypatch.setattr(generic, "available", lambda base: ["m"])
     monkeypatch.setattr(generic, "models", lambda base: [])
 
-    code, payload = _controller("ollama").ensure("m")
+    code, payload = _controller("some-unknown-engine").ensure("m")
     assert code == 200
     assert payload["status"] == "available"
 

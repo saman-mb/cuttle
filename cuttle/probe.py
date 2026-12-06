@@ -12,11 +12,14 @@ import yaml
 
 _OPENER = build_opener(ProxyHandler({}))
 
+# Ordered: omlx claims :8000 before vllm (same port, different admin API).
 BACKENDS = {
     "omlx": ("http://127.0.0.1:8000", "/admin/api/models"),
-    "mtplx": ("http://127.0.0.1:8004", "/v1/models"),
-    "llama_swap": ("http://127.0.0.1:8080", "/running"),
+    "vllm": ("http://127.0.0.1:8000", "/v1/models"),
     "ollama": ("http://127.0.0.1:11434", "/api/tags"),
+    "lmstudio": ("http://127.0.0.1:1234", "/api/v0/models"),
+    "llama_swap": ("http://127.0.0.1:8080", "/running"),
+    "mtplx": ("http://127.0.0.1:8004", "/v1/models"),
 }
 
 
@@ -59,13 +62,19 @@ def detect_chip() -> str:
     return platform.processor() or "unknown"
 
 
-def detect_backends() -> dict[str, str]:
+def detect_backends(backends: dict[str, tuple[str, str]] | None = None) -> dict[str, str]:
+    """Probe each known port; a base claimed by one backend is not
+    re-probed by another (omlx and vllm both live on :8000)."""
     found: dict[str, str] = {}
-    for name, (base, path) in BACKENDS.items():
+    claimed: set[str] = set()
+    for name, (base, path) in (backends or BACKENDS).items():
+        if base in claimed:
+            continue
         try:
             with _OPENER.open(base + path, timeout=1.5) as resp:
                 if resp.status < 500:
                     found[name] = base
+                    claimed.add(base)
         except Exception:
             continue
     return found
@@ -94,8 +103,13 @@ def detect_models(name: str, base: str) -> list[dict]:
                 size = int(m.get("size") or 0)
                 out.append({"id": m.get("name", ""), "size_gb": round(size / 1024**3, 2) if size else None})
             return [m for m in out if m["id"]]
-        if name in ("llama_swap", "mtplx"):
+        if name in ("llama_swap", "mtplx", "vllm", "supervised"):
             data = _get(base + "/v1/models")
+            return [{"id": m.get("id", ""), "size_gb": None} for m in data.get("data", []) if m.get("id")]
+        if name == "lmstudio":
+            base = base.rstrip("/")
+            base = base[: -len("/v1")] if base.endswith("/v1") else base
+            data = _get(base + "/api/v0/models")
             return [{"id": m.get("id", ""), "size_gb": None} for m in data.get("data", []) if m.get("id")]
     except Exception:
         pass

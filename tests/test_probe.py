@@ -67,3 +67,87 @@ def test_tiers_are_populated_from_model_sizes():
     assert errors == []
     assert site["routing"]["tiers"]["trivial"] == ["small"]
     assert site["routing"]["tiers"]["heavy"] == ["big"]
+
+def test_detect_backends_finds_lmstudio_and_vllama():
+    """Wide probe: lmstudio on its port, vllm on a custom base, injected map."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def make(routes):
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = routes.get(self.path, b"{}")
+                if self.path not in routes:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = json.dumps(body).encode() if not isinstance(body, bytes) else body
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    lm = make({"/api/v0/models": {"data": [{"id": "m"}]}})
+    vl = make({"/v1/models": {"data": [{"id": "v"}]}})
+    try:
+        lm_base = f"http://127.0.0.1:{lm.server_port}"
+        vl_base = f"http://127.0.0.1:{vl.server_port}"
+        from cuttle.probe import BACKENDS, detect_backends
+
+        custom = dict(BACKENDS)
+        custom["lmstudio"] = (lm_base, "/api/v0/models")
+        custom["vllm"] = (vl_base, "/v1/models")
+        found = detect_backends(custom)
+        assert found.get("lmstudio") == lm_base
+        assert found.get("vllm") == vl_base
+    finally:
+        lm.shutdown()
+        vl.shutdown()
+
+
+def test_detect_backends_prefers_omlx_over_vllam_on_same_port():
+    """Port 8000 is oMLX's home too: omlx claims it, vllm on the same base
+    is skipped rather than double-claiming one server."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            routes = {"/admin/api/models": b'{"models":[]}', "/v1/models": b'{"data":[]}'}
+            if self.path in routes:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}"
+        from cuttle.probe import detect_backends
+
+        custom = {
+            "omlx": (base, "/admin/api/models"),
+            "vllm": (base, "/v1/models"),
+        }
+        found = detect_backends(custom)
+        assert "omlx" in found
+        assert "vllm" not in found
+    finally:
+        srv.shutdown()
