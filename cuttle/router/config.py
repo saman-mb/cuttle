@@ -72,17 +72,22 @@ def routing_config(site: Site) -> dict[str, Any]:
     if default_tier not in tier_order and tier_order:
         default_tier = tier_order[min(len(tier_order) // 2, len(tier_order) - 1)]
 
+    decisioning = site.data.get("decisioning") or {}
+    legacy_classifier = site.data.get("classifier") or {}
+
     return {
         "tier_order": tier_order,
         "tiers": {tier: list(members) for tier, members in tiers.items()},
         "criteria": criteria,
-        "classifier": site.data.get("classifier"),
+        "decisioning": decisioning or legacy_classifier or None,
         "default_tier": default_tier,
         "overflow": policy.get("overflow", "last"),
         "hysteresis_confidence": float(policy.get("hysteresis_confidence", 0.6)),
         "fail_open": bool(policy.get("fail_open", True)),
         "wait_ms": {"default": wait_default, **wait_overrides},
         "controller_url": site.data.get("gateway", {}).get("controller_url", "http://127.0.0.1:8099"),
-        "classifier_url": (site.data.get("classifier") or {}).get("base_url", ""),
-        "classifier_model": (site.data.get("classifier") or {}).get("id", ""),
+        "decisioning_url": decisioning.get("base_url") or legacy_classifier.get("base_url", ""),
+        "decisioning_model": decisioning.get("model") or legacy_classifier.get("id", ""),
+        "decisioning_api_key": decisioning.get("api_key", ""),
+        "decisioning_api_key_env": decisioning.get("api_key_env", ""),
     }

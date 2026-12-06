@@ -1,4 +1,4 @@
-"""Load and validate a site.yaml against schema v1."""
+"""Load and validate a cluster.yaml against schema v1/v2."""
 from __future__ import annotations
 
 import os
@@ -13,8 +13,20 @@ SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["version", "hosts", "models", "routing"],
     "properties": {
-        "version": {"const": 1},
+        "version": {"enum": [1, 2]},
         "name": {"type": "string"},
+        "decisioning": {
+            "type": "object",
+            "required": ["model", "base_url"],
+            "properties": {
+                "model": {"type": "string", "minLength": 1},
+                "base_url": {"type": "string", "minLength": 1},
+                "method": {"enum": ["structured", "heuristic"], "default": "structured"},
+                "api_key": {"type": "string"},
+                "api_key_env": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
         "gateway": {
             "type": "object",
             "properties": {
@@ -46,6 +58,10 @@ SCHEMA: dict[str, Any] = {
                     "os": {"type": "string"},
                     "memory_gb": {"type": "number", "exclusiveMinimum": 0},
                     "ceiling_gb": {"type": "number", "exclusiveMinimum": 0},
+                    "labels": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                    },
                     "backend": {
                         "type": "object",
                         "minProperties": 1,
@@ -59,6 +75,10 @@ SCHEMA: dict[str, Any] = {
                                 "manual": {"type": "boolean", "default": False},
                                 "max_parallel": {"type": "integer", "default": 1},
                                 "api_key": {"type": "string", "default": "local"},
+                                "kind": {"type": "string"},
+                                "command": {"type": "string"},
+                                "port": {"type": "integer"},
+                                "readiness_path": {"type": "string"},
                             },
                             "additionalProperties": True,
                         },
@@ -181,6 +201,17 @@ def validate_site(site: Site) -> list[str]:
         return errors
 
     hosts, models = site.hosts, site.models
+    for host_name, host in hosts.items():
+        for backend_name, backend in (host.get("backend") or {}).items():
+            if backend.get("kind") == "supervised":
+                if not backend.get("command"):
+                    errors.append(
+                        f"hosts.{host_name}.backend.{backend_name}: supervised backend needs command"
+                    )
+                if not backend.get("port"):
+                    errors.append(
+                        f"hosts.{host_name}.backend.{backend_name}: supervised backend needs port"
+                    )
     for model_name, model in models.items():
         if model.get("cloud"):
             if not model.get("cloud_params"):

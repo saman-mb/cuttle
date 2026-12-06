@@ -14,9 +14,11 @@ dependencies = [
   "jsonschema>=4.20",
   "aiohttp>=3.9",
   "Jinja2>=3.1",
+  "psutil>=5.9",
 ]
 
 [project.optional-dependencies]
+native = ["litellm[proxy]>=1.40"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

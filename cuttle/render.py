@@ -1,4 +1,4 @@
-"""Render a site.yaml into configs for the tools we reuse."""
+"""Render a cluster.yaml into configs for the tools we reuse."""
 from __future__ import annotations
 
 import json
@@ -152,16 +152,24 @@ def render_controller(site: Site) -> dict[str, Any]:
         placements = []
         for placement in site.placements(name):
             backend = site.host_backend(placement["host"], placement["backend"])
-            placements.append(
-                {
-                    "host": placement["host"],
-                    "backend": placement["backend"],
-                    "model_id": placement.get("model_id", name),
-                    "control_url": backend.get("control_url", backend["gateway_url"]),
-                    "gateway_url": backend["gateway_url"],
-                    "manual": bool(backend.get("manual", False)),
-                }
-            )
+            rendered = {
+                "host": placement["host"],
+                "backend": placement["backend"],
+                "model_id": placement.get("model_id", name),
+                "control_url": backend.get("control_url", backend["gateway_url"]),
+                "gateway_url": backend["gateway_url"],
+                "manual": bool(backend.get("manual", False)),
+            }
+            if backend.get("kind") == "supervised":
+                rendered.update(
+                    {
+                        "kind": "supervised",
+                        "command": backend["command"],
+                        "port": backend["port"],
+                        "readiness_path": backend.get("readiness_path", "/v1/models"),
+                    }
+                )
+            placements.append(rendered)
         models[name] = {
             "memory_gb": model.get("memory_gb"),
             "placements": placements,

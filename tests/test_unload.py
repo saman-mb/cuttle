@@ -59,7 +59,7 @@ def test_manual_backend_has_no_unload_and_no_false_success():
 def test_state_exposes_backend_capabilities():
     state = _controller("llama_swap").state()
     caps = state["backends"]["h/llama_swap"]["capabilities"]
-    assert caps == {"load": False, "unload": True}
+    assert caps == {"load": False, "unload": True, "supervise": False}
 
 
 def test_llama_swap_ensure_accepts_configured_but_unloaded_model(monkeypatch):

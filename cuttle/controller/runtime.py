@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from .adapters import ADAPTERS
+from .. import proc
 
 
 def _parse_ts(value: Any) -> float | None:
@@ -46,12 +47,54 @@ class Controller:
         # availability is checked, but nothing is loaded or unloaded.
         return ADAPTERS.get(backend) or ADAPTERS["generic"]
 
+    def _adapter_for(self, placement: dict):
+        """Kind-aware: supervised placements use the supervised adapter."""
+        if self._is_supervised(placement):
+            return ADAPTERS["supervised"]
+        return self._adapter(placement["backend"])
+
+    def _is_supervised(self, placement: dict) -> bool:
+        return placement.get("kind") == "supervised"
+
+    @staticmethod
+    def _supervised_name(placement: dict) -> str:
+        return f"{placement['host']}-{placement['backend']}"
+
+    @staticmethod
+    def _port_busy(port: int) -> bool:
+        """True while any TCP connection on the engine port is ESTABLISHED."""
+        try:
+            import psutil
+
+            try:
+                conns = psutil.net_connections(kind="inet")
+            except (psutil.AccessDenied, PermissionError):
+                conns = None
+            if conns is not None:
+                for c in conns:
+                    if c.status != psutil.CONN_ESTABLISHED:
+                        continue
+                    if (c.laddr and c.laddr.port == port) or (c.raddr and c.raddr.port == port):
+                        return True
+                return False
+        except ImportError:
+            pass
+        import subprocess
+
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:ESTABLISHED"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return bool(out.stdout.strip())
+
     def _placement_models(self, placement: dict) -> list:
-        adapter = self._adapter(placement["backend"])
+        adapter = self._adapter_for(placement)
         return adapter.models(placement["control_url"])
 
     def _available(self, placement: dict) -> list[str]:
-        adapter = self._adapter(placement["backend"])
+        adapter = self._adapter_for(placement)
         fn = getattr(adapter, "available", None)
         if fn:
             return fn(placement["control_url"])
@@ -63,7 +106,7 @@ class Controller:
         for name, model in self.models.items():
             for placement in model.get("placements", []):
                 key = f"{placement['host']}/{placement['backend']}"
-                adapter = self._adapter(placement["backend"])
+                adapter = self._adapter_for(placement)
                 entry = hosts.setdefault(
                     key,
                     {
@@ -72,12 +115,21 @@ class Controller:
                         "control_url": placement["control_url"],
                         "models": [],
                         "error": None,
-                        "capabilities": {
-                            "load": bool(getattr(adapter, "SUPPORTS_ENSURE", False)),
-                            "unload": bool(getattr(adapter, "SUPPORTS_UNLOAD", False)),
-                        },
+                        "capabilities": (
+                            {"load": True, "unload": True, "supervise": True}
+                            if self._is_supervised(placement)
+                            else {
+                                "load": bool(getattr(adapter, "SUPPORTS_ENSURE", False)),
+                                "unload": bool(getattr(adapter, "SUPPORTS_UNLOAD", False)),
+                                "supervise": False,
+                            }
+                        ),
                     },
                 )
+                if self._is_supervised(placement):
+                    info = proc.adopt(self._supervised_name(placement))
+                    entry["pid"] = info.pid if info else None
+                    entry["uptime_s"] = int(time.time() - info.started_ts) if info else 0
                 try:
                     loaded = {
                         m.id: m for m in self._placement_models(placement) if m.loaded
@@ -111,6 +163,88 @@ class Controller:
         }
 
     # ---- ensure -------------------------------------------------------
+    def _ensure_supervised(self, placement: dict, wait_ms: int) -> tuple[int, dict]:
+        """Spawn/verify a supervised engine process serving this model.
+
+        One process per backend definition: if it is already serving the
+        target, done; if it is serving something else, stop it (guarded by
+        the live-connection check) and start the target; if it is down, start
+        it. Adopt-on-restart means a daemon crash never reloads weights.
+        """
+        import shlex
+
+        base = placement["control_url"]
+        port = int(placement["port"])
+        model_id = placement["model_id"]
+        name = self._supervised_name(placement)
+
+        # A failed probe is NOT evidence the engine is down or wrong: a
+        # healthy idle engine whose /v1/models call flaked must never be
+        # stopped and reloaded. Only a SUCCESSFUL probe that lists other
+        # models justifies a guarded swap.
+        probe_ok = True
+        try:
+            avail = self._adapter("supervised").available(base)
+        except Exception:  # noqa: BLE001
+            avail, probe_ok = [], False
+
+        if probe_ok and model_id in avail:
+            info = proc.adopt(name)
+            return 200, {
+                "model": model_id,
+                "backend": placement["backend"],
+                "status": "loaded",
+                "pid": info.pid if info else None,
+            }
+
+        # Process up but (verified) serving another model → guarded swap.
+        # A process that is up with a failed probe falls through to the
+        # readiness poll without touching it.
+        if proc.running(name) and probe_ok and avail:
+            if self._port_busy(port):
+                return 409, {
+                    "model": model_id,
+                    "backend": placement["backend"],
+                    "error": "busy: live connections on the engine port; refusing to swap",
+                }
+            proc.stop(name)
+            time.sleep(1)
+
+        if not proc.running(name):
+            command = placement["command"].format(model_id=model_id, port=port)
+            argv = shlex.split(command)
+            proc.spawn(name, argv)
+
+        deadline = time.time() + max(wait_ms, 3000) / 1000.0
+        while time.time() < deadline:
+            try:
+                if model_id in self._adapter("supervised").available(base):
+                    proc.refresh_meta(name)  # exec-wrappers rewrite cmdline
+                    info = proc.adopt(name)
+                    return 200, {
+                        "model": model_id,
+                        "backend": placement["backend"],
+                        "status": "loaded",
+                        "pid": info.pid if info else None,
+                    }
+            except Exception:  # noqa: BLE001
+                pass
+            if not proc.running(name):
+                log_tail = ""
+                try:
+                    log_path = proc.run_dir() / f"{name}.log"
+                    log_tail = log_path.read_text(errors="replace")[-400:]
+                except OSError:
+                    pass
+                return 500, {
+                    "model": model_id,
+                    "backend": placement["backend"],
+                    "status": "failed",
+                    "error": f"engine process exited during startup: {log_tail}",
+                }
+            time.sleep(0.5)
+        return 202, {"model": model_id, "backend": placement["backend"], "status": "loading"}
+
     def _ensure_omlx(self, placement: dict, model_id: str, wait_ms: int) -> tuple[int, dict]:
         base = placement["control_url"]
         omlx = self._adapter("omlx")
@@ -226,7 +360,7 @@ class Controller:
         if check_only:
             errors: list[str] = []
             for placement in placements:
-                adapter = self._adapter(placement["backend"])
+                adapter = self._adapter_for(placement)
                 try:
                     avail = self._available(placement)
                 except Exception as exc:  # noqa: BLE001
@@ -250,7 +384,9 @@ class Controller:
         for placement in placements:
             if placement.get("manual"):
                 continue
-            adapter = self._adapter(placement["backend"])
+            if self._is_supervised(placement):
+                return self._ensure_supervised(placement, wait)
+            adapter = self._adapter_for(placement)
             if placement["backend"] == "omlx":
                 return self._ensure_omlx(placement, placement["model_id"], wait)
             try:
@@ -297,6 +433,12 @@ class Controller:
                 if (backend, base) in seen:
                     continue
                 seen.add((backend, base))
+
+                # Supervised engines have no idle telemetry: they are never
+                # idle-swept (kept loaded by design; unload via API).
+                if self._is_supervised(placement):
+                    continue
+
                 adapter = self._adapter(backend)
                 if not adapter or not getattr(adapter, "SUPPORTS_UNLOAD", False):
                     continue
@@ -366,6 +508,37 @@ class Controller:
                 if (backend, base) in seen:
                     continue
                 seen.add((backend, base))
+
+                if self._is_supervised(placement):
+                    # Supervised engines: process stop, busy-guarded. They
+                    # are excluded from idle sweeps (no idle telemetry) but
+                    # unload_all must free them.
+                    proc_name = self._supervised_name(placement)
+                    if not proc.running(proc_name):
+                        continue
+                    site_name, site_mem = id_map.get(
+                        (backend, placement["model_id"]), (placement["model_id"], None)
+                    )
+                    if self._port_busy(int(placement["port"])):
+                        busy.append(
+                            {
+                                "id": placement["model_id"],
+                                "model": site_name,
+                                "reason": "live connections on the engine port",
+                            }
+                        )
+                        continue
+                    proc.stop(proc_name)
+                    unloaded.append(
+                        {
+                            "id": placement["model_id"],
+                            "model": site_name,
+                            "memory_gb": site_mem,
+                            "backend": backend,
+                        }
+                    )
+                    continue
+
                 adapter = self._adapter(backend)
                 if not getattr(adapter, "SUPPORTS_UNLOAD", False):
                     continue
@@ -417,6 +590,17 @@ class Controller:
         if model not in self.models:
             return 404, {"error": f"unknown model {model}"}
         for placement in self.models[model].get("placements", []):
+            if self._is_supervised(placement):
+                name = self._supervised_name(placement)
+                if not proc.running(name):
+                    return 200, {"model": model, "status": "not_loaded"}
+                if self._port_busy(int(placement["port"])):
+                    return 409, {
+                        "model": model,
+                        "error": "busy: live connections on the engine port; refusing to unload",
+                    }
+                proc.stop(name)
+                return 200, {"model": model, "status": "unloaded", "backend": placement["backend"]}
             adapter = self._adapter(placement["backend"])
             if not adapter or not getattr(adapter, "SUPPORTS_UNLOAD", False):
                 continue

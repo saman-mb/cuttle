@@ -32,10 +32,18 @@ class Router:
         self.controller_url = os.environ.get(
             "CONTROLLER_URL", config["controller_url"]
         ).rstrip("/")
-        self.classifier_url = os.environ.get(
-            "CLASSIFIER_URL", config.get("classifier_url", "")
+        self.decisioning_url = (
+            os.environ.get("DECISIONING_URL")
+            or config.get("decisioning_url")
+            or config.get("classifier_url")
+            or ""
         ).rstrip("/")
-        self.classifier_model = config.get("classifier_model", "")
+        self.decisioning_model = (
+            config.get("decisioning_model") or config.get("classifier_model") or ""
+        )
+        self.decisioning_api_key = config.get("decisioning_api_key", "")
+        self.decisioning_api_key_env = config.get("decisioning_api_key_env", "")
+        self._decisioning_state: str | None = None
         self.tier_order = config["tier_order"]
         self.tiers = config["tiers"]
         self.criteria = config["criteria"]
@@ -66,10 +74,17 @@ class Router:
         self.default_tier = config["default_tier"]
         self.wait_ms = config["wait_ms"]
         self.fail_open = config["fail_open"]
-        self.classifier_url = os.environ.get(
-            "CLASSIFIER_URL", config.get("classifier_url", "")
+        self.decisioning_url = (
+            os.environ.get("DECISIONING_URL")
+            or config.get("decisioning_url")
+            or config.get("classifier_url")
+            or ""
         ).rstrip("/")
-        self.classifier_model = config.get("classifier_model", "")
+        self.decisioning_model = (
+            config.get("decisioning_model") or config.get("classifier_model") or ""
+        )
+        self.decisioning_api_key = config.get("decisioning_api_key", "")
+        self.decisioning_api_key_env = config.get("decisioning_api_key_env", "")
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -77,47 +92,118 @@ class Router:
         return self._session
 
     # ── classification ────────────────────────────────────────────
-    async def classify(self, prompt: str) -> tuple[str | None, float]:
-        """Call the decision model, return (tier_name, confidence)."""
-        if not self.classifier_url or not self.classifier_model:
-            return None, 0.0
+    HEAVY_KEYWORDS = (
+        "architect",
+        "design",
+        "strateg",
+        "research",
+        "refactor",
+        "migrat",
+        "synthesi",
+        "trade-off",
+        "cross-repo",
+        "novel",
+    )
 
+    def _heuristic(self, prompt: str) -> str:
+        """Length + keyword fallback when no decisioning model answers."""
+        text = prompt.lower()
+        words = len(text.split())
+        live = [t for t in self.tier_order if self.tiers.get(t)]
+        if any(k in text for k in self.HEAVY_KEYWORDS) or words > 120:
+            for name in ("extreme", "heavy"):
+                if name in live:
+                    return name
+            return live[-1] if live else self.default_tier
+        if words <= 5:
+            return live[0] if live else self.default_tier
+        return self.default_tier
+
+    def _decisioning_key(self) -> str:
+        """Direct key, or resolved from the named env var."""
+        if self.decisioning_api_key:
+            return self.decisioning_api_key
+        if self.decisioning_api_key_env:
+            return os.environ.get(self.decisioning_api_key_env, "")
+        return ""
+
+    async def _classify_structured(self, prompt: str) -> tuple[str, float] | None:
+        """Standard OpenAI chat completions with JSON output.
+
+        Works against any OpenAI-compatible decisioning model — a small
+        local GGUF or a cheap cloud model. Returns None on any failure so
+        the caller falls back to the heuristic.
+        """
         criteria_text = "\n".join(
             f"- {tier}: {desc}" for tier, desc in self.criteria.items()
         )
-        tier_names = list(self.criteria.keys())
-
+        instruction = (
+            "Classify the user request into exactly one tier. Pick the "
+            f"smallest tier that can handle it fully.\nCriteria:\n{criteria_text}\n"
+            'Respond with JSON only: {"tier": "<tier name>", "confidence": <number 0..1>}'
+        )
         try:
             session = await self._get_session()
+            headers: dict[str, str] = {}
+            key = self._decisioning_key()
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
             async with session.post(
-                f"{self.classifier_url.rstrip('/')}/systemone",
+                f"{self.decisioning_url.rstrip('/')}/chat/completions",
+                headers=headers,
                 json={
-                    "model": self.classifier_model,
-                    "state": f"User request: {prompt[:1600]}",
-                    "questions": {
-                        "tier": {
-                            "type": "choice",
-                            "instructions": "Pick the smallest tier that can handle it fully.",
-                            "criteria": self.criteria,
+                    "model": self.decisioning_model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"{instruction}\n\nUser request: {prompt[:1600]}",
                         }
-                    },
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "max_tokens": 60,
+                    "temperature": 0,
                 },
                 timeout=aiohttp.ClientTimeout(total=8),
             ) as resp:
                 if resp.status != 200:
-                    return None, 0.0
+                    return None
                 data = await resp.json()
-                answer = data.get("answers", {}).get("tier", {})
-                if answer.get("type") != "choice":
-                    return None, 0.0
-                choice = answer.get("choice", "").lower()
-                confidence = float(answer.get("confidence", 0.0))
-                for tier in tier_names:
-                    if tier in choice:
-                        return tier, confidence
+                content = data["choices"][0]["message"].get("content", "")
+                parsed = json.loads(content)
+                tier = str(parsed.get("tier", "")).strip().lower()
+                confidence = float(parsed.get("confidence", 0.7))
+                if tier in self.criteria:
+                    self._decisioning_state = "up"
+                    return tier, confidence
+                for name in self.criteria:
+                    if name in tier:
+                        self._decisioning_state = "up"
+                        return name, confidence
         except Exception:
-            return None, 0.0
-        return None, 0.0
+            self._decisioning_state = "down"
+            return None
+        self._decisioning_state = "down"
+        return None
+
+    async def classify(self, prompt: str) -> tuple[str | None, float]:
+        """Call the decision model, return (tier_name, confidence).
+
+        Falls back to the length/keyword heuristic when no decisioning model
+        is configured or the call fails — `auto` never silently dies.
+        """
+        if self.decisioning_url and self.decisioning_model:
+            result = await self._classify_structured(prompt)
+            if result is not None:
+                return result
+        return self._heuristic(prompt), 0.5
+
+    def _decisioning_status(self) -> str:
+        """Honest: config says what SHOULD work; the last call says what DOES."""
+        if not (self.decisioning_url and self.decisioning_model):
+            return "heuristic"
+        if self._decisioning_state == "down":
+            return "down (heuristic fallback)"
+        return "up"
 
     # ── wait budgets ──────────────────────────────────────────────
     def wait_for(self, model: str) -> int:
@@ -221,7 +307,9 @@ class Router:
             **self.counters,
             "preflight_p50_ms": round(p50, 1),
             "preflight_p95_ms": round(p95, 1),
-            "classifier": "up" if self.classifier_url else "none",
+            "classifier": "up" if (self.decisioning_url and self.decisioning_model) else "heuristic",
+            "decisioning": self._decisioning_status(),
+            "decisioning_state": self._decisioning_status(),
             "tiers": self.tier_order,
         }
 
