@@ -152,7 +152,8 @@ def _cmd_up(args: argparse.Namespace) -> int:
     from .daemon import Daemon, default_children, record_cluster_path, resolve_cluster_path
 
     root = Path.cwd()
-    cluster_path = root / "cluster.yaml"
+    explicit = getattr(args, "cluster", None)
+    cluster_path = Path(explicit) if explicit else root / "cluster.yaml"
     bootstrap = getattr(args, "init", False)
 
     if not cluster_path.exists():
@@ -246,7 +247,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
 def _cmd_down(args: argparse.Namespace) -> int:
     from .daemon import Daemon, resolve_cluster_path
 
-    cluster = resolve_cluster_path()
+    cluster = getattr(args, "cluster", None) or resolve_cluster_path()
     if not cluster:
         print(
             "error: no cluster.yaml here and none recorded — nothing to stop.\n"
@@ -270,7 +271,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     from .daemon import Daemon, resolve_cluster_path
 
-    cluster = resolve_cluster_path()
+    cluster = getattr(args, "cluster", None) or resolve_cluster_path()
     if not cluster:
         print(
             "error: no cluster.yaml here and none recorded.\n"
@@ -295,7 +296,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     _router, controller_port, _litellm = cluster_ports(cluster)
     try:
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{controller_port}/state", timeout=3
+            f"http://127.0.0.1:{controller_port}/state", timeout=15
         ) as resp:
             ctl = _json.load(resp)
         loaded = sum(
@@ -323,7 +324,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_daemon(args: argparse.Namespace) -> int:
     from .daemon import Daemon, install_service, resolve_cluster_path, uninstall_service
 
-    cluster = resolve_cluster_path()
+    cluster = getattr(args, "cluster", None) or resolve_cluster_path()
     if not cluster and args.daemon_cmd != "uninstall":
         print(
             "error: no cluster.yaml here and none recorded.\n"
@@ -403,12 +404,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--init", action="store_true", help="create a starter cluster.yaml here (probe + auto-config)")
     p.add_argument("--no-doctor", action="store_false", dest="doctor", default=True, help="skip the health report after start")
     p.add_argument("--dry-run", action="store_true", help="show the plan; write nothing, start nothing")
+    p.add_argument("--cluster", help="path to cluster.yaml (default: ./cluster.yaml, then the recorded cluster)")
     p.set_defaults(func=_cmd_up)
 
     p = sub.add_parser("down", help="stop the native stack (engines keep running)")
+    p.add_argument("--cluster", help="path to cluster.yaml (default: ./cluster.yaml, then the recorded cluster)")
     p.set_defaults(func=_cmd_down)
 
     p = sub.add_parser("status", help="show daemon children and backend health")
+    p.add_argument("--cluster", help="path to cluster.yaml (default: ./cluster.yaml, then the recorded cluster)")
     p.set_defaults(func=_cmd_status)
 
     p = sub.add_parser("daemon", help="manage the cuttled service")
@@ -417,6 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     dsub.add_parser("stop", help="stop the supervised children")
     dsub.add_parser("install", help="install as a user service (launchd/systemd)")
     dsub.add_parser("uninstall", help="remove the user service")
+    p.add_argument("--cluster", help="path to cluster.yaml (default: ./cluster.yaml, then the recorded cluster)")
     p.set_defaults(func=_cmd_daemon)
 
     p = sub.add_parser("validate", help="validate cluster.yaml")
