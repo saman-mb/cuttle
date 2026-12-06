@@ -116,3 +116,66 @@ fn gateway_cli_print_outputs_ui_and_docs_urls() {
     let s2 = String::from_utf8_lossy(&out_docs.stdout);
     assert!(s2.contains("http://127.0.0.1:4123/docs"), "got: {s2}");
 }
+
+#[tokio::test]
+async fn dashboard_cli_starts_reuses_and_stops_cleanly() {
+    let home = tempfile::tempdir().unwrap();
+    let site = home.path().join("cluster.yaml");
+    std::fs::write(
+        &site,
+        "version: 2\nname: test\ngateway:\n  port: 14123\n  controller_port: 18123\nhosts: {}\nmodels: {}\n",
+    )
+    .unwrap();
+
+    // Find an unused ephemeral port then release it cleanly before launching dashboard
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let bin = env!("CARGO_BIN_EXE_cuttle");
+    let first = Command::new(bin)
+        .env("HOME", home.path())
+        .args(["dashboard", "--no-open", "--site"])
+        .arg(&site)
+        .args(["--port", &port.to_string()])
+        .output()
+        .unwrap();
+    let stdout1 = String::from_utf8_lossy(&first.stdout);
+    let stderr1 = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "first failed: {stdout1} {stderr1}");
+    assert!(
+        stdout1.contains(&format!("http://127.0.0.1:{port}")),
+        "got: {stdout1}"
+    );
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    // Second invocation reuses the running dashboard instance cleanly
+    let second = Command::new(bin)
+        .env("HOME", home.path())
+        .args(["dashboard", "--no-open", "--site"])
+        .arg(&site)
+        .args(["--port", &port.to_string()])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+
+    // --stop terminates the background process cleanly
+    let stopped = Command::new(bin)
+        .env("HOME", home.path())
+        .args(["dashboard", "--stop"])
+        .output()
+        .unwrap();
+    assert!(stopped.status.success());
+    let stop_out = String::from_utf8_lossy(&stopped.stdout);
+    assert!(stop_out.contains("stopped cuttle-dashboard"), "got: {stop_out}");
+}

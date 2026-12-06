@@ -871,10 +871,34 @@ pub async fn run_dashboard(
     host: &str,
     port: u16,
 ) -> Result<()> {
+    run_dashboard_with_hook::<fn()>(
+        controller_url,
+        litellm_url,
+        router_url,
+        site_path,
+        host,
+        port,
+        None,
+    )
+    .await
+}
+
+pub async fn run_dashboard_with_hook<F: FnOnce()>(
+    controller_url: &str,
+    litellm_url: &str,
+    router_url: &str,
+    site_path: Option<PathBuf>,
+    host: &str,
+    port: u16,
+    on_ready: Option<F>,
+) -> Result<()> {
     let (app, dash) = create_app(controller_url, litellm_url, router_url, site_path);
     dash.load_site_models().await;
     let listener = TcpListener::bind(format!("{host}:{port}")).await?;
     println!("cuttle dashboard on {host}:{port}");
+    if let Some(cb) = on_ready {
+        cb();
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;

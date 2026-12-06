@@ -12,7 +12,7 @@ use crate::daemon::{
     cluster_ports, default_children, ensure_master_key, install_service, record_cluster_path,
     resolve_cluster_path, uninstall_service, Daemon,
 };
-use crate::dashboard::run_dashboard;
+use crate::dashboard::run_dashboard_with_hook;
 use crate::doctor::{print_report, run_doctor};
 use crate::engines::{install_llama_cpp, supervised_command};
 use crate::harness::{install_pi, uninstall_pi};
@@ -155,20 +155,29 @@ pub enum Commands {
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
-    /// Run the web dashboard (optional)
+    /// Open the cuttle web dashboard (auto-starts in background if needed)
     Dashboard {
         #[arg(long)]
         site: Option<PathBuf>,
-        #[arg(long, default_value = "http://127.0.0.1:8099")]
-        controller_url: String,
-        #[arg(long, default_value = "http://127.0.0.1:4000")]
-        litellm_url: String,
-        #[arg(long, default_value = "http://127.0.0.1:4000")]
-        router_url: String,
+        #[arg(long)]
+        controller_url: Option<String>,
+        #[arg(long)]
+        litellm_url: Option<String>,
+        #[arg(long)]
+        router_url: Option<String>,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Run dashboard server in the foreground
+        #[arg(long)]
+        foreground: bool,
+        /// Do not open a browser window
+        #[arg(long)]
+        no_open: bool,
+        /// Stop the background dashboard server
+        #[arg(long)]
+        stop: bool,
     },
     /// Install harness integrations
     Harness {
@@ -697,21 +706,22 @@ async fn dispatch(cmd: Commands) -> i32 {
             router_url,
             host,
             port,
+            foreground,
+            no_open,
+            stop,
         } => {
-            if let Err(e) = run_dashboard(
-                &controller_url,
-                &litellm_url,
-                &router_url,
+            cmd_dashboard(
                 site,
-                &host,
+                controller_url,
+                litellm_url,
+                router_url,
+                host,
                 port,
+                foreground,
+                no_open,
+                stop,
             )
             .await
-            {
-                eprintln!("error: {e}");
-                return 1;
-            }
-            0
         }
         Commands::Harness { cmd } => match cmd {
             HarnessCmd::Install {
@@ -1130,14 +1140,167 @@ pub fn gateway_urls(docs: bool, explicit: Option<PathBuf>) -> (String, String) {
     )
 }
 
+fn browser_suppressed(no_open: bool) -> bool {
+    no_open
+        || std::env::var("CUTTLE_NO_BROWSER")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        || std::path::Path::new("/.dockerenv").exists()
+}
+
 fn cmd_gateway(print: bool, docs: bool, explicit: Option<PathBuf>) -> i32 {
     let (url, api_base) = gateway_urls(docs, explicit);
     println!("gateway ui:  {url}");
     println!("api base:    {api_base}");
-    let suppress = std::env::var("CUTTLE_NO_BROWSER")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    if print || suppress {
+    if browser_suppressed(print) {
+        return 0;
+    }
+    match open_in_browser(&url) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error launching browser for {url}: {e}");
+            1
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_dashboard(
+    site: Option<PathBuf>,
+    controller_url: Option<String>,
+    litellm_url: Option<String>,
+    router_url: Option<String>,
+    host: String,
+    port: u16,
+    foreground: bool,
+    no_open: bool,
+    stop: bool,
+) -> i32 {
+    if stop {
+        if crate::proc::stop("cuttle-dashboard", Duration::from_secs(5)) {
+            println!("stopped cuttle-dashboard");
+        } else {
+            println!("cuttle-dashboard not running");
+        }
+        return 0;
+    }
+
+    let resolved_site = site.or_else(resolve_cluster_path);
+    let (router_port, controller_port, _) = cluster_ports(resolved_site.as_deref());
+    let controller_url = controller_url.unwrap_or_else(|| format!("http://127.0.0.1:{controller_port}"));
+    let router_url = router_url.unwrap_or_else(|| format!("http://127.0.0.1:{router_port}"));
+    let litellm_url = litellm_url.unwrap_or_else(|| router_url.clone());
+
+    let connect_host = if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1"
+    } else {
+        host.as_str()
+    };
+    let url = format!("http://{connect_host}:{port}");
+    let suppress = browser_suppressed(no_open);
+    let run_fg = foreground || std::path::Path::new("/.dockerenv").exists() || host == "0.0.0.0";
+
+    if run_fg {
+        let open_url = (!suppress).then(|| url.clone());
+        let hook = move || {
+            if let Some(u) = open_url {
+                if let Err(e) = open_in_browser(&u) {
+                    eprintln!("warning: could not open browser for {u}: {e}");
+                }
+            }
+        };
+        if let Err(e) = run_dashboard_with_hook(
+            &controller_url,
+            &litellm_url,
+            &router_url,
+            resolved_site,
+            &host,
+            port,
+            Some(hook),
+        )
+        .await
+        {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        return 0;
+    }
+
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(800))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let probe_url = format!("{url}/api/state");
+    let already_up = client
+        .get(&probe_url)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success());
+
+    if !already_up {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "cuttle".to_string());
+        let mut argv = vec![
+            exe,
+            "dashboard".to_string(),
+            "--foreground".to_string(),
+            "--no-open".to_string(),
+            "--controller-url".to_string(),
+            controller_url,
+            "--litellm-url".to_string(),
+            litellm_url,
+            "--router-url".to_string(),
+            router_url,
+            "--host".to_string(),
+            host.clone(),
+            "--port".to_string(),
+            port.to_string(),
+        ];
+        if let Some(ref sp) = resolved_site {
+            argv.push("--site".to_string());
+            argv.push(sp.to_string_lossy().into_owned());
+        }
+        if let Err(e) = crate::proc::spawn("cuttle-dashboard", &argv, None) {
+            eprintln!("error starting dashboard: {e}");
+            return 1;
+        }
+        let mut ready = false;
+        for _ in 0..40 {
+            if client
+                .get(&probe_url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                ready = true;
+                break;
+            }
+            if !crate::proc::running("cuttle-dashboard") {
+                let tail = crate::proc::log_tail("cuttle-dashboard", 400);
+                eprintln!("dashboard exited prematurely: {tail}");
+                return 1;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ready {
+            eprintln!("error: dashboard did not become ready at {url} within 4s");
+            return 1;
+        }
+    }
+
+    println!("dashboard:  {url}");
+    if let Some(ref sp) = resolved_site {
+        println!("site:       {}", sp.display());
+    }
+    if suppress {
         return 0;
     }
     match open_in_browser(&url) {

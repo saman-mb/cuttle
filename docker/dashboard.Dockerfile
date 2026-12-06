@@ -11,5 +11,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=builder /src/target/release/cuttle /usr/local/bin/cuttle
 WORKDIR /app
 EXPOSE 8080
-ENTRYPOINT ["cuttle", "dashboard"]
+ENTRYPOINT ["cuttle", "dashboard", "--foreground", "--no-open"]
 CMD ["--site", "/app/cluster.yaml", "--controller-url", "http://cuttle-controller:8099", "--litellm-url", "http://router:4000", "--router-url", "http://router:4000", "--host", "0.0.0.0", "--port", "8080"]
