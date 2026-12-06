@@ -43,6 +43,7 @@ class Router:
         )
         self.decisioning_api_key = config.get("decisioning_api_key", "")
         self.decisioning_api_key_env = config.get("decisioning_api_key_env", "")
+        self._decisioning_state: str | None = None
         self.tier_order = config["tier_order"]
         self.tiers = config["tiers"]
         self.criteria = config["criteria"]
