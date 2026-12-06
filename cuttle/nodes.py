@@ -189,3 +189,69 @@ def verify_join_token(token: str) -> bool:
     except OSError:
         pass
     return True
+
+
+def handle_join(cluster_path: str, body: dict, dial_back: Callable[[str], bool]) -> tuple[int, dict]:
+    """Coordinator-side join: token → dial-back → config write → slice.
+
+    A node only counts as enrolled when the coordinator can actually reach
+    it; failures leave no half-joined config behind.
+    """
+    from .schema import SiteError, load_and_validate
+
+    token = body.get("token", "")
+    name = body.get("name") or ""
+    advertise = body.get("advertise_url", "")
+    entry = body.get("entry") or {}
+    fingerprint = body.get("fingerprint") or {}
+
+    if not name or not verify_join_token(token):
+        return 401, {"error": "invalid or expired join token"}
+
+    if not advertise:
+        return 400, {"error": "advertise_url required"}
+
+    if not dial_back(f"{advertise.rstrip('/')}/healthz"):
+        return 503, {
+            "error": f"cannot reach the agent back at {advertise} — enrollment aborted; "
+            "check the agent is running and the port is open"
+        }
+
+    host_entry = dict(entry)
+    host_entry.setdefault("os", fingerprint.get("os") or "unknown")
+    host_entry.setdefault("memory_gb", fingerprint.get("memory_gb") or 0)
+    host_entry["labels"] = host_entry.get("labels") or {}
+    if fingerprint.get("chip"):
+        host_entry.setdefault("chip", fingerprint.get("chip"))
+    # Fill backends from the fingerprint when the agent didn't supply them.
+    if not host_entry.get("backend") and fingerprint.get("backends"):
+        host_entry["backend"] = {
+            backend: {
+                "gateway_url": f"http://127.0.0.1{_port_hint(backend)}",
+                "control_url": f"http://127.0.0.1{_port_hint(backend)}",
+            }
+            for backend in fingerprint["backends"]
+        }
+
+    try:
+        apply_node(cluster_path, name=name, entry=host_entry)
+        site = load_and_validate(cluster_path)
+    except (OSError, ValueError, SiteError) as exc:
+        return 500, {"error": f"failed to write node into config: {exc}"}
+
+    slice_ = slice_for_node(site, name)
+    return 200, {"ok": True, "node": name, "slice": slice_}
+
+
+_PORT_HINTS = {
+    "omlx": ":8000",
+    "vllm": ":8000",
+    "ollama": ":11434",
+    "lmstudio": ":1234",
+    "llama_swap": ":8080",
+    "mtplx": ":8004",
+}
+
+
+def _port_hint(backend: str) -> str:
+    return _PORT_HINTS.get(backend, ":8000")

@@ -161,3 +161,80 @@ def test_remove_node_rewrites_config_safely(tmp_path):
     remove_node(str(path), "spare")
     site = load_and_validate(str(path))
     assert "spare" not in site.hosts
+
+
+# ── agent server + join handshake ─────────────────────────────────────
+
+
+def _run(coro):
+    import asyncio
+
+    return asyncio.run(coro)
+
+
+def test_agent_server_gates_every_endpoint_with_token():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from cuttle.agent import make_agent_app
+
+    async def go():
+        app = make_agent_app(token="t-123", fingerprint=lambda: {"os": "macos", "memory_gb": 64})
+        async with TestClient(TestServer(app)) as client:
+            r = await client.get("/fingerprint")
+            assert r.status == 401
+            r = await client.get("/fingerprint", headers={"X-Cuttle-Token": "wrong"})
+            assert r.status == 401
+            r = await client.get("/fingerprint", headers={"X-Cuttle-Token": "t-123"})
+            assert r.status == 200
+            data = await r.json()
+            assert data["os"] == "macos"
+            r = await client.get("/healthz")  # liveness probe stays open
+            assert r.status == 200
+
+    _run(go())
+
+
+def test_handle_join_verifies_token_and_dials_back(tmp_path, monkeypatch):
+    from cuttle.nodes import handle_join, issue_join_token
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cluster = tmp_path / "cluster.yaml"
+    cluster.write_text(CLUSTER)
+    token = issue_join_token()
+
+    def dial_ok(url):
+        return True
+
+    def dial_fail(url):
+        return False
+
+    body = {
+        "token": token,
+        "name": "newnode",
+        "advertise_url": "http://10.0.0.99:8100",
+        "entry": {"os": "linux", "memory_gb": 64, "backend": {"ollama": {"gateway_url": "http://127.0.0.1:11434/v1"}}},
+    }
+    code, payload = handle_join(str(cluster), body, dial_ok)
+    assert code == 200, payload
+    assert payload["slice"]["node"] == "newnode"
+    site = load_and_validate(str(cluster))
+    assert "newnode" in site.hosts
+
+    # bad token
+    code, payload = handle_join(str(cluster), {**body, "token": "cuttle-join-forged", "name": "x"}, dial_ok)
+    assert code == 401
+
+    # dial-back failure → no half-joined node
+    code, payload = handle_join(
+        str(cluster),
+        {
+            **body,
+            "token": issue_join_token(),
+            "name": "halfjoined",
+        },
+        dial_fail,
+    )
+    assert code == 503
+    assert "cannot reach" in str(payload).lower()
+    site = load_and_validate(str(cluster))
+    assert "halfjoined" not in site.hosts

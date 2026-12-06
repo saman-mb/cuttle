@@ -23,6 +23,19 @@ def build_config(site_path: str | None = None, config_path: str | None = None) -
     return render_controller(site)
 
 
+def _dial_back(url: str, timeout: float = 4.0) -> bool:
+    """Can the coordinator actually reach the agent? Enrollment only
+    counts when this returns True."""
+    from urllib.request import ProxyHandler, build_opener
+
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def make_handler(controller: Controller, site_path: str | None = None):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, payload: Any) -> None:
@@ -74,6 +87,19 @@ def make_handler(controller: Controller, site_path: str | None = None):
                     )
                 if path == "/unload-all":
                     return self._send(200, controller.unload_all())
+                if path == "/node/join":
+                    if not site_path:
+                        return self._send(400, {"error": "controller started without --site"})
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length) if length else b"{}"
+                    try:
+                        body = json.loads(raw)
+                    except ValueError:
+                        return self._send(400, {"error": "invalid JSON body"})
+                    from ..nodes import handle_join
+
+                    code, payload = handle_join(site_path, body, _dial_back)
+                    return self._send(code, payload)
                 return self._send(404, {"error": "unknown path"})
             except Exception as exc:  # noqa: BLE001
                 return self._send(500, {"error": str(exc)})

@@ -331,6 +331,107 @@ def _cmd_top(args: argparse.Namespace) -> int:
     return 0
 
 
+def _advertise_base() -> str:
+    """The URL other machines can reach this coordinator on: tailnet if
+    present, else the interface that routes to the LAN (UDP-connect trick,
+    no packets sent), else loopback."""
+    import socket
+
+    try:
+        import subprocess
+
+        ts = subprocess.run(
+            ["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=3
+        )
+        ip = ts.stdout.strip().splitlines()[0] if ts.stdout.strip() else ""
+        if ip:
+            return f"http://{ip}"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return f"http://{ip}"
+    except OSError:
+        return "http://127.0.0.1"
+
+
+def _cmd_node(args: argparse.Namespace) -> int:
+    from .daemon import resolve_cluster_path
+    from .nodes import issue_join_token, remove_node
+
+    cluster = resolve_cluster_path()
+    if not cluster and args.node_cmd != "add":
+        print("error: no cluster.yaml here and none recorded.", file=sys.stderr)
+        return 1
+
+    if args.node_cmd == "add":
+        if not cluster:
+            print(
+                "error: no cluster to enroll into — run `cuttle up --init` first.",
+                file=sys.stderr,
+            )
+            return 1
+        token = issue_join_token()
+        base = _advertise_base()
+        print("enroll the new machine with one command:")
+        print()
+        print(f"  cuttle agent join {base}:8099 --token {token} --name <node-name>")
+        print()
+        print("the token is single-use and expires in 10 minutes.")
+        return 0
+
+    if args.node_cmd == "ls":
+        from .schema import load_and_validate
+
+        site = load_and_validate(cluster)
+        print(f"cluster: {cluster}")
+        for name, host in site.hosts.items():
+            labels = host.get("labels") or {}
+            tag = f" · {', '.join(f'{k}={v}' for k, v in labels.items())}" if labels else ""
+            print(f"  {name:<16} {host.get('os', '?'):<8} {host.get('memory_gb', '?')} GB{tag}")
+        return 0
+
+    if args.node_cmd == "remove":
+        try:
+            remove_node(cluster, args.name)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"removed {args.name} (agent token is void; the machine keeps its slice)")
+        return 0
+    return 1
+
+
+def _cmd_agent(args: argparse.Namespace) -> int:
+    import asyncio
+
+    if args.agent_cmd == "join":
+        from .agent import join
+
+        code, payload = asyncio.run(
+            join(args.coordinator, token=args.token, name=args.name, port=args.port)
+        )
+        if code == 200 and payload.get("slice"):
+            from .agent import save_slice
+
+            save_slice(payload["slice"])
+            print(f"enrolled as {payload['node']} — slice saved to ~/.cuttle/agent/slice.json")
+            print(f"next: run the agent service:  cuttle agent run --token {args.token}")
+            return 0
+        print(f"join failed ({code}): {payload.get('error', payload)}", file=sys.stderr)
+        return 1
+
+    if args.agent_cmd == "run":
+        from .agent import run_agent
+
+        run_agent(token=args.token, host=args.host, port=args.port)
+        return 0
+    return 1
+
+
 def _cmd_daemon(args: argparse.Namespace) -> int:
     from .daemon import Daemon, install_service, resolve_cluster_path, uninstall_service
 
@@ -424,6 +525,27 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="show daemon children and backend health")
     p.add_argument("--cluster", help="path to cluster.yaml (default: ./cluster.yaml, then the recorded cluster)")
     p.set_defaults(func=_cmd_status)
+
+    p = sub.add_parser("node", help="manage cluster nodes")
+    nsub = p.add_subparsers(dest="node_cmd", required=True)
+    nsub.add_parser("add", help="issue a join token and print the enroll command")
+    nsub.add_parser("ls", help="list nodes (hosts) in the cluster")
+    rm = nsub.add_parser("remove", help="remove a node from cluster.yaml")
+    rm.add_argument("name", help="node name to remove")
+    p.set_defaults(func=_cmd_node)
+
+    p = sub.add_parser("agent", help="node agent: enroll and serve")
+    asub = p.add_subparsers(dest="agent_cmd", required=True)
+    join_p = asub.add_parser("join", help="enroll this machine with a coordinator")
+    join_p.add_argument("coordinator", help="coordinator URL, e.g. http://10.0.0.30:8099")
+    join_p.add_argument("--token", required=True, help="join token from `cuttle node add`")
+    join_p.add_argument("--name", required=True, help="this node's name in the cluster")
+    join_p.add_argument("--port", type=int, default=8100, help="agent listen port (default 8100)")
+    run_p = asub.add_parser("run", help="run the agent service")
+    run_p.add_argument("--token", required=True, help="the token issued at join")
+    run_p.add_argument("--host", default="0.0.0.0", help="bind address")
+    run_p.add_argument("--port", type=int, default=8100, help="listen port (default 8100)")
+    p.set_defaults(func=_cmd_agent)
 
     p = sub.add_parser("daemon", help="manage the cuttled service")
     dsub = p.add_subparsers(dest="daemon_cmd", required=True)
