@@ -435,6 +435,56 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
         .filter(|v| !v.is_null())
         .unwrap_or_else(|| json!({}));
 
+    let mut hosts_out = Map::new();
+    if let Some(site_hosts) = site.hosts_map() {
+        for (hk, hv) in site_hosts {
+            let Some(hname) = hk.as_str() else { continue };
+            let Some(hmap) = hv.as_mapping() else { continue };
+            let mut hobj = Map::new();
+            if let Some(os) = opt_yaml_str(hmap, "os") {
+                hobj.insert("os".into(), json!(os));
+            }
+            if let Some(chip) = opt_yaml_str(hmap, "chip") {
+                hobj.insert("chip".into(), json!(chip));
+            }
+            if let Some(gpu) = opt_yaml_str(hmap, "gpu") {
+                hobj.insert("gpu".into(), json!(gpu));
+            }
+            if let Some(mem) = hmap.get(YamlValue::from("memory_gb")).map(yaml_to_json) {
+                hobj.insert("memory_gb".into(), mem);
+            }
+            if let Some(ceil) = hmap.get(YamlValue::from("ceiling_gb")).map(yaml_to_json) {
+                hobj.insert("ceiling_gb".into(), ceil);
+            }
+            let mut is_local = false;
+            let mut address: Option<String> = None;
+            if let Some(bmap) = hmap
+                .get(YamlValue::from("backend"))
+                .and_then(|v| v.as_mapping())
+            {
+                for (_, bv) in bmap {
+                    let Some(bm) = bv.as_mapping() else { continue };
+                    let url_str = opt_yaml_str(bm, "control_url")
+                        .or_else(|| opt_yaml_str(bm, "gateway_url"));
+                    if let Some(u) = url_str {
+                        if let Some(host_part) = extract_url_host(&u) {
+                            if matches!(host_part.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
+                                is_local = true;
+                            } else if address.is_none() {
+                                address = Some(host_part);
+                            }
+                        }
+                    }
+                }
+            }
+            hobj.insert("is_local".into(), json!(is_local));
+            if let Some(addr) = address {
+                hobj.insert("address".into(), json!(addr));
+            }
+            hosts_out.insert(hname.to_string(), JsonValue::Object(hobj));
+        }
+    }
+
     Ok(json!({
         "idle_minutes": idle_minutes,
         "headroom_gb": headroom_gb,
@@ -442,8 +492,24 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
         "preflight": preflight,
         "wait_ms": wait_ms,
         "tiers": tiers,
+        "hosts": JsonValue::Object(hosts_out),
         "models": JsonValue::Object(models),
     }))
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let authority = rest.split('/').next()?;
+    let host = if authority.starts_with('[') {
+        authority.strip_prefix('[')?.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 pub fn render_opencode(site: &Site) -> JsonValue {

@@ -1,0 +1,180 @@
+use axum::{
+    body::Body,
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Router,
+};
+use cuttle::router::{create_app, TelemetryStore};
+use futures_util::stream;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+#[test]
+fn sse_stream_lifecycle_and_drop_cleanup() {
+    let store = Arc::new(TelemetryStore::with_stats_path(None));
+    let mut tracker = store.begin_stream("qwen4-35b", "studio", Some("normal".into()));
+    tracker.set_sse(true);
+
+    let snap_prefill = store.snapshot();
+    assert_eq!(snap_prefill["active_count"], 1);
+    assert_eq!(snap_prefill["active_streams"][0]["phase"], "prefill");
+
+    std::thread::sleep(Duration::from_millis(20));
+    tracker.on_chunk(
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+    );
+    std::thread::sleep(Duration::from_millis(65));
+    tracker.on_chunk(
+        b"data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+    );
+
+    let snap_streaming = store.snapshot();
+    assert_eq!(snap_streaming["active_streams"][0]["phase"], "streaming");
+    assert_eq!(snap_streaming["active_streams"][0]["completion_tokens"], 2);
+    assert!(snap_streaming["models"]["qwen4-35b"]["live_tps"].as_f64().is_some());
+
+    tracker.finish(200);
+    let snap_done = store.snapshot();
+    assert_eq!(snap_done["active_count"], 0);
+    assert_eq!(snap_done["recent_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(snap_done["models"]["qwen4-35b"]["requests"], 1);
+
+    // Abrupt drop removes stream immediately without leaking active_count
+    {
+        let mut aborted = store.begin_stream("qwen4-35b", "studio", None);
+        aborted.set_sse(true);
+        aborted.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        assert_eq!(store.snapshot()["active_count"], 1);
+    }
+    let after_drop = store.snapshot();
+    assert_eq!(after_drop["active_count"], 0);
+    assert_eq!(after_drop["recent_requests"][0]["status"], 499);
+}
+
+#[test]
+fn multi_node_historic_avg_max_and_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let stats_path = tmp.path().join("stats.json");
+
+    {
+        let store = Arc::new(TelemetryStore::with_stats_path(Some(stats_path.clone())));
+
+        // Fast studio run (>= 8 tokens to qualify for peak)
+        let mut t1 = store.begin_stream("qwen4-35b", "studio", Some("normal".into()));
+        t1.set_sse(true);
+        t1.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
+        std::thread::sleep(Duration::from_millis(70));
+        for _ in 0..15 {
+            t1.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n");
+        }
+        t1.finish(200);
+
+        // Slower framework run
+        let mut t2 = store.begin_stream("qwen4-35b", "framework", Some("normal".into()));
+        t2.set_sse(true);
+        t2.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
+        std::thread::sleep(Duration::from_millis(160));
+        for _ in 0..9 {
+            t2.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"y\"}}]}\n\n");
+        }
+        t2.finish(200);
+
+        let snap = store.snapshot();
+        let m = &snap["models"]["qwen4-35b"];
+        assert_eq!(m["requests"], 2);
+        assert_eq!(m["max_tps_node"], "studio");
+        assert!(m["nodes"]["studio"]["avg_tps"].as_f64().unwrap() > m["nodes"]["framework"]["avg_tps"].as_f64().unwrap());
+        assert!(m["nodes"]["studio"]["max_tps"].as_f64().unwrap() > m["nodes"]["framework"]["max_tps"].as_f64().unwrap());
+    }
+
+    assert!(stats_path.exists());
+    let reloaded = TelemetryStore::with_stats_path(Some(stats_path));
+    let snap2 = reloaded.snapshot();
+    let m2 = &snap2["models"]["qwen4-35b"];
+    assert_eq!(m2["requests"], 2);
+    assert_eq!(m2["max_tps_node"], "studio");
+    assert!(m2["nodes"]["framework"]["max_tps"].as_f64().is_some());
+}
+
+#[tokio::test]
+async fn http_router_streams_sse_and_exposes_telemetry() {
+    let mock_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let chunks = vec![
+                Ok::<_, Infallible>(axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n",
+                )),
+                Ok::<_, Infallible>(axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\ndata: [DONE]\n\n",
+                )),
+            ];
+            let body = Body::from_stream(stream::iter(chunks));
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+                .into_response()
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, mock_upstream).await;
+    });
+
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+    let cfg = json!({
+        "controller_url": "http://127.0.0.1:8099",
+        "decisioning_url": "",
+        "decisioning_model": "",
+        "tier_order": ["normal"],
+        "tiers": {"normal": ["test-model"]},
+        "criteria": {"normal": "routine"},
+        "default_tier": "normal",
+        "wait_ms": {"default": 0},
+        "model_nodes": {"test-model": "studio"},
+    });
+    let (app, _) = create_app(cfg, format!("http://127.0.0.1:{up_port}"), 0, None);
+    let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_port = r_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(r_listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let chat_resp = client
+        .post(format!("http://127.0.0.1:{r_port}/v1/chat/completions"))
+        .json(&json!({
+            "model": "test-model",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    let _body_text = chat_resp.text().await.unwrap();
+
+    // Small settle so stream drop finishes on server
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let tel: Value = client
+        .get(format!("http://127.0.0.1:{r_port}/telemetry"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(tel["active_count"], 0);
+    assert_eq!(tel["models"]["test-model"]["requests"], 1);
+    assert_eq!(tel["models"]["test-model"]["cache_hit_pct"], 80.0);
+    assert!(tel["models"]["test-model"]["nodes"]["studio"].is_object());
+}

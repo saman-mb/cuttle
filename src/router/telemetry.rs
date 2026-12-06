@@ -1,0 +1,820 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_RECENT_REQUESTS: usize = 50;
+const MAX_SPARKLINE_POINTS: usize = 60;
+const MAX_TTFT_SAMPLES: usize = 100;
+const LIVE_WINDOW: Duration = Duration::from_secs(2);
+const MIN_DECODE_SECS: f64 = 0.05;
+const MAX_JSON_ACCUM_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamPhase {
+    Prefill,
+    Streaming,
+}
+
+impl StreamPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StreamPhase::Prefill => "prefill",
+            StreamPhase::Streaming => "streaming",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveStream {
+    pub id: u64,
+    pub model: String,
+    pub node: String,
+    pub tier: Option<String>,
+    pub started_at: Instant,
+    pub started_ts: f64,
+    pub first_token_at: Option<Instant>,
+    pub phase: StreamPhase,
+    pub completion_tokens: u64,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub recent_ticks: VecDeque<(Instant, u64)>,
+}
+
+impl ActiveStream {
+    pub fn live_tps(&self, now: Instant) -> Option<f64> {
+        let ft = self.first_token_at?;
+        if self.completion_tokens == 0 {
+            return None;
+        }
+        let cutoff = now.checked_sub(LIVE_WINDOW).unwrap_or(ft);
+        let window_ticks: Vec<(Instant, u64)> = self
+            .recent_ticks
+            .iter()
+            .copied()
+            .filter(|(t, _)| *t >= cutoff)
+            .collect();
+        if window_ticks.len() >= 2 {
+            let (first_t, first_c) = window_ticks[0];
+            let (last_t, last_c) = *window_ticks.last().unwrap();
+            let dt = last_t.duration_since(first_t).as_secs_f64();
+            let dc = last_c.saturating_sub(first_c);
+            if dt >= 0.05 && dc > 0 {
+                return Some((dc as f64) / dt);
+            }
+        }
+        let decode_secs = now.duration_since(ft).as_secs_f64();
+        if decode_secs >= MIN_DECODE_SECS {
+            Some((self.completion_tokens as f64) / decode_secs)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentRequest {
+    pub id: u64,
+    pub ts: f64,
+    pub model: String,
+    pub node: String,
+    pub tier: Option<String>,
+    pub ttft_ms: Option<f64>,
+    pub duration_ms: f64,
+    pub tps: Option<f64>,
+    pub completion_tokens: u64,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub status: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeHistoricStats {
+    pub requests: u64,
+    pub total_completion_tokens: u64,
+    pub total_decode_secs: f64,
+    pub max_tps: f64,
+    pub max_tps_ts: f64,
+    pub last_tps: Option<f64>,
+    pub total_prompt_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub ttft_sum_ms: f64,
+    pub ttft_count: u64,
+    pub avg_ttft_ms: Option<f64>,
+    pub last_active_ts: f64,
+    pub tps_history: VecDeque<f64>,
+    #[serde(skip)]
+    pub ttft_samples_ms: VecDeque<f64>,
+}
+
+impl NodeHistoricStats {
+    pub fn avg_tps(&self) -> Option<f64> {
+        if self.total_decode_secs > 0.0 && self.total_completion_tokens > 0 {
+            Some((self.total_completion_tokens as f64) / self.total_decode_secs)
+        } else {
+            None
+        }
+    }
+
+    pub fn cache_hit_pct(&self) -> Option<f64> {
+        if self.total_prompt_tokens > 0 && self.total_cached_tokens > 0 {
+            Some(((self.total_cached_tokens as f64) / (self.total_prompt_tokens as f64)) * 100.0)
+        } else if self.total_prompt_tokens > 0 {
+            Some(0.0)
+        } else {
+            None
+        }
+    }
+
+    pub fn record_completion(
+        &mut self,
+        ts: f64,
+        completion_tokens: u64,
+        decode_secs: Option<f64>,
+        ttft_ms: Option<f64>,
+        prompt_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+    ) -> Option<f64> {
+        self.requests += 1;
+        self.last_active_ts = ts;
+        if let Some(p) = prompt_tokens {
+            self.total_prompt_tokens += p;
+        }
+        if let Some(c) = cached_tokens {
+            self.total_cached_tokens += c;
+        }
+        if let Some(ttft) = ttft_ms {
+            self.ttft_sum_ms += ttft;
+            self.ttft_count += 1;
+            self.avg_ttft_ms = Some(self.ttft_sum_ms / (self.ttft_count as f64));
+            self.ttft_samples_ms.push_back(ttft);
+            while self.ttft_samples_ms.len() > MAX_TTFT_SAMPLES {
+                self.ttft_samples_ms.pop_front();
+            }
+        }
+
+        let mut req_tps = None;
+        if completion_tokens > 0 {
+            if let Some(d_secs) = decode_secs.filter(|d| *d >= MIN_DECODE_SECS) {
+                let tps = (completion_tokens as f64) / d_secs;
+                self.total_completion_tokens += completion_tokens;
+                self.total_decode_secs += d_secs;
+                self.last_tps = Some(tps);
+                req_tps = Some(tps);
+
+                let qualify_peak =
+                    completion_tokens >= 8 || (self.max_tps == 0.0 && completion_tokens >= 2);
+                if qualify_peak && tps > self.max_tps {
+                    self.max_tps = tps;
+                    self.max_tps_ts = ts;
+                }
+
+                self.tps_history.push_back(tps);
+                while self.tps_history.len() > MAX_SPARKLINE_POINTS {
+                    self.tps_history.pop_front();
+                }
+            }
+        }
+        req_tps
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedStats {
+    pub version: u32,
+    pub models: HashMap<String, HashMap<String, NodeHistoricStats>>,
+}
+
+impl Default for PersistedStats {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            models: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct TelemetryInner {
+    next_id: u64,
+    active: Vec<ActiveStream>,
+    recent: VecDeque<RecentRequest>,
+    historic: PersistedStats,
+    cluster_buckets: VecDeque<(u64, f64)>,
+}
+
+pub struct TelemetryStore {
+    inner: Mutex<TelemetryInner>,
+    stats_path: Option<PathBuf>,
+}
+
+impl TelemetryStore {
+    pub fn new_default() -> Self {
+        let path = resolve_stats_path();
+        Self::with_stats_path(path)
+    }
+
+    pub fn with_stats_path(stats_path: Option<PathBuf>) -> Self {
+        let historic = stats_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<PersistedStats>(&s).ok())
+            .unwrap_or_default();
+        Self {
+            inner: Mutex::new(TelemetryInner {
+                next_id: 1,
+                active: Vec::new(),
+                recent: VecDeque::new(),
+                historic,
+                cluster_buckets: VecDeque::new(),
+            }),
+            stats_path,
+        }
+    }
+
+    pub fn begin_stream(
+        self: &Arc<Self>,
+        model: impl Into<String>,
+        node: impl Into<String>,
+        tier: Option<String>,
+    ) -> StreamTracker {
+        let now = Instant::now();
+        let ts = now_ts();
+        let mut guard = self.inner.lock().unwrap();
+        let id = guard.next_id;
+        guard.next_id += 1;
+        guard.active.push(ActiveStream {
+            id,
+            model: model.into(),
+            node: node.into(),
+            tier,
+            started_at: now,
+            started_ts: ts,
+            first_token_at: None,
+            phase: StreamPhase::Prefill,
+            completion_tokens: 0,
+            prompt_tokens: None,
+            cached_tokens: None,
+            recent_ticks: VecDeque::new(),
+        });
+        StreamTracker {
+            id,
+            store: Arc::clone(self),
+            line_buf: Vec::new(),
+            json_buf: Vec::new(),
+            is_sse: None,
+            finished: false,
+        }
+    }
+
+    fn record_bucket(buckets: &mut VecDeque<(u64, f64)>, sec: u64, tps: f64) {
+        if let Some((last_sec, last_val)) = buckets.back_mut() {
+            if *last_sec == sec {
+                if tps > *last_val {
+                    *last_val = tps;
+                }
+                return;
+            }
+        }
+        buckets.push_back((sec, tps));
+        let min_sec = sec.saturating_sub(MAX_SPARKLINE_POINTS as u64 + 5);
+        while buckets.front().is_some_and(|(s, _)| *s < min_sec) {
+            buckets.pop_front();
+        }
+    }
+
+    fn update_stream(&self, id: u64, delta_tokens: u64, usage: Option<UsageCounts>) {
+        let now = Instant::now();
+        let now_s = now_unix_sec();
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(st) = guard.active.iter_mut().find(|s| s.id == id) {
+            if delta_tokens > 0 {
+                if st.first_token_at.is_none() {
+                    st.first_token_at = Some(now);
+                    st.phase = StreamPhase::Streaming;
+                }
+                st.completion_tokens += delta_tokens;
+                st.recent_ticks.push_back((now, st.completion_tokens));
+                let cutoff = now.checked_sub(LIVE_WINDOW).unwrap_or(st.started_at);
+                while st.recent_ticks.front().is_some_and(|(t, _)| *t < cutoff) {
+                    if st.recent_ticks.len() <= 2 {
+                        break;
+                    }
+                    st.recent_ticks.pop_front();
+                }
+            }
+            if let Some(u) = usage {
+                if let Some(c) = u.completion_tokens {
+                    st.completion_tokens = c;
+                    if c > 0 && st.first_token_at.is_none() {
+                        st.first_token_at = Some(now);
+                        st.phase = StreamPhase::Streaming;
+                    }
+                }
+                if let Some(p) = u.prompt_tokens {
+                    st.prompt_tokens = Some(p);
+                }
+                if let Some(cached) = u.cached_tokens {
+                    st.cached_tokens = Some(cached);
+                }
+            }
+        }
+        let cluster_tps: f64 = guard
+            .active
+            .iter()
+            .filter_map(|s| s.live_tps(now))
+            .sum();
+        if cluster_tps > 0.0 {
+            Self::record_bucket(&mut guard.cluster_buckets, now_s, cluster_tps);
+        }
+    }
+
+    fn finish_stream(&self, id: u64, status: u16) {
+        let now = Instant::now();
+        let ts = now_ts();
+        let now_s = now_unix_sec();
+        let persisted_snapshot: Option<String>;
+        {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(pos) = guard.active.iter().position(|s| s.id == id) else {
+                return;
+            };
+            let st = guard.active.remove(pos);
+            let duration_ms = now.duration_since(st.started_at).as_secs_f64() * 1000.0;
+            let ttft_ms = st
+                .first_token_at
+                .map(|ft| ft.duration_since(st.started_at).as_secs_f64() * 1000.0);
+            let decode_secs = match st.first_token_at {
+                Some(ft) => Some(now.duration_since(ft).as_secs_f64()),
+                None if st.completion_tokens > 0 => Some(now.duration_since(st.started_at).as_secs_f64()),
+                None => None,
+            };
+
+            let req_tps = if status < 400 {
+                let model_map = guard.historic.models.entry(st.model.clone()).or_default();
+                let node_stats = model_map.entry(st.node.clone()).or_default();
+                node_stats.record_completion(
+                    ts,
+                    st.completion_tokens,
+                    decode_secs,
+                    ttft_ms,
+                    st.prompt_tokens,
+                    st.cached_tokens,
+                )
+            } else {
+                None
+            };
+
+            if let Some(tps) = req_tps {
+                Self::record_bucket(&mut guard.cluster_buckets, now_s, tps);
+            }
+
+            guard.recent.push_front(RecentRequest {
+                id: st.id,
+                ts,
+                model: st.model,
+                node: st.node,
+                tier: st.tier,
+                ttft_ms: ttft_ms.map(round1),
+                duration_ms: round1(duration_ms),
+                tps: req_tps.map(round1),
+                completion_tokens: st.completion_tokens,
+                prompt_tokens: st.prompt_tokens,
+                cached_tokens: st.cached_tokens,
+                status,
+            });
+            while guard.recent.len() > MAX_RECENT_REQUESTS {
+                guard.recent.pop_back();
+            }
+
+            persisted_snapshot = self
+                .stats_path
+                .as_ref()
+                .and_then(|_| serde_json::to_string_pretty(&guard.historic).ok());
+        }
+
+        if let (Some(path), Some(json_str)) = (&self.stats_path, persisted_snapshot) {
+            let _ = write_atomic(path, json_str.as_bytes());
+        }
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let now = Instant::now();
+        let now_s = now_unix_sec();
+        let ts = now_ts();
+        let mut guard = self.inner.lock().unwrap();
+
+        let mut active_streams = Vec::with_capacity(guard.active.len());
+        let mut per_model_live: HashMap<String, (u64, f64, Option<StreamPhase>)> = HashMap::new();
+        let mut cluster_live_tps = 0.0_f64;
+
+        for st in &guard.active {
+            let live_tps = st.live_tps(now);
+            let tps_val = live_tps.unwrap_or(0.0);
+            cluster_live_tps += tps_val;
+            let entry = per_model_live
+                .entry(st.model.clone())
+                .or_insert((0, 0.0, None));
+            entry.0 += 1;
+            entry.1 += tps_val;
+            entry.2 = Some(match entry.2 {
+                Some(StreamPhase::Streaming) => StreamPhase::Streaming,
+                _ => st.phase,
+            });
+
+            active_streams.push(json!({
+                "id": st.id,
+                "model": st.model,
+                "node": st.node,
+                "tier": st.tier,
+                "phase": st.phase.as_str(),
+                "elapsed_ms": round1(now.duration_since(st.started_at).as_secs_f64() * 1000.0),
+                "ttft_ms": st.first_token_at.map(|ft| round1(ft.duration_since(st.started_at).as_secs_f64() * 1000.0)),
+                "live_tps": live_tps.map(round1),
+                "completion_tokens": st.completion_tokens,
+            }));
+        }
+
+        if cluster_live_tps > 0.0 {
+            Self::record_bucket(&mut guard.cluster_buckets, now_s, cluster_live_tps);
+        }
+
+        let start_sec = now_s.saturating_sub((MAX_SPARKLINE_POINTS as u64).saturating_sub(1));
+        let cluster_tps_history: Vec<u64> = (start_sec..=now_s)
+            .map(|sec| {
+                guard
+                    .cluster_buckets
+                    .iter()
+                    .find(|(s, _)| *s == sec)
+                    .map(|(_, v)| v.round() as u64)
+                    .unwrap_or(0)
+            })
+            .collect();
+
+        let recent_requests: Vec<Value> = guard
+            .recent
+            .iter()
+            .take(30)
+            .map(|r| {
+                let cache_hit_pct = match (r.prompt_tokens, r.cached_tokens) {
+                    (Some(p), Some(c)) if p > 0 => Some(round1((c as f64 / p as f64) * 100.0)),
+                    _ => None,
+                };
+                json!({
+                    "id": r.id,
+                    "ts": r.ts,
+                    "model": r.model,
+                    "node": r.node,
+                    "tier": r.tier,
+                    "ttft_ms": r.ttft_ms,
+                    "duration_ms": r.duration_ms,
+                    "tps": r.tps,
+                    "completion_tokens": r.completion_tokens,
+                    "prompt_tokens": r.prompt_tokens,
+                    "cached_tokens": r.cached_tokens,
+                    "cache_hit_pct": cache_hit_pct,
+                    "status": r.status,
+                })
+            })
+            .collect();
+
+        let mut all_model_names: Vec<String> = guard.historic.models.keys().cloned().collect();
+        for name in per_model_live.keys() {
+            if !all_model_names.contains(name) {
+                all_model_names.push(name.clone());
+            }
+        }
+        all_model_names.sort();
+
+        let mut models_out = Map::new();
+        for name in all_model_names {
+            let live_entry = per_model_live.get(&name).cloned();
+            let node_map = guard.historic.models.get(&name);
+
+            let mut total_reqs = 0_u64;
+            let mut total_comp_tokens = 0_u64;
+            let mut total_decode_secs = 0.0_f64;
+            let mut total_prompt_tokens = 0_u64;
+            let mut total_cached_tokens = 0_u64;
+            let mut global_max_tps = 0.0_f64;
+            let mut max_tps_node: Option<String> = None;
+            let mut ttft_samples: Vec<f64> = Vec::new();
+            let mut ttft_sum = 0.0_f64;
+            let mut ttft_cnt = 0_u64;
+            let mut history: Vec<u64> = Vec::new();
+            let mut nodes_out = Map::new();
+
+            if let Some(nmap) = node_map {
+                let mut node_keys: Vec<&String> = nmap.keys().collect();
+                node_keys.sort();
+                for nkey in node_keys {
+                    let ns = &nmap[nkey];
+                    total_reqs += ns.requests;
+                    total_comp_tokens += ns.total_completion_tokens;
+                    total_decode_secs += ns.total_decode_secs;
+                    total_prompt_tokens += ns.total_prompt_tokens;
+                    total_cached_tokens += ns.total_cached_tokens;
+                    ttft_sum += ns.ttft_sum_ms;
+                    ttft_cnt += ns.ttft_count;
+                    ttft_samples.extend(ns.ttft_samples_ms.iter().copied());
+                    if ns.max_tps > global_max_tps {
+                        global_max_tps = ns.max_tps;
+                        max_tps_node = Some(nkey.clone());
+                    }
+                    if history.is_empty() {
+                        history = ns.tps_history.iter().map(|v| v.round() as u64).collect();
+                    } else {
+                        for v in &ns.tps_history {
+                            history.push(v.round() as u64);
+                        }
+                    }
+
+                    let node_p50 = percentile(&ns.ttft_samples_ms.iter().copied().collect::<Vec<_>>(), 0.5)
+                        .or(ns.avg_ttft_ms);
+                    nodes_out.insert(
+                        nkey.clone(),
+                        json!({
+                            "requests": ns.requests,
+                            "avg_tps": ns.avg_tps().map(round1),
+                            "max_tps": if ns.max_tps > 0.0 { Some(round1(ns.max_tps)) } else { None },
+                            "max_tps_ts": ns.max_tps_ts,
+                            "last_tps": ns.last_tps.map(round1),
+                            "ttft_p50_ms": node_p50.map(round1),
+                            "completion_tokens": ns.total_completion_tokens,
+                            "cache_hit_pct": ns.cache_hit_pct().map(round1),
+                        }),
+                    );
+                }
+            }
+
+            if let Some((_, tps, _)) = live_entry {
+                if tps > 0.0 {
+                    history.push(tps.round() as u64);
+                }
+            }
+            if history.len() > MAX_SPARKLINE_POINTS {
+                history = history.split_off(history.len() - MAX_SPARKLINE_POINTS);
+            }
+
+            let avg_tps = if total_decode_secs > 0.0 && total_comp_tokens > 0 {
+                Some(round1(total_comp_tokens as f64 / total_decode_secs))
+            } else {
+                None
+            };
+            let cache_hit_pct = if total_prompt_tokens > 0 {
+                Some(round1(
+                    (total_cached_tokens as f64 / total_prompt_tokens as f64) * 100.0,
+                ))
+            } else {
+                None
+            };
+            let fallback_avg_ttft = if ttft_cnt > 0 {
+                Some(ttft_sum / ttft_cnt as f64)
+            } else {
+                None
+            };
+            let ttft_p50_ms = percentile(&ttft_samples, 0.50).or(fallback_avg_ttft).map(round1);
+            let ttft_p95_ms = percentile(&ttft_samples, 0.95).or(fallback_avg_ttft).map(round1);
+
+            models_out.insert(
+                name,
+                json!({
+                    "active_streams": live_entry.as_ref().map(|e| e.0).unwrap_or(0),
+                    "live_tps": live_entry.as_ref().and_then(|e| if e.1 > 0.0 { Some(round1(e.1)) } else { None }),
+                    "phase": live_entry.as_ref().and_then(|e| e.2.map(|p| p.as_str())),
+                    "avg_tps": avg_tps,
+                    "max_tps": if global_max_tps > 0.0 { Some(round1(global_max_tps)) } else { None },
+                    "max_tps_node": max_tps_node,
+                    "ttft_p50_ms": ttft_p50_ms,
+                    "ttft_p95_ms": ttft_p95_ms,
+                    "requests": total_reqs,
+                    "completion_tokens": total_comp_tokens,
+                    "prompt_tokens": total_prompt_tokens,
+                    "cached_tokens": total_cached_tokens,
+                    "cache_hit_pct": cache_hit_pct,
+                    "tps_history": history,
+                    "nodes": Value::Object(nodes_out),
+                }),
+            );
+        }
+
+        json!({
+            "ts": ts,
+            "active_count": guard.active.len(),
+            "cluster_live_tps": round1(cluster_live_tps),
+            "cluster_tps_history": cluster_tps_history,
+            "active_streams": active_streams,
+            "recent_requests": recent_requests,
+            "models": Value::Object(models_out),
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct UsageCounts {
+    completion_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+}
+
+pub struct StreamTracker {
+    id: u64,
+    store: Arc<TelemetryStore>,
+    line_buf: Vec<u8>,
+    json_buf: Vec<u8>,
+    is_sse: Option<bool>,
+    finished: bool,
+}
+
+impl StreamTracker {
+    pub fn set_sse(&mut self, sse: bool) {
+        self.is_sse = Some(sse);
+    }
+
+    pub fn on_chunk(&mut self, chunk: &[u8]) {
+        if self.finished || chunk.is_empty() {
+            return;
+        }
+        let sse = self.is_sse.unwrap_or_else(|| {
+            chunk.starts_with(b"data:") || chunk.windows(6).any(|w| w == b"\ndata:")
+        });
+        if sse {
+            self.on_sse_chunk(chunk);
+        } else if self.json_buf.len() < MAX_JSON_ACCUM_BYTES {
+            let take = chunk.len().min(MAX_JSON_ACCUM_BYTES - self.json_buf.len());
+            self.json_buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+
+    pub fn on_sse_chunk(&mut self, bytes: &[u8]) {
+        self.line_buf.extend_from_slice(bytes);
+        while let Some(pos) = self.line_buf.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = self.line_buf.drain(..=pos).collect();
+            if line.ends_with(b"\n") {
+                line.pop();
+            }
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+            if let Ok(s) = std::str::from_utf8(&line) {
+                self.process_sse_line(s);
+            }
+        }
+    }
+
+    fn process_sse_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        let Some(payload) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+
+        let mut delta_tokens = 0_u64;
+        if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+            if let Some(delta) = choice.get("delta") {
+                let text_chars = delta
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0)
+                    + delta
+                        .get("reasoning_content")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                if text_chars > 0 {
+                    delta_tokens = if text_chars <= 8 {
+                        1
+                    } else {
+                        (text_chars as u64).div_ceil(4)
+                    };
+                } else if delta
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    delta_tokens = 1;
+                }
+            }
+        }
+        let usage = extract_usage(&val);
+        if delta_tokens > 0 || usage.is_some() {
+            self.store.update_stream(self.id, delta_tokens, usage);
+        }
+    }
+
+    pub fn on_json_response(&mut self, bytes: &[u8]) {
+        let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+            return;
+        };
+        if let Some(usage) = extract_usage(&val) {
+            self.store.update_stream(self.id, 0, Some(usage));
+        }
+    }
+
+    pub fn finish(mut self, status: u16) {
+        self.finalize(status);
+    }
+
+    fn finalize(&mut self, status: u16) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if !self.line_buf.is_empty() {
+            let rem = std::mem::take(&mut self.line_buf);
+            if let Ok(s) = std::str::from_utf8(&rem) {
+                self.process_sse_line(s);
+            }
+        }
+        if !self.json_buf.is_empty() {
+            let buf = std::mem::take(&mut self.json_buf);
+            self.on_json_response(&buf);
+        }
+        self.store.finish_stream(self.id, status);
+    }
+}
+
+impl Drop for StreamTracker {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finalize(499);
+        }
+    }
+}
+
+fn extract_usage(val: &Value) -> Option<UsageCounts> {
+    let usage = val.get("usage")?.as_object()?;
+    let completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_u64());
+    let prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_u64());
+    let cached_tokens = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_u64()));
+    Some(UsageCounts {
+        completion_tokens,
+        prompt_tokens,
+        cached_tokens,
+    })
+}
+
+fn resolve_stats_path() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("CUTTLE_STATS_PATH") {
+        let trimmed = v.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    dirs::home_dir().map(|h| h.join(".cuttle").join("stats.json"))
+}
+
+fn write_atomic(path: &PathBuf, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn now_ts() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn now_unix_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn percentile(samples: &[f64], p: f64) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
+    sorted.get(idx).copied()
+}

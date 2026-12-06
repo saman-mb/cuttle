@@ -7,7 +7,7 @@ use axum::{
     routing::{any, get, post},
     Json, Router as AxumRouter,
 };
-use futures_util::TryStreamExt;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ use tokio::sync::RwLock;
 
 use crate::daemon::shutdown_signal;
 use crate::router::config::routing_config;
+use crate::router::telemetry::{StreamTracker, TelemetryStore};
 use crate::schema::load_and_validate;
 
 pub const HEAVY_KEYWORDS: &[&str] = &[
@@ -49,9 +50,17 @@ pub struct RouterConfig {
     pub default_tier: String,
     pub wait_ms: HashMap<String, u64>,
     pub fail_open: bool,
+    pub model_nodes: HashMap<String, String>,
 }
 
 impl RouterConfig {
+    pub fn node_for(&self, model: &str) -> String {
+        self.model_nodes
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
     pub fn from_value(v: &Value) -> Self {
         let env_str = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
         let val_str = |k: &str| {
@@ -135,6 +144,16 @@ impl RouterConfig {
             })
             .unwrap_or_default();
 
+        let model_nodes = v
+            .get("model_nodes")
+            .and_then(|x| x.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| Some((k.clone(), val.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Self {
             controller_url,
             decisioning_url,
@@ -150,6 +169,7 @@ impl RouterConfig {
                 .get("fail_open")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(true),
+            model_nodes,
         }
     }
 }
@@ -174,10 +194,20 @@ pub struct RouterService {
     preflight_latencies: Mutex<Vec<f64>>,
     decisioning_state: Mutex<Option<String>>,
     pub decision_log_path: PathBuf,
+    pub telemetry: Arc<TelemetryStore>,
 }
 
 impl RouterService {
     pub fn new(config: Value, litellm_url: impl Into<String>, port: u16) -> Self {
+        Self::with_telemetry(config, litellm_url, port, Arc::new(TelemetryStore::new_default()))
+    }
+
+    pub fn with_telemetry(
+        config: Value,
+        litellm_url: impl Into<String>,
+        port: u16,
+        telemetry: Arc<TelemetryStore>,
+    ) -> Self {
         let api_client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
@@ -205,6 +235,7 @@ impl RouterService {
             preflight_latencies: Mutex::new(Vec::new()),
             decisioning_state: Mutex::new(None),
             decision_log_path: log_path,
+            telemetry,
         }
     }
 
@@ -610,6 +641,10 @@ async fn handle_healthz(State(st): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(st.router.health().await))
 }
 
+async fn handle_telemetry(State(st): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(st.router.telemetry.snapshot()))
+}
+
 async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
     let Some(site_path) = &st.site_path else {
         return (
@@ -631,6 +666,7 @@ async fn forward_chat(
     body: &Value,
     router: &RouterService,
     extra_headers: Option<&[(&str, &str)]>,
+    tracker: Option<StreamTracker>,
 ) -> Response {
     let url = format!("{}/v1/chat/completions", router.litellm_url);
     let mut req = router
@@ -645,24 +681,36 @@ async fn forward_chat(
             req = req.header(*k, *v);
         }
     }
-    stream_upstream_response(req.json(body).send().await, extra_headers).await
+    stream_upstream_response(req.json(body).send().await, extra_headers, tracker).await
 }
 
 async fn stream_upstream_response(
     upstream_res: Result<reqwest::Response, reqwest::Error>,
     extra_headers: Option<&[(&str, &str)]>,
+    mut tracker: Option<StreamTracker>,
 ) -> Response {
     let upstream = match upstream_res {
         Ok(r) => r,
         Err(e) => {
+            if let Some(t) = tracker.take() {
+                t.finish(StatusCode::BAD_GATEWAY.as_u16());
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": { "message": format!("upstream error: {e}") } })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let is_sse = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    if let Some(t) = tracker.as_mut() {
+        t.set_sse(is_sse);
+    }
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream.headers() {
         let lower = k.as_str().to_ascii_lowercase();
@@ -681,9 +729,32 @@ async fn stream_upstream_response(
             }
         }
     }
-    let stream = upstream
-        .bytes_stream()
-        .map_err(std::io::Error::other);
+    let status_u16 = status.as_u16();
+    let stream = futures_util::stream::unfold(
+        (upstream.bytes_stream(), tracker, status_u16),
+        |(mut inner, mut trk, st)| async move {
+            match inner.next().await {
+                Some(Ok(bytes)) => {
+                    if let Some(t) = trk.as_mut() {
+                        t.on_chunk(&bytes);
+                    }
+                    Some((Ok::<_, std::io::Error>(bytes), (inner, trk, st)))
+                }
+                Some(Err(e)) => {
+                    if let Some(t) = trk.take() {
+                        t.finish(StatusCode::BAD_GATEWAY.as_u16());
+                    }
+                    Some((Err(std::io::Error::other(e)), (inner, None, st)))
+                }
+                None => {
+                    if let Some(t) = trk.take() {
+                        t.finish(st);
+                    }
+                    None
+                }
+            }
+        },
+    );
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
@@ -704,7 +775,13 @@ async fn handle_chat_completions(
 
     if model != "auto" {
         st.router.counters.lock().unwrap().passthrough += 1;
-        return forward_chat(&headers, &body, &st.router, None).await;
+        let node = st.router.config.read().await.node_for(&model);
+        let tracker = if model.is_empty() {
+            None
+        } else {
+            Some(st.router.telemetry.begin_stream(model, node, None))
+        };
+        return forward_chat(&headers, &body, &st.router, None, tracker).await;
     }
 
     st.router.counters.lock().unwrap().auto_routed += 1;
@@ -732,7 +809,16 @@ async fn handle_chat_completions(
     }
     st.router
         .log_decision(&prompt, &tier, &resolved, "ensure", &[]);
-    forward_chat(&headers, &body, &st.router, Some(&[("x-served-model", &resolved)])).await
+    let node = st.router.config.read().await.node_for(&resolved);
+    let tracker = Some(st.router.telemetry.begin_stream(resolved.clone(), node, Some(tier)));
+    forward_chat(
+        &headers,
+        &body,
+        &st.router,
+        Some(&[("x-served-model", &resolved)]),
+        tracker,
+    )
+    .await
 }
 
 async fn handle_passthrough(
@@ -758,7 +844,7 @@ async fn handle_passthrough(
     if matches!(method, Method::POST | Method::PUT | Method::PATCH) && !body.is_empty() {
         req = req.body(body.to_vec());
     }
-    stream_upstream_response(req.send().await, None).await
+    stream_upstream_response(req.send().await, None, None).await
 }
 
 pub fn create_app(
@@ -775,6 +861,7 @@ pub fn create_app(
     let app = AxumRouter::new()
         .route("/route", post(handle_route))
         .route("/healthz", get(handle_healthz))
+        .route("/telemetry", get(handle_telemetry))
         .route("/reload", post(handle_reload))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/{*tail}", any(handle_passthrough))

@@ -7,8 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::controller::adapters::{adapter_for, Adapter, BackendActivity, BackendModel};
+use crate::controller::adapters::{adapter_for, get_json, Adapter, BackendActivity, BackendModel};
 use crate::proc;
+use crate::vitals::{
+    aggregate_cluster_vitals, collect_local_vitals, collect_remote_vitals, NodeVitals,
+};
 
 pub type PortBusyFn = Arc<dyn Fn(u16) -> bool + Send + Sync>;
 
@@ -16,6 +19,7 @@ pub type PortBusyFn = Arc<dyn Fn(u16) -> bool + Send + Sync>;
 pub struct ControllerConfig {
     pub raw: Value,
     pub models: Map<String, Value>,
+    pub hosts: Map<String, Value>,
     pub idle_minutes: f64,
     pub headroom_gb: f64,
     pub sweep_seconds: f64,
@@ -26,6 +30,11 @@ impl ControllerConfig {
     pub fn from_value(raw: Value) -> Self {
         let models = raw
             .get("models")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let hosts = raw
+            .get("hosts")
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
@@ -49,6 +58,7 @@ impl ControllerConfig {
         Self {
             raw,
             models,
+            hosts,
             idle_minutes,
             headroom_gb,
             sweep_seconds,
@@ -119,6 +129,7 @@ pub struct Controller {
     client: reqwest::Client,
     port_busy: PortBusyFn,
     model_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    vitals_cache: Mutex<Option<(Instant, HashMap<String, NodeVitals>)>>,
 }
 
 impl Controller {
@@ -132,6 +143,7 @@ impl Controller {
             client,
             port_busy: Arc::new(default_port_busy),
             model_locks: Mutex::new(HashMap::new()),
+            vitals_cache: Mutex::new(None),
         }
     }
 
@@ -262,17 +274,88 @@ impl Controller {
                 }
 
                 if backend == "omlx" {
+                    let round_gb = |bytes: u64| {
+                        ((bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0
+                    };
                     if let Ok(act) = adapter.activity(&client, &control_url).await {
                         if act.max_bytes > 0 {
-                            let used_gb =
-                                ((act.used_bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
-                            let max_gb =
-                                ((act.max_bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
-                            entry.insert("used_gb".into(), json!(used_gb));
-                            entry.insert("max_gb".into(), json!(max_gb));
+                            entry.insert("used_gb".into(), json!(round_gb(act.used_bytes)));
+                            entry.insert("max_gb".into(), json!(round_gb(act.max_bytes)));
+                        }
+                        if let Some(mp) = act.raw.get("memory_pressure") {
+                            if let Some(soft) = mp.get("soft_bytes").and_then(|v| v.as_u64()).filter(|&b| b > 0) {
+                                entry.insert("soft_gb".into(), json!(round_gb(soft)));
+                            }
+                            if let Some(hard) = mp.get("hard_bytes").and_then(|v| v.as_u64()).filter(|&b| b > 0) {
+                                entry.insert("hard_gb".into(), json!(round_gb(hard)));
+                            }
                         }
                         entry.insert("active_requests".into(), json!(act.active_requests));
                         entry.insert("pressure".into(), json!(act.pressure));
+
+                        if let Some(act_models) = act.raw.get("models").and_then(|v| v.as_array()) {
+                            let by_id: HashMap<&str, &Value> = act_models
+                                .iter()
+                                .filter_map(|am| Some((am.get("id")?.as_str()?, am)))
+                                .collect();
+                            if let Some(Value::Array(loaded_arr)) = entry.get_mut("models") {
+                                for mobj in loaded_arr.iter_mut() {
+                                    let Some(id) = mobj.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                                        continue;
+                                    };
+                                    let Some(am) = by_id.get(id.as_str()) else {
+                                        continue;
+                                    };
+                                    if let Some(obj) = mobj.as_object_mut() {
+                                        if let Some(ar) = am.get("active_requests").and_then(|v| v.as_u64()) {
+                                            obj.insert("active_requests".into(), json!(ar));
+                                        }
+                                        if let Some(wr) = am.get("waiting_requests").and_then(|v| v.as_u64()) {
+                                            obj.insert("waiting_requests".into(), json!(wr));
+                                        }
+                                        if let Some(idle) = am.get("idle_seconds").and_then(|v| v.as_f64()) {
+                                            obj.insert("idle_seconds".into(), json!((idle * 10.0).round() / 10.0));
+                                        }
+                                        let pref = am.get("prefilling").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                                        let gen = am.get("generating").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                                        obj.insert("prefilling".into(), json!(pref));
+                                        obj.insert("generating".into(), json!(gen));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let usage_url = format!("{}/admin/api/usage", control_url.trim_end_matches('/'));
+                    if let Ok(usage) = get_json(&client, &usage_url, Duration::from_millis(1500)).await {
+                        if let Some(arr) = usage.get("models").and_then(|v| v.as_array()) {
+                            let mut usage_map = Map::new();
+                            for u in arr {
+                                let Some(mid) = u.get("model_id").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let cache_eff = u.get("cache_efficiency").and_then(|v| v.as_f64()).map(|c| {
+                                    let pct = if c <= 1.0 { c * 100.0 } else { c };
+                                    (pct * 10.0).round() / 10.0
+                                });
+                                let gen_tps = u.get("generation_tps").and_then(|v| v.as_f64()).map(|t| (t * 10.0).round() / 10.0);
+                                let pref_tps = u.get("prefill_tps").and_then(|v| v.as_f64()).map(|t| (t * 10.0).round() / 10.0);
+                                usage_map.insert(
+                                    mid.to_string(),
+                                    json!({
+                                        "requests": u.get("requests").and_then(|v| v.as_u64()).unwrap_or(0),
+                                        "prompt_tokens": u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                        "completion_tokens": u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                        "generation_tps": gen_tps,
+                                        "prefill_tps": pref_tps,
+                                        "cache_efficiency": cache_eff,
+                                    }),
+                                );
+                            }
+                            if !usage_map.is_empty() {
+                                entry.insert("usage_by_model".into(), Value::Object(usage_map));
+                            }
+                        }
                     }
                 }
 
@@ -327,13 +410,108 @@ impl Controller {
             models_out.insert(name.clone(), Value::Object(m_entry));
         }
 
+        let node_map = self.collect_all_vitals(&cfg).await;
+        let node_vec: Vec<NodeVitals> = node_map.values().cloned().collect();
+        let cluster_vitals = aggregate_cluster_vitals(&node_vec);
+        let mut nodes_out = Map::new();
+        for (h, nv) in node_map {
+            if let Ok(val) = serde_json::to_value(nv) {
+                nodes_out.insert(h, val);
+            }
+        }
+
         json!({
             "ts": now_ts(),
             "idle_minutes": cfg.idle_minutes,
             "headroom_gb": cfg.headroom_gb,
             "backends": Value::Object(backends_map),
             "models": Value::Object(models_out),
+            "nodes": Value::Object(nodes_out),
+            "cluster_vitals": serde_json::to_value(cluster_vitals).unwrap_or(Value::Null),
         })
+    }
+
+    async fn collect_all_vitals(&self, cfg: &ControllerConfig) -> HashMap<String, NodeVitals> {
+        {
+            let guard = self.vitals_cache.lock().await;
+            if let Some((at, ref map)) = *guard {
+                if at.elapsed() < Duration::from_secs(3) {
+                    return map.clone();
+                }
+            }
+        }
+
+        let mut host_entries: HashMap<String, Value> = cfg
+            .hosts
+            .iter()
+            .map(|(k, v)| {
+                let mut val = v.clone();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("allow_ssh".into(), json!(true));
+                }
+                (k.clone(), val)
+            })
+            .collect();
+
+        for model in cfg.models.values() {
+            let Some(placements) = model.get("placements").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for p in placements {
+                let Some(host) = p.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if host_entries.contains_key(host) {
+                    continue;
+                }
+                let ctrl = p
+                    .get("control_url")
+                    .or_else(|| p.get("gateway_url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let is_local = ctrl.contains("127.0.0.1")
+                    || ctrl.contains("localhost")
+                    || ctrl.contains("::1");
+                host_entries.insert(
+                    host.to_string(),
+                    json!({ "is_local": is_local, "allow_ssh": false }),
+                );
+            }
+        }
+
+        let futs = host_entries.into_iter().map(|(host, hcfg)| {
+            let client = self.client.clone();
+            async move {
+                let is_local = hcfg
+                    .get("is_local")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let chip = hcfg
+                    .get("chip")
+                    .or_else(|| hcfg.get("gpu"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let mem = hcfg.get("memory_gb").and_then(|v| v.as_f64());
+                let v = if is_local {
+                    let h = host.clone();
+                    tokio::task::spawn_blocking(move || {
+                        collect_local_vitals(&h, chip.as_deref(), mem)
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    collect_remote_vitals(&client, &host, &hcfg).await
+                };
+                (host, v)
+            }
+        });
+
+        let mut out = HashMap::new();
+        for (h, v) in join_all(futs).await {
+            out.insert(h, v);
+        }
+        *self.vitals_cache.lock().await = Some((Instant::now(), out.clone()));
+        out
     }
 
     pub async fn ensure(

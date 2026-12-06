@@ -13,8 +13,8 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table,
-    TableState, Wrap,
+    Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Sparkline,
+    Table, TableState, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use serde_json::{json, Value};
@@ -29,7 +29,7 @@ use crate::tui::chromatophore::ChromatophoreRibbon;
 use crate::tui::decisions::{default_log_path, read_recent_decisions, DecisionEntry};
 use crate::tui::effects::EffectsEngine;
 use crate::tui::palette;
-use crate::tui::state::{summarize, BackendRow, ModelRow, ViewState};
+use crate::tui::state::{apply_telemetry, summarize, BackendRow, ModelRow, ViewState};
 use crate::tui::theme::{
     color_or_reset, detect_depth, state_glyph, state_token, ColorDepth, Token,
 };
@@ -49,6 +49,8 @@ pub enum DrawerTab {
     Inspector,
     Decisions,
     Events,
+    Live,
+    Nodes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,30 @@ pub enum AppAction {
     UnloadAll,
     Probe,
     Reload,
+    Bench(String),
+    RouteTest(String),
+    OpenGateway,
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchResult {
+    pub model: String,
+    pub ttft_ms: Option<f64>,
+    pub tps: Option<f64>,
+    pub tokens: u64,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub time_str: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteTestResult {
+    pub prompt: String,
+    pub tier: String,
+    pub confidence: f64,
+    pub model: Option<String>,
+    pub wait_ms: u64,
+    pub fallbacks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +108,12 @@ pub enum Modal {
         selected: usize,
     },
     ConfirmUnloadAll,
+    RouteTest {
+        query: String,
+        pending: bool,
+        result: Option<RouteTestResult>,
+        error: Option<String>,
+    },
     Help,
 }
 
@@ -99,6 +131,7 @@ pub enum AppEvent {
         health: Value,
         decisions: Vec<DecisionEntry>,
     },
+    TelemetryResult(Value),
     ActionDone {
         work_id: u64,
         level: ToastLevel,
@@ -107,11 +140,20 @@ pub enum AppEvent {
         unloaded_model: Option<String>,
         trigger_refresh: bool,
     },
+    BenchDone {
+        work_id: u64,
+        result: BenchResult,
+    },
+    RouteTestDone {
+        work_id: u64,
+        result: Result<RouteTestResult, String>,
+    },
 }
 
 pub struct CuttleApp {
     pub cluster_name: String,
     pub depth: ColorDepth,
+    pub reduced_motion: bool,
     pub view: ViewState,
     pub focus: FocusPane,
     pub drawer_tab: DrawerTab,
@@ -126,6 +168,9 @@ pub struct CuttleApp {
     pub decisions: Vec<DecisionEntry>,
     pub drawer_scroll: usize,
     pub prev_backend_states: HashMap<String, String>,
+    pub last_telemetry: Value,
+    pub last_bench: HashMap<String, BenchResult>,
+    pub pulse_phase: f32,
     pub booted: bool,
 
     pub ribbon: ChromatophoreRibbon,
@@ -143,6 +188,7 @@ impl CuttleApp {
         Self {
             cluster_name: cluster_name.into(),
             depth: detect_depth(),
+            reduced_motion,
             view: summarize(&json!({}), &json!({})),
             focus: FocusPane::Models,
             drawer_tab: DrawerTab::Inspector,
@@ -155,6 +201,9 @@ impl CuttleApp {
             decisions: Vec::new(),
             drawer_scroll: 0,
             prev_backend_states: HashMap::new(),
+            last_telemetry: json!({}),
+            last_bench: HashMap::new(),
+            pulse_phase: 0.0,
             booted: false,
             ribbon: ChromatophoreRibbon::new(reduced_motion),
             effects: EffectsEngine::new(reduced_motion),
@@ -185,6 +234,10 @@ impl CuttleApp {
 
     pub fn tick(&mut self, dt: Duration) {
         self.ribbon.tick(dt.as_secs_f32());
+        if !self.reduced_motion {
+            self.pulse_phase =
+                (self.pulse_phase + dt.as_secs_f32() * 3.0) % std::f32::consts::TAU;
+        }
         if let Some(t) = &self.toast {
             if Instant::now() >= t.expires_at {
                 self.toast = None;
@@ -192,8 +245,18 @@ impl CuttleApp {
         }
     }
 
+    pub fn apply_telemetry_json(&mut self, telemetry: Value) {
+        if telemetry.as_object().is_some_and(|o| !o.is_empty()) {
+            self.last_telemetry = telemetry;
+            apply_telemetry(&mut self.view, &self.last_telemetry);
+        }
+    }
+
     pub fn apply_poll(&mut self, ctl: Value, health: Value, decisions: Vec<DecisionEntry>) {
-        let new_view = summarize(&ctl, &health);
+        let mut new_view = summarize(&ctl, &health);
+        if self.last_telemetry.as_object().is_some_and(|o| !o.is_empty()) {
+            apply_telemetry(&mut new_view, &self.last_telemetry);
+        }
         self.decisions = decisions;
 
         for (idx, b) in new_view.backends.iter().enumerate() {
@@ -339,6 +402,27 @@ impl CuttleApp {
                 self.narrow_drawer_open = true;
                 None
             }
+            "live" => {
+                self.drawer_tab = DrawerTab::Live;
+                self.narrow_drawer_open = true;
+                None
+            }
+            "nodes" => {
+                self.drawer_tab = DrawerTab::Nodes;
+                self.narrow_drawer_open = true;
+                None
+            }
+            "bench" => self.selected_model().map(|m| AppAction::Bench(m.name.clone())),
+            "route" => {
+                self.modal = Some(Modal::RouteTest {
+                    query: String::new(),
+                    pending: false,
+                    result: None,
+                    error: None,
+                });
+                None
+            }
+            "gateway" => Some(AppAction::OpenGateway),
             "help" => {
                 self.modal = Some(Modal::Help);
                 None
@@ -376,6 +460,66 @@ impl CuttleApp {
                         return Some(AppAction::UnloadAll);
                     }
                     _ => return None,
+                },
+                Modal::RouteTest {
+                    mut query,
+                    pending,
+                    result,
+                    error,
+                } => match key.code {
+                    KeyCode::Esc => return None,
+                    KeyCode::Backspace => {
+                        if !pending {
+                            query.pop();
+                        }
+                        self.modal = Some(Modal::RouteTest {
+                            query,
+                            pending,
+                            result,
+                            error,
+                        });
+                        return None;
+                    }
+                    KeyCode::Char(c) => {
+                        if !pending {
+                            query.push(c);
+                        }
+                        self.modal = Some(Modal::RouteTest {
+                            query,
+                            pending,
+                            result,
+                            error,
+                        });
+                        return None;
+                    }
+                    KeyCode::Enter => {
+                        if !pending && !query.trim().is_empty() {
+                            let q = query.clone();
+                            self.modal = Some(Modal::RouteTest {
+                                query,
+                                pending: true,
+                                result: None,
+                                error: None,
+                            });
+                            return Some(AppAction::RouteTest(q));
+                        }
+                        self.modal = Some(Modal::RouteTest {
+                            query,
+                            pending,
+                            result,
+                            error,
+                        });
+                        return None;
+                    }
+                    _ => {
+                        self.modal = Some(Modal::RouteTest {
+                            query,
+                            pending,
+                            result,
+                            error,
+                        });
+                        return None;
+                    }
                 },
                 Modal::Palette { mut query, mut selected } => match key.code {
                     KeyCode::Esc => return None,
@@ -475,6 +619,32 @@ impl CuttleApp {
             KeyCode::Char('3') => {
                 self.drawer_tab = DrawerTab::Events;
                 self.narrow_drawer_open = true;
+                None
+            }
+            KeyCode::Char('4') => {
+                self.drawer_tab = DrawerTab::Live;
+                self.narrow_drawer_open = true;
+                None
+            }
+            KeyCode::Char('5') => {
+                self.drawer_tab = DrawerTab::Nodes;
+                self.narrow_drawer_open = true;
+                None
+            }
+            KeyCode::Char('b') => match self.selected_model() {
+                Some(m) => Some(AppAction::Bench(m.name.clone())),
+                None => {
+                    self.set_toast(ToastLevel::Warn, "no model selected");
+                    None
+                }
+            },
+            KeyCode::Char('t') => {
+                self.modal = Some(Modal::RouteTest {
+                    query: String::new(),
+                    pending: false,
+                    result: None,
+                    error: None,
+                });
                 None
             }
             KeyCode::Char('d') => {
@@ -676,7 +846,7 @@ impl CuttleApp {
         } else {
             let body = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
                 .split(chunks[2]);
             self.render_models(frame, body[0]);
             self.render_drawer(frame, body[1]);
@@ -718,21 +888,58 @@ impl CuttleApp {
         ];
         left_spans.extend(self.ribbon.render_spans(d));
 
+        let t = &self.view.telemetry;
+        let spark_tail = &t.cluster_tps_history[t.cluster_tps_history.len().saturating_sub(10)..];
+        let has_recent_spark = spark_tail.iter().any(|&v| v > 0);
+        let mut right_spans = Vec::new();
+        if area.width >= 95 && (t.active_count > 0 || has_recent_spark) {
+            let spark = sparkline_str(spark_tail, 10);
+            if t.active_count > 0 {
+                right_spans.push(Span::styled(
+                    format!("⚡{} · {:.0} t/s {spark} · ", t.active_count, t.cluster_live_tps),
+                    Style::default()
+                        .fg(color_or_reset(Token::Chroma, d))
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                right_spans.push(Span::styled(
+                    format!("{spark} · "),
+                    Style::default().fg(color_or_reset(Token::Biolume, d)),
+                ));
+            }
+        }
+
+        let cv = &self.view.cluster_vitals;
+        if area.width >= 115 && cv.mem_total_gb > 0.0 {
+            let gpu_part = cv
+                .avg_gpu_pct
+                .map(|g| format!(" · GPU {g:.0}%"))
+                .unwrap_or_default();
+            let vram_tok = if cv.avg_gpu_pct.is_some_and(|g| g >= 50.0) {
+                Token::Chroma
+            } else {
+                Token::Biolume
+            };
+            right_spans.push(Span::styled(
+                format!("RAM {:.0}/{:.0}G{gpu_part} · ", cv.mem_used_gb, cv.mem_total_gb),
+                Style::default().fg(color_or_reset(vram_tok, d)),
+            ));
+        }
+
         let sum = &self.view.summary;
         let dec_color = color_or_reset(state_token(&sum.decisioning), d);
-        let right_line = Line::from(vec![
-            Span::styled(
-                format!(
-                    "{}/{} serving · {:.1} GB · decisioning: ",
-                    sum.serving, sum.total_backends, sum.total_loaded_gb
-                ),
-                Style::default().fg(color_or_reset(Token::Text, d)),
+        right_spans.push(Span::styled(
+            format!(
+                "{}/{} serving · {:.1} GB · decisioning: ",
+                sum.serving, sum.total_backends, sum.total_loaded_gb
             ),
-            Span::styled(
-                format!("{} ", sum.decisioning),
-                Style::default().fg(dec_color).add_modifier(Modifier::BOLD),
-            ),
-        ]);
+            Style::default().fg(color_or_reset(Token::Text, d)),
+        ));
+        right_spans.push(Span::styled(
+            format!("{} ", sum.decisioning),
+            Style::default().fg(dec_color).add_modifier(Modifier::BOLD),
+        ));
+        let right_line = Line::from(right_spans);
 
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -876,25 +1083,35 @@ impl CuttleApp {
         let inner = block.inner(area);
         self.layout.models_body = inner;
 
-        let header = Row::new(["", "MODEL", "SIZE", "BACKEND", "STATUS"]).style(
+        let header = Row::new(["", "MODEL", "SIZE", "BACKEND", "TOK/S", "STATUS"]).style(
             Style::default()
                 .fg(color_or_reset(Token::Muted, d))
                 .bg(color_or_reset(Token::Abyss, d))
                 .add_modifier(Modifier::BOLD),
         );
 
+        let pulse_alt = !self.reduced_motion && ((self.pulse_phase as i32) % 2 == 1);
         let rows: Vec<Row> = self
             .view
             .models
             .iter()
             .map(|m| {
-                let st_tok = if m.is_loaded {
+                let is_active = m.telemetry.active_streams > 0;
+                let st_tok = if is_active {
+                    if m.telemetry.live_tps.is_some_and(|t| t > 0.0) {
+                        Token::Chroma
+                    } else {
+                        Token::Gold
+                    }
+                } else if m.is_loaded {
                     Token::Chroma
                 } else {
                     state_token(&m.backend_state)
                 };
                 let st_col = color_or_reset(st_tok, d);
-                let dot = if m.is_loaded {
+                let dot = if is_active {
+                    if pulse_alt { "◉" } else { "●" }
+                } else if m.is_loaded {
                     "●"
                 } else {
                     state_glyph(&m.backend_state)
@@ -903,13 +1120,48 @@ impl CuttleApp {
                     .memory_gb
                     .map(|g| format!("{g:.1} GB"))
                     .unwrap_or_else(|| "-".to_string());
+
+                let (tps_text, tps_style) = if is_active {
+                    if let Some(live) = m.telemetry.live_tps.filter(|&v| v > 0.0) {
+                        let glyph = if pulse_alt { "✦" } else { "⚡" };
+                        (
+                            format!("{glyph} {live:.1}"),
+                            Style::default()
+                                .fg(color_or_reset(Token::Chroma, d))
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        (
+                            "… prefill".to_string(),
+                            Style::default()
+                                .fg(color_or_reset(Token::Gold, d))
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    }
+                } else if let Some(avg) = m.telemetry.avg_tps {
+                    let tok = if m.is_loaded { Token::Biolume } else { Token::Muted };
+                    (
+                        format!("~{avg:.0}"),
+                        Style::default().fg(color_or_reset(tok, d)),
+                    )
+                } else {
+                    ("-".to_string(), Style::default().fg(color_or_reset(Token::Muted, d)))
+                };
+
+                let status_str = if is_active {
+                    format!("serving ({})", m.telemetry.active_streams)
+                } else {
+                    m.backend_state.clone()
+                };
+
                 Row::new(vec![
                     Cell::from(dot).style(Style::default().fg(st_col)),
                     Cell::from(m.name.clone()).style(Style::default().fg(color_or_reset(Token::Text, d))),
                     Cell::from(mem_str).style(Style::default().fg(color_or_reset(Token::Muted, d))),
                     Cell::from(m.backend.clone())
                         .style(Style::default().fg(color_or_reset(Token::Biolume, d))),
-                    Cell::from(m.backend_state.clone()).style(Style::default().fg(st_col)),
+                    Cell::from(tps_text).style(tps_style),
+                    Cell::from(status_str).style(Style::default().fg(st_col)),
                 ])
             })
             .collect();
@@ -918,9 +1170,10 @@ impl CuttleApp {
             rows,
             [
                 Constraint::Length(2),
-                Constraint::Min(18),
-                Constraint::Length(9),
-                Constraint::Length(12),
+                Constraint::Min(15),
+                Constraint::Length(8),
+                Constraint::Length(10),
+                Constraint::Length(10),
                 Constraint::Length(11),
             ],
         )
@@ -952,11 +1205,36 @@ impl CuttleApp {
         let tab_bar = Rect::new(inner.x, inner.y, inner.width, 1);
         let content = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
 
-        let tabs = [
-            (DrawerTab::Inspector, "[1] Inspector"),
-            (DrawerTab::Decisions, "[2] Decisions"),
-            (DrawerTab::Events, "[3] Events"),
-        ];
+        let live_cnt = self.view.telemetry.active_count;
+        let compact = inner.width < 66;
+        let live_label = if live_cnt > 0 {
+            if compact {
+                format!("[4]Live({live_cnt})")
+            } else {
+                format!("[4] Live ({live_cnt})")
+            }
+        } else if compact {
+            "[4]Live".to_string()
+        } else {
+            "[4] Live".to_string()
+        };
+        let tabs: Vec<(DrawerTab, String)> = if compact {
+            vec![
+                (DrawerTab::Inspector, "[1] Inspector".to_string()),
+                (DrawerTab::Decisions, "[2]Dec".to_string()),
+                (DrawerTab::Events, "[3]Evt".to_string()),
+                (DrawerTab::Live, live_label),
+                (DrawerTab::Nodes, "[5]Node".to_string()),
+            ]
+        } else {
+            vec![
+                (DrawerTab::Inspector, "[1] Inspector".to_string()),
+                (DrawerTab::Decisions, "[2] Decisions".to_string()),
+                (DrawerTab::Events, "[3] Events".to_string()),
+                (DrawerTab::Live, live_label),
+                (DrawerTab::Nodes, "[5] Nodes".to_string()),
+            ]
+        };
         let mut x = tab_bar.x;
         let mut tab_spans = Vec::new();
         for (tab, label) in tabs {
@@ -966,13 +1244,22 @@ impl CuttleApp {
                     .fg(color_or_reset(Token::Ink, d))
                     .bg(color_or_reset(Token::Biolume, d))
                     .add_modifier(Modifier::BOLD)
+            } else if tab == DrawerTab::Live && live_cnt > 0 {
+                Style::default()
+                    .fg(color_or_reset(Token::Chroma, d))
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(color_or_reset(Token::Muted, d))
             };
-            let w = label.len() as u16 + 2;
+            let padded_lbl = if !compact || active {
+                format!(" {label} ")
+            } else {
+                label
+            };
+            let w = padded_lbl.chars().count() as u16;
             let rect = Rect::new(x, tab_bar.y, w.min(tab_bar.right().saturating_sub(x)), 1);
             self.layout.drawer_tabs.push((tab, rect));
-            tab_spans.push(Span::styled(format!(" {label} "), style));
+            tab_spans.push(Span::styled(padded_lbl, style));
             tab_spans.push(Span::raw(" "));
             x = x.saturating_add(w + 1);
         }
@@ -986,6 +1273,8 @@ impl CuttleApp {
             DrawerTab::Inspector => self.render_inspector(frame, content),
             DrawerTab::Decisions => self.render_decisions(frame, content),
             DrawerTab::Events => self.render_events(frame, content),
+            DrawerTab::Live => self.render_live(frame, content),
+            DrawerTab::Nodes => self.render_nodes(frame, content),
         }
     }
 
@@ -1033,11 +1322,37 @@ impl CuttleApp {
                 Span::styled("Memory:    ", Style::default().fg(color_or_reset(Token::Muted, d))),
                 Span::styled(self.memory_bar(b), Style::default().fg(color_or_reset(Token::Text, d))),
             ]));
+            if b.headroom_gb.is_some() || b.pressure.is_some() || b.soft_gb.is_some() {
+                let mut vram_parts = Vec::new();
+                if let Some(p) = &b.pressure {
+                    vram_parts.push(format!("pressure {p}"));
+                }
+                if let Some(h) = b.headroom_gb {
+                    vram_parts.push(format!("{h:.1} GB free"));
+                }
+                if let (Some(soft), Some(hard)) = (b.soft_gb, b.hard_gb) {
+                    vram_parts.push(format!("soft {soft:.0}/hard {hard:.0} GB"));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("Headroom:  ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                    Span::styled(
+                        vram_parts.join(" · "),
+                        Style::default().fg(color_or_reset(Token::Text, d)),
+                    ),
+                ]));
+            }
             lines.push(Line::from(vec![
                 Span::styled("Active:    ", Style::default().fg(color_or_reset(Token::Muted, d))),
                 Span::styled(
-                    format!("{} reqs", b.active_requests),
-                    Style::default().fg(color_or_reset(Token::Text, d)),
+                    if b.live_tps > 0.0 {
+                        format!("{} reqs · ⚡ {:.1} t/s", b.active_requests, b.live_tps)
+                    } else {
+                        format!("{} reqs", b.active_requests)
+                    },
+                    Style::default().fg(color_or_reset(
+                        if b.active_requests > 0 { Token::Chroma } else { Token::Text },
+                        d,
+                    )),
                 ),
             ]));
             if !b.loaded_models.is_empty() {
@@ -1057,6 +1372,60 @@ impl CuttleApp {
                         Style::default().fg(color_or_reset(Token::Text, d)),
                     ),
                 ]));
+            }
+            if let Some(nv) = self.view.nodes.iter().find(|n| n.host == b.host) {
+                if let Some(chip) = nv.chip.as_deref().or(nv.gpu_name.as_deref()) {
+                    lines.push(Line::from(vec![
+                        Span::styled("Silicon:   ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            chip.to_string(),
+                            Style::default().fg(color_or_reset(Token::Biolume, d)),
+                        ),
+                    ]));
+                }
+                if nv.online {
+                    let mut gpu_parts = Vec::new();
+                    if let Some(gpu) = nv.gpu_util_pct {
+                        gpu_parts.push(format!("{gpu:.0}%"));
+                    }
+                    if let (Some(gu), Some(gt)) = (nv.gpu_mem_used_gb, nv.gpu_mem_total_gb.filter(|&x| x > 0.0)) {
+                        gpu_parts.push(format!("{gu:.1}/{gt:.0}G"));
+                    }
+                    if let Some(temp) = nv.gpu_temp_c {
+                        gpu_parts.push(format!("{temp:.0}°C"));
+                    }
+                    if let Some(pwr) = nv.gpu_power_w {
+                        gpu_parts.push(format!("{pwr:.1}W"));
+                    }
+                    if !gpu_parts.is_empty() {
+                        lines.push(Line::from(vec![
+                            Span::styled("Node GPU:  ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                            Span::styled(
+                                gpu_parts.join(" · "),
+                                Style::default().fg(color_or_reset(Token::Text, d)),
+                            ),
+                        ]));
+                    }
+                    let mut sys_parts = Vec::new();
+                    if let Some(cpu) = nv.cpu_pct {
+                        sys_parts.push(format!("CPU {cpu:.0}%"));
+                    }
+                    if let (Some(mu), Some(mt)) = (nv.mem_used_gb, nv.mem_total_gb.filter(|&x| x > 0.0)) {
+                        sys_parts.push(format!("RAM {mu:.1}/{mt:.0}G"));
+                    }
+                    if let Some(load) = nv.load_1m {
+                        sys_parts.push(format!("ld {load:.2}"));
+                    }
+                    if !sys_parts.is_empty() {
+                        lines.push(Line::from(vec![
+                            Span::styled("Node Sys:  ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                            Span::styled(
+                                sys_parts.join(" · "),
+                                Style::default().fg(color_or_reset(Token::Muted, d)),
+                            ),
+                        ]));
+                    }
+                }
             }
             if let Some(err) = b.error.as_deref().filter(|e| !e.is_empty()) {
                 let err_tok = if b.state_word == "on demand" {
@@ -1131,6 +1500,130 @@ impl CuttleApp {
                 ),
             ]));
 
+            let tel = &m.telemetry;
+            if tel.active_streams > 0 {
+                let phase_str = tel.phase.as_deref().unwrap_or("active");
+                let live_txt = match tel.live_tps.filter(|&v| v > 0.0) {
+                    Some(t) => format!("⚡ {t:.1} t/s ({phase_str} · {} req)", tel.active_streams),
+                    None => format!("{phase_str} ({} req)", tel.active_streams),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("Live:      ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                    Span::styled(
+                        live_txt,
+                        Style::default()
+                            .fg(color_or_reset(Token::Chroma, d))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+
+            if tel.avg_tps.is_some() || tel.max_tps.is_some() {
+                let mut h_parts = Vec::new();
+                if let Some(avg) = tel.avg_tps {
+                    h_parts.push(format!("avg {avg:.1}"));
+                }
+                if let Some(max) = tel.max_tps {
+                    match &tel.max_tps_node {
+                        Some(n) => h_parts.push(format!("max {max:.1} ({n})")),
+                        None => h_parts.push(format!("max {max:.1}")),
+                    }
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("Historic:  ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                    Span::styled(
+                        h_parts.join(" · "),
+                        Style::default().fg(color_or_reset(Token::Text, d)),
+                    ),
+                ]));
+            }
+
+            for n in &tel.by_node {
+                let avg_s = n
+                    .avg_tps
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "-".to_string());
+                let max_s = n
+                    .max_tps
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "-".to_string());
+                lines.push(Line::from(vec![
+                    Span::styled("  node     ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                    Span::styled(
+                        format!("{:<9} {avg_s}/{max_s} t/s ({})", n.node, n.requests),
+                        Style::default().fg(color_or_reset(Token::Biolume, d)),
+                    ),
+                ]));
+            }
+
+            if tel.ttft_p50_ms.is_some() || tel.cache_hit_pct.is_some() {
+                let mut l_parts = Vec::new();
+                if let Some(p50) = tel.ttft_p50_ms {
+                    if let Some(p95) = tel.ttft_p95_ms.filter(|&v| (v - p50).abs() > 1.0) {
+                        l_parts.push(format!("TTFT {p50:.0}/{p95:.0}ms"));
+                    } else {
+                        l_parts.push(format!("TTFT {p50:.0}ms"));
+                    }
+                }
+                if let Some(kv) = tel.cache_hit_pct {
+                    l_parts.push(format!("KV {kv:.1}%"));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("Latency:   ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                    Span::styled(
+                        l_parts.join(" · "),
+                        Style::default().fg(color_or_reset(Token::Text, d)),
+                    ),
+                ]));
+            }
+
+            if m.is_loaded {
+                if let (Some(idle_s), Some(rem_s)) = (tel.idle_seconds, tel.eviction_remaining_s) {
+                    let ttl_s = (self.view.idle_minutes * 60.0).max(1.0);
+                    let filled = ((idle_s / ttl_s).clamp(0.0, 1.0) * 6.0).round() as usize;
+                    let bar: String = (0..6).map(|i| if i < filled { '▓' } else { '░' }).collect();
+                    let col = if rem_s < 120.0 { Token::Gold } else { Token::Muted };
+                    lines.push(Line::from(vec![
+                        Span::styled("Idle:      ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            format!(
+                                "[{bar}] {} / {:.0}m (evicts {})",
+                                format_duration_short(idle_s),
+                                self.view.idle_minutes,
+                                format_duration_short(rem_s)
+                            ),
+                            Style::default().fg(color_or_reset(col, d)),
+                        ),
+                    ]));
+                }
+            }
+
+            if let Some(b) = self.last_bench.get(&m.name) {
+                let (txt, tok) = if b.ok {
+                    let tps_s = b
+                        .tps
+                        .map(|t| format!("{t:.1} t/s"))
+                        .unwrap_or_else(|| "-".into());
+                    let ttft_s = b
+                        .ttft_ms
+                        .map(|ms| format!("TTFT {ms:.0}ms"))
+                        .unwrap_or_else(|| "TTFT -".into());
+                    (format!("{tps_s} · {ttft_s} ({})", b.time_str), Token::Violet)
+                } else {
+                    (
+                        format!(
+                            "failed: {}",
+                            b.error.as_deref().unwrap_or("error")
+                        ),
+                        Token::Magma,
+                    )
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("Bench:     ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                    Span::styled(txt, Style::default().fg(color_or_reset(tok, d))),
+                ]));
+            }
+
             let backend_key = format!("{}/{}", m.host, m.backend);
             if let Some(b) = self.view.backends.iter().find(|b| b.key == backend_key) {
                 if b.state_word == "down" {
@@ -1166,38 +1659,77 @@ impl CuttleApp {
             )));
         }
 
+        let model_name = selected_model
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
+        let buttons: Vec<(AppAction, &str, Token)> = if fleet_mode {
+            vec![
+                (AppAction::Probe, "[p] Probe", Token::Biolume),
+                (AppAction::Sweep, "[s] Sweep", Token::Chroma),
+                (AppAction::Reload, "[r] Reload", Token::Muted),
+            ]
+        } else {
+            vec![
+                (AppAction::Load(model_name.clone()), "[l] Load", Token::Chroma),
+                (AppAction::Unload(model_name.clone()), "[u] Unload", Token::Gold),
+                (AppAction::Bench(model_name), "[b] Bench", Token::Violet),
+                (AppAction::Probe, "[p] Probe", Token::Biolume),
+                (AppAction::Sweep, "[s] Sweep", Token::Biolume),
+                (AppAction::Reload, "[r] Reload", Token::Muted),
+            ]
+        };
+
+        let btn_row_count = count_button_rows(&buttons, padded.x, padded.right());
+        let reserve_bottom = btn_row_count + 1;
+        let spark_data = selected_model
+            .as_ref()
+            .filter(|_| !fleet_mode)
+            .map(|m| m.telemetry.tps_history.as_slice())
+            .unwrap_or(&[]);
+
         let eff_w = padded.width.saturating_sub(2).max(1);
         let wrapped_rows: u16 = lines
             .iter()
             .map(|l| (l.width() as u16).div_ceil(eff_w).max(1))
             .sum();
-        let info_height = wrapped_rows.min(padded.height.saturating_sub(3));
+
+        let spark_height: u16 =
+            if !spark_data.is_empty() && padded.height >= wrapped_rows + reserve_bottom + 4 {
+                3
+            } else {
+                0
+            };
+        let max_info_h = padded
+            .height
+            .saturating_sub(reserve_bottom + spark_height)
+            .max(1);
+        let info_height = wrapped_rows.min(max_info_h);
         frame.render_widget(
             Paragraph::new(lines).wrap(Wrap { trim: false }),
             Rect::new(padded.x, padded.y, padded.width, info_height),
         );
 
-        let btn_y = padded.y + info_height + 1;
+        if spark_height == 3 {
+            let sy = padded.y + info_height + 1;
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Throughput trend (tok/s)",
+                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                ))),
+                Rect::new(padded.x, sy, padded.width, 1),
+            );
+            let spark_widget = Sparkline::default()
+                .data(spark_data)
+                .style(Style::default().fg(color_or_reset(Token::Biolume, d)));
+            frame.render_widget(
+                spark_widget,
+                Rect::new(padded.x, sy + 1, padded.width, 1),
+            );
+        }
+
+        let btn_y = padded.y + info_height + spark_height + 1;
         if btn_y < padded.y + padded.height {
-            let model_name = selected_model
-                .as_ref()
-                .map(|m| m.name.clone())
-                .unwrap_or_default();
-            let buttons: Vec<(AppAction, &str, Token)> = if fleet_mode {
-                vec![
-                    (AppAction::Probe, "[p] Probe", Token::Biolume),
-                    (AppAction::Sweep, "[s] Sweep", Token::Chroma),
-                    (AppAction::Reload, "[r] Reload", Token::Muted),
-                ]
-            } else {
-                vec![
-                    (AppAction::Load(model_name.clone()), "[l] Load", Token::Chroma),
-                    (AppAction::Unload(model_name), "[u] Unload", Token::Gold),
-                    (AppAction::Probe, "[p] Probe", Token::Biolume),
-                    (AppAction::Sweep, "[s] Sweep", Token::Biolume),
-                    (AppAction::Reload, "[r] Reload", Token::Muted),
-                ]
-            };
             let mut bx = padded.x;
             let mut by = btn_y;
             let mut rows: Vec<(u16, Vec<Span<'static>>)> = vec![(by, Vec::new())];
@@ -1308,10 +1840,308 @@ impl CuttleApp {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
     }
 
+    fn render_live(&self, frame: &mut Frame, area: Rect) {
+        let d = self.depth;
+        let tel = &self.view.telemetry;
+        let mut lines = Vec::new();
+        let pulse_alt = !self.reduced_motion && ((self.pulse_phase as i32) % 2 == 1);
+        let glyph = if pulse_alt { "✦" } else { "⚡" };
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                " In-flight: ",
+                Style::default()
+                    .fg(color_or_reset(Token::Biolume, d))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} active · {:.1} t/s cluster", tel.active_count, tel.cluster_live_tps),
+                Style::default().fg(color_or_reset(
+                    if tel.active_count > 0 { Token::Chroma } else { Token::Muted },
+                    d,
+                )),
+            ),
+        ]));
+
+        if tel.active_streams.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "   (idle — waiting for requests)",
+                Style::default().fg(color_or_reset(Token::Muted, d)),
+            )));
+        } else {
+            for s in &tel.active_streams {
+                let tps_s = s
+                    .live_tps
+                    .map(|t| format!("{t:.1} t/s"))
+                    .unwrap_or_else(|| s.phase.clone());
+                let tier_s = s
+                    .tier
+                    .as_deref()
+                    .map(|t| format!(" [{t}]"))
+                    .unwrap_or_default();
+                let ttft_s = s
+                    .ttft_ms
+                    .map(|ms| format!(" TTFT {ms:.0}ms"))
+                    .unwrap_or_default();
+                let tok = if s.phase == "streaming" { Token::Chroma } else { Token::Gold };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {glyph} "),
+                        Style::default()
+                            .fg(color_or_reset(tok, d))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}@{} ", s.model, s.node),
+                        Style::default().fg(color_or_reset(Token::Text, d)),
+                    ),
+                    Span::styled(
+                        format!("{tps_s} · {} tok{ttft_s}{tier_s}", s.completion_tokens),
+                        Style::default().fg(color_or_reset(tok, d)),
+                    ),
+                ]));
+            }
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Recent completions:",
+            Style::default()
+                .fg(color_or_reset(Token::Biolume, d))
+                .add_modifier(Modifier::BOLD),
+        )));
+        if tel.recent_requests.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "   No completed requests recorded yet.",
+                Style::default().fg(color_or_reset(Token::Muted, d)),
+            )));
+        } else {
+            for r in &tel.recent_requests {
+                let tps_s = r
+                    .tps
+                    .map(|t| format!("{t:.1} t/s"))
+                    .unwrap_or_else(|| format!("{:.0}ms", r.duration_ms));
+                let kv_s = r
+                    .cache_hit_pct
+                    .filter(|&p| p > 0.0)
+                    .map(|p| format!(" KV {p:.0}%"))
+                    .unwrap_or_default();
+                let status_tok = if r.status < 400 { Token::Text } else { Token::Magma };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", r.time_str),
+                        Style::default().fg(color_or_reset(Token::Muted, d)),
+                    ),
+                    Span::styled(
+                        format!("{}@{} ", r.model, r.node),
+                        Style::default().fg(color_or_reset(status_tok, d)),
+                    ),
+                    Span::styled(
+                        format!("{tps_s} ({}t){kv_s}", r.completion_tokens),
+                        Style::default().fg(color_or_reset(Token::Biolume, d)),
+                    ),
+                ]));
+            }
+        }
+
+        let start = self.drawer_scroll.min(lines.len().saturating_sub(1));
+        let visible: Vec<Line> = lines.into_iter().skip(start).collect();
+        frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
+    }
+
+    fn render_nodes(&self, frame: &mut Frame, area: Rect) {
+        let d = self.depth;
+        let cv = &self.view.cluster_vitals;
+        let mut lines = Vec::new();
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                " Cluster: ",
+                Style::default()
+                    .fg(color_or_reset(Token::Biolume, d))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}/{} nodes online", cv.nodes_online, cv.nodes_total),
+                Style::default().fg(color_or_reset(
+                    if cv.nodes_online == cv.nodes_total && cv.nodes_total > 0 {
+                        Token::Chroma
+                    } else if cv.nodes_online > 0 {
+                        Token::Gold
+                    } else {
+                        Token::Magma
+                    },
+                    d,
+                )),
+            ),
+        ]));
+
+        if cv.mem_total_gb > 0.0 {
+            let ram_bar = ratio_bar(cv.mem_used_gb, cv.mem_total_gb, 8);
+            lines.push(Line::from(vec![
+                Span::styled("   RAM  ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                Span::styled(
+                    format!("[{ram_bar}] {:.1}/{:.0} GB", cv.mem_used_gb, cv.mem_total_gb),
+                    Style::default().fg(color_or_reset(Token::Text, d)),
+                ),
+            ]));
+        }
+        if cv.gpu_mem_total_gb > 0.0 || cv.avg_gpu_pct.is_some() {
+            let mut gparts = Vec::new();
+            if let Some(avg_g) = cv.avg_gpu_pct {
+                let gbar = ratio_bar(avg_g, 100.0, 8);
+                let peak = cv
+                    .max_gpu_pct
+                    .filter(|&m| (m - avg_g).abs() > 1.0)
+                    .map(|m| format!(" (pk {m:.0}%)"))
+                    .unwrap_or_default();
+                gparts.push(format!("[{gbar}] {avg_g:.0}%{peak}"));
+            }
+            if cv.gpu_mem_total_gb > 0.0 {
+                gparts.push(format!("{:.1}/{:.0} GB", cv.gpu_mem_used_gb, cv.gpu_mem_total_gb));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("   GPU  ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                Span::styled(
+                    gparts.join(" · "),
+                    Style::default().fg(color_or_reset(Token::Biolume, d)),
+                ),
+            ]));
+        }
+        if cv.avg_cpu_pct.is_some() || cv.total_gpu_power_w.is_some() {
+            let mut sparts = Vec::new();
+            if let Some(c) = cv.avg_cpu_pct {
+                sparts.push(format!("CPU {c:.0}%"));
+            }
+            if let Some(w) = cv.total_gpu_power_w {
+                sparts.push(format!("GPU power {w:.1}W"));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("   Sys  ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                Span::styled(
+                    sparts.join(" · "),
+                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                ),
+            ]));
+        }
+
+        if self.view.nodes.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                " No node vitals collected yet.",
+                Style::default().fg(color_or_reset(Token::Muted, d)),
+            )));
+        } else {
+            for nv in &self.view.nodes {
+                lines.push(Line::from(""));
+                let (glyph, col, state_txt) = if nv.online {
+                    ("●", Token::Chroma, nv.source.as_str())
+                } else {
+                    ("○", Token::Magma, "offline")
+                };
+                let chip_s = nv
+                    .chip
+                    .as_deref()
+                    .or(nv.gpu_name.as_deref())
+                    .unwrap_or(&nv.os);
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {glyph} "), Style::default().fg(color_or_reset(col, d))),
+                    Span::styled(
+                        format!("{:<10} ", nv.host),
+                        Style::default()
+                            .fg(color_or_reset(Token::Text, d))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{chip_s} ({state_txt})"),
+                        Style::default().fg(color_or_reset(Token::Biolume, d)),
+                    ),
+                ]));
+                if !nv.online {
+                    if let Some(mem) = nv.mem_total_gb {
+                        lines.push(Line::from(Span::styled(
+                            format!("   configured {:.0} GB · {} · waiting for probe", mem, nv.os),
+                            Style::default().fg(color_or_reset(Token::Muted, d)),
+                        )));
+                    }
+                    continue;
+                }
+
+                if nv.gpu_util_pct.is_some() || nv.gpu_mem_total_gb.is_some() {
+                    let gp = nv.gpu_util_pct.unwrap_or(0.0);
+                    let bar = ratio_bar(gp, 100.0, 6);
+                    let mem_s = match (nv.gpu_mem_used_gb, nv.gpu_mem_total_gb) {
+                        (Some(u), Some(t)) if t > 0.0 => format!(" · {u:.1}/{t:.0}G"),
+                        (Some(u), None) => format!(" · {u:.1}G"),
+                        _ => String::new(),
+                    };
+                    let therm = match (nv.gpu_temp_c, nv.gpu_power_w) {
+                        (Some(tc), Some(pw)) => format!(" · {tc:.0}°C · {pw:.1}W"),
+                        (Some(tc), None) => format!(" · {tc:.0}°C"),
+                        (None, Some(pw)) => format!(" · {pw:.1}W"),
+                        _ => String::new(),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled("   GPU ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            format!("[{bar}] {gp:>3.0}%{mem_s}{therm}"),
+                            Style::default().fg(color_or_reset(Token::Text, d)),
+                        ),
+                    ]));
+                }
+
+                if let (Some(u), Some(t)) = (nv.mem_used_gb, nv.mem_total_gb.filter(|&x| x > 0.0)) {
+                    let bar = ratio_bar(u, t, 6);
+                    let swap_s = nv
+                        .swap_used_gb
+                        .filter(|&s| s > 0.0)
+                        .map(|s| format!(" · swp {s:.1}G"))
+                        .unwrap_or_default();
+                    let pres_s = nv
+                        .mem_pressure
+                        .as_deref()
+                        .map(|p| format!(" · {p}"))
+                        .unwrap_or_default();
+                    lines.push(Line::from(vec![
+                        Span::styled("   RAM ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            format!("[{bar}] {u:.1}/{t:.0}G{swap_s}{pres_s}"),
+                            Style::default().fg(color_or_reset(Token::Text, d)),
+                        ),
+                    ]));
+                }
+
+                if nv.cpu_pct.is_some() || nv.load_1m.is_some() {
+                    let cp = nv.cpu_pct.unwrap_or(0.0);
+                    let bar = ratio_bar(cp, 100.0, 6);
+                    let load_s = nv
+                        .load_1m
+                        .map(|l| format!(" · load {l:.2}"))
+                        .unwrap_or_default();
+                    let core_s = nv
+                        .cpu_cores
+                        .map(|c| format!(" · {c}c"))
+                        .unwrap_or_default();
+                    lines.push(Line::from(vec![
+                        Span::styled("   CPU ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            format!("[{bar}] {cp:>3.0}%{load_s}{core_s}"),
+                            Style::default().fg(color_or_reset(Token::Muted, d)),
+                        ),
+                    ]));
+                }
+            }
+        }
+
+        let start = self.drawer_scroll.min(lines.len().saturating_sub(1));
+        let visible: Vec<Line> = lines.into_iter().skip(start).collect();
+        frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
+    }
+
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
         let line = Line::from(Span::styled(
-            " ↑↓/jk select · Tab focus · Enter/l load · u unload · p probe · s sweep · d decisions · : palette · ? help · q quit",
+            " ↑↓ select · Tab focus · l/u load/unload · b bench · t route · p probe · s sweep · 1-5 tabs · : palette · ? help · q quit",
             Style::default().fg(color_or_reset(Token::Muted, d)),
         ));
         frame.render_widget(
@@ -1323,11 +2153,12 @@ impl CuttleApp {
     fn render_modal(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
         let Some(modal) = &self.modal else { return };
-        let w = area.width.clamp(30.min(area.width), 68);
+        let w = area.width.clamp(30.min(area.width), 70);
         let h = match modal {
-            Modal::Palette { .. } => 15.min(area.height.saturating_sub(2)),
+            Modal::Palette { .. } => 16.min(area.height.saturating_sub(2)),
             Modal::ConfirmUnloadAll => 7,
-            Modal::Help => 14.min(area.height.saturating_sub(2)),
+            Modal::RouteTest { .. } => 13.min(area.height.saturating_sub(2)),
+            Modal::Help => 15.min(area.height.saturating_sub(2)),
         };
         let popup = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
@@ -1349,17 +2180,98 @@ impl CuttleApp {
                 let text = vec![
                     Line::from("  ↑/↓ or j/k    Move selection in focused pane"),
                     Line::from("  Tab           Cycle focus (Models → Fleet → Drawer)"),
-                    Line::from("  1 / 2 / 3     Switch Inspector / Decisions / Events"),
+                    Line::from("  1..5          Inspector / Decisions / Events / Live / Nodes"),
                     Line::from("  Enter / l     Load selected model"),
                     Line::from("  u / z         Unload model / Undo within 5s"),
-                    Line::from("  s / p / r     Sweep idle models / Probe fleet / Reload config"),
+                    Line::from("  b / t         Bench selected model tok/s / Route test"),
+                    Line::from("  s / p / r     Sweep idle / Probe fleet / Reload config"),
                     Line::from("  d             Toggle Routing Decisions tab"),
                     Line::from("  :             Fuzzy command palette"),
-                    Line::from("  Mouse         Click row, double-click load/unload, wheel scroll"),
+                    Line::from("  Mouse         Click row, double-click load/unload, scroll"),
                     Line::from(""),
                     Line::from("  Press Esc or ? to close"),
                 ];
                 frame.render_widget(Paragraph::new(text).block(b), popup);
+            }
+            Modal::RouteTest {
+                query,
+                pending,
+                result,
+                error,
+            } => {
+                let b = block.title(" Route Test (POST /route) ");
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::styled(" Prompt: ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            format!("{query}_"),
+                            Style::default().fg(color_or_reset(Token::Text, d)),
+                        ),
+                    ]),
+                    Line::from(""),
+                ];
+                if *pending {
+                    lines.push(Line::from(Span::styled(
+                        " ◐ Classifying & checking preflight...",
+                        Style::default().fg(color_or_reset(Token::Gold, d)),
+                    )));
+                } else if let Some(err) = error {
+                    lines.push(Line::from(Span::styled(
+                        format!(" ✕ {err}"),
+                        Style::default().fg(color_or_reset(Token::Magma, d)),
+                    )));
+                } else if let Some(res) = result {
+                    let tier_tok = match res.tier.as_str() {
+                        "trivial" => Token::Chroma,
+                        "normal" => Token::Biolume,
+                        "heavy" => Token::Gold,
+                        _ => Token::Magma,
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(" Tier:       ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            format!("{} ({:.0}%)", res.tier, res.confidence * 100.0),
+                            Style::default()
+                                .fg(color_or_reset(tier_tok, d))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled(" Model:      ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            res.model.as_deref().unwrap_or("none").to_string(),
+                            Style::default()
+                                .fg(color_or_reset(Token::Chroma, d))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled(" Wait/Retry: ", Style::default().fg(color_or_reset(Token::Muted, d))),
+                        Span::styled(
+                            format!(
+                                "{}ms · fallbacks: {}",
+                                res.wait_ms,
+                                if res.fallbacks.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    res.fallbacks.join(", ")
+                                }
+                            ),
+                            Style::default().fg(color_or_reset(Token::Text, d)),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        " Type a sample prompt and press Enter to dry-run /route.",
+                        Style::default().fg(color_or_reset(Token::Muted, d)),
+                    )));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    " [Enter] Run route   [Esc] Close",
+                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                )));
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(b), popup);
             }
             Modal::ConfirmUnloadAll => {
                 let b = block
@@ -1471,9 +2383,189 @@ async fn fetch_state(client: &reqwest::Client, controller_port: u16, router_port
     (ctl, health)
 }
 
+async fn fetch_telemetry(client: &reqwest::Client, router_port: u16) -> Value {
+    match client
+        .get(format!("http://127.0.0.1:{router_port}/telemetry"))
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({})),
+        _ => json!({}),
+    }
+}
+
+async fn run_bench_request(
+    client: &reqwest::Client,
+    router_port: u16,
+    model: &str,
+) -> BenchResult {
+    let time_str = Local::now().format("%H:%M:%S").to_string();
+    let url = format!("http://127.0.0.1:{router_port}/v1/chat/completions");
+    let start = Instant::now();
+    let resp = client
+        .post(&url)
+        .timeout(Duration::from_secs(75))
+        .json(&json!({
+            "model": model,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "max_tokens": 64,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": "Count from 1 to 20 separated by commas."}],
+        }))
+        .send()
+        .await;
+
+    let resp = match resp {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return BenchResult {
+                model: model.to_string(),
+                ttft_ms: None,
+                tps: None,
+                tokens: 0,
+                ok: false,
+                error: Some(format!("HTTP {}", r.status())),
+                time_str,
+            };
+        }
+        Err(e) => {
+            return BenchResult {
+                model: model.to_string(),
+                ttft_ms: None,
+                tps: None,
+                tokens: 0,
+                ok: false,
+                error: Some(e.to_string()),
+                time_str,
+            };
+        }
+    };
+
+    let mut stream = resp.bytes_stream();
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut first_token: Option<Instant> = None;
+    let mut tokens: u64 = 0;
+
+    while let Some(chunk_res) = stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            return BenchResult {
+                model: model.to_string(),
+                ttft_ms: first_token.map(|ft| ft.duration_since(start).as_secs_f64() * 1000.0),
+                tps: None,
+                tokens,
+                ok: false,
+                error: Some("stream read failed".into()),
+                time_str,
+            };
+        };
+        line_buf.extend_from_slice(&chunk);
+        while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = line_buf.drain(..=pos).collect();
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            let Ok(s) = std::str::from_utf8(&line) else {
+                continue;
+            };
+            let Some(payload) = s.trim().strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(payload) else {
+                continue;
+            };
+            if let Some(delta) = val.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta")) {
+                let has_tok = delta.get("content").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+                    || delta.get("reasoning_content").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+                    || delta.get("tool_calls").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+                if has_tok {
+                    first_token.get_or_insert_with(Instant::now);
+                    tokens += 1;
+                }
+            }
+            if let Some(comp) = val.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64()) {
+                tokens = tokens.max(comp);
+                if comp > 0 {
+                    first_token.get_or_insert_with(Instant::now);
+                }
+            }
+        }
+    }
+
+    let ttft_ms = first_token.map(|ft| (ft.duration_since(start).as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+    let decode_secs = first_token
+        .map(|ft| ft.elapsed().as_secs_f64())
+        .unwrap_or_else(|| start.elapsed().as_secs_f64());
+    let tps = if tokens > 0 && decode_secs >= 0.02 {
+        Some(((tokens as f64 / decode_secs) * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+
+    BenchResult {
+        model: model.to_string(),
+        ttft_ms,
+        tps,
+        tokens,
+        ok: true,
+        error: None,
+        time_str,
+    }
+}
+
+async fn run_route_test(
+    client: &reqwest::Client,
+    router_port: u16,
+    prompt: &str,
+) -> Result<RouteTestResult, String> {
+    let url = format!("http://127.0.0.1:{router_port}/route");
+    let resp = client
+        .post(&url)
+        .timeout(Duration::from_secs(12))
+        .json(&json!({ "prompt": prompt }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(RouteTestResult {
+        prompt: prompt.to_string(),
+        tier: body
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        confidence: body
+            .get("confidence")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        model: body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string),
+        wait_ms: body.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+        fallbacks: body
+            .get("fallbacks")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
 async fn run_action(
     client: &reqwest::Client,
     controller_port: u16,
+    router_port: u16,
     action: AppAction,
     work_id: u64,
     tx: mpsc::Sender<AppEvent>,
@@ -1701,6 +2793,35 @@ async fn run_action(
                 },
             }
         }
+        AppAction::Bench(model) => {
+            let result = run_bench_request(client, router_port, &model).await;
+            AppEvent::BenchDone { work_id, result }
+        }
+        AppAction::RouteTest(prompt) => {
+            let result = run_route_test(client, router_port, &prompt).await;
+            AppEvent::RouteTestDone { work_id, result }
+        }
+        AppAction::OpenGateway => {
+            let url = format!("http://127.0.0.1:{router_port}/ui/");
+            match crate::cli::open_in_browser(&url) {
+                Ok(()) => AppEvent::ActionDone {
+                    work_id,
+                    level: ToastLevel::Ok,
+                    log_msg: format!("opened gateway {url}"),
+                    toast_msg: format!("opened {url}"),
+                    unloaded_model: None,
+                    trigger_refresh: false,
+                },
+                Err(e) => AppEvent::ActionDone {
+                    work_id,
+                    level: ToastLevel::Err,
+                    log_msg: format!("gateway open failed: {e}"),
+                    toast_msg: "browser launch failed".into(),
+                    unloaded_model: None,
+                    trigger_refresh: false,
+                },
+            }
+        }
     };
     let _ = tx.send(ev).await;
 }
@@ -1713,7 +2834,71 @@ fn action_label(action: &AppAction) -> String {
         AppAction::UnloadAll => "unloading all models".to_string(),
         AppAction::Probe => "probing fleet".to_string(),
         AppAction::Reload => "reloading config".to_string(),
+        AppAction::Bench(m) => format!("benching {m}"),
+        AppAction::RouteTest(_) => "testing route".to_string(),
+        AppAction::OpenGateway => "opening gateway UI".to_string(),
     }
+}
+
+fn ratio_bar(val: f64, max: f64, width: usize) -> String {
+    let ratio = if max > 0.0 {
+        (val / max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = (ratio * width as f64).round() as usize;
+    (0..width)
+        .map(|i| if i < filled { '█' } else { '░' })
+        .collect()
+}
+
+fn sparkline_str(vals: &[u64], width: usize) -> String {
+    const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if vals.is_empty() || width == 0 {
+        return String::new();
+    }
+    let slice = if vals.len() > width {
+        &vals[vals.len() - width..]
+    } else {
+        vals
+    };
+    let max_val = slice.iter().copied().max().unwrap_or(0).max(1);
+    slice
+        .iter()
+        .map(|&v| {
+            if v == 0 {
+                BARS[0]
+            } else {
+                let idx = ((v as f64 / max_val as f64) * 7.0).round() as usize + 1;
+                BARS[idx.min(8)]
+            }
+        })
+        .collect()
+}
+
+fn format_duration_short(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let mins = total / 60;
+    let rem_s = total % 60;
+    if mins > 0 {
+        format!("{mins}m{rem_s:02}s")
+    } else {
+        format!("{rem_s}s")
+    }
+}
+
+fn count_button_rows(buttons: &[(AppAction, &str, Token)], start_x: u16, right_x: u16) -> u16 {
+    let mut bx = start_x;
+    let mut rows = 1_u16;
+    for (_, label, _) in buttons {
+        let w = label.len() as u16 + 2;
+        if bx > start_x && bx.saturating_add(w) > right_x {
+            rows = rows.saturating_add(1);
+            bx = start_x;
+        }
+        bx = bx.saturating_add(w + 1);
+    }
+    rows
 }
 
 fn diagnose_backend_error(b: &BackendRow) -> &'static str {
@@ -1772,7 +2957,7 @@ pub async fn run_top() -> Result<i32> {
     let log_path = default_log_path();
     let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
 
-    // Initial immediate poll
+    // Initial immediate poll & telemetry
     let tx_init = tx.clone();
     let c_init = client.clone();
     let lp_init = log_path.clone();
@@ -1786,10 +2971,14 @@ pub async fn run_top() -> Result<i32> {
                 decisions,
             })
             .await;
+        let tel = fetch_telemetry(&c_init, router_port).await;
+        let _ = tx_init.send(AppEvent::TelemetryResult(tel)).await;
     });
 
     let mut events = EventStream::new();
     let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut telemetry_tick = tokio::time::interval(Duration::from_millis(250));
+    let telemetry_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let mut frame_tick = tokio::time::interval(Duration::from_millis(33));
     let mut last_frame = Instant::now();
 
@@ -1817,10 +3006,82 @@ pub async fn run_top() -> Result<i32> {
                     let _ = tx_p.send(AppEvent::PollResult { ctl, health, decisions }).await;
                 });
             }
+            _ = telemetry_tick.tick() => {
+                if let Ok(permit) = telemetry_sem.clone().try_acquire_owned() {
+                    let tx_t = tx.clone();
+                    let c_t = client.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let tel = fetch_telemetry(&c_t, router_port).await;
+                        let _ = tx_t.send(AppEvent::TelemetryResult(tel)).await;
+                    });
+                }
+            }
             Some(ev) = rx.recv() => {
                 match ev {
                     AppEvent::PollResult { ctl, health, decisions } => {
                         app.apply_poll(ctl, health, decisions);
+                    }
+                    AppEvent::TelemetryResult(tel) => {
+                        app.apply_telemetry_json(tel);
+                    }
+                    AppEvent::BenchDone { work_id, result } => {
+                        app.ribbon.remove(work_id);
+                        if result.ok {
+                            let tps_s = result.tps.map(|t| format!("{t:.1} t/s")).unwrap_or_else(|| "-".into());
+                            let ttft_s = result.ttft_ms.map(|m| format!("{m:.0}ms")).unwrap_or_else(|| "-".into());
+                            app.push_event(format!("bench {}: {tps_s} · TTFT {ttft_s} ({} tok)", result.model, result.tokens));
+                            app.set_toast(ToastLevel::Ok, format!("{}: {tps_s} · TTFT {ttft_s}", result.model));
+                        } else {
+                            let err = result.error.as_deref().unwrap_or("failed");
+                            app.push_event(format!("bench {} failed: {err}", result.model));
+                            app.set_toast(ToastLevel::Err, format!("bench {} failed", result.model));
+                        }
+                        app.last_bench.insert(result.model.clone(), result);
+                        let tx_r = tx.clone();
+                        let c_r = client.clone();
+                        let lp_r = log_path.clone();
+                        tokio::spawn(async move {
+                            let tel = fetch_telemetry(&c_r, router_port).await;
+                            let _ = tx_r.send(AppEvent::TelemetryResult(tel)).await;
+                            let (ctl, health) = fetch_state(&c_r, controller_port, router_port).await;
+                            let decisions = read_recent_decisions(&lp_r, 30);
+                            let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
+                        });
+                    }
+                    AppEvent::RouteTestDone { work_id, result } => {
+                        app.ribbon.remove(work_id);
+                        match result {
+                            Ok(res) => {
+                                let chosen = res.model.as_deref().unwrap_or("none").to_string();
+                                app.push_event(format!("route [{}] -> {chosen}", res.tier));
+                                if let Some(ref model_name) = res.model {
+                                    if let Some(idx) = app.view.models.iter().position(|m| &m.name == model_name) {
+                                        app.models_state.select(Some(idx));
+                                        app.selected_model_key = Some(app.view.models[idx].key.clone());
+                                    }
+                                }
+                                if let Some(Modal::RouteTest { query, .. }) = &app.modal {
+                                    app.modal = Some(Modal::RouteTest {
+                                        query: query.clone(),
+                                        pending: false,
+                                        result: Some(res),
+                                        error: None,
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                app.push_event(format!("route test failed: {err}"));
+                                if let Some(Modal::RouteTest { query, .. }) = &app.modal {
+                                    app.modal = Some(Modal::RouteTest {
+                                        query: query.clone(),
+                                        pending: false,
+                                        result: None,
+                                        error: Some(err),
+                                    });
+                                }
+                            }
+                        }
                     }
                     AppEvent::ActionDone { work_id, level, log_msg, toast_msg, unloaded_model, trigger_refresh } => {
                         app.ribbon.remove(work_id);
@@ -1855,7 +3116,7 @@ pub async fn run_top() -> Result<i32> {
                     let work_id = app.ribbon.push(action_label(&action));
                     let tx_a = tx.clone();
                     let c_a = client.clone();
-                    tokio::spawn(run_action_task(c_a, controller_port, action, work_id, tx_a));
+                    tokio::spawn(run_action_task(c_a, controller_port, router_port, action, work_id, tx_a));
                 }
             }
         }
@@ -1868,11 +3129,12 @@ pub async fn run_top() -> Result<i32> {
 async fn run_action_task(
     client: reqwest::Client,
     controller_port: u16,
+    router_port: u16,
     action: AppAction,
     work_id: u64,
     tx: mpsc::Sender<AppEvent>,
 ) {
-    run_action(&client, controller_port, action, work_id, tx).await;
+    run_action(&client, controller_port, router_port, action, work_id, tx).await;
 }
 
 pub async fn print_plain() -> Result<i32> {

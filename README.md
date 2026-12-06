@@ -31,9 +31,9 @@ prompt is, placed on the machine with room to spare, and signed with the
 optional.
 
 <p align="center">
-  <img src="docs/assets/tui-demo-v0.3.gif" alt="cuttle top Rust TUI: compact fleet strip, models-first workspace, animated Chromatophore Activity Ribbon during live model loads, live routing decisions drawer, fuzzy command palette, and shortcuts help" width="100%">
+  <img src="docs/assets/tui-demo-v0.4.gif" alt="cuttle top Rust TUI: live tok/s & active streaming indicators, per-node historic avg/max, cluster & node hardware vitals, Chromatophore Activity Ribbon, route testing, and fuzzy command palette" width="100%">
 </p>
-<p align="center"><em><code>cuttle top</code> against a live cluster — Chromatophore ribbon during model load, live routing decisions, <code>:</code> fuzzy palette, and responsive fleet inspector.</em></p>
+<p align="center"><em><code>cuttle top</code> against a live cluster — dynamic <code>tok/s</code> &amp; sparklines, per-node avg/max &amp; hardware vitals, Chromatophore ribbon, live traffic drawer, and <code>:</code> palette.</em></p>
 
 ## Why cuttle
 
@@ -63,7 +63,7 @@ cuttled (native user service — launchd / systemd; no Docker required)
  └─ engines               your inference servers — supervised where they
                           lack an admin API, adopted if cuttle spawned them
 
-clients: cuttle top (TUI) · cuttle route --json (CLI) · cuttle dashboard (web)
+clients: cuttle top (TUI) · cuttle gateway (browser) · cuttle route --json (CLI) · cuttle dashboard (web)
 ```
 
 One self-contained Rust binary, one daemon, no root, no containers. Docker
@@ -82,6 +82,8 @@ No engines at all? Cloud-only is a first-class mode — an example cluster with
 zero hosts ships in [`examples/cloud-only/`](examples/cloud-only/cluster.yaml).
 
 Building from a local clone: `cargo install --path . --root ~/.local --force`.
+
+Open the gateway web UI anytime in your default browser with `cuttle gateway` (or `cuttle gateway --print` for URLs).
 
 ## Agent skills
 

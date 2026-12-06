@@ -70,7 +70,7 @@ async fn token_gate(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if req.uri().path() == "/healthz" {
+    if matches!(req.uri().path(), "/healthz" | "/vitals") {
         return next.run(req).await;
     }
     let header = req
@@ -86,6 +86,13 @@ async fn token_gate(
 
 async fn handle_healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok", "role": "agent" })))
+}
+
+async fn handle_vitals() -> impl IntoResponse {
+    let v = tokio::task::spawn_blocking(|| crate::vitals::collect_local_vitals("self", None, None))
+        .await
+        .unwrap_or_default();
+    (StatusCode::OK, Json(v))
 }
 
 async fn handle_fingerprint(State(st): State<AgentState>) -> impl IntoResponse {
@@ -125,6 +132,7 @@ pub fn make_agent_app(token: impl Into<String>, fingerprint: Option<FingerprintF
     };
     Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/vitals", get(handle_vitals))
         .route("/fingerprint", get(handle_fingerprint))
         .route("/slice", get(handle_get_slice).post(handle_put_slice))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate))

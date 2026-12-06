@@ -143,6 +143,18 @@ pub enum Commands {
         #[arg(long)]
         plain: bool,
     },
+    /// Open the cuttle gateway UI in the default browser
+    Gateway {
+        /// Print gateway URLs without opening a browser
+        #[arg(long)]
+        print: bool,
+        /// Open OpenAPI /docs instead of the admin /ui/
+        #[arg(long)]
+        docs: bool,
+        /// Path to cluster.yaml
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
     /// Run the web dashboard (optional)
     Dashboard {
         #[arg(long)]
@@ -673,6 +685,11 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
             }
         }
+        Commands::Gateway {
+            print,
+            docs,
+            cluster,
+        } => cmd_gateway(print, docs, cluster),
         Commands::Dashboard {
             site,
             controller_url,
@@ -1076,6 +1093,58 @@ fn cmd_node(cmd: NodeCmd) -> i32 {
                     1
                 }
             }
+        }
+    }
+}
+
+pub fn open_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(url).spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported OS for browser launch",
+    ))
+}
+
+pub fn gateway_urls(docs: bool, explicit: Option<PathBuf>) -> (String, String) {
+    let cluster = explicit.or_else(resolve_cluster_path);
+    let (router_port, _, _) = cluster_ports(cluster.as_deref());
+    let path = if docs { "docs" } else { "ui/" };
+    (
+        format!("http://127.0.0.1:{router_port}/{path}"),
+        format!("http://127.0.0.1:{router_port}/v1"),
+    )
+}
+
+fn cmd_gateway(print: bool, docs: bool, explicit: Option<PathBuf>) -> i32 {
+    let (url, api_base) = gateway_urls(docs, explicit);
+    println!("gateway ui:  {url}");
+    println!("api base:    {api_base}");
+    let suppress = std::env::var("CUTTLE_NO_BROWSER")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if print || suppress {
+        return 0;
+    }
+    match open_in_browser(&url) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error launching browser for {url}: {e}");
+            1
         }
     }
 }

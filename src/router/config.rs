@@ -214,6 +214,34 @@ pub fn routing_config(site: &Site) -> Value {
         .or_else(|| legacy.and_then(|m| serde_json::to_value(m).ok()))
         .unwrap_or(Value::Null);
 
+    let mut model_nodes = Map::new();
+    if let Some(models) = site.models_map() {
+        for (mk, mv) in models {
+            let Some(model_name) = mk.as_str() else {
+                continue;
+            };
+            let cloud = mv
+                .get(YamlValue::from("cloud"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let host = mv
+                .get(YamlValue::from("placements"))
+                .and_then(|v| v.as_sequence())
+                .and_then(|seq| seq.first())
+                .and_then(|p| p.get(YamlValue::from("host")))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    if cloud {
+                        "cloud".to_string()
+                    } else {
+                        "unknown".to_string()
+                    }
+                });
+            model_nodes.insert(model_name.to_string(), Value::String(host));
+        }
+    }
+
     json!({
         "tier_order": tier_order,
         "tiers": Value::Object(tiers_out),
@@ -229,5 +257,6 @@ pub fn routing_config(site: &Site) -> Value {
         "decisioning_model": decisioning_model,
         "decisioning_api_key": decisioning_api_key,
         "decisioning_api_key_env": decisioning_api_key_env,
+        "model_nodes": Value::Object(model_nodes),
     })
 }

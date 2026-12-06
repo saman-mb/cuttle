@@ -45,6 +45,26 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "switch drawer to transition event log [3]",
     },
     CommandDef {
+        name: "live",
+        description: "switch drawer to live traffic & recent requests [4]",
+    },
+    CommandDef {
+        name: "nodes",
+        description: "switch drawer to node & cluster vitals [5]",
+    },
+    CommandDef {
+        name: "bench",
+        description: "run a streaming tok/s & TTFT probe on selected model [b]",
+    },
+    CommandDef {
+        name: "route",
+        description: "dry-run auto-routing prompt test [t]",
+    },
+    CommandDef {
+        name: "gateway",
+        description: "open the gateway web UI in your browser",
+    },
+    CommandDef {
         name: "help",
         description: "show keyboard & mouse shortcuts",
     },

@@ -278,3 +278,210 @@ fn fleet_inspector_shows_backend_error_and_probe_works() {
     }
     assert_eq!(app.handle_key(key(KeyCode::Enter)), Some(AppAction::Probe));
 }
+
+#[test]
+fn live_telemetry_nodes_vitals_bench_route_and_gateway_actions() {
+    let mut app = CuttleApp::new("test-cluster", false);
+    let ctl = json!({
+        "idle_minutes": 15.0,
+        "headroom_gb": 8.0,
+        "backends": {
+            "studio/omlx": {
+                "host": "studio",
+                "backend": "omlx",
+                "models": [{"id": "Qwen4-35B", "size_gb": 34.0, "idle_seconds": 800.0}],
+                "used_gb": 34.0,
+                "max_gb": 256.0,
+                "soft_gb": 215.0,
+                "hard_gb": 232.0,
+                "pressure": "ok",
+                "active_requests": 1,
+                "error": null,
+                "capabilities": {"load": true, "unload": true, "supervise": false},
+            }
+        },
+        "models": {
+            "qwen4-35b": {
+                "memory_gb": 34.0,
+                "placements": [
+                    {"host": "studio", "backend": "omlx", "model_id": "Qwen4-35B", "manual": false},
+                ],
+            },
+            "glm-4.7-flash": {
+                "memory_gb": 16.5,
+                "placements": [
+                    {"host": "studio", "backend": "omlx", "model_id": "GLM-4.7-Flash-4bit", "manual": false},
+                ],
+            }
+        },
+        "nodes": {
+            "studio": {
+                "host": "studio",
+                "os": "macos",
+                "chip": "Apple M5 Ultra",
+                "online": true,
+                "source": "local",
+                "cpu_pct": 18.0,
+                "cpu_cores": 28,
+                "load_1m": 2.45,
+                "mem_used_gb": 74.0,
+                "mem_total_gb": 256.0,
+                "mem_pressure": "ok",
+                "gpu_name": "Apple M5 Ultra",
+                "gpu_util_pct": 88.0,
+                "gpu_mem_used_gb": 36.5,
+                "gpu_mem_total_gb": 256.0,
+            },
+            "framework": {
+                "host": "framework",
+                "os": "linux",
+                "chip": "gfx1151",
+                "online": true,
+                "source": "ssh",
+                "cpu_pct": 12.0,
+                "cpu_cores": 32,
+                "load_1m": 0.9,
+                "mem_used_gb": 24.0,
+                "mem_total_gb": 124.0,
+                "gpu_util_pct": 0.0,
+                "gpu_mem_used_gb": 1.0,
+                "gpu_mem_total_gb": 124.0,
+                "gpu_temp_c": 31.0,
+                "gpu_power_w": 14.2,
+            }
+        }
+    });
+    let health = json!({"decisioning": "up"});
+    app.apply_poll(ctl.clone(), health.clone(), vec![]);
+
+    let tel = json!({
+        "active_count": 1,
+        "cluster_live_tps": 168.4,
+        "cluster_tps_history": [0, 80, 120, 168],
+        "active_streams": [{
+            "id": 7,
+            "model": "qwen4-35b",
+            "node": "studio",
+            "tier": "normal",
+            "phase": "streaming",
+            "elapsed_ms": 420.0,
+            "ttft_ms": 185.0,
+            "live_tps": 168.4,
+            "completion_tokens": 42,
+        }],
+        "recent_requests": [{
+            "id": 6,
+            "ts": 1796552000.0,
+            "model": "glm-4.7-flash",
+            "node": "studio",
+            "tier": "trivial",
+            "ttft_ms": 95.0,
+            "duration_ms": 350.0,
+            "tps": 210.5,
+            "completion_tokens": 55,
+            "cache_hit_pct": 87.5,
+            "status": 200,
+        }],
+        "models": {
+            "qwen4-35b": {
+                "active_streams": 1,
+                "live_tps": 168.4,
+                "phase": "streaming",
+                "avg_tps": 152.0,
+                "max_tps": 189.7,
+                "max_tps_node": "studio",
+                "ttft_p50_ms": 195.0,
+                "ttft_p95_ms": 310.0,
+                "cache_hit_pct": 90.2,
+                "requests": 14,
+                "completion_tokens": 1200,
+                "tps_history": [140, 155, 168],
+                "nodes": {
+                    "studio": {"requests": 12, "avg_tps": 160.1, "max_tps": 189.7, "completion_tokens": 1000},
+                    "framework": {"requests": 2, "avg_tps": 72.4, "max_tps": 78.1, "completion_tokens": 200},
+                }
+            },
+            "glm-4.7-flash": {
+                "active_streams": 0,
+                "avg_tps": 210.5,
+                "max_tps": 225.0,
+                "max_tps_node": "studio",
+                "requests": 5,
+                "completion_tokens": 300,
+                "tps_history": [205, 210],
+                "nodes": {
+                    "studio": {"requests": 5, "avg_tps": 210.5, "max_tps": 225.0, "completion_tokens": 300}
+                }
+            }
+        }
+    });
+    app.apply_telemetry_json(tel);
+
+    // Move to qwen4-35b (index 1, after glm-4.7-flash)
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.selected_model().unwrap().name, "qwen4-35b");
+
+    // Subsequent poll must preserve live telemetry AND selection
+    app.apply_poll(ctl, health, vec![]);
+    assert_eq!(app.selected_model().unwrap().name, "qwen4-35b");
+
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let wide_insp = buffer_text(&term);
+    assert!(wide_insp.contains("168.4"));
+    assert!(wide_insp.contains("~211") || wide_insp.contains("~210"));
+    assert!(wide_insp.contains("189.7"));
+    assert!(wide_insp.contains("framework"));
+    assert!(wide_insp.contains("[b] Bench"));
+    assert!(wide_insp.contains("Live(1)"));
+
+    // [4] Live tab shows in-flight stream & recent request
+    app.handle_key(key(KeyCode::Char('4')));
+    assert_eq!(app.drawer_tab, DrawerTab::Live);
+    term.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let live_txt = buffer_text(&term);
+    assert!(live_txt.contains("qwen4-35b@studio"));
+    assert!(live_txt.contains("glm-4.7-flash@studio"));
+
+    // [5] Nodes tab shows cluster & per-node vitals
+    app.handle_key(key(KeyCode::Char('5')));
+    assert_eq!(app.drawer_tab, DrawerTab::Nodes);
+    term.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let nodes_txt = buffer_text(&term);
+    assert!(nodes_txt.contains("2/2 nodes online"));
+    assert!(nodes_txt.contains("Apple M5 Ultra"));
+    assert!(nodes_txt.contains("gfx1151"));
+    assert!(nodes_txt.contains("14.2W"));
+
+    // Narrow 80x24 still renders cleanly without panicking
+    let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    narrow.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    assert!(buffer_text(&narrow).contains("TOK/S"));
+
+    // Key 'b' dispatches Bench(selected_model)
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('b'))),
+        Some(AppAction::Bench("qwen4-35b".into()))
+    );
+
+    // Key 't' opens RouteTest modal, typing + Enter dispatches AppAction::RouteTest
+    app.handle_key(key(KeyCode::Char('t')));
+    for ch in "design a cache".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(AppAction::RouteTest("design a cache".into()))
+    );
+    app.handle_key(key(KeyCode::Esc));
+
+    // Palette :gateway returns AppAction::OpenGateway
+    app.handle_key(key(KeyCode::Char(':')));
+    for ch in "gateway".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(AppAction::OpenGateway)
+    );
+}
