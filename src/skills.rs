@@ -26,6 +26,10 @@ The rules, which override convenience:
    long). Report it instead.
 5. Re-running any command must be safe.
 
+Change the cluster with the authoring commands (`cuttle host add`,
+`cuttle model add`, `cuttle tier add`) and `cuttle apply` — do not hand-edit
+cluster.yaml. Removing a model prunes its tiers and fallbacks.
+
 Steps: ensure `cuttle` and `litellm` are on PATH, run `cuttle up --init`,
 review what it created with the user, then verify with `cuttle doctor`,
 `cuttle status`, and one real completion with `model: \"auto\"` through the

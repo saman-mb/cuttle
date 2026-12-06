@@ -237,6 +237,8 @@ pub fn default_children(
                 litellm_bin,
                 "--config".into(),
                 litellm_config,
+                "--host".into(),
+                "127.0.0.1".into(),
                 "--port".into(),
                 litellm_port.to_string(),
                 "--num_workers".into(),

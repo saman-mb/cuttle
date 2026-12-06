@@ -34,10 +34,32 @@ cuttle model unload <name>
 # Idle sweep (only engines with idle telemetry: oMLX, llama-swap)
 cuttle sweep --idle-minutes 15
 
-# Reload controller and router config after a validated change
+# Reload controller and router config after a change
 cuttle validate
 cuttle reload
 ```
+
+## Authoring (no YAML)
+
+```bash
+# A machine and its engine URL (the /v1 is added if you paste a bare URL)
+cuttle host add worker --url http://10.0.0.50:8080 --backend llama_swap --memory-gb 124
+
+# A model, or another placement for an existing model
+cuttle model add qwen4-35b --host worker --backend llama_swap --model-id qwen4-35b \
+  --memory-gb 34 --context 262144 --model-file /models/qwen4-35b.gguf
+
+cuttle tier add normal qwen4-35b
+cuttle model remove old-model          # also prunes tiers and fallbacks
+
+# Model, placement, host, or fallback changes need a render + restart:
+cuttle apply
+```
+
+Authoring commands validate the result, back up `cluster.yaml`, and write
+atomically. A refused edit changes nothing, so report the error instead of
+routing around it. `cuttle reload` is only enough for tier/route tweaks that
+do not change the rendered litellm config; `cuttle apply` is the safe default.
 
 In the TUI (`cuttle top`): `l` load · `u` unload · `z` undo (5s) · `s` sweep ·
 `r` reload · `:` command palette. Mouse works.
@@ -48,9 +70,10 @@ In the TUI (`cuttle top`): `l` load · `u` unload · `z` undo (5s) · `s` sweep 
   pick another model. Do not pkill engine processes.
 - **Supervised engines stay loaded** (no idle telemetry). Unload them
   explicitly when the user wants the RAM; check `cuttle status` first.
-- **Config changes:** `cuttle validate` → `cuttle reload`. If hosts, models,
-  or placements changed, `cuttle up` re-renders and restarts children
-  (seconds; engines keep running — nothing reloads weights).
+- **Config changes:** use the authoring commands above, then `cuttle apply`
+  (re-renders and restarts children; engines keep running, no weights
+  reloaded). `cuttle reload` alone is enough only when the rendered litellm
+  config is unchanged.
 - **Context is a first-class check.** If `doctor` says an engine runs a
   smaller window than declared, fix the declaration (or raise the engine's
   setting) before sending long prompts; otherwise the router refuses them.

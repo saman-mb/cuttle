@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::agent::{join as agent_join, run_agent, save_slice};
 use crate::controller::{build_config, run_server, Controller};
+use crate::cluster_edit::{add_host, add_model, remove_model, set_tier, Change};
 use crate::daemon::{
     cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
     record_cluster_path, resolve_cluster_path, service_loaded, stop_service, uninstall_service,
@@ -109,6 +110,21 @@ pub enum Commands {
     Node {
         #[command(subcommand)]
         cmd: NodeCmd,
+    },
+    /// Add or update a machine and its engine URL
+    Host {
+        #[command(subcommand)]
+        cmd: HostCmd,
+    },
+    /// Add or remove a model from a routing tier
+    Tier {
+        #[command(subcommand)]
+        cmd: TierCmd,
+    },
+    /// Re-render and restart the stack so cluster.yaml changes take effect
+    Apply {
+        #[arg(long)]
+        cluster: Option<PathBuf>,
     },
     /// Node agent: enroll and serve
     Agent {
@@ -247,6 +263,77 @@ pub enum ModelCmd {
     List {
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+    /// Add a model (or a placement for an existing model)
+    Add {
+        name: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        backend: String,
+        #[arg(long)]
+        model_id: Option<String>,
+        #[arg(long)]
+        memory_gb: Option<f64>,
+        #[arg(long)]
+        context: Option<u64>,
+        #[arg(long)]
+        model_file: Option<String>,
+        #[arg(long)]
+        embedding: bool,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+    /// Remove a model and every reference to it
+    Remove {
+        name: String,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HostCmd {
+    /// Add or update a host and its engine URL
+    Add {
+        name: String,
+        /// Engine URL as you would paste it (the /v1 is added if missing)
+        #[arg(long)]
+        url: String,
+        /// Backend name: omlx, llama_swap, ollama, vllm, lmstudio, supervised
+        #[arg(long, default_value = "omlx")]
+        backend: String,
+        #[arg(long)]
+        memory_gb: f64,
+        #[arg(long)]
+        ceiling_gb: Option<f64>,
+        #[arg(long)]
+        os: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Process launcher for llama_swap-style backends
+        #[arg(long)]
+        launcher: Option<String>,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TierCmd {
+    /// Put a model in a tier
+    Add {
+        tier: String,
+        model: String,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+    /// Take a model out of a tier
+    Remove {
+        tier: String,
+        model: String,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -438,7 +525,57 @@ async fn dispatch(cmd: Commands) -> i32 {
                 cmd_model_op(Op::Unload, &name, None, cluster).await
             }
             ModelCmd::List { json, cluster } => cmd_model_list(json, cluster),
+            ModelCmd::Add {
+                name,
+                host,
+                backend,
+                model_id,
+                memory_gb,
+                context,
+                model_file,
+                embedding,
+                cluster,
+            } => cmd_model_add(
+                &name,
+                &host,
+                &backend,
+                model_id.as_deref().unwrap_or(&name),
+                memory_gb,
+                context,
+                model_file.as_deref(),
+                embedding,
+                cluster,
+            ),
+            ModelCmd::Remove { name, cluster } => cmd_model_remove(&name, cluster),
         },
+        Commands::Host { cmd } => match cmd {
+            HostCmd::Add {
+                name,
+                url,
+                backend,
+                memory_gb,
+                ceiling_gb,
+                os,
+                api_key,
+                launcher,
+                cluster,
+            } => cmd_host_add(
+                &name,
+                &url,
+                &backend,
+                memory_gb,
+                ceiling_gb,
+                os.as_deref(),
+                api_key.as_deref(),
+                launcher.as_deref(),
+                cluster,
+            ),
+        },
+        Commands::Tier { cmd } => match cmd {
+            TierCmd::Add { tier, model, cluster } => cmd_tier(&tier, &model, true, cluster),
+            TierCmd::Remove { tier, model, cluster } => cmd_tier(&tier, &model, false, cluster),
+        },
+        Commands::Apply { cluster } => cmd_apply(cluster).await,
         Commands::Sweep {
             idle_minutes,
             cluster,
@@ -1369,8 +1506,138 @@ async fn cmd_reload(explicit: Option<PathBuf>) -> i32 {
     }
 }
 
-fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
+fn print_change(change: Change) {
+    println!("{}", change.summary);
+    println!("wrote {}", change.path.display());
+    if let Some(backup) = change.backup {
+        println!("backup {}", backup.display());
+    }
+    println!("take effect with: cuttle apply");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_host_add(
+    name: &str,
+    url: &str,
+    backend: &str,
+    memory_gb: f64,
+    ceiling_gb: Option<f64>,
+    os: Option<&str>,
+    api_key: Option<&str>,
+    launcher: Option<&str>,
+    explicit: Option<PathBuf>,
+) -> i32 {
+    let path = match site_or_default(explicit) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let detected_os = crate::probe::detect_os();
+    let os = os.unwrap_or(&detected_os);
+    match add_host(
+        &path, name, os, memory_gb, ceiling_gb, backend, url, api_key, launcher,
+    ) {
+        Ok(change) => {
+            print_change(change);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_model_add(
+    name: &str,
+    host: &str,
+    backend: &str,
+    model_id: &str,
+    memory_gb: Option<f64>,
+    context: Option<u64>,
+    model_file: Option<&str>,
+    embedding: bool,
+    explicit: Option<PathBuf>,
+) -> i32 {
+    let path = match site_or_default(explicit) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match add_model(
+        &path, name, host, backend, model_id, memory_gb, context, model_file, embedding,
+    ) {
+        Ok(change) => {
+            print_change(change);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_model_remove(name: &str, explicit: Option<PathBuf>) -> i32 {
+    let path = match site_or_default(explicit) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match remove_model(&path, name) {
+        Ok(change) => {
+            print_change(change);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_tier(tier: &str, model: &str, present: bool, explicit: Option<PathBuf>) -> i32 {
+    let path = match site_or_default(explicit) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match set_tier(&path, tier, model, present) {
+        Ok(change) => {
+            print_change(change);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+async fn cmd_apply(explicit: Option<PathBuf>) -> i32 {
     let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
+        eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
+        return 1;
+    };
+    if service_loaded() {
+        let _ = stop_service();
+    }
+    let daemon = Daemon::new(&cluster, None, "rendered");
+    let _ = daemon.stop_children();
+    println!("applying {}…", cluster.display());
+    cmd_up(false, false, false, true, false, Some(cluster)).await
+}
+
+fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
         return 1;
     };

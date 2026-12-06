@@ -78,14 +78,17 @@ cluster with the least destruction to what already exists.
    agent back before writing anything. Start the node's engine before joining so
    it is detected; unusual ports need a manual backend entry.
 
-6. **Models.** Every placement should declare `context` (the engine's real
-   window), and `memory_gb` should match the weights. Then:
+6. **Models and tiers.** No YAML: author with commands, then apply once.
    ```bash
-   cuttle validate
-   cuttle up
+   cuttle host add worker --url http://10.0.0.50:8080 --backend llama_swap --memory-gb 124
+   cuttle model add qwen4-35b --host worker --backend llama_swap --model-id qwen4-35b --memory-gb 34 --context 262144 --model-file /models/qwen4-35b.gguf
+   cuttle tier add normal qwen4-35b
+   cuttle apply
    ```
-   Model authoring commands are being added; until then, a placement edit is
-   the one place a YAML change is expected — validate after it.
+   Every placement should declare `context` (the engine's real window) and
+   `memory_gb` matching the weights. `cuttle model remove <name>` prunes it from
+   tiers and fallbacks too. Commands validate before writing and back up first;
+   an invalid edit is refused and changes nothing.
 
 7. **Harness.** Point the user's agent harness at the gateway:
    ```bash

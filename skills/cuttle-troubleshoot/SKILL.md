@@ -37,6 +37,12 @@ never restart blindly.
   route to another model. Report it — do not work around it.
 - **A model will not fit.** The placement's `memory_gb` exceeds the host's
   ceiling. Correct `memory_gb` or choose another host; do not force.
+- **A config change had no effect.** `cuttle reload` reloads the controller and
+  router only. Model, placement, host, or fallback changes live in the rendered
+  litellm config, so they need `cuttle apply` (re-render + restart children).
+- **`cuttle down` seems to do nothing.** It stops the supervisor first now;
+  if children reappear, check that no old `cuttle daemon run` is still alive.
+  Never kill children by pid.
 - **Routing keeps switching models.** Check that a solo model's fallbacks are
   cloud-only (rendered that way by `cuttle up`) and that `num_retries` is not
   raised. A cold load plus a retry is a swap storm.
