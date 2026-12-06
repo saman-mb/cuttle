@@ -33,6 +33,20 @@ Schema changes are versioned: bump `version` only for breaking changes.
 - One logical change per PR.
 - Run `cargo test --all-targets && cargo clippy --all-targets -- -D warnings` before submitting.
 
+## Releasing
+
+Only code that changes the published crate needs a release. Docs, README,
+CI, or internal changes ship without one — the crates.io copy is updated on
+the next version that does.
+
+1. Bump `version` in `Cargo.toml` and land it on `main`.
+2. Tag it: `git tag -a vX.Y.Z -m "cuttle-local-llm vX.Y.Z" && git push origin vX.Y.Z`.
+   The tag push runs tests only; it does **not** publish.
+3. Publish deliberately: `gh workflow run ci.yml --ref vX.Y.Z`, then watch it.
+   The job refuses to run from anything but a tag that matches the manifest
+   version, and the `test` job (including `cargo publish --dry-run`) must pass
+   first.
+
 ## Code of conduct
 
 Be decent. Harassment or gatekeeping is not welcome.
