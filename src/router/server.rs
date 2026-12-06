@@ -53,6 +53,9 @@ pub struct RouterConfig {
     pub model_nodes: HashMap<String, String>,
     /// Declared context window per model. Absent means unknown — never reject.
     pub contexts: HashMap<String, u64>,
+    /// Local-only mode: cloud deployments are not rendered and never routed.
+    pub local_only: bool,
+    pub cloud_models: std::collections::HashSet<String>,
 }
 
 impl RouterConfig {
@@ -183,6 +186,19 @@ impl RouterConfig {
                 .unwrap_or(true),
             model_nodes,
             contexts,
+            local_only: v
+                .get("local_only")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            cloud_models: v
+                .get("cloud_models")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -442,6 +458,11 @@ impl RouterService {
 
     pub async fn classify(&self, prompt: &str) -> (String, f64) {
         let cfg = self.config.read().await.clone();
+        // Local-only mode: a cloud classifier would leak the prompt, which is
+        // exactly what the mode forbids. Degrade to the heuristic.
+        if cfg.local_only && !crate::render::host_is_local(&cfg.decisioning_url) {
+            return (Self::heuristic(&cfg, prompt), 0.5);
+        }
         if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {
             if let Some(hit) = self.classify_structured(&cfg, prompt).await {
                 return hit;
@@ -578,32 +599,9 @@ impl RouterService {
     /// Pick a model for the tier that can actually hold `need_tokens`.
     pub async fn pick_model_fit(&self, tier: &str, need_tokens: u64) -> Option<String> {
         let cfg = self.config.read().await.clone();
-        if let Some(members) = cfg.tiers.get(tier) {
-            for model in members {
-                if !model_fits(&cfg.contexts, model, need_tokens) {
-                    continue;
-                }
-                if self.preflight(&cfg, model).await.0 {
-                    return Some(model.clone());
-                }
-            }
-        }
-        let idx = cfg
-            .tier_order
-            .iter()
-            .position(|t| t == tier)
-            .unwrap_or(0);
-        for t in cfg.tier_order.iter().skip(idx + 1) {
-            if let Some(members) = cfg.tiers.get(t) {
-                for model in members {
-                    if !model_fits(&cfg.contexts, model, need_tokens) {
-                        continue;
-                    }
-                    if self.preflight(&cfg, model).await.0 {
-                        self.counters.lock().unwrap().fallbacks_used += 1;
-                        return Some(model.clone());
-                    }
-                }
+        for model in tier_candidates(&cfg, tier, need_tokens) {
+            if self.preflight(&cfg, &model).await.0 {
+                return Some(model);
             }
         }
         None
@@ -615,6 +613,9 @@ impl RouterService {
         for tier in &cfg.tier_order {
             if let Some(members) = cfg.tiers.get(tier) {
                 for model in members {
+                    if cfg.local_only && cfg.cloud_models.contains(model) {
+                        continue;
+                    }
                     if !out.contains(model) && model_fits(&cfg.contexts, model, need_tokens) {
                         out.push(model.clone());
                     }
@@ -732,6 +733,46 @@ impl RouterService {
             "tiers": cfg.tier_order,
         })
     }
+}
+
+/// Ordered model candidates for a tier: the tier's own members first, then
+/// heavier tiers. Under local-only, cloud members are never candidates and the
+/// walk continues *down* the tier order so a cloud-only tier degrades to the
+/// best local model instead of failing.
+pub fn tier_candidates(cfg: &RouterConfig, tier: &str, need_tokens: u64) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let idx = cfg.tier_order.iter().position(|t| t == tier).unwrap_or(0);
+
+    fn push_members(
+        cfg: &RouterConfig,
+        out: &mut Vec<String>,
+        tier: &str,
+        need_tokens: u64,
+    ) {
+        if let Some(members) = cfg.tiers.get(tier) {
+            for model in members {
+                if cfg.local_only && cfg.cloud_models.contains(model) {
+                    continue;
+                }
+                if !model_fits(&cfg.contexts, model, need_tokens) {
+                    continue;
+                }
+                if !out.contains(model) {
+                    out.push(model.clone());
+                }
+            }
+        }
+    }
+
+    for t in cfg.tier_order.iter().skip(idx) {
+        push_members(cfg, &mut out, t, need_tokens);
+    }
+    if cfg.local_only {
+        for t in cfg.tier_order.iter().take(idx).rev() {
+            push_members(cfg, &mut out, t, need_tokens);
+        }
+    }
+    out
 }
 
 /// Coarse token estimate used only for routing/refusal decisions (~4 chars per
@@ -924,6 +965,21 @@ async fn handle_chat_completions(
     if model != "auto" {
         {
             let cfg = st.router.config.read().await;
+            if cfg.local_only && cfg.cloud_models.contains(&model) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "message": format!(
+                                "local-only mode is on: {model} is a cloud model and no cloud endpoint is configured; use a local model or `cuttle local off`"
+                            ),
+                            "type": "local_only",
+                            "model": model,
+                        }
+                    })),
+                )
+                    .into_response();
+            }
             if let Some(context) = cfg.contexts.get(&model) {
                 if need_tokens > *context {
                     let fits = st.router.models_that_fit(&cfg, need_tokens);

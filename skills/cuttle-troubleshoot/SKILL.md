@@ -33,6 +33,10 @@ never restart blindly.
   reject real prompts. Unload it (`cuttle model unload <name>`), raise the
   engine's context to match the placement, then `cuttle model load <name>`.
   This is the cause of a model that "loads, then fails, then reloads".
+- **Requests fail with "local-only mode is on: ... is a cloud model".** The
+  cluster is in local-only mode. Check with `cuttle local`, turn it off with
+  `cuttle local off` (applies immediately), and audit the guarantee with
+  `cuttle doctor`. Never re-add cloud endpoints to the rendered config by hand.
 - **`409 busy`.** Live requests hold the model or the memory. Retry later, or
   route to another model. Report it — do not work around it.
 - **A model will not fit.** The placement's `memory_gb` exceeds the host's

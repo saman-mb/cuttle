@@ -229,3 +229,34 @@ fn unknown_model_in_tiers_and_ceiling_exceeded_fail() {
     let errs2 = validate_site(&load_site(write_cluster(&dir, &bad2)).unwrap());
     assert!(errs2.iter().any(|e| e.contains("unknown model")));
 }
+
+#[test]
+fn gateway_local_only_must_be_a_boolean() {
+    let mut site = load_site(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/single-mac/cluster.yaml"),
+    )
+    .unwrap();
+    let root = site.raw.as_mapping_mut().unwrap();
+    let gateway = root
+        .get_mut(Value::from("gateway"))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    gateway.insert(Value::from("local_only"), Value::from("yes"));
+    let errs = validate_site(&site);
+    assert!(
+        errs.iter().any(|e| e.contains("gateway.local_only")),
+        "expected a local_only type error, got {errs:?}"
+    );
+    {
+        let root = site.raw.as_mapping_mut().unwrap();
+        let gateway = root
+            .get_mut(Value::from("gateway"))
+            .unwrap()
+            .as_mapping_mut()
+            .unwrap();
+        gateway.insert(Value::from("local_only"), Value::Bool(true));
+    }
+    let errs = validate_site(&site);
+    assert!(errs.is_empty(), "{errs:?}");
+}

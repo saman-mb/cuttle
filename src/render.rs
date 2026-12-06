@@ -97,9 +97,9 @@ fn solo_hosts(site: &Site, name: &str) -> Vec<String> {
 
 /// A local fallback may share a host with the primary only when the primary is
 /// not solo there; otherwise the fallback load would evict the model being served.
-fn local_fallback_allowed(site: &Site, source: &str, target: &str) -> bool {
+fn local_fallback_allowed(site: &Site, local_only: bool, source: &str, target: &str) -> bool {
     if is_cloud_model(site, target) {
-        return true;
+        return !local_only;
     }
     let solo = solo_hosts(site, source);
     if solo.is_empty() {
@@ -112,9 +112,9 @@ fn local_fallback_allowed(site: &Site, source: &str, target: &str) -> bool {
 
 /// A context overflow must never be answered by a model with a smaller window:
 /// that is a silent substitution, not a fallback.
-fn context_fallback_allowed(site: &Site, source: &str, target: &str) -> bool {
+fn context_fallback_allowed(site: &Site, local_only: bool, source: &str, target: &str) -> bool {
     if is_cloud_model(site, target) {
-        return true;
+        return !local_only;
     }
     match (model_context(site, source), model_context(site, target)) {
         (Some(source_ctx), Some(target_ctx)) => target_ctx >= source_ctx,
@@ -203,6 +203,88 @@ fn placement_deployment(
     }))
 }
 
+
+/// True when a host is on this machine or the tailnet — the only places
+/// local-only mode allows traffic to reach.
+pub fn host_is_local(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if matches!(
+        host,
+        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "host.docker.internal"
+    ) {
+        return true;
+    }
+    // Private address space is this cluster's own machines: RFC1918 LANs,
+    // the Tailscale CGNAT range 100.64.0.0/10, and docker's host alias.
+    let octets: Vec<u16> = host
+        .split('.')
+        .filter_map(|o| o.parse::<u16>().ok())
+        .collect();
+    if octets.len() == 4 {
+        let [a, b, _, _] = [octets[0], octets[1], octets[2], octets[3]];
+        if a == 10 {
+            return true;
+        }
+        if a == 172 && (16..=31).contains(&b) {
+            return true;
+        }
+        if a == 192 && b == 168 {
+            return true;
+        }
+        if a == 100 && (64..=127).contains(&b) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Are telemetry callbacks allowed under local-only mode? litellm's langfuse
+/// callback defaults to the public cloud when LANGFUSE_HOST is unset, so an
+/// unset or off-box host means the callbacks must be stripped.
+pub fn callbacks_allowed_with_host(langfuse_host: Option<&str>) -> bool {
+    match langfuse_host {
+        Some(host) => host_is_local(host),
+        None => false,
+    }
+}
+
+fn gateway_local_only(site: &Site) -> bool {
+    site.gateway_map()
+        .and_then(|g| g.get(YamlValue::from("local_only")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn langfuse_host(site: &Site) -> Option<String> {
+    if let Ok(host) = std::env::var("LANGFUSE_HOST") {
+        return Some(host);
+    }
+    // The daemon loads the cluster directory's .env; render should agree.
+    let env_path = site
+        .path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".env");
+    let text = fs::read_to_string(env_path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("LANGFUSE_HOST=") {
+            return Some(value.trim().trim_matches('"').trim_matches('\'').to_string());
+        }
+    }
+    None
+}
+
 pub fn render_litellm(site: &Site) -> Result<JsonValue> {
     let mut model_list = Vec::new();
     if let Some(models) = site.models_map() {
@@ -210,6 +292,11 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
             let Some(name) = k.as_str() else { continue };
             let Some(model) = v.as_mapping() else { continue };
             if opt_yaml_bool(model, "cloud") {
+                if gateway_local_only(site) {
+                    // Local-only mode: the cloud deployment must not exist at
+                    // all, so no request path can reach it.
+                    continue;
+                }
                 let cp = model
                     .get(YamlValue::from("cloud_params"))
                     .and_then(|c| c.as_mapping())
@@ -275,12 +362,24 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         .entry("drop_params")
         .or_insert(JsonValue::Bool(true));
 
+    if gateway_local_only(site)
+        && !callbacks_allowed_with_host(langfuse_host(site).as_deref())
+    {
+        // An unset LANGFUSE_HOST means litellm would default to the public
+        // cloud — the opposite of what local-only promises.
+        litellm_settings.remove("success_callback");
+        litellm_settings.remove("failure_callback");
+    }
+
     if let Some(routing) = site.routing_map() {
         if let Some(fallbacks) = routing
             .get(YamlValue::from("fallbacks"))
             .and_then(|v| v.as_mapping())
         {
-            let list = filter_fallbacks(site, fallbacks, local_fallback_allowed);
+            let local_only = gateway_local_only(site);
+            let list = filter_fallbacks(site, fallbacks, |s, src, tgt| {
+                local_fallback_allowed(s, local_only, src, tgt)
+            });
             if !list.is_empty() {
                 litellm_settings.insert("fallbacks".into(), JsonValue::Array(list));
             }
@@ -289,7 +388,10 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
             .get(YamlValue::from("context_window_fallbacks"))
             .and_then(|v| v.as_mapping())
         {
-            let list = filter_fallbacks(site, ctx_fb, context_fallback_allowed);
+            let local_only = gateway_local_only(site);
+            let list = filter_fallbacks(site, ctx_fb, |s, src, tgt| {
+                context_fallback_allowed(s, local_only, src, tgt)
+            });
             if !list.is_empty() {
                 litellm_settings.insert("context_window_fallbacks".into(), JsonValue::Array(list));
             }

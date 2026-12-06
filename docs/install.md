@@ -50,6 +50,13 @@ cluster stays versioned. No directory setup is needed. `doctor`, `validate`,
 resolution is `$CUTTLE_CLUSTER` → `./cluster.yaml` → the recorded cluster →
 `~/.cuttle/cluster.yaml`.
 
+**Local-only mode.** `cuttle local on` removes every cloud endpoint from the
+rendered config — cloud models, cloud fallbacks, and hosted telemetry callbacks
+(a loopback Langfuse stays). Explicit cloud models get a clear 400,
+cloud-only tiers degrade to the best local model, and an off-box classifier
+falls back to the heuristic. `cuttle local off` restores them. `cuttle doctor`
+audits the guarantee.
+
 No engine installed? `up --init` prints the install commands and stops
 instead of writing a placeholder cluster. `up --init --cloud` writes the
 cloud-only starter (needs `OPENAI_API_KEY`).

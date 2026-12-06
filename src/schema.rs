@@ -175,6 +175,13 @@ pub fn validate_site(site: &Site) -> Vec<String> {
     if let Some(gw_val) = root.get(Value::from("gateway")) {
         if !gw_val.is_mapping() {
             errors.push("gateway: must be an object".into());
+        } else {
+            let gw = gw_val.as_mapping().unwrap();
+            if let Some(flag) = gw.get(Value::from("local_only")) {
+                if !flag.is_bool() {
+                    errors.push("gateway.local_only: must be a boolean (true or false)".into());
+                }
+            }
         }
     }
 

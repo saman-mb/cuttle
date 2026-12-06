@@ -246,3 +246,59 @@ fn render_all_examples_succeeds() {
         assert!(written.len() >= 4);
     }
 }
+
+#[test]
+fn local_only_mode_removes_every_cloud_endpoint() {
+    let mut site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
+    let root = site.raw.as_mapping_mut().unwrap();
+    let gateway = root
+        .get_mut(YamlValue::from("gateway"))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    gateway.insert(YamlValue::from("local_only"), YamlValue::Bool(true));
+
+    let config = render_litellm(&site).unwrap();
+    let list = config["model_list"].as_array().unwrap();
+    let names: Vec<&str> = list.iter().filter_map(|e| e["model_name"].as_str()).collect();
+    assert!(
+        !names.iter().any(|n| n.starts_with("cloud-")),
+        "local-only must not render cloud deployments: {names:?}"
+    );
+    for entry in list {
+        let base = entry["litellm_params"]["api_base"].as_str().unwrap_or("");
+        assert!(
+            cuttle::render::host_is_local(base),
+            "local-only must not ship an off-box api_base: {base}"
+        );
+    }
+    let fallbacks = config["litellm_settings"]["fallbacks"].as_array().cloned().unwrap_or_default();
+    for entry in &fallbacks {
+        for (_, targets) in entry.as_object().unwrap() {
+            for t in targets.as_array().unwrap() {
+                assert!(
+                    !t.as_str().unwrap().starts_with("cloud-"),
+                    "local-only must not fall back to the cloud"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn local_only_keeps_loopback_callbacks_and_drops_remote_ones() {
+    let site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
+    assert!(
+        cuttle::render::callbacks_allowed_with_host(Some("http://127.0.0.1:3000")),
+        "a loopback Langfuse stays"
+    );
+    assert!(
+        !cuttle::render::callbacks_allowed_with_host(Some("https://cloud.langfuse.com")),
+        "a hosted Langfuse is stripped"
+    );
+    assert!(
+        !cuttle::render::callbacks_allowed_with_host(None),
+        "no LANGFUSE_HOST means litellm would default to the cloud"
+    );
+    let _ = site;
+}

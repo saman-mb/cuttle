@@ -364,3 +364,66 @@ async fn oversized_prompt_to_known_model_is_rejected_before_upstream() {
     assert!(message.contains("small"), "{message}");
     assert!(message.contains("mid"), "should name a model that fits: {message}");
 }
+
+#[tokio::test]
+async fn local_only_refuses_an_explicit_cloud_model() {
+    let mut config = router_config_fixture("", "");
+    config["local_only"] = json!(true);
+    config["cloud_models"] = json!(["cloud-x"]);
+    let (app, _service) = create_app(config, "http://127.0.0.1:9", 0, None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&json!({"model": "cloud-x", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("local-only") && message.contains("cloud-x"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn local_only_degrades_to_the_best_local_model_and_never_to_the_cloud() {
+    let mut config = router_config_fixture("", "");
+    config["local_only"] = json!(true);
+    config["cloud_models"] = json!(["cloud-x", "cloud-y"]);
+    config["tiers"] = json!({
+        "trivial": ["small"],
+        "normal": ["mid", "big"],
+        "heavy": ["cloud-x"],
+        "extreme": ["cloud-y"],
+    });
+    let service = RouterService::new(config, "http://127.0.0.1:4001", 4000);
+    let cfg = service.config.read().await.clone();
+
+    // A heavy prompt with a cloud-only heavy tier degrades down, not sideways.
+    let candidates = cuttle::router::server::tier_candidates(&cfg, "heavy", 10);
+    assert_eq!(candidates, vec!["mid", "big", "small"], "{candidates:?}");
+
+    // The fit list never offers cloud models.
+    let fits = service.models_that_fit(&cfg, 10);
+    assert!(!fits.iter().any(|m| m.starts_with("cloud-")), "{fits:?}");
+    assert!(fits.iter().any(|m| m == "mid"));
+}
+
+#[tokio::test]
+async fn local_only_uses_the_heuristic_when_the_classifier_is_offbox() {
+    let mut config = router_config_fixture("", "");
+    config["local_only"] = json!(true);
+    config["decisioning_url"] = json!("https://api.openai.com/v1");
+    config["decisioning_model"] = json!("gpt-4o-mini");
+    let service = RouterService::new(config, "http://127.0.0.1:4001", 4000);
+    let (tier, _conf) = service.classify("architect a distributed system").await;
+    assert_eq!(tier, "heavy", "an off-box classifier must not be called");
+}

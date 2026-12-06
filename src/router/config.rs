@@ -216,6 +216,12 @@ pub fn routing_config(site: &Site) -> Value {
 
     let mut model_nodes = Map::new();
     let mut contexts = Map::new();
+    let mut cloud_models: Vec<Value> = Vec::new();
+    let local_only = site
+        .gateway_map()
+        .and_then(|g| g.get("local_only"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if let Some(models) = site.models_map() {
         for (mk, mv) in models {
             let Some(model_name) = mk.as_str() else {
@@ -225,6 +231,9 @@ pub fn routing_config(site: &Site) -> Value {
                 .get(YamlValue::from("cloud"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if cloud {
+                cloud_models.push(Value::String(model_name.to_string()));
+            }
             let host = mv
                 .get(YamlValue::from("placements"))
                 .and_then(|v| v.as_sequence())
@@ -272,5 +281,7 @@ pub fn routing_config(site: &Site) -> Value {
         "decisioning_api_key_env": decisioning_api_key_env,
         "model_nodes": Value::Object(model_nodes),
         "contexts": Value::Object(contexts),
+        "local_only": Value::Bool(local_only),
+        "cloud_models": Value::Array(cloud_models),
     })
 }

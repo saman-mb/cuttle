@@ -1,4 +1,5 @@
 use serde_yaml_ng::Value as YamlValue;
+use std::fs;
 use std::time::Duration;
 
 use crate::schema::Site;
@@ -134,8 +135,121 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
         }
     }
 
+    rows.extend(local_only_rows(site, &client).await);
+
     let all_ok = rows.iter().all(|r| r.ok);
     (rows, all_ok)
+}
+
+/// When local-only is on, audit that the guarantee actually holds: the
+/// rendered config must carry no off-box endpoint, and an off-box classifier
+/// must have degraded to the heuristic.
+async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow> {
+    let enabled = site
+        .gateway_map()
+        .and_then(|g| g.get(YamlValue::from("local_only")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enabled {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    let cloud: Vec<String> = site
+        .models_map()
+        .map(|models| {
+            models
+                .iter()
+                .filter(|(_, v)| {
+                    v.as_mapping()
+                        .and_then(|m| m.get(YamlValue::from("cloud")))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                })
+                .filter_map(|(k, _)| k.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.push(DoctorRow {
+        name: "local-only models".to_string(),
+        ok: true,
+        detail: if cloud.is_empty() {
+            "no cloud models configured".to_string()
+        } else {
+            format!("{} excluded at render", cloud.join(", "))
+        },
+    });
+
+    let rendered = site
+        .path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("rendered")
+        .join("litellm.yaml");
+    match fs::read_to_string(&rendered) {
+        Ok(text) => match serde_yaml_ng::from_str::<YamlValue>(&text) {
+            Ok(doc) => {
+                let offenders: Vec<String> = doc
+                    .get("model_list")
+                    .and_then(|v| v.as_sequence())
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|e| {
+                                let base = e
+                                    .get("litellm_params")
+                                    .and_then(|p| p.get("api_base"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                (!crate::render::host_is_local(base))
+                                    .then(|| base.to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(DoctorRow {
+                    name: "local-only rendered".to_string(),
+                    ok: offenders.is_empty(),
+                    detail: if offenders.is_empty() {
+                        "no cloud endpoints in rendered config".to_string()
+                    } else {
+                        format!("off-box api_base: {}", offenders.join(", "))
+                    },
+                });
+            }
+            Err(e) => out.push(DoctorRow {
+                name: "local-only rendered".to_string(),
+                ok: false,
+                detail: format!("cannot parse {}: {e}", rendered.display()),
+            }),
+        },
+        Err(_) => out.push(DoctorRow {
+            name: "local-only rendered".to_string(),
+            ok: false,
+            detail: format!(
+                "{} missing — run `cuttle apply` to render",
+                rendered.display()
+            ),
+        }),
+    }
+
+    let decisioning = site
+        .get("decisioning")
+        .and_then(|v| v.as_mapping())
+        .and_then(|d| d.get(YamlValue::from("base_url")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    out.push(DoctorRow {
+        name: "local-only decisioning".to_string(),
+        ok: true,
+        detail: if decisioning.is_empty() || crate::render::host_is_local(decisioning) {
+            "local".to_string()
+        } else {
+            "off-box — the router degrades to the heuristic".to_string()
+        },
+    });
+
+    let _ = client;
+    out
 }
 
 /// Compare each declared placement context with what the engine actually runs.

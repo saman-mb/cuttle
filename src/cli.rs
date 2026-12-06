@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use crate::agent::{join as agent_join, run_agent, save_slice};
 use crate::controller::{build_config, run_server, Controller};
-use crate::cluster_edit::{add_host, add_model, remove_model, set_tier, Change};
+use crate::cluster_edit::{
+    add_host, add_model, remove_model, set_local_only, set_tier, Change,
+};
 use crate::daemon::{
     cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
     service_is_current,
@@ -121,6 +123,11 @@ pub enum Commands {
     Tier {
         #[command(subcommand)]
         cmd: TierCmd,
+    },
+    /// Show or change local-only mode (no cloud endpoints at all)
+    Local {
+        #[command(subcommand)]
+        cmd: Option<LocalCmd>,
     },
     /// Re-render and restart the stack so cluster.yaml changes take effect
     Apply {
@@ -334,6 +341,25 @@ pub enum HostCmd {
         readiness_path: Option<String>,
         #[arg(long)]
         cluster: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LocalCmd {
+    /// Exclude every cloud model, fallback, and endpoint (applies immediately)
+    On {
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        /// Write the change but do not restart the stack
+        #[arg(long)]
+        no_apply: bool,
+    },
+    /// Restore cloud models and fallbacks (applies immediately)
+    Off {
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        #[arg(long)]
+        no_apply: bool,
     },
 }
 
@@ -612,6 +638,15 @@ async fn dispatch(cmd: Commands) -> i32 {
         Commands::Tier { cmd } => match cmd {
             TierCmd::Add { tier, model, cluster } => cmd_tier(&tier, &model, true, cluster),
             TierCmd::Remove { tier, model, cluster } => cmd_tier(&tier, &model, false, cluster),
+        },
+        Commands::Local { cmd } => match cmd {
+            Some(LocalCmd::On { cluster, no_apply }) => {
+                cmd_local(cluster, true, no_apply).await
+            }
+            Some(LocalCmd::Off { cluster, no_apply }) => {
+                cmd_local(cluster, false, no_apply).await
+            }
+            None => cmd_local_status(None),
         },
         Commands::Apply { cluster, no_daemon } => cmd_apply(cluster, no_daemon).await,
         Commands::Sweep {
@@ -1703,6 +1738,92 @@ async fn cmd_reload(explicit: Option<PathBuf>) -> i32 {
     } else {
         1
     }
+}
+
+async fn cmd_local(explicit: Option<PathBuf>, enabled: bool, no_apply: bool) -> i32 {
+    let path = match site_or_default(explicit) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match set_local_only(&path, enabled) {
+        Ok(change) => {
+            print_change(change, Apply::Restart);
+            if no_apply {
+                return 0;
+            }
+            cmd_apply(Some(path), false).await
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_local_status(explicit: Option<PathBuf>) -> i32 {
+    let path = match site_or_default(explicit) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let site = match load_and_validate(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let enabled = site
+        .gateway_map()
+        .and_then(|g| g.get(serde_yaml_ng::Value::from("local_only")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    println!("local-only: {}", if enabled { "on" } else { "off" });
+    if enabled {
+        let cloud: Vec<String> = site
+            .models_map()
+            .map(|models| {
+                models
+                    .iter()
+                    .filter(|(_, v)| {
+                        v.as_mapping()
+                            .and_then(|m| m.get(serde_yaml_ng::Value::from("cloud")))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|(k, _)| k.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "cloud models excluded at render: {}",
+            if cloud.is_empty() {
+                "-".to_string()
+            } else {
+                cloud.join(", ")
+            }
+        );
+        let decisioning = site
+            .get("decisioning")
+            .and_then(|v| v.as_mapping())
+            .and_then(|d| d.get(serde_yaml_ng::Value::from("base_url")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !decisioning.is_empty() && !crate::render::host_is_local(decisioning) {
+            println!("decisioning: off-box — the router falls back to the heuristic");
+        } else {
+            println!("decisioning: local");
+        }
+        println!("verify with: cuttle doctor");
+    } else {
+        println!("cloud models active: run `cuttle local on` to exclude them");
+    }
+    0
 }
 
 /// How a change reaches a running stack.
