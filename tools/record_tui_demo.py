@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record the 7-beat cuttle top Rust TUI showcase to docs/assets/tui-demo.cast."""
+"""Record the 7-beat cuttle top Rust TUI showcase to docs/assets/tui-demo-v0.3.cast."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "docs" / "assets" / "tui-demo.cast"
+OUT = ROOT / "docs" / "assets" / "tui-demo-v0.3.cast"
 CLUSTER_DIR = Path("/Users/saman/dev/local-llm-setup")
 CUTTLE_BIN = os.environ.get("CUTTLE_BIN", shutil.which("cuttle") or "/Users/saman/.local/bin/cuttle")
 MASTER_KEY = os.environ.get("CUTTLE_MASTER_KEY", "sk-local-gateway")

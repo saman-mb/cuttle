@@ -31,7 +31,7 @@ prompt is, placed on the machine with room to spare, and signed with the
 optional.
 
 <p align="center">
-  <img src="docs/assets/tui-demo.gif" alt="cuttle top Rust TUI: compact fleet strip, models-first workspace, animated Chromatophore Activity Ribbon during live model loads, live routing decisions drawer, fuzzy command palette, and shortcuts help" width="100%">
+  <img src="docs/assets/tui-demo-v0.3.gif" alt="cuttle top Rust TUI: compact fleet strip, models-first workspace, animated Chromatophore Activity Ribbon during live model loads, live routing decisions drawer, fuzzy command palette, and shortcuts help" width="100%">
 </p>
 <p align="center"><em><code>cuttle top</code> against a live cluster — Chromatophore ribbon during model load, live routing decisions, <code>:</code> fuzzy palette, and responsive fleet inspector.</em></p>
 
