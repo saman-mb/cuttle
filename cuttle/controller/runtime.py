@@ -178,12 +178,17 @@ class Controller:
         model_id = placement["model_id"]
         name = self._supervised_name(placement)
 
+        # A failed probe is NOT evidence the engine is down or wrong: a
+        # healthy idle engine whose /v1/models call flaked must never be
+        # stopped and reloaded. Only a SUCCESSFUL probe that lists other
+        # models justifies a guarded swap.
+        probe_ok = True
         try:
             avail = self._adapter("supervised").available(base)
         except Exception:  # noqa: BLE001
-            avail = []
+            avail, probe_ok = [], False
 
-        if model_id in avail:
+        if probe_ok and model_id in avail:
             info = proc.adopt(name)
             return 200, {
                 "model": model_id,
@@ -192,8 +197,10 @@ class Controller:
                 "pid": info.pid if info else None,
             }
 
-        # Process up but serving another model → guarded swap.
-        if proc.alive(name):
+        # Process up but (verified) serving another model → guarded swap.
+        # A process that is up with a failed probe falls through to the
+        # readiness poll without touching it.
+        if proc.running(name) and probe_ok and avail:
             if self._port_busy(port):
                 return 409, {
                     "model": model_id,
@@ -203,9 +210,10 @@ class Controller:
             proc.stop(name)
             time.sleep(1)
 
-        command = placement["command"].format(model_id=model_id, port=port)
-        argv = shlex.split(command)
-        proc.spawn(name, argv)
+        if not proc.running(name):
+            command = placement["command"].format(model_id=model_id, port=port)
+            argv = shlex.split(command)
+            proc.spawn(name, argv)
 
         deadline = time.time() + max(wait_ms, 3000) / 1000.0
         while time.time() < deadline:

@@ -104,6 +104,38 @@ def test_unload_when_down_reports_not_loaded(engine):
     assert body["status"] == "not_loaded"
 
 
+def test_probe_failure_never_reloads_a_live_engine(engine, monkeypatch):
+    """A transient /v1/models failure on a healthy engine must not be read
+    as 'serving another model' — that would stop and reload 20+ GB."""
+    from cuttle.controller.adapters import supervised as supervised_adapter
+
+    c = make_controller(engine)
+    c.ensure("sup-model", wait_ms=15000)
+    pid_before = proc.adopt(PROC_NAME).pid
+
+    def boom(base):
+        raise RuntimeError("transient probe failure")
+
+    monkeypatch.setattr(supervised_adapter, "available", boom)
+    code, body = c.ensure("sup-model", wait_ms=1000)
+    assert code == 202, body
+    assert body["status"] == "loading"
+    assert proc.adopt(PROC_NAME).pid == pid_before  # never stopped
+
+
+def test_swap_only_when_probe_lists_a_different_model(engine, monkeypatch):
+    from cuttle.controller.adapters import supervised as supervised_adapter
+
+    c = make_controller(engine)
+    c.ensure("sup-model", wait_ms=15000)
+    pid_before = proc.adopt(PROC_NAME).pid
+
+    monkeypatch.setattr(supervised_adapter, "available", lambda base: ["a-different-model"])
+    code, body = c.ensure("sup-model", wait_ms=2000)
+    assert code in (200, 202), body
+    assert proc.adopt(PROC_NAME).pid != pid_before  # swapped
+
+
 def test_state_reports_supervise_capability_and_pid(engine):
     c = make_controller(engine)
     c.ensure("sup-model", wait_ms=15000)
