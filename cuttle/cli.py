@@ -321,6 +321,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_top(args: argparse.Namespace) -> int:
+    from .tui.app import CuttleTop, print_plain
+
+    if args.plain:
+        return print_plain()
+    app = CuttleTop()
+    app.run()
+    return 0
+
+
 def _cmd_daemon(args: argparse.Namespace) -> int:
     from .daemon import Daemon, install_service, resolve_cluster_path, uninstall_service
 
@@ -458,6 +468,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="0.0.0.0", help="bind address")
     p.add_argument("--port", type=int, default=4000, help="listen port")
     p.set_defaults(func=_cmd_router)
+
+    p = sub.add_parser("top", help="the fleet console (TUI)")
+    p.add_argument("--plain", action="store_true", help="print one text snapshot and exit (no TUI)")
+    p.set_defaults(func=_cmd_top)
 
     p = sub.add_parser("dashboard", help="run the web dashboard (optional)")
     p.add_argument("--site", help="path to cluster.yaml (enables settings editing)")
