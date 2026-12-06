@@ -10,7 +10,8 @@ use crate::agent::{join as agent_join, run_agent, save_slice};
 use crate::controller::{build_config, run_server, Controller};
 use crate::daemon::{
     cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
-    record_cluster_path, resolve_cluster_path, uninstall_service, Daemon,
+    record_cluster_path, resolve_cluster_path, service_loaded, stop_service, uninstall_service,
+    Daemon,
 };
 use crate::dashboard::run_dashboard_with_hook;
 use crate::doctor::{print_report, run_doctor};
@@ -408,6 +409,8 @@ async fn dispatch(cmd: Commands) -> i32 {
                 return 1;
             };
             let d = Daemon::new(&cpath, None, "rendered");
+            let had_service = service_loaded();
+            let _ = stop_service();
             let res = d.stop_children();
             let stopped = if res.stopped.is_empty() {
                 "-".to_string()
@@ -417,6 +420,9 @@ async fn dispatch(cmd: Commands) -> i32 {
             println!("stopped: {stopped}");
             if !res.not_running.is_empty() {
                 println!("not running: {}", res.not_running.join(", "));
+            }
+            if had_service {
+                println!("service stopped — `cuttle up` starts it again; it no longer respawns the stack");
             }
             println!("inference engines (your model servers) are left running by design");
             0
@@ -1061,11 +1067,15 @@ async fn cmd_up(
     let _ = record_cluster_path(&cluster_path);
 
     if !no_daemon {
-        match install_service(&cluster_path) {
-            Ok(_) => println!(
-                "  service    installed — cuttled starts at login (`cuttle daemon uninstall` to remove)"
-            ),
-            Err(e) => eprintln!("warning: could not install the cuttled service: {e}"),
+        if service_loaded() {
+            println!("  service    already running");
+        } else {
+            match install_service(&cluster_path) {
+                Ok(_) => println!(
+                    "  service    installed — cuttled starts at login (`cuttle daemon uninstall` to remove)"
+                ),
+                Err(e) => eprintln!("warning: could not install the cuttled service: {e}"),
+            }
         }
     }
 

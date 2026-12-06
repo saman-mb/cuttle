@@ -733,6 +733,55 @@ pub fn install_service(cluster_path: impl AsRef<Path>) -> Result<i32> {
     install_service_with_ctl(cluster_path, true)
 }
 
+/// True when the user service is currently loaded/running.
+pub fn service_loaded() -> bool {
+    let (path, _) = service_paths();
+    if !path.exists() {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        #[cfg(unix)]
+        let uid = nix::unistd::getuid().as_raw();
+        #[cfg(not(unix))]
+        let uid = 0u32;
+        return Command::new("launchctl")
+            .args(["print", &format!("gui/{uid}/{SERVICE_ID}")])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "cuttle"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Stop the supervisor without removing it. This is the missing half of
+/// `cuttle down`: with launchd's KeepAlive, a live supervisor immediately
+/// respawns every child we just stopped.
+pub fn stop_service() -> Result<()> {
+    let (path, _) = service_paths();
+    if !path.exists() {
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        #[cfg(unix)]
+        let uid = nix::unistd::getuid().as_raw();
+        #[cfg(not(unix))]
+        let uid = 0u32;
+        let pstr = path.to_string_lossy().into_owned();
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("gui/{uid}"), &pstr])
+            .output();
+    } else {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", "cuttle"])
+            .output();
+    }
+    Ok(())
+}
+
 pub fn uninstall_service() -> Result<i32> {
     uninstall_service_with_ctl(true)
 }
