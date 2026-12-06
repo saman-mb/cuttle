@@ -4,7 +4,8 @@ use serde_json::Value;
 use std::time::Duration;
 
 use super::{
-    get_json, is_truthy, post_json, quote, Adapter, BackendActivity, BackendModel, Capabilities,
+    get_json, is_truthy, post_json, put_json, quote, Adapter, BackendActivity, BackendModel,
+    Capabilities,
 };
 
 pub struct OmlxAdapter;
@@ -111,6 +112,23 @@ impl Adapter for OmlxAdapter {
             quote(model_id)
         );
         post_json(client, &url, Duration::from_secs(180)).await?;
+        Ok(())
+    }
+
+    async fn set_context(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        model_id: &str,
+        context: u64,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/admin/api/models/{}/settings",
+            base.trim_end_matches('/'),
+            quote(model_id)
+        );
+        let body = serde_json::json!({ "max_context_window": context });
+        put_json(client, &url, &body, Duration::from_secs(5)).await?;
         Ok(())
     }
 }

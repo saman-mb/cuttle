@@ -6,6 +6,7 @@ use axum::{
     Json, Router,
 };
 use cuttle::router::{create_app, RouterService};
+use cuttle::router::server::{estimate_tokens, model_fits};
 use futures_util::stream;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -322,4 +323,44 @@ async fn structured_decisioning_handles_fenced_json_and_auto_recovers_via_models
     let _ = r.classify("hello").await;
     // First health() call sees last_probe == None, probes /v1/models, and auto-recovers!
     assert_eq!(r.health().await["decisioning"], "up");
+}
+
+#[test]
+fn context_fit_uses_declared_windows_only() {
+    assert!(estimate_tokens(&"x".repeat(40_000)) > 9_000);
+    let contexts = std::collections::HashMap::from([("small".to_string(), 4_096u64)]);
+    assert!(!model_fits(&contexts, "small", 9_000));
+    assert!(model_fits(&contexts, "small", 4_000));
+    // Unknown window: never reject on size.
+    assert!(model_fits(&contexts, "unlisted", 1_000_000));
+}
+
+#[tokio::test]
+async fn oversized_prompt_to_known_model_is_rejected_before_upstream() {
+    let mut config = router_config_fixture("", "");
+    config["contexts"] = json!({"small": 4096, "mid": 262144});
+    let (app, _service) = create_app(config, "http://127.0.0.1:9", 0, None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let prompt = "x".repeat(40_000);
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&json!({
+            "model": "small",
+            "messages": [{"role": "user", "content": prompt}],
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("small"), "{message}");
+    assert!(message.contains("mid"), "should name a model that fits: {message}");
 }

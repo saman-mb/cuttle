@@ -800,6 +800,18 @@ impl Controller {
             );
         }
 
+        // Persist the declared context window before loading. oMLX defaults
+        // max_context_window to 32k regardless of what the checkpoint supports,
+        // which quietly turns a 1M-token model into a 32k model.
+        if let Some(context) = placement
+            .get("context")
+            .and_then(|v| v.as_u64())
+        {
+            let _ = omlx
+                .set_context(&self.client, base, model_id, context)
+                .await;
+        }
+
         let act = match omlx.activity(&self.client, base).await {
             Ok(a) => a,
             Err(e) => {

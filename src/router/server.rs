@@ -51,6 +51,8 @@ pub struct RouterConfig {
     pub wait_ms: HashMap<String, u64>,
     pub fail_open: bool,
     pub model_nodes: HashMap<String, String>,
+    /// Declared context window per model. Absent means unknown — never reject.
+    pub contexts: HashMap<String, u64>,
 }
 
 impl RouterConfig {
@@ -154,6 +156,16 @@ impl RouterConfig {
             })
             .unwrap_or_default();
 
+        let contexts = v
+            .get("contexts")
+            .and_then(|x| x.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| Some((k.clone(), val.as_u64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Self {
             controller_url,
             decisioning_url,
@@ -170,6 +182,7 @@ impl RouterConfig {
                 .and_then(|x| x.as_bool())
                 .unwrap_or(true),
             model_nodes,
+            contexts,
         }
     }
 }
@@ -559,9 +572,17 @@ impl RouterService {
     }
 
     pub async fn pick_model(&self, tier: &str) -> Option<String> {
+        self.pick_model_fit(tier, 0).await
+    }
+
+    /// Pick a model for the tier that can actually hold `need_tokens`.
+    pub async fn pick_model_fit(&self, tier: &str, need_tokens: u64) -> Option<String> {
         let cfg = self.config.read().await.clone();
         if let Some(members) = cfg.tiers.get(tier) {
             for model in members {
+                if !model_fits(&cfg.contexts, model, need_tokens) {
+                    continue;
+                }
                 if self.preflight(&cfg, model).await.0 {
                     return Some(model.clone());
                 }
@@ -575,6 +596,9 @@ impl RouterService {
         for t in cfg.tier_order.iter().skip(idx + 1) {
             if let Some(members) = cfg.tiers.get(t) {
                 for model in members {
+                    if !model_fits(&cfg.contexts, model, need_tokens) {
+                        continue;
+                    }
                     if self.preflight(&cfg, model).await.0 {
                         self.counters.lock().unwrap().fallbacks_used += 1;
                         return Some(model.clone());
@@ -583,6 +607,21 @@ impl RouterService {
             }
         }
         None
+    }
+
+    /// Models whose declared window can hold `need_tokens`, in tier order.
+    pub fn models_that_fit(&self, cfg: &RouterConfig, need_tokens: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        for tier in &cfg.tier_order {
+            if let Some(members) = cfg.tiers.get(tier) {
+                for model in members {
+                    if !out.contains(model) && model_fits(&cfg.contexts, model, need_tokens) {
+                        out.push(model.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn log_decision(
@@ -621,7 +660,8 @@ impl RouterService {
     pub async fn route(&self, prompt: &str) -> Value {
         let (tier, confidence) = self.classify(prompt).await;
         let cfg = self.config.read().await.clone();
-        let mut model = self.pick_model(&tier).await;
+        let need_tokens = estimate_tokens(prompt);
+        let mut model = self.pick_model_fit(&tier, need_tokens).await;
         if model.is_none() {
             if let Some(last_tier) = cfg.tier_order.last() {
                 if let Some(members) = cfg.tiers.get(last_tier) {
@@ -694,8 +734,19 @@ impl RouterService {
     }
 }
 
-pub fn extract_last_user(messages: &[Value]) -> String {
-    for m in messages.iter().rev() {
+/// Coarse token estimate used only for routing/refusal decisions (~4 chars per
+/// token plus per-message overhead). Good enough to keep a 100k-token prompt
+/// away from a 32k model.
+pub fn estimate_tokens(text: &str) -> u64 {
+    ((text.chars().count() as u64).saturating_add(3)) / 4 + 16
+}
+
+/// A model with an unknown context window is never rejected on size.
+pub fn model_fits(contexts: &HashMap<String, u64>, model: &str, need: u64) -> bool {
+    contexts.get(model).map(|ctx| *ctx >= need).unwrap_or(true)
+}
+
+pub fn extract_last_user(messages: &[Value]) -> String {    for m in messages.iter().rev() {
         if m.get("role").and_then(|v| v.as_str()) == Some("user") {
             match m.get("content") {
                 Some(Value::String(s)) => return s.clone(),
@@ -862,7 +913,44 @@ async fn handle_chat_completions(
         .unwrap_or("")
         .to_string();
 
+    let empty = Vec::new();
+    let msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    let prompt = extract_last_user(msgs);
+    let need_tokens = estimate_tokens(&prompt);
+
     if model != "auto" {
+        {
+            let cfg = st.router.config.read().await;
+            if let Some(context) = cfg.contexts.get(&model) {
+                if need_tokens > *context {
+                    let fits = st.router.models_that_fit(&cfg, need_tokens);
+                    let advice = if fits.is_empty() {
+                        "no configured model can hold this prompt; raise a model's context or shorten it"
+                            .to_string()
+                    } else {
+                        format!("use {}", fits.join(", "))
+                    };
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "message": format!(
+                                    "prompt is ~{need_tokens} tokens but {model} has a {context}-token context window; {advice}"
+                                ),
+                                "type": "context_length_error",
+                                "model": model,
+                                "needed_tokens": need_tokens,
+                                "context_window": context,
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
         st.router.counters.lock().unwrap().passthrough += 1;
         let node = st.router.config.read().await.node_for(&model);
         let tracker = if model.is_empty() {
@@ -874,14 +962,8 @@ async fn handle_chat_completions(
     }
 
     st.router.counters.lock().unwrap().auto_routed += 1;
-    let empty = Vec::new();
-    let msgs = body
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .unwrap_or(&empty);
-    let prompt = extract_last_user(msgs);
     let (tier, _conf) = st.router.classify(&prompt).await;
-    let Some(resolved) = st.router.pick_model(&tier).await else {
+    let Some(resolved) = st.router.pick_model_fit(&tier, need_tokens).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({

@@ -215,6 +215,7 @@ pub fn routing_config(site: &Site) -> Value {
         .unwrap_or(Value::Null);
 
     let mut model_nodes = Map::new();
+    let mut contexts = Map::new();
     if let Some(models) = site.models_map() {
         for (mk, mv) in models {
             let Some(model_name) = mk.as_str() else {
@@ -239,6 +240,18 @@ pub fn routing_config(site: &Site) -> Value {
                     }
                 });
             model_nodes.insert(model_name.to_string(), Value::String(host));
+
+            let declared = mv
+                .get(YamlValue::from("context"))
+                .and_then(|v| v.as_u64());
+            let placement_ctx = site
+                .placements(model_name)
+                .iter()
+                .filter_map(|p| p.get(YamlValue::from("context")).and_then(|v| v.as_u64()))
+                .max();
+            if let Some(ctx) = placement_ctx.or(declared) {
+                contexts.insert(model_name.to_string(), json!(ctx));
+            }
         }
     }
 
@@ -258,5 +271,6 @@ pub fn routing_config(site: &Site) -> Value {
         "decisioning_api_key": decisioning_api_key,
         "decisioning_api_key_env": decisioning_api_key_env,
         "model_nodes": Value::Object(model_nodes),
+        "contexts": Value::Object(contexts),
     })
 }

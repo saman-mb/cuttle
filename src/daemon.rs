@@ -528,7 +528,17 @@ pub fn record_cluster_path(cluster_path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
+pub fn default_cluster_path() -> PathBuf {
+    proc::home_dir().join(".cuttle").join("cluster.yaml")
+}
+
 pub fn resolve_cluster_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CUTTLE_CLUSTER") {
+        let candidate = PathBuf::from(explicit.trim());
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
     if let Ok(cwd) = std::env::current_dir() {
         let local = cwd.join("cluster.yaml");
         if local.exists() {
@@ -542,7 +552,8 @@ pub fn resolve_cluster_path() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    None
+    let fallback = default_cluster_path();
+    fallback.exists().then_some(fallback)
 }
 
 pub fn service_paths() -> (PathBuf, PathBuf) {

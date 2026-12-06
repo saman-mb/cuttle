@@ -82,6 +82,20 @@ pub trait Adapter: Send + Sync {
             self.backend_name()
         ))
     }
+
+    /// Persist a per-model context window where the engine supports it.
+    async fn set_context(
+        &self,
+        _client: &reqwest::Client,
+        _base: &str,
+        _model_id: &str,
+        _context: u64,
+    ) -> Result<()> {
+        Err(anyhow!(
+            "backend '{}' does not support context settings",
+            self.backend_name()
+        ))
+    }
 }
 
 pub fn adapter_for(name: &str) -> Box<dyn Adapter> {
@@ -142,6 +156,27 @@ pub async fn get_json(client: &reqwest::Client, url: &str, timeout: Duration) ->
 pub async fn post_json(client: &reqwest::Client, url: &str, timeout: Duration) -> Result<Value> {
     let resp = client
         .post(url)
+        .timeout(timeout)
+        .send()
+        .await?
+        .error_for_status()?;
+    let bytes = resp.bytes().await?;
+    if bytes.is_empty() {
+        Ok(Value::Object(Default::default()))
+    } else {
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+pub async fn put_json(
+    client: &reqwest::Client,
+    url: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let resp = client
+        .put(url)
+        .json(body)
         .timeout(timeout)
         .send()
         .await?

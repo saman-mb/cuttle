@@ -127,6 +127,9 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                     ok: b_ok,
                     detail: b_detail,
                 });
+                if backend == "omlx" && b_ok {
+                    rows.extend(omlx_context_rows(&client, site, host, backend, url).await);
+                }
             }
         }
     }
@@ -135,8 +138,95 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     (rows, all_ok)
 }
 
-pub fn print_report(rows: &[DoctorRow]) {
-    let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0) + 2;
+/// Compare each declared placement context with what the engine actually runs.
+/// oMLX defaults to a 32k window, so a declared 1M-context model can silently
+/// be served at 32k and reject real prompts.
+async fn omlx_context_rows(
+    client: &reqwest::Client,
+    site: &Site,
+    host: &str,
+    backend: &str,
+    base: &str,
+) -> Vec<DoctorRow> {
+    let mut out = Vec::new();
+    let Some(models) = site.models_map() else {
+        return out;
+    };
+    let mut data = None;
+    for candidate in candidates(base.trim_end_matches('/')) {
+        let url = format!("{candidate}/admin/api/models");
+        let Ok(resp) = client.get(&url).timeout(Duration::from_secs(2)).send().await else {
+            continue;
+        };
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            data = Some(json);
+            break;
+        }
+    }
+    let Some(data) = data else { return out };
+    let Some(arr) = data.get("models").and_then(|v| v.as_array()) else {
+        return out;
+    };
+
+    for (key, value) in models {
+        let Some(name) = key.as_str() else { continue };
+        if value
+            .as_mapping()
+            .and_then(|m| m.get(YamlValue::from("cloud")))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        for placement in site.placements(name) {
+            if placement.get(YamlValue::from("backend")).and_then(|v| v.as_str()) != Some(backend) {
+                continue;
+            }
+            if placement.get(YamlValue::from("host")).and_then(|v| v.as_str()) != Some(host) {
+                continue;
+            }
+            let Some(declared) = placement
+                .get(YamlValue::from("context"))
+                .and_then(|v| v.as_u64())
+            else {
+                continue;
+            };
+            let model_id = placement
+                .get(YamlValue::from("model_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(name);
+            let effective = arr
+                .iter()
+                .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model_id))
+                .and_then(|m| m.get("settings"))
+                .and_then(|s| s.get("max_context_window"))
+                .and_then(|v| v.as_u64());
+            let row = match effective {
+                Some(ctx) if ctx < declared => DoctorRow {
+                    name: format!("{host}/{model_id} context"),
+                    ok: false,
+                    detail: format!(
+                        "engine runs {ctx} tokens but cluster.yaml declares {declared}; long prompts will be rejected"
+                    ),
+                },
+                Some(ctx) => DoctorRow {
+                    name: format!("{host}/{model_id} context"),
+                    ok: true,
+                    detail: format!("{ctx} tokens"),
+                },
+                None => DoctorRow {
+                    name: format!("{host}/{model_id} context"),
+                    ok: false,
+                    detail: format!("engine reports no max_context_window; declared {declared}"),
+                },
+            };
+            out.push(row);
+        }
+    }
+    out
+}
+
+pub fn print_report(rows: &[DoctorRow]) {    let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0) + 2;
     for r in rows {
         let mark = if r.ok { "OK" } else { "FAIL" };
         println!("{mark:<4} {:<width$} {}", r.name, r.detail);

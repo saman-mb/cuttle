@@ -1,7 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::agent::{join as agent_join, run_agent, save_slice};
 use crate::controller::{build_config, run_server, Controller};
 use crate::daemon::{
-    cluster_ports, default_children, ensure_master_key, install_service, record_cluster_path,
-    resolve_cluster_path, uninstall_service, Daemon,
+    cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
+    record_cluster_path, resolve_cluster_path, uninstall_service, Daemon,
 };
 use crate::dashboard::run_dashboard_with_hook;
 use crate::doctor::{print_report, run_doctor};
@@ -46,6 +46,12 @@ pub enum Commands {
     Up {
         #[arg(long)]
         init: bool,
+        /// Write a cloud-only starter cluster (no local engines)
+        #[arg(long)]
+        cloud: bool,
+        /// Do not install the cuttled user service
+        #[arg(long)]
+        no_daemon: bool,
         #[arg(long = "no-doctor", action = clap::ArgAction::SetFalse, default_value_t = true)]
         doctor: bool,
         #[arg(long)]
@@ -96,15 +102,15 @@ pub enum Commands {
         cmd: DaemonCmd,
     },
     /// Validate cluster.yaml
-    Validate { site: PathBuf },
+    Validate { site: Option<PathBuf> },
     /// Render configs (litellm/controller/harness) from cluster.yaml
     Render {
-        site: PathBuf,
-        #[arg(long, default_value = "rendered")]
-        out: PathBuf,
+        site: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Check gateway and backend health
-    Doctor { site: PathBuf },
+    Doctor { site: Option<PathBuf> },
     /// Run the lifecycle controller (normally started by cuttled)
     Controller {
         #[arg(long)]
@@ -120,7 +126,7 @@ pub enum Commands {
     },
     /// Show where a prompt would be routed (no completion)
     Route {
-        site: PathBuf,
+        site: Option<PathBuf>,
         #[arg(long)]
         prompt: String,
         #[arg(long, default_value = "http://127.0.0.1:4000")]
@@ -342,10 +348,12 @@ async fn dispatch(cmd: Commands) -> i32 {
         }
         Commands::Up {
             init,
+            cloud,
+            no_daemon,
             doctor,
             dry_run,
             cluster,
-        } => cmd_up(init, doctor, dry_run, cluster).await,
+        } => cmd_up(init, cloud, no_daemon, doctor, dry_run, cluster).await,
         Commands::Down { cluster } => {
             let Some(cpath) = cluster.or_else(resolve_cluster_path) else {
                 eprintln!(
@@ -410,9 +418,26 @@ async fn dispatch(cmd: Commands) -> i32 {
                         return 1;
                     }
                 }
-            } else {
-                println!("{INSTALL_PROMPT}");
+                return 0;
             }
+            let dests = default_dests();
+            if dests.is_empty() {
+                println!("# no agent skills directory detected (looked for ~/.claude, ~/.config/opencode, ~/.agents)");
+                println!("# install into one directory with: cuttle skills install --dest <dir>");
+            } else {
+                for dest in &dests {
+                    match install_skills(dest) {
+                        Ok(names) => println!(
+                            "installed {} into {}",
+                            names.join(", "),
+                            dest
+                        ),
+                        Err(e) => eprintln!("warning: {dest}: {e}"),
+                    }
+                }
+            }
+            println!();
+            println!("{INSTALL_PROMPT}");
             0
         }
         Commands::Engine { cmd } => match cmd {
@@ -529,26 +554,48 @@ async fn dispatch(cmd: Commands) -> i32 {
                 },
             }
         }
-        Commands::Validate { site } => match load_site(&site) {
-            Ok(s) => {
-                let errors = validate_site(&s);
-                if !errors.is_empty() {
-                    for err in errors {
-                        eprintln!("error: {err}");
-                    }
+        Commands::Validate { site } => {
+            let site = match site_or_default(site) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
                     return 1;
                 }
-                let h_cnt = s.hosts_map().map(|m| m.len()).unwrap_or(0);
-                let m_cnt = s.models_map().map(|m| m.len()).unwrap_or(0);
-                println!("OK {} ({h_cnt} hosts, {m_cnt} models)", site.display());
-                0
+            };
+            match load_site(&site) {
+                Ok(s) => {
+                    let errors = validate_site(&s);
+                    if !errors.is_empty() {
+                        for err in errors {
+                            eprintln!("error: {err}");
+                        }
+                        return 1;
+                    }
+                    let h_cnt = s.hosts_map().map(|m| m.len()).unwrap_or(0);
+                    let m_cnt = s.models_map().map(|m| m.len()).unwrap_or(0);
+                    println!("OK {} ({h_cnt} hosts, {m_cnt} models)", site.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
             }
-            Err(e) => {
-                eprintln!("error: {e}");
-                1
-            }
-        },
+        }
         Commands::Render { site, out } => {
+            let site = match site_or_default(site) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            let out = out.unwrap_or_else(|| {
+                site.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("rendered")
+            });
             let s = match load_and_validate(&site) {
                 Ok(s) => s,
                 Err(e) => {
@@ -570,6 +617,13 @@ async fn dispatch(cmd: Commands) -> i32 {
             }
         }
         Commands::Doctor { site } => {
+            let site = match site_or_default(site) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
             let s = match load_and_validate(&site) {
                 Ok(s) => s,
                 Err(e) => {
@@ -608,6 +662,13 @@ async fn dispatch(cmd: Commands) -> i32 {
             litellm,
             json,
         } => {
+            let site = match site_or_default(site) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
             let s = match load_and_validate(&site) {
                 Ok(s) => s,
                 Err(e) => {
@@ -784,53 +845,76 @@ async fn dispatch(cmd: Commands) -> i32 {
     }
 }
 
-async fn cmd_up(init: bool, doctor: bool, dry_run: bool, explicit: Option<PathBuf>) -> i32 {
-    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut cluster_path = explicit.unwrap_or_else(|| root.join("cluster.yaml"));
+async fn cmd_up(
+    init: bool,
+    cloud: bool,
+    no_daemon: bool,
+    doctor: bool,
+    dry_run: bool,
+    explicit: Option<PathBuf>,
+) -> i32 {
+    let cluster_path = explicit
+        .or_else(resolve_cluster_path)
+        .unwrap_or_else(default_cluster_path);
 
     if !cluster_path.exists() {
-        let recorded = resolve_cluster_path();
-        if let (Some(rec), false) = (recorded, init) {
-            println!("no cluster.yaml here — using recorded cluster {}", rec.display());
-            cluster_path = rec;
-        } else if init {
-            let info = probe().await;
-            let starter = starter_site(&info, false);
-            match serde_yaml_ng::to_string(&starter) {
-                Ok(yaml) => {
-                    if let Err(e) = std::fs::write(&cluster_path, yaml) {
-                        eprintln!("error writing {}: {e}", cluster_path.display());
-                        return 1;
-                    }
+        if !init {
+            eprintln!(
+                "error: no cluster.yaml found.\n  \
+                 run `cuttle up --init` to create {}",
+                cluster_path.display()
+            );
+            return 1;
+        }
+        if cloud {
+            if let Some(parent) = cluster_path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("error creating {}: {e}", parent.display());
+                    return 1;
                 }
+            }
+            if let Err(e) = std::fs::write(&cluster_path, CLOUD_ONLY) {
+                eprintln!("error writing {}: {e}", cluster_path.display());
+                return 1;
+            }
+            println!(
+                "wrote {} (cloud-only: set OPENAI_API_KEY to route)",
+                cluster_path.display()
+            );
+        } else {
+            let info = probe().await;
+            if info.backends.is_empty() {
+                print_no_engines();
+                return 1;
+            }
+            let starter = starter_site(&info, false);
+            let yaml = match serde_yaml_ng::to_string(&starter) {
+                Ok(y) => y,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return 1;
                 }
-            }
-            let detected = if info.backends.is_empty() {
-                "none".to_string()
-            } else {
-                info.backends
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
             };
-            println!("wrote {} (detected backends: {detected})", cluster_path.display());
-            if info.backends.is_empty() {
-                println!(
-                    "warning: no inference backend detected — edit cluster.yaml or start one, then rerun"
-                );
+            if let Some(parent) = cluster_path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("error creating {}: {e}", parent.display());
+                    return 1;
+                }
             }
-        } else {
-            eprintln!(
-                "error: no cluster.yaml in {} and no recorded cluster.\n  \
-                 to set up a fresh cluster here:  cuttle up --init\n  \
-                 or run from your cluster directory (one containing cluster.yaml)",
-                root.display()
+            if let Err(e) = std::fs::write(&cluster_path, yaml) {
+                eprintln!("error writing {}: {e}", cluster_path.display());
+                return 1;
+            }
+            let detected = info
+                .backends
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "wrote {} (detected backends: {detected})",
+                cluster_path.display()
             );
-            return 1;
         }
     }
 
@@ -857,7 +941,11 @@ async fn cmd_up(init: bool, doctor: bool, dry_run: bool, explicit: Option<PathBu
         return 0;
     }
 
-    let out = root.join("rendered");
+    let out = cluster_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("rendered");
     if let Err(e) = render_all(&site, &out) {
         eprintln!("error rendering: {e}");
         return 1;
@@ -903,6 +991,15 @@ async fn cmd_up(init: bool, doctor: bool, dry_run: bool, explicit: Option<PathBu
         }
     );
     let _ = record_cluster_path(&cluster_path);
+
+    if !no_daemon {
+        match install_service(&cluster_path) {
+            Ok(_) => println!(
+                "  service    installed — cuttled starts at login (`cuttle daemon uninstall` to remove)"
+            ),
+            Err(e) => eprintln!("warning: could not install the cuttled service: {e}"),
+        }
+    }
 
     println!();
     println!("stack is up:");
@@ -1313,4 +1410,28 @@ async fn cmd_dashboard(
             1
         }
     }
+}
+
+/// Cloud-only starter used by `cuttle up --init --cloud`.
+const CLOUD_ONLY: &str = include_str!("../examples/cloud-only/cluster.yaml");
+
+fn site_or_default(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    explicit.or_else(resolve_cluster_path).ok_or_else(|| {
+        format!(
+            "no cluster.yaml found — run `cuttle up --init` (it creates {})",
+            default_cluster_path().display()
+        )
+    })
+}
+
+fn print_no_engines() {
+    eprintln!("No inference engine detected on this machine.");
+    eprintln!();
+    eprintln!("Install one, then re-run `cuttle up --init`:");
+    eprintln!("  Ollama      brew install ollama   (or https://ollama.com/download)");
+    eprintln!("  llama.cpp   cuttle engine install");
+    eprintln!("  LM Studio   https://lmstudio.ai   (start its local server)");
+    eprintln!();
+    eprintln!("No local engines at all? Use a cloud-only cluster:");
+    eprintln!("  cuttle up --init --cloud          (needs OPENAI_API_KEY)");
 }

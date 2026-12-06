@@ -41,6 +41,115 @@ fn resolve_placement_hosts(site: &Site, placement: &serde_yaml_ng::Mapping, back
     Vec::new()
 }
 
+fn model_mapping<'a>(site: &'a Site, name: &str) -> Option<&'a serde_yaml_ng::Mapping> {
+    site.models_map()?.get(YamlValue::from(name))?.as_mapping()
+}
+
+fn f64_field(map: &serde_yaml_ng::Mapping, key: &str) -> Option<f64> {
+    map.get(YamlValue::from(key)).and_then(|v| v.as_f64())
+}
+
+fn is_cloud_model(site: &Site, name: &str) -> bool {
+    model_mapping(site, name)
+        .map(|m| opt_yaml_bool(m, "cloud"))
+        .unwrap_or(false)
+}
+
+/// The effective context window a model was declared with, if any.
+fn model_context(site: &Site, name: &str) -> Option<u64> {
+    let from_model = model_mapping(site, name)
+        .and_then(|m| m.get(YamlValue::from("context")))
+        .and_then(|v| v.as_u64());
+    site.placements(name)
+        .iter()
+        .filter_map(|p| p.get(YamlValue::from("context")).and_then(|v| v.as_u64()))
+        .max()
+        .or(from_model)
+}
+
+fn model_hosts(site: &Site, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for placement in site.placements(name) {
+        let backend = opt_yaml_str(placement, "backend").unwrap_or_default();
+        out.extend(resolve_placement_hosts(site, placement, &backend));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn host_ceiling_gb(site: &Site, host: &str) -> Option<f64> {
+    let host_map = site.hosts_map()?.get(YamlValue::from(host))?.as_mapping()?;
+    f64_field(host_map, "ceiling_gb").or_else(|| f64_field(host_map, "memory_gb"))
+}
+
+/// Hosts where this model alone consumes most of the memory budget. Loading
+/// anything else there means evicting it, so such a model is "solo".
+fn solo_hosts(site: &Site, name: &str) -> Vec<String> {
+    let Some(memory) = model_mapping(site, name).and_then(|m| f64_field(m, "memory_gb")) else {
+        return Vec::new();
+    };
+    model_hosts(site, name)
+        .into_iter()
+        .filter(|host| host_ceiling_gb(site, host).is_some_and(|ceiling| memory > 0.6 * ceiling))
+        .collect()
+}
+
+/// A local fallback may share a host with the primary only when the primary is
+/// not solo there; otherwise the fallback load would evict the model being served.
+fn local_fallback_allowed(site: &Site, source: &str, target: &str) -> bool {
+    if is_cloud_model(site, target) {
+        return true;
+    }
+    let solo = solo_hosts(site, source);
+    if solo.is_empty() {
+        return true;
+    }
+    !model_hosts(site, target)
+        .iter()
+        .any(|host| solo.contains(host))
+}
+
+/// A context overflow must never be answered by a model with a smaller window:
+/// that is a silent substitution, not a fallback.
+fn context_fallback_allowed(site: &Site, source: &str, target: &str) -> bool {
+    if is_cloud_model(site, target) {
+        return true;
+    }
+    match (model_context(site, source), model_context(site, target)) {
+        (Some(source_ctx), Some(target_ctx)) => target_ctx >= source_ctx,
+        _ => false,
+    }
+}
+
+fn filter_fallbacks(
+    site: &Site,
+    map: &serde_yaml_ng::Mapping,
+    allowed: impl Fn(&Site, &str, &str) -> bool,
+) -> Vec<JsonValue> {
+    map.iter()
+        .filter_map(|(key, value)| {
+            let source = key.as_str()?;
+            let targets: Vec<JsonValue> = value
+                .as_sequence()
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|t| t.as_str())
+                        .filter(|target| allowed(site, source, target))
+                        .map(|target| JsonValue::String(target.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if targets.is_empty() {
+                return None;
+            }
+            let mut entry = Map::new();
+            entry.insert(source.to_string(), JsonValue::Array(targets));
+            Some(JsonValue::Object(entry))
+        })
+        .collect()
+}
+
 fn placement_deployment(
     site: &Site,
     name: &str,
@@ -64,6 +173,13 @@ fn placement_deployment(
     }
     if opt_yaml_bool(model, "vision") {
         info.insert("supports_vision".into(), JsonValue::Bool(true));
+    }
+    if let Some(context) = placement
+        .get(YamlValue::from("context"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| model.get(YamlValue::from("context")).and_then(|v| v.as_u64()))
+    {
+        info.insert("context_window".into(), json!(context));
     }
 
     let model_id = opt_yaml_str(placement, "model_id").unwrap_or_else(|| name.to_string());
@@ -140,7 +256,10 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         .unwrap_or_else(|| {
             json!({
                 "routing_strategy": "least-busy",
-                "num_retries": 2,
+                // A cold model load takes minutes; retrying it doubles the
+                // memory pressure and turns one swap into a storm. Fallbacks
+                // are explicit (and filtered); the router owns retry policy.
+                "num_retries": 0,
                 "allowed_fails": 2,
                 "cooldown_time": 30,
                 "timeout": 600,
@@ -161,16 +280,8 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
             .get(YamlValue::from("fallbacks"))
             .and_then(|v| v.as_mapping())
         {
-            if !fallbacks.is_empty() {
-                let list: Vec<JsonValue> = fallbacks
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        let ks = k.as_str()?;
-                        let mut m = Map::new();
-                        m.insert(ks.to_string(), yaml_to_json(v));
-                        Some(JsonValue::Object(m))
-                    })
-                    .collect();
+            let list = filter_fallbacks(site, fallbacks, local_fallback_allowed);
+            if !list.is_empty() {
                 litellm_settings.insert("fallbacks".into(), JsonValue::Array(list));
             }
         }
@@ -178,16 +289,8 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
             .get(YamlValue::from("context_window_fallbacks"))
             .and_then(|v| v.as_mapping())
         {
-            if !ctx_fb.is_empty() {
-                let list: Vec<JsonValue> = ctx_fb
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        let ks = k.as_str()?;
-                        let mut m = Map::new();
-                        m.insert(ks.to_string(), yaml_to_json(v));
-                        Some(JsonValue::Object(m))
-                    })
-                    .collect();
+            let list = filter_fallbacks(site, ctx_fb, context_fallback_allowed);
+            if !list.is_empty() {
                 litellm_settings.insert("context_window_fallbacks".into(), JsonValue::Array(list));
             }
         }

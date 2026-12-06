@@ -87,6 +87,104 @@ fn render_controller_and_pi_match_python_contract() {
 }
 
 #[test]
+fn solo_model_gets_no_same_host_local_fallback() {
+    let site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
+    let config = render_litellm(&site).unwrap();
+    let fallbacks = config["litellm_settings"]["fallbacks"].as_array().unwrap();
+    let entry = fallbacks
+        .iter()
+        .find(|item| item.get("glm-5.3-flash").is_some())
+        .expect("glm-5.3-flash fallback entry");
+    let targets: Vec<&str> = entry["glm-5.3-flash"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !targets.contains(&"qwen4-35b"),
+        "a solo model must not fall back to another local model on the same host"
+    );
+    assert!(targets.contains(&"cloud-glm-5.3"));
+}
+
+#[test]
+fn context_window_fallbacks_drop_local_targets() {
+    let mut site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
+    let root = site.raw.as_mapping_mut().unwrap();
+    let routing = root
+        .get_mut(YamlValue::from("routing"))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    let mut ctx = serde_yaml_ng::Mapping::new();
+    ctx.insert(
+        YamlValue::from("glm-5.3-flash"),
+        serde_yaml_ng::Value::Sequence(vec![
+            YamlValue::from("qwen4-35b"),
+            YamlValue::from("cloud-glm-5.3"),
+        ]),
+    );
+    routing.insert(
+        YamlValue::from("context_window_fallbacks"),
+        YamlValue::Mapping(ctx),
+    );
+    let config = render_litellm(&site).unwrap();
+    let ctx_fb = config["litellm_settings"]["context_window_fallbacks"]
+        .as_array()
+        .unwrap();
+    let entry = ctx_fb
+        .iter()
+        .find(|item| item.get("glm-5.3-flash").is_some())
+        .expect("context fallback entry");
+    let targets: Vec<&str> = entry["glm-5.3-flash"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !targets.contains(&"qwen4-35b"),
+        "a context overflow must not silently substitute a local model"
+    );
+    assert!(targets.contains(&"cloud-glm-5.3"));
+}
+
+#[test]
+fn placement_context_reaches_litellm_model_info() {
+    let mut site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
+    let root = site.raw.as_mapping_mut().unwrap();
+    let models = root
+        .get_mut(YamlValue::from("models"))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    let model = models
+        .get_mut(YamlValue::from("glm-5.3-flash"))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    let placements = model
+        .get_mut(YamlValue::from("placements"))
+        .unwrap()
+        .as_sequence_mut()
+        .unwrap();
+    placements[0]
+        .as_mapping_mut()
+        .unwrap()
+        .insert(YamlValue::from("context"), YamlValue::from(262144u64));
+
+    let config = render_litellm(&site).unwrap();
+    let entry = config["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["model_name"].as_str() == Some("glm-5.3-flash"))
+        .expect("glm-5.3-flash deployment");
+    assert_eq!(entry["model_info"]["context_window"].as_u64(), Some(262144));
+}
+
+#[test]
 fn render_all_examples_succeeds() {
     let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
     for entry in std::fs::read_dir(&examples_dir).unwrap() {
