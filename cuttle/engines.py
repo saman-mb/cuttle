@@ -16,7 +16,7 @@ from typing import Any, Callable
 from urllib.request import ProxyHandler, build_opener
 
 _OPENER = build_opener(ProxyHandler({}))
-RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
 
 
 class EngineFetchError(Exception):
@@ -43,9 +43,18 @@ def _pick_asset(assets: list[dict], system: str, machine: str) -> str:
 
 
 def _default_latest_release() -> dict[str, Any]:
+    """Newest llama.cpp release that actually ships binaries.
+
+    /releases/latest points at a binary-less tag; the daily builds are
+    prereleases, so we walk the list and take the first with assets.
+    """
     req = urllib.request.Request(RELEASES_API, headers={"Accept": "application/vnd.github+json"})
     with _OPENER.open(req, timeout=20) as resp:
-        return json.load(resp)
+        releases = json.load(resp)
+    for release in releases:
+        if release.get("assets"):
+            return release
+    return {}
 
 
 def _default_download(url: str) -> bytes:
