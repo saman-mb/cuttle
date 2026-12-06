@@ -132,7 +132,7 @@ class CuttleTop(App):
         models = self.query_one("#models", DataTable)
         models.add_columns("model", "memory", "backend", "state")
         self.set_interval(POLL_SECONDS, self.action_refresh)
-        self.set_interval(1.0, self._animate)
+        self.set_interval(1.0, self._mascot_tick)
         self.action_refresh()
 
     # ── data ──────────────────────────────────────────────────────────
@@ -177,7 +177,7 @@ class CuttleTop(App):
         if view.rows:
             ticker.write(f"[{time.strftime('%H:%M:%S')}] {len(view.rows)} backends · decisioning {dec}")
 
-    def _animate(self) -> None:
+    def _mascot_tick(self) -> None:
         mascot.tick_waves()
         widget = self.query_one("#mascot", Static)
         tint = mascot.wave_tint()

@@ -200,3 +200,29 @@ def test_app_headless_render_path_does_not_crash():
             await pilot.pause(0.3)
 
     asyncio.run(go())
+
+
+def test_no_shadowing_of_textual_internals():
+    """Regression: a CuttleTop attribute Textual assigns at instance level
+    (like App.__init__'s `self._animate = animator.bind(self)`) silently
+    clobbers ours, and our timer then calls the raw animator bare — the
+    BoundAnimator TypeError crash. Guard every such name, not just the one.
+    """
+    import inspect
+    import re
+
+    from textual.app import App
+
+    from cuttle.tui.app import CuttleTop
+
+    assigned = set()
+    for base in App.__mro__:
+        try:
+            src = inspect.getsource(base)
+        except (OSError, TypeError):
+            continue
+        assigned |= set(re.findall(r"\bself\.(\w+)\s*=", src))
+
+    own = {n for n in vars(CuttleTop) if not n.startswith("__") and n not in vars(App)}
+    collisions = own & assigned
+    assert not collisions, f"CuttleTop names Textual assigns on the instance: {collisions}"
