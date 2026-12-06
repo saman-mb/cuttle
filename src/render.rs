@@ -615,6 +615,20 @@ fn extract_url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
+/// The context window a model declares, if any. Harnesses are told this so
+/// they refuse long prompts locally instead of shipping them to a model that
+/// will reject them.
+fn declared_context(site: &Site, name: &str) -> Option<u64> {
+    let from_model = model_mapping(site, name)
+        .and_then(|m| m.get(YamlValue::from("context")))
+        .and_then(|v| v.as_u64());
+    site.placements(name)
+        .iter()
+        .filter_map(|p| p.get(YamlValue::from("context")).and_then(|v| v.as_u64()))
+        .max()
+        .or(from_model)
+}
+
 pub fn render_opencode(site: &Site) -> JsonValue {
     let gateway = site.gateway_map();
     let key = gateway
@@ -629,6 +643,7 @@ pub fn render_opencode(site: &Site) -> JsonValue {
     if let Some(site_models) = site.models_map() {
         for (k, _) in site_models {
             let Some(name) = k.as_str() else { continue };
+            let context = declared_context(site, name).unwrap_or(1_048_576);
             models.insert(
                 name.to_string(),
                 json!({
@@ -637,7 +652,7 @@ pub fn render_opencode(site: &Site) -> JsonValue {
                     "attachment": true,
                     "tool_call": true,
                     "temperature": true,
-                    "limit": {"context": 1048576, "output": 32768},
+                    "limit": {"context": context, "output": 32768},
                     "cost": {"input": 0, "output": 0},
                 }),
             );
@@ -681,10 +696,11 @@ pub fn render_pi(site: &Site) -> JsonValue {
     if let Some(site_models) = site.models_map() {
         for (k, _) in site_models {
             let Some(name) = k.as_str() else { continue };
+            let context = declared_context(site, name).unwrap_or(1_048_576);
             models.push(json!({
                 "id": name,
                 "name": name,
-                "contextWindow": 1048576,
+                "contextWindow": context,
                 "maxTokens": 32768,
                 "input": ["text", "image"],
                 "reasoning": true,

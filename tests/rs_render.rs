@@ -1,5 +1,5 @@
 use cuttle::render::{
-    render_all, render_controller, render_litellm, render_llama_swap, render_pi,
+    render_all, render_controller, render_litellm, render_llama_swap, render_opencode, render_pi,
 };
 use cuttle::schema::{load_and_validate, load_site, validate_site};
 use serde_yaml_ng::Value as YamlValue;
@@ -182,6 +182,52 @@ fn placement_context_reaches_litellm_model_info() {
         .find(|e| e["model_name"].as_str() == Some("glm-5.3-flash"))
         .expect("glm-5.3-flash deployment");
     assert_eq!(entry["model_info"]["context_window"].as_u64(), Some(262144));
+}
+
+#[test]
+fn harness_renderers_use_the_declared_context_window() {
+    let mut site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
+    let root = site.raw.as_mapping_mut().unwrap();
+    let models = root
+        .get_mut(YamlValue::from("models"))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    let model = models
+        .get_mut(YamlValue::from("glm-5.3-flash"))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    let placements = model
+        .get_mut(YamlValue::from("placements"))
+        .unwrap()
+        .as_sequence_mut()
+        .unwrap();
+    placements[0]
+        .as_mapping_mut()
+        .unwrap()
+        .insert(YamlValue::from("context"), YamlValue::from(131_072u64));
+
+    let oc = render_opencode(&site);
+    let glm = oc["provider"]["litellm"]["models"]["glm-5.3-flash"]["limit"]["context"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(glm, 131_072, "the harness must not be told a bigger window");
+    let auto = oc["provider"]["litellm"]["models"]["auto"]["limit"]["context"]
+        .as_u64()
+        .unwrap();
+    assert!(auto > 0);
+
+    let pi = render_pi(&site);
+    let glm = pi["providers"]["gateway"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_str() == Some("glm-5.3-flash"))
+        .unwrap()["contextWindow"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(glm, 131_072);
 }
 
 #[test]
