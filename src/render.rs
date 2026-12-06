@@ -658,6 +658,13 @@ pub fn render_opencode(site: &Site) -> JsonValue {
             );
         }
     }
+    // `auto` can land on any model, so advertise the widest declared window
+    // rather than a fixed guess: the router still picks what fits.
+    let widest = models
+        .values()
+        .filter_map(|m| m["limit"]["context"].as_u64())
+        .max()
+        .unwrap_or(1_048_576);
     models.insert(
         "auto".to_string(),
         json!({
@@ -666,7 +673,7 @@ pub fn render_opencode(site: &Site) -> JsonValue {
             "attachment": true,
             "tool_call": true,
             "temperature": true,
-            "limit": {"context": 1048576, "output": 32768},
+            "limit": {"context": widest, "output": 32768},
             "cost": {"input": 0, "output": 0},
         }),
     );

@@ -1,4 +1,4 @@
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use crate::controller::{build_config, run_server, Controller};
 use crate::cluster_edit::{add_host, add_model, remove_model, set_tier, Change};
 use crate::daemon::{
     cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
+    service_is_current,
     record_cluster_path, resolve_cluster_path, service_loaded, stop_service, uninstall_service,
     Daemon,
 };
@@ -125,6 +126,9 @@ pub enum Commands {
     Apply {
         #[arg(long)]
         cluster: Option<PathBuf>,
+        /// Do not install the cuttled user service
+        #[arg(long)]
+        no_daemon: bool,
     },
     /// Node agent: enroll and serve
     Agent {
@@ -316,6 +320,18 @@ pub enum HostCmd {
         /// Process launcher for llama_swap-style backends
         #[arg(long)]
         launcher: Option<String>,
+        /// Backend kind: managed, self-managed, or supervised (cuttle owns the process)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Supervised backend command, with {model_file}, {model_id} and {port}
+        #[arg(long)]
+        command: Option<String>,
+        /// Supervised backend port
+        #[arg(long)]
+        port: Option<u64>,
+        /// Supervised backend readiness path
+        #[arg(long)]
+        readiness_path: Option<String>,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -390,12 +406,20 @@ pub enum DaemonCmd {
     Uninstall,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HarnessTarget {
+    Pi,
+    Opencode,
+    All,
+}
+
 #[derive(Subcommand)]
 pub enum HarnessCmd {
     /// Configure detected harnesses (or one named target)
     Install {
         /// pi, opencode, or all (default: all detected)
-        target: Option<String>,
+        #[arg(value_enum, ignore_case = true)]
+        target: Option<HarnessTarget>,
         #[arg(long)]
         site: Option<PathBuf>,
         #[arg(long)]
@@ -407,7 +431,8 @@ pub enum HarnessCmd {
     },
     /// Remove one harness integration (or all)
     Uninstall {
-        target: Option<String>,
+        #[arg(value_enum, ignore_case = true)]
+        target: Option<HarnessTarget>,
         #[arg(long)]
         pi_agent_dir: Option<PathBuf>,
     },
@@ -497,9 +522,13 @@ async fn dispatch(cmd: Commands) -> i32 {
                 return 1;
             };
             let d = Daemon::new(&cpath, None, "rendered");
-            let had_service = service_loaded();
-            let _ = stop_service();
+            // Stop the children before the supervisor: on Linux, stopping the
+            // unit takes its cgroup with it.
             let res = d.stop_children();
+            let had_service = service_loaded();
+            if let Err(e) = stop_service() {
+                eprintln!("warning: {e}");
+            }
             let stopped = if res.stopped.is_empty() {
                 "-".to_string()
             } else {
@@ -559,6 +588,10 @@ async fn dispatch(cmd: Commands) -> i32 {
                 os,
                 api_key,
                 launcher,
+                kind,
+                command,
+                port,
+                readiness_path,
                 cluster,
             } => cmd_host_add(
                 &name,
@@ -569,6 +602,10 @@ async fn dispatch(cmd: Commands) -> i32 {
                 os.as_deref(),
                 api_key.as_deref(),
                 launcher.as_deref(),
+                kind.as_deref(),
+                command.as_deref(),
+                port,
+                readiness_path.as_deref(),
                 cluster,
             ),
         },
@@ -576,7 +613,7 @@ async fn dispatch(cmd: Commands) -> i32 {
             TierCmd::Add { tier, model, cluster } => cmd_tier(&tier, &model, true, cluster),
             TierCmd::Remove { tier, model, cluster } => cmd_tier(&tier, &model, false, cluster),
         },
-        Commands::Apply { cluster } => cmd_apply(cluster).await,
+        Commands::Apply { cluster, no_daemon } => cmd_apply(cluster, no_daemon).await,
         Commands::Sweep {
             idle_minutes,
             cluster,
@@ -1014,20 +1051,17 @@ async fn dispatch(cmd: Commands) -> i32 {
                         return 1;
                     }
                 };
-                let target = target.unwrap_or_else(|| "all".to_string());
-                if !matches!(target.as_str(), "all" | "pi" | "opencode") {
-                    eprintln!("error: unknown harness '{target}' — use pi, opencode, or all");
-                    return 1;
-                }
-                let want_pi = target == "all" || target == "pi";
-                let want_opencode = target == "all" || target == "opencode";
+                let target = target.unwrap_or(HarnessTarget::All);
+                let want_pi = matches!(target, HarnessTarget::All | HarnessTarget::Pi);
+                let want_opencode =
+                    matches!(target, HarnessTarget::All | HarnessTarget::Opencode);
                 let pi_present = pi_agent_dir.is_some()
                     || crate::proc::home_dir().join(".pi").join("agent").exists();
                 let opencode_present = crate::harness::opencode::detected();
                 let mut installed_any = false;
                 let mut code = 0;
 
-                if want_pi && (pi_present || target == "pi") {
+                if want_pi && pi_present {
                     match install_pi(&s, pi_agent_dir.as_deref(), !no_set_default, dry_run) {
                         Ok(res) => {
                             for a in res.actions {
@@ -1044,12 +1078,12 @@ async fn dispatch(cmd: Commands) -> i32 {
                             code = 1;
                         }
                     }
-                } else if target == "pi" {
+                } else if target == HarnessTarget::Pi {
                     eprintln!("error: Pi not detected (~/.pi/agent missing); pass --pi-agent-dir");
                     code = 1;
                 }
 
-                if want_opencode && (opencode_present || target == "opencode") {
+                if want_opencode && opencode_present {
                     match crate::harness::opencode::install(&s, None, dry_run) {
                         Ok(res) => {
                             for a in res.actions {
@@ -1066,7 +1100,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                             code = 1;
                         }
                     }
-                } else if target == "opencode" {
+                } else if target == HarnessTarget::Opencode {
                     eprintln!("error: OpenCode config not detected (~/.config/opencode)");
                     code = 1;
                 }
@@ -1097,10 +1131,23 @@ async fn dispatch(cmd: Commands) -> i32 {
                     if !key.is_empty() {
                         req = req.header("Authorization", format!("Bearer {key}"));
                     }
-                    if req.send().await.is_ok_and(|r| r.status().is_success()) {
-                        println!("verified  gateway :{port} answers (model: auto)");
-                    } else {
-                        println!("note      gateway :{port} is not answering yet — run `cuttle up`");
+                    match req.send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            println!("verified  gateway :{port} answers (model: auto)");
+                        }
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            if code == 401 || code == 403 {
+                                println!(
+                                    "warning gateway :{port} rejected the key (HTTP {code}) —                                      check gateway.master_key in cluster.yaml"
+                                );
+                            } else {
+                                println!("warning gateway :{port} returned HTTP {code}");
+                            }
+                        }
+                        Err(_) => println!(
+                            "note      gateway :{port} is not answering yet — run `cuttle up`"
+                        ),
                     }
                 }
                 if installed_any && !dry_run && code == 0 {
@@ -1112,9 +1159,9 @@ async fn dispatch(cmd: Commands) -> i32 {
                 target,
                 pi_agent_dir,
             } => {
-                let target = target.unwrap_or_else(|| "all".to_string());
+                let target = target.unwrap_or(HarnessTarget::All);
                 let mut code = 0;
-                if target == "all" || target == "pi" {
+                if matches!(target, HarnessTarget::All | HarnessTarget::Pi) {
                     match uninstall_pi(pi_agent_dir.as_deref()) {
                         Ok(res) => {
                             if res.actions.is_empty() {
@@ -1131,7 +1178,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                         }
                     }
                 }
-                if target == "all" || target == "opencode" {
+                if matches!(target, HarnessTarget::All | HarnessTarget::Opencode) {
                     match crate::harness::opencode::uninstall(None) {
                         Ok(true) => println!("opencode: provider removed"),
                         Ok(false) => println!("opencode: nothing to uninstall"),
@@ -1353,9 +1400,12 @@ async fn cmd_up(
     let _ = record_cluster_path(&cluster_path);
 
     if !no_daemon {
-        if service_loaded() {
+        if service_loaded() && service_is_current(&cluster_path) {
             println!("  service    already running");
         } else {
+            if service_loaded() {
+                println!("  service    refreshed — the unit definition had changed");
+            }
             match install_service(&cluster_path) {
                 Ok(_) => println!(
                     "  service    installed — cuttled starts at login (`cuttle daemon uninstall` to remove)"
@@ -1655,13 +1705,29 @@ async fn cmd_reload(explicit: Option<PathBuf>) -> i32 {
     }
 }
 
-fn print_change(change: Change) {
+/// How a change reaches a running stack.
+#[derive(Clone, Copy, PartialEq)]
+enum Apply {
+    /// Re-render and restart children (`cuttle apply`).
+    Restart,
+    /// Reload the router and controller only (`cuttle reload`).
+    Reload,
+}
+
+fn print_change(change: Change, apply: Apply) {
     println!("{}", change.summary);
     println!("wrote {}", change.path.display());
-    if let Some(backup) = change.backup {
-        println!("backup {}", backup.display());
+    match change.backup {
+        Some(backup) => println!("backup {}", backup.display()),
+        None => println!("backup none — this file did not exist yet"),
     }
-    println!("take effect with: cuttle apply");
+    println!(
+        "take effect with: {}",
+        match apply {
+            Apply::Restart => "cuttle apply",
+            Apply::Reload => "cuttle reload",
+        }
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1674,6 +1740,10 @@ fn cmd_host_add(
     os: Option<&str>,
     api_key: Option<&str>,
     launcher: Option<&str>,
+    kind: Option<&str>,
+    command: Option<&str>,
+    port: Option<u64>,
+    readiness_path: Option<&str>,
     explicit: Option<PathBuf>,
 ) -> i32 {
     let path = match site_or_default(explicit) {
@@ -1684,12 +1754,35 @@ fn cmd_host_add(
         }
     };
     let detected_os = crate::probe::detect_os();
-    let os = os.unwrap_or(&detected_os);
+    let local = url.contains("127.0.0.1") || url.contains("localhost");
+    let os = match os {
+        Some(os) => os.to_string(),
+        None if local => detected_os,
+        None => {
+            eprintln!(
+                "error: --os is required for a remote host ({url}) — the local machine's \
+                 '{detected_os}' is almost certainly not it"
+            );
+            return 1;
+        }
+    };
     match add_host(
-        &path, name, os, memory_gb, ceiling_gb, backend, url, api_key, launcher,
+        &path,
+        name,
+        &os,
+        memory_gb,
+        ceiling_gb,
+        backend,
+        url,
+        api_key,
+        launcher,
+        kind,
+        command,
+        port,
+        readiness_path,
     ) {
         Ok(change) => {
-            print_change(change);
+            print_change(change, Apply::Restart);
             0
         }
         Err(e) => {
@@ -1722,7 +1815,7 @@ fn cmd_model_add(
         &path, name, host, backend, model_id, memory_gb, context, model_file, embedding,
     ) {
         Ok(change) => {
-            print_change(change);
+            print_change(change, Apply::Restart);
             0
         }
         Err(e) => {
@@ -1742,7 +1835,7 @@ fn cmd_model_remove(name: &str, explicit: Option<PathBuf>) -> i32 {
     };
     match remove_model(&path, name) {
         Ok(change) => {
-            print_change(change);
+            print_change(change, Apply::Restart);
             0
         }
         Err(e) => {
@@ -1762,7 +1855,7 @@ fn cmd_tier(tier: &str, model: &str, present: bool, explicit: Option<PathBuf>) -
     };
     match set_tier(&path, tier, model, present) {
         Ok(change) => {
-            print_change(change);
+            print_change(change, Apply::Reload);
             0
         }
         Err(e) => {
@@ -1772,18 +1865,15 @@ fn cmd_tier(tier: &str, model: &str, present: bool, explicit: Option<PathBuf>) -
     }
 }
 
-async fn cmd_apply(explicit: Option<PathBuf>) -> i32 {
+async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32 {
     let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
         return 1;
     };
-    if service_loaded() {
-        let _ = stop_service();
-    }
     let daemon = Daemon::new(&cluster, None, "rendered");
     let _ = daemon.stop_children();
     println!("applying {}…", cluster.display());
-    cmd_up(false, false, false, true, false, Some(cluster)).await
+    cmd_up(false, false, no_daemon, true, false, Some(cluster)).await
 }
 
 fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {

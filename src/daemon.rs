@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Local;
@@ -627,6 +627,9 @@ WorkingDirectory={cluster_dir}
 ExecStart={exe} daemon run
 Restart=always
 RestartSec=10
+# The children are detached; stopping the unit must not take them with it.
+KillMode=mixed
+KillSignal=SIGTERM
 
 [Install]
 WantedBy=default.target
@@ -637,22 +640,7 @@ WantedBy=default.target
 pub fn install_service_with_ctl(cluster_path: impl AsRef<Path>, run_ctl: bool) -> Result<i32> {
     let (path, logs) = service_paths();
     fs::create_dir_all(&logs)?;
-    let resolved_cluster = fs::canonicalize(cluster_path.as_ref())
-        .unwrap_or_else(|_| cluster_path.as_ref().to_path_buf());
-    let cluster_dir = resolved_cluster
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_string_lossy()
-        .into_owned();
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "cuttle".to_string());
-
-    let content = if cfg!(target_os = "macos") {
-        render_launchd_plist(&cluster_dir, &exe)
-    } else {
-        render_systemd_unit(&cluster_dir, &exe)
-    };
+    let content = render_unit(cluster_path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -735,12 +723,10 @@ pub fn install_service(cluster_path: impl AsRef<Path>) -> Result<i32> {
     install_service_with_ctl(cluster_path, true)
 }
 
-/// True when the user service is currently loaded/running.
+/// True when the user service is currently loaded/running. Asks the
+/// supervisor rather than looking for the unit file: a deleted plist can still
+/// leave a live KeepAlive job behind.
 pub fn service_loaded() -> bool {
-    let (path, _) = service_paths();
-    if !path.exists() {
-        return false;
-    }
     if cfg!(target_os = "macos") {
         #[cfg(unix)]
         let uid = nix::unistd::getuid().as_raw();
@@ -763,25 +749,64 @@ pub fn service_loaded() -> bool {
 /// `cuttle down`: with launchd's KeepAlive, a live supervisor immediately
 /// respawns every child we just stopped.
 pub fn stop_service() -> Result<()> {
-    let (path, _) = service_paths();
-    if !path.exists() {
+    if !service_loaded() {
         return Ok(());
     }
-    if cfg!(target_os = "macos") {
+    let (path, _) = service_paths();
+    let out = if cfg!(target_os = "macos") {
         #[cfg(unix)]
         let uid = nix::unistd::getuid().as_raw();
         #[cfg(not(unix))]
         let uid = 0u32;
         let pstr = path.to_string_lossy().into_owned();
-        let _ = Command::new("launchctl")
+        Command::new("launchctl")
             .args(["bootout", &format!("gui/{uid}"), &pstr])
-            .output();
+            .output()
     } else {
-        let _ = Command::new("systemctl")
+        Command::new("systemctl")
             .args(["--user", "stop", "cuttle"])
-            .output();
+            .output()
+    };
+    let out = out.map_err(|e| anyhow!("could not stop the cuttled service: {e}"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "could not stop the cuttled service: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(())
+}
+
+/// True when the installed unit file matches what would be rendered now.
+/// A stale definition means the service points at an old binary path or an
+/// old cluster directory, which `up` must correct even while it is running.
+pub fn service_is_current(cluster_path: impl AsRef<Path>) -> bool {
+    let (path, _) = service_paths();
+    if !path.exists() {
+        return false;
+    }
+    let Ok(expected) = render_unit(cluster_path) else {
+        return false;
+    };
+    fs::read_to_string(&path).map(|on_disk| on_disk == expected).unwrap_or(false)
+}
+
+fn render_unit(cluster_path: impl AsRef<Path>) -> Result<String> {
+    let resolved_cluster = fs::canonicalize(cluster_path.as_ref())
+        .unwrap_or_else(|_| cluster_path.as_ref().to_path_buf());
+    let cluster_dir = resolved_cluster
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_string_lossy()
+        .into_owned();
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "cuttle".to_string());
+    Ok(if cfg!(target_os = "macos") {
+        render_launchd_plist(&cluster_dir, &exe)
+    } else {
+        render_systemd_unit(&cluster_dir, &exe)
+    })
 }
 
 pub fn uninstall_service() -> Result<i32> {

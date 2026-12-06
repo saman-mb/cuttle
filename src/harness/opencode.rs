@@ -23,9 +23,30 @@ pub fn config_path() -> PathBuf {
     proc::home_dir().join(".config").join("opencode").join("opencode.json")
 }
 
+/// A harness only counts as detected when its config file is there — the
+/// directory alone could belong to a different install.
 pub fn detected() -> bool {
-    let path = config_path();
-    path.parent().is_some_and(|p| p.exists())
+    config_path().exists()
+}
+
+fn write_atomic(path: &Path, root: &Value) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(root)?;
+    text.push('\n');
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.json".into()),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn provider_block(site: &Site) -> Result<Value> {
@@ -90,9 +111,7 @@ pub fn install(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut text = serde_json::to_string_pretty(&root)?;
-        text.push('\n');
-        fs::write(&path, text)?;
+        write_atomic(&path, &root)?;
         actions.push(format!("wrote {}", path.display()));
     }
 
@@ -117,9 +136,12 @@ pub fn uninstall(path: Option<&Path>) -> Result<bool> {
         .and_then(|p| p.remove("litellm"))
         .is_some();
     if removed {
-        let mut out = serde_json::to_string_pretty(&root)?;
-        out.push('\n');
-        fs::write(&path, out)?;
+        let stamp = Local::now().format("%Y%m%d-%H%M%S%.3f");
+        let backup = path.with_file_name(format!(
+            "opencode.json.bak-cuttle-removing-{stamp}"
+        ));
+        fs::copy(&path, &backup)?;
+        write_atomic(&path, &root)?;
     }
     Ok(removed)
 }
