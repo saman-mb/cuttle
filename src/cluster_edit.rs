@@ -1,20 +1,76 @@
-//! Typed, validated edits to cluster.yaml. The TUI and the CLI both go
-//! through here: read → mutate → validate → backup → atomic write. An invalid
-//! edit never touches the file.
+//! Typed, validated edits to cluster.yaml. The CLI goes through here (and the
+//! TUI will): read → mutate → validate → back up → atomic write, under an
+//! advisory lock so concurrent invocations cannot interleave. An invalid edit
+//! never touches the file.
+//!
+//! Note: the file is rewritten from the parsed value, so comments and anchors
+//! in a hand-authored cluster.yaml are not preserved.
 
 use anyhow::{anyhow, Result};
 use chrono::Local;
 use serde_yaml_ng::{Mapping, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::schema::{validate_site, Site};
+
+/// Keep this many backups per cluster file.
+const KEEP_BACKUPS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct Change {
     pub path: PathBuf,
     pub summary: String,
     pub backup: Option<PathBuf>,
+}
+
+/// Serialise edits to one cluster file. Two concurrent invocations would
+/// otherwise interleave read-modify-write on the same inode.
+#[cfg(unix)]
+pub struct EditLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl EditLock {
+    pub fn acquire(path: &Path) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cluster.yaml".into());
+        let lock_path = dir.join(format!(".{name}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        // flock blocks; retry only on interrupt.
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow!("cannot lock {}: {err}", lock_path.display()));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(not(unix))]
+pub struct EditLock;
+
+#[cfg(not(unix))]
+impl EditLock {
+    pub fn acquire(_path: &Path) -> Result<Self> {
+        Ok(Self)
+    }
 }
 
 fn read_raw(path: &Path) -> Result<Value> {
@@ -52,6 +108,34 @@ pub fn split_gateway_url(input: &str) -> (String, String) {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cluster.yaml".into())
+}
+
+fn prune_backups(path: &Path) {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = file_name(path);
+    let prefix = format!("{name}.bak.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut backups: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+        })
+        .collect();
+    // Timestamped names sort chronologically.
+    backups.sort();
+    for stale in backups.iter().skip(KEEP_BACKUPS) {
+        let _ = fs::remove_file(stale);
+    }
+}
+
 fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
     let site = Site::from_value(path.to_path_buf(), raw.clone())?;
     let errors = validate_site(&site);
@@ -64,22 +148,25 @@ fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
 
     let text = serde_yaml_ng::to_string(&raw)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let backup = {
-        let stamp = Local::now().format("%Y%m%d-%H%M%S");
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "cluster.yaml".into());
+    let name = file_name(path);
+    let backup = if path.exists() {
+        // Milliseconds: several edits in the same second must not collide.
+        let stamp = Local::now().format("%Y%m%d-%H%M%S%.3f");
         let dest = dir.join(format!("{name}.bak.{stamp}"));
-        fs::copy(path, &dest).ok().map(|_| dest)
+        fs::copy(path, &dest).map_err(|e| {
+            anyhow!("cannot back up {}: {e} — refusing to write unprotected", path.display())
+        })?;
+        prune_backups(path);
+        Some(dest)
+    } else {
+        None
     };
 
-    let tmp = dir.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "cluster.yaml".into())
-    ));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
     fs::write(&tmp, text)?;
     fs::rename(&tmp, path)?;
 
@@ -91,9 +178,15 @@ fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
 }
 
 fn model_exists(raw: &Value, name: &str) -> bool {
+    raw.get("models").and_then(|m| m.get(name)).is_some()
+}
+
+fn is_embedding(raw: &Value, name: &str) -> bool {
     raw.get("models")
         .and_then(|m| m.get(name))
-        .is_some()
+        .and_then(|m| m.get("embedding"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 fn host_backend_exists(raw: &Value, host: &str, backend: &str) -> bool {
@@ -115,7 +208,12 @@ pub fn add_host(
     url: &str,
     api_key: Option<&str>,
     launcher: Option<&str>,
+    kind: Option<&str>,
+    command: Option<&str>,
+    port: Option<u64>,
+    readiness_path: Option<&str>,
 ) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
     let (gateway, control) = split_gateway_url(url);
     let root = raw
@@ -129,19 +227,46 @@ pub fn add_host(
         host.insert(Value::from("ceiling_gb"), Value::from(ceiling));
     }
     let backends = map_entry(host, "backend")?;
-    let mut entry = Mapping::new();
+    let entry = backends
+        .entry(Value::from(backend))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    let entry = entry
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("backend '{backend}' must be a mapping"))?;
     entry.insert(Value::from("gateway_url"), Value::from(gateway.clone()));
     entry.insert(Value::from("control_url"), Value::from(control.clone()));
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         entry.insert(Value::from("api_key"), Value::from(key));
     }
-    if backend == "llama_swap" {
+    if backend == "llama_swap" && !entry.contains_key(Value::from("launcher")) {
         entry.insert(
             Value::from("launcher"),
             Value::from(launcher.unwrap_or("llama-server")),
         );
+    } else if let Some(launcher) = launcher {
+        entry.insert(Value::from("launcher"), Value::from(launcher));
     }
-    backends.insert(Value::from(backend), Value::Mapping(entry));
+
+    let resolved_kind = kind
+        .map(ToString::to_string)
+        .or_else(|| (backend == "supervised").then(|| "supervised".to_string()));
+    if let Some(kind) = resolved_kind {
+        if kind == "supervised" && (command.is_none() || port.is_none()) {
+            return Err(anyhow!(
+                "a supervised backend needs --command and --port (cuttle owns its process)"
+            ));
+        }
+        entry.insert(Value::from("kind"), Value::from(kind));
+        if let Some(command) = command {
+            entry.insert(Value::from("command"), Value::from(command));
+        }
+        if let Some(port) = port {
+            entry.insert(Value::from("port"), Value::from(port));
+        }
+        if let Some(path) = readiness_path {
+            entry.insert(Value::from("readiness_path"), Value::from(path));
+        }
+    }
 
     commit(
         path,
@@ -162,6 +287,7 @@ pub fn add_model(
     model_file: Option<&str>,
     embedding: bool,
 ) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
     if !host_backend_exists(&raw, host, backend) {
         return Err(anyhow!(
@@ -184,35 +310,53 @@ pub fn add_model(
         model.insert(Value::from("embedding"), Value::Bool(true));
     }
     if backend == "llama_swap" && model_file.is_none() {
-        return Err(anyhow!(
-            "llama_swap needs --model-file (the GGUF path on {host})"
-        ));
+        let has_file = model
+            .get(Value::from("placements"))
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter().any(|p| {
+                    p.get(Value::from("model_file"))
+                        .and_then(|v| v.as_str())
+                        .is_some()
+                })
+            })
+            .unwrap_or(false);
+        if !has_file {
+            return Err(anyhow!(
+                "llama_swap needs --model-file (the GGUF path on {host})"
+            ));
+        }
     }
 
     let placements = seq_entry(model, "placements")?;
-    let mut placement = Mapping::new();
-    placement.insert(Value::from("host"), Value::from(host));
-    placement.insert(Value::from("backend"), Value::from(backend));
-    placement.insert(Value::from("model_id"), Value::from(model_id));
-    if let Some(ctx) = context {
-        placement.insert(Value::from("context"), Value::from(ctx));
-    }
-    if let Some(file) = model_file {
-        placement.insert(Value::from("model_file"), Value::from(file));
-    }
+    let existing = placements.iter_mut().find(|p| {
+        p.as_mapping().is_some_and(|m| {
+            m.get(Value::from("host")).and_then(|v| v.as_str()) == Some(host)
+                && m.get(Value::from("backend")).and_then(|v| v.as_str()) == Some(backend)
+        })
+    });
 
-    let mut replaced = false;
-    for existing in placements.iter_mut() {
-        let Some(map) = existing.as_mapping_mut() else { continue };
-        if map.get(Value::from("host")).and_then(|v| v.as_str()) == Some(host)
-            && map.get(Value::from("backend")).and_then(|v| v.as_str()) == Some(backend)
-        {
-            *existing = Value::Mapping(placement.clone());
-            replaced = true;
-            break;
+    if let Some(existing) = existing {
+        if let Some(map) = existing.as_mapping_mut() {
+            map.insert(Value::from("model_id"), Value::from(model_id));
+            if let Some(ctx) = context {
+                map.insert(Value::from("context"), Value::from(ctx));
+            }
+            if let Some(file) = model_file {
+                map.insert(Value::from("model_file"), Value::from(file));
+            }
         }
-    }
-    if !replaced {
+    } else {
+        let mut placement = Mapping::new();
+        placement.insert(Value::from("host"), Value::from(host));
+        placement.insert(Value::from("backend"), Value::from(backend));
+        placement.insert(Value::from("model_id"), Value::from(model_id));
+        if let Some(ctx) = context {
+            placement.insert(Value::from("context"), Value::from(ctx));
+        }
+        if let Some(file) = model_file {
+            placement.insert(Value::from("model_file"), Value::from(file));
+        }
         placements.push(Value::Mapping(placement));
     }
 
@@ -226,22 +370,27 @@ pub fn add_model(
 fn prune_model_from_lists(map: &mut Mapping, name: &str) {
     let keys: Vec<Value> = map.keys().cloned().collect();
     for key in keys {
+        let had_model = map.get(&key).and_then(|v| v.as_sequence()).map(|seq| {
+            seq.iter().any(|v| v.as_str() == Some(name))
+        }).unwrap_or(false);
         if key.as_str() == Some(name) {
             map.remove(&key);
             continue;
         }
-        let mut empty = false;
+        if !had_model {
+            continue;
+        }
         if let Some(seq) = map.get_mut(&key).and_then(|v| v.as_sequence_mut()) {
             seq.retain(|v| v.as_str() != Some(name));
-            empty = seq.is_empty();
-        }
-        if empty {
-            map.remove(&key);
+            if seq.is_empty() {
+                map.remove(&key);
+            }
         }
     }
 }
 
 pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
     let root = raw
         .as_mapping_mut()
@@ -259,8 +408,19 @@ pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
         .and_then(|r| r.as_mapping_mut())
     {
         for section in ["tiers", "fallbacks", "context_window_fallbacks"] {
-            if let Some(map) = routing.get_mut(Value::from(section)).and_then(|s| s.as_mapping_mut()) {
+            if let Some(map) = routing
+                .get_mut(Value::from(section))
+                .and_then(|s| s.as_mapping_mut())
+            {
                 prune_model_from_lists(map, name);
+            }
+        }
+        if let Some(policy) = routing.get_mut(Value::from("policy")).and_then(|p| p.as_mapping_mut()) {
+            if let Some(wait_ms) = policy
+                .get_mut(Value::from("wait_ms"))
+                .and_then(|w| w.as_mapping_mut())
+            {
+                wait_ms.remove(Value::from(name));
             }
         }
     }
@@ -268,11 +428,19 @@ pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
 }
 
 pub fn set_tier(path: &Path, tier: &str, model: &str, present: bool) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
-    if present && !model_exists(&raw, model) {
-        return Err(anyhow!(
-            "model {model} is not configured — add it first with `cuttle model add`"
-        ));
+    if present {
+        if !model_exists(&raw, model) {
+            return Err(anyhow!(
+                "model {model} is not configured — add it first with `cuttle model add`"
+            ));
+        }
+        if is_embedding(&raw, model) {
+            return Err(anyhow!(
+                "{model} is an embedding model and cannot serve a chat tier"
+            ));
+        }
     }
     let root = raw
         .as_mapping_mut()

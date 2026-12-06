@@ -41,6 +41,10 @@ fn host_add_then_model_add_produces_a_valid_cluster() {
         "http://10.0.0.50:8080",
         Some("llama-swap"),
         Some("llama-server"),
+        None,
+        None,
+        None,
+        None,
     )
     .unwrap();
 
@@ -192,5 +196,188 @@ fn duplicate_backend_placement_is_replaced_not_stacked() {
     assert_eq!(
         placements[0].get("context").unwrap().as_u64(),
         Some(131_072)
+    );
+}
+
+fn rich_cluster() -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(
+        &path,
+        r#"version: 2
+name: rich
+gateway:
+  port: 4000
+
+hosts:
+  worker:
+    os: linux
+    memory_gb: 124
+    ceiling_gb: 110
+    backend:
+      llama_swap:
+        gateway_url: http://10.0.0.50:8080/v1
+        control_url: http://10.0.0.50:8080
+        launcher: toolbox run -c llama llama-server
+        max_parallel: 2
+        api_key: llama-swap
+
+models:
+  llama3.2:
+    memory_gb: 3
+    placements:
+      - {host: worker, backend: llama_swap, model_id: llama3.2, context: 131072,
+         model_file: /models/llama3.2.gguf, flags: {spec-type: draft-mtp}}
+  nomic-embed:
+    memory_gb: 0.14
+    embedding: true
+    placements:
+      - {host: worker, backend: llama_swap, model_id: nomic-embed-text,
+         model_file: /models/nomic.gguf}
+
+routing:
+  tiers:
+    trivial: [llama3.2]
+    normal: [llama3.2]
+  policy:
+    wait_ms:
+      default: 5000
+      llama3.2: 60000
+"#,
+    )
+    .unwrap();
+    (dir, path)
+}
+
+#[test]
+fn re_adding_a_host_keeps_the_rest_of_its_backend() {
+    let (_dir, path) = rich_cluster();
+    add_host(
+        &path,
+        "worker",
+        "linux",
+        128.0,
+        None,
+        "llama_swap",
+        "http://10.0.0.50:9090",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let site = load_and_validate(&path).unwrap();
+    let backend = site.host_backend("worker", "llama_swap").unwrap();
+    assert_eq!(
+        backend.get("gateway_url").unwrap().as_str(),
+        Some("http://10.0.0.50:9090/v1"),
+        "the URL must update"
+    );
+    assert_eq!(
+        backend.get("launcher").unwrap().as_str(),
+        Some("toolbox run -c llama llama-server"),
+        "an unmentioned launcher must survive"
+    );
+    assert_eq!(backend.get("max_parallel").unwrap().as_u64(), Some(2));
+    assert_eq!(
+        backend.get("api_key").unwrap().as_str(),
+        Some("llama-swap")
+    );
+    assert_eq!(
+        site.hosts_map().unwrap().get("worker").unwrap()["memory_gb"]
+            .as_f64(),
+        Some(128.0)
+    );
+}
+
+#[test]
+fn re_adding_a_placement_keeps_context_and_flags() {
+    let (_dir, path) = rich_cluster();
+    add_model(
+        &path,
+        "llama3.2",
+        "worker",
+        "llama_swap",
+        "llama3.2",
+        Some(4.0),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+
+    let site = load_and_validate(&path).unwrap();
+    let placement = site.placements("llama3.2")[0];
+    assert_eq!(
+        placement.get("context").unwrap().as_u64(),
+        Some(131_072),
+        "context must survive an edit that does not mention it"
+    );
+    assert_eq!(
+        placement.get("flags").and_then(|f| f.get("spec-type")).and_then(|v| v.as_str()),
+        Some("draft-mtp"),
+        "engine flags must survive"
+    );
+    assert_eq!(
+        placement.get("model_file").unwrap().as_str(),
+        Some("/models/llama3.2.gguf"),
+        "an unmentioned model_file must survive"
+    );
+}
+
+#[test]
+fn removing_a_model_prunes_its_wait_ms_entry() {
+    let (_dir, path) = rich_cluster();
+    remove_model(&path, "llama3.2").unwrap();
+    let site = load_and_validate(&path).unwrap();
+    let wait_ms = site
+        .routing_map()
+        .unwrap()
+        .get("policy")
+        .and_then(|p| p.get("wait_ms"))
+        .unwrap();
+    assert!(
+        wait_ms.get("llama3.2").is_none(),
+        "a removed model must not keep a wait_ms entry"
+    );
+    assert!(wait_ms.get("default").is_some(), "unrelated entries stay");
+}
+
+#[test]
+fn tier_add_refuses_an_embedding_model() {
+    let (_dir, path) = rich_cluster();
+    let err = set_tier(&path, "normal", "nomic-embed", true).unwrap_err();
+    assert!(err.to_string().contains("embedding"), "{err}");
+}
+
+#[test]
+fn backups_are_pruned_to_the_newest_five() {
+    let (_dir, path) = rich_cluster();
+    for i in 0..7 {
+        add_model(
+            &path,
+            &format!("m{i}"),
+            "worker",
+            "llama_swap",
+            &format!("m{i}"),
+            Some(2.0),
+            None,
+            Some("/models/m.gguf"),
+            false,
+        )
+        .unwrap();
+    }
+    let backups: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".bak."))
+        .collect();
+    assert_eq!(
+        backups.len(),
+        5,
+        "expected a bounded backup set, got {backups:?}"
     );
 }
