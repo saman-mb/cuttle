@@ -3,7 +3,7 @@
 Four diagrams, in reading order. Every box runs on your machines; nothing
 here is a hosted service.
 
-![overview](architecture/overview.svg)
+![overview](assets/architecture/overview.svg)
 
 ## 1. The shape of it
 
@@ -28,7 +28,7 @@ engine instead of reloading 180 GB of weights.
 dashboard, controller API — writes through the same validate → backup →
 reload path.
 
-![auto flow](architecture/auto-flow.svg)
+![auto flow](assets/architecture/auto-flow.svg)
 
 ## 2. What `model: "auto"` actually does
 
@@ -49,7 +49,7 @@ Three steps, each honest about failure:
    budgets bound every step, and the response carries
    `x-served-model: <what actually answered>`.
 
-![lifecycle](architecture/lifecycle.svg)
+![lifecycle](assets/architecture/lifecycle.svg)
 
 ## 3. Why three lifecycle words
 
@@ -71,7 +71,7 @@ This is also why `manual` is gone as a concept: any engine without an API
 gets the supervised treatment; anything else was never manual to begin
 with.
 
-![nodes](architecture/nodes.svg)
+![nodes](assets/architecture/nodes.svg)
 
 ## 4. Machines beyond the first
 

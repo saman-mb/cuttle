@@ -1,9 +1,10 @@
 """cuttle top — the deep-sea ops console.
 
-Textual app: fleet table, models table, mascot companion (state → skin),
-command palette, undo ticker. Polls the controller/router; every action has
-a single key, a mouse path, and a CLI equivalent. Reduced motion freezes
-waves into static tints; --plain prints one text snapshot and exits.
+Textual app: a fleet panel and a models panel on the left, a companion rail
+on the right (the mascot renders *natural* colors — tints are event flashes,
+never ambient), and an event log at the bottom that only speaks when
+something changes. Every action has a single key, a mouse path, and a CLI
+equivalent. Reduced motion freezes waves; --plain prints one snapshot.
 """
 from __future__ import annotations
 
@@ -19,12 +20,14 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, OptionList, RichLog, Static
 
-from . import mascot, palette, state as state_mod
+from . import mascot, palette, state as state_mod, theme
 from ..daemon import cluster_ports, resolve_cluster_path
 
 _OPENER = build_opener(ProxyHandler({}))
 
 POLL_SECONDS = 2.0
+RAIL_MIN_WIDTH = 92  # below this the companion rail hides; tables take the room
+RAIL_WIDTH = 38
 
 
 def _get(url: str, timeout: float = 8.0) -> dict[str, Any]:
@@ -47,6 +50,10 @@ def default_fetch(cluster: str) -> Callable[[], tuple[dict, dict]]:
         return ctl, health
 
     return fetch
+
+
+def _hex(token: str) -> str:
+    return theme.TOKENS[token]
 
 
 # ── command palette ───────────────────────────────────────────────────
@@ -87,14 +94,27 @@ class CuttleTop(App):
     TITLE = "cuttle"
     SUB_TITLE = "fleet"
 
-    CSS = """
-    Screen { background: #0B1020; }
-    #fleet { height: 1fr; }
-    #nodes { width: 42%; }
-    #right { width: 1fr; }
-    #mascot { height: 13; content-align: center middle; text-align: center; }
-    DataTable { background: #131A2E; }
-    RichLog { height: 6; background: #0B1020; }
+    CSS = f"""
+    Screen {{ background: {_hex("ink")}; }}
+    Header {{ background: {_hex("ink")}; }}
+    #main {{ height: 1fr; }}
+    #left {{ width: 1fr; }}
+    #companion {{
+        width: {RAIL_WIDTH};
+        padding: 0 1;
+        border: round #1F2A44;
+    }}
+    #mascot {{ height: 13; content-align: center middle; }}
+    #stats {{ height: 1fr; padding: 1 0 0 0; }}
+    #nodes, #models {{ height: 1fr; border: round #1F2A44; }}
+    DataTable {{ background: {_hex("ink")}; }}
+    DataTable > .datatable--header {{ background: {_hex("abyss")}; }}
+    #ticker {{
+        height: 4;
+        padding: 0 1;
+        border-top: solid #1F2A44;
+        background: {_hex("ink")};
+    }}
     """
 
     BINDINGS = [
@@ -114,26 +134,40 @@ class CuttleTop(App):
         self._view: state_mod.ViewState | None = None
         self._selected_model: str | None = None
         self._last_unloaded: tuple[str, float] | None = None
-        self._last_models_count: dict[str, int] = {}
+        self._prev_states: dict[str, str] = {}
+        self._events: list[str] = []
+        self._stats_text = ""
+        self._booted = False
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with Horizontal(id="fleet"):
-            yield DataTable(id="nodes")
-            with Vertical(id="right"):
-                yield Static("", id="mascot")
+        with Horizontal(id="main"):
+            with Vertical(id="left"):
+                yield DataTable(id="nodes")
                 yield DataTable(id="models")
+            with Vertical(id="companion"):
+                yield Static("", id="mascot")
+                yield Static("", id="stats")
         yield RichLog(id="ticker", highlight=False, markup=False)
         yield Footer()
 
     def on_mount(self) -> None:
         nodes = self.query_one("#nodes", DataTable)
         nodes.add_columns("host/backend", "state", "loaded", "pid")
+        nodes.border_title = "fleet"
         models = self.query_one("#models", DataTable)
-        models.add_columns("model", "memory", "backend", "state")
+        models.add_columns("model", "memory", "backend", "placement")
+        models.border_title = "models"
+        self.query_one("#companion").border_title = "companion"
         self.set_interval(POLL_SECONDS, self.action_refresh)
         self.set_interval(1.0, self._mascot_tick)
         self.action_refresh()
+
+    def on_resize(self, event: Any) -> None:
+        try:
+            self.query_one("#companion").display = event.size.width >= RAIL_MIN_WIDTH
+        except Exception:  # noqa: BLE001 — resize can land before compose finishes
+            pass
 
     # ── data ──────────────────────────────────────────────────────────
     def _ensure_fetch(self) -> Callable[[], tuple[dict, dict]]:
@@ -142,20 +176,26 @@ class CuttleTop(App):
             self._fetch = default_fetch(cluster)
         return self._fetch
 
+    def _event(self, msg: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')}  {msg}"
+        self._events.append(line)
+        self.query_one("#ticker", RichLog).write(line)
+
     def action_refresh(self) -> None:
         ctl, health = self._ensure_fetch()()
         view = state_mod.summarize(ctl, health)
         self._view = view
 
-        # chromatophore: transitions fire waves
+        # the log carries transitions, not heartbeats
         for key, row in view.rows.items():
-            now_loaded = len(row.models)
-            before = self._last_models_count.get(key, 0)
-            if now_loaded > before:
-                mascot.fire_wave("biolume")
-            if row.state_word == "down" and before:
-                mascot.fire_wave("magma")
-            self._last_models_count[key] = now_loaded
+            before = self._prev_states.get(key)
+            if before is not None and before != row.state_word:
+                self._event(f"{key}: {before} → {row.state_word}")
+                if row.state_word == "serving":
+                    mascot.fire_wave("chroma")
+                elif row.state_word in ("down", "error"):
+                    mascot.fire_wave("magma")
+            self._prev_states[key] = row.state_word
 
         nodes = self.query_one("#nodes", DataTable)
         nodes.clear()
@@ -171,38 +211,53 @@ class CuttleTop(App):
             for p in info.get("placements", []):
                 word = "on demand" if (p.get("kind") == "supervised") else "routed"
                 models.add_row(name, f"{info.get('memory_gb') or '-'} GB", p.get("backend", "-"), word)
-        ticker = self.query_one("#ticker", RichLog)
+
+        self._render_stats(view)
+        if not self._booted:
+            self._booted = True
+            self._event(f"watching {len(view.rows)} backends · decisioning {view.decisioning}")
+
+    def _render_stats(self, view: state_mod.ViewState) -> None:
+        words = [r.state_word for r in view.rows.values()]
+        down = sum(1 for w in words if w in ("down", "error"))
         dec = view.decisioning
-        self.sub_title = f"fleet · decisioning {dec}"
-        if view.rows:
-            ticker.write(f"[{time.strftime('%H:%M:%S')}] {len(view.rows)} backends · decisioning {dec}")
+        if dec == "up":
+            dec_color = _hex("chroma")
+        elif "heuristic" in dec:
+            dec_color = _hex("gold")
+        else:
+            dec_color = _hex("magma")
+        rows = [
+            ("fleet", f"{len(words)} backends", "#E8EEF6"),
+            ("serving", str(words.count("serving")), _hex("chroma")),
+            ("on demand", str(words.count("on demand")), _hex("biolume")),
+            ("down", str(down), _hex("magma") if down else "#7A8699"),
+            ("decisioning", dec, dec_color),
+        ]
+        self._stats_text = "\n".join(
+            f"[#7A8699]{label:<11}[/] [{color}]{value}[/]" for label, value, color in rows
+        )
+        self.query_one("#stats", Static).update(self._stats_text)
 
     def _mascot_tick(self) -> None:
         mascot.tick_waves()
         widget = self.query_one("#mascot", Static)
-        tint = mascot.wave_tint()
-        rows = mascot.render(depth="truecolor", tint=tint or (self._fleet_tint()))
+        # natural palette by default — a wave is a brief chromatophore flash,
+        # not an ambient repaint. (A down remote used to flood the whole body
+        # magma red; the companion stats carry per-state semantics instead.)
+        rows = mascot.render(depth="truecolor", tint=mascot.wave_tint())
         lines: list[str] = []
         for row in rows:
-            # Rich markup per cell would be heavy; render with ANSI escapes
             line = ""
             for ch, fg, bg in zip(row.text, row.fg, row.bg):
                 if fg is None:
                     line += ch
-                else:
+                elif bg is None:
                     line += f"[{fg}]{ch}[/]"
+                else:
+                    line += f"[{fg} on {bg}]{ch}[/]"
             lines.append(line)
         widget.update("\n".join(lines))
-
-    def _fleet_tint(self) -> str:
-        if self._view is None:
-            return "abyss"
-        words = [r.state_word for r in self._view.rows.values()]
-        if any(w == "down" for w in words):
-            return "magma"
-        if any(w == "serving" for w in words):
-            return "chroma"
-        return "abyss"
 
     # ── selection helpers ─────────────────────────────────────────────
     def _selected(self) -> str | None:
@@ -212,11 +267,6 @@ class CuttleTop(App):
         except Exception:  # noqa: BLE001
             return None
         return str(row[0]) if row else None
-
-    def _log(self, msg: str) -> None:
-        self.query_one("#ticker", RichLog).write(
-            f"[{time.strftime('%H:%M:%S')}] {msg}"
-        )
 
     def _post(self, path: str) -> dict[str, Any]:
         _router, controller_port, _litellm = cluster_ports(
@@ -228,51 +278,51 @@ class CuttleTop(App):
     def action_load_selected(self) -> None:
         model = self._selected()
         if not model:
-            self._log("no model selected")
+            self._event("no model selected")
             return
         from urllib.parse import quote
 
         result = self._post(f"/ensure?model={quote(model)}&wait_ms=6000")
         mascot.fire_wave("gold")
-        self._log(f"ensure {model}: {result.get('status', result)}")
+        self._event(f"ensure {model}: {result.get('status', result)}")
 
     def action_unload_selected(self) -> None:
         model = self._selected()
         if not model:
-            self._log("no model selected")
+            self._event("no model selected")
             return
         from urllib.parse import quote
 
         result = self._post(f"/unload?model={quote(model)}")
         status = result.get("status", "?")
-        self._log(f"unload {model}: {status}")
+        self._event(f"unload {model}: {status}")
         if status == "unloaded":
             self._last_unloaded = (model, time.time())
             mascot.fire_wave("magma")
-            self._log("z undoes this for 5s")
+            self._event("z undoes this for 5s")
 
     def action_undo(self) -> None:
         if not self._last_unloaded:
-            self._log("nothing to undo")
+            self._event("nothing to undo")
             return
         model, ts = self._last_unloaded
         if time.time() - ts > 5:
-            self._log("undo window expired")
+            self._event("undo window expired")
             return
         from urllib.parse import quote
 
         result = self._post(f"/ensure?model={quote(model)}&wait_ms=60000")
-        self._log(f"undo: ensure {model}: {result.get('status', result)}")
+        self._event(f"undo: ensure {model}: {result.get('status', result)}")
         self._last_unloaded = None
 
     def action_sweep(self) -> None:
         result = self._post("/sweep")
         n = len(result.get("unloaded", []))
-        self._log(f"sweep: {n} evicted")
+        self._event(f"sweep: {n} evicted")
 
     def action_reload_config(self) -> None:
         result = self._post("/reload")
-        self._log(f"reload: {'ok' if result.get('ok') else result}")
+        self._event(f"reload: {'ok' if result.get('ok') else result}")
         self.action_refresh()
 
     def action_palette(self) -> None:
@@ -283,7 +333,7 @@ class CuttleTop(App):
                 "load": self.action_load_selected,
                 "unload": self.action_unload_selected,
                 "sweep": self.action_sweep,
-                "unload-all": lambda: self._log("unload-all: use the CLI (`curl -X POST :8099/unload-all`)"),
+                "unload-all": lambda: self._event("unload-all: use the CLI (`curl -X POST :8099/unload-all`)"),
                 "reload": self.action_reload_config,
                 "top": lambda: None,
                 "models": lambda: self.query_one("#models", DataTable).focus(),
@@ -297,7 +347,7 @@ class CuttleTop(App):
         self.push_screen(PaletteScreen(palette.command_names()), chosen)
 
     def action_help(self) -> None:
-        self._log("keys: l load · u unload · z undo · s sweep · r reload · : palette · q quit")
+        self._event("keys: l load · u unload · z undo · s sweep · r reload · : palette · q quit")
 
 
 # ─- plain mode (headless parity) ───────────────────────────────────────
