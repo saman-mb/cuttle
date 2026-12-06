@@ -90,3 +90,68 @@ def test_join_token_expires(tmp_path, monkeypatch):
 def test_join_token_rejects_garbage(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     assert not verify_join_token("cuttle-join-forged")
+
+
+# ── join handshake: config mutation + slice extraction ────────────────
+
+
+def test_apply_node_writes_into_cluster_yaml(tmp_path):
+    from cuttle.nodes import apply_node
+
+    path = tmp_path / "cluster.yaml"
+    path.write_text(CLUSTER)
+    apply_node(
+        str(path),
+        name="framework2",
+        entry={
+            "os": "linux",
+            "memory_gb": 64,
+            "labels": {"gpu": "vulkan"},
+            "backend": {"ollama": {"gateway_url": "http://10.0.0.99:11434/v1"}},
+        },
+    )
+    site = load_and_validate(str(path))
+    assert "framework2" in site.hosts
+    assert site.hosts["framework2"]["labels"] == {"gpu": "vulkan"}
+    # idempotent: applying again does not duplicate or fail
+    apply_node(
+        str(path),
+        name="framework2",
+        entry={
+            "os": "linux",
+            "memory_gb": 64,
+            "labels": {"gpu": "vulkan"},
+            "backend": {"ollama": {"gateway_url": "http://10.0.0.99:11434/v1"}},
+        },
+    )
+    site = load_and_validate(str(path))
+    assert len(site.hosts) == 3
+
+
+def test_slice_for_node_returns_its_backends(tmp_path):
+    from cuttle.nodes import slice_for_node
+
+    path = tmp_path / "cluster.yaml"
+    path.write_text(CLUSTER)
+    site = load_and_validate(str(path))
+    sl = slice_for_node(site, "laptop")
+    assert sl["node"] == "laptop"
+    assert "ollama" in sl["backends"]
+    assert sl["backends"]["ollama"]["gateway_url"].startswith("http://127.0.0.1")
+    assert slice_for_node(site, "nonexistent") is None
+
+
+def test_remove_node_rewrites_config_safely(tmp_path):
+    from cuttle.nodes import remove_node
+
+    path = tmp_path / "cluster.yaml"
+    path.write_text(CLUSTER)
+    # removing the only role:light host would strand small-model → refusal
+    with pytest.raises(ValueError) as exc:
+        remove_node(str(path), "laptop")
+    assert "small-model" in str(exc.value)
+    # a node with no dependents removes cleanly
+    path.write_text(CLUSTER.replace("  laptop:", "  spare:").replace("gpu: apple, role: light", "gpu: none, role: spare"))
+    remove_node(str(path), "spare")
+    site = load_and_validate(str(path))
+    assert "spare" not in site.hosts

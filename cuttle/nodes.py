@@ -54,7 +54,97 @@ def _matches(actual: Any, expected: Any) -> bool:
     return str(actual) == str(expected)
 
 
-# ── join tokens ────────────────────────────────────────────────────────
+# ── cluster.yaml mutation for enrollment ───────────────────────────────
+
+
+def apply_node(cluster_path: str, name: str, entry: dict[str, Any]) -> None:
+    """Write an enrolled node into cluster.yaml. Idempotent by name."""
+    import shutil as _shutil
+
+    import yaml
+
+    path = Path(cluster_path)
+    data = yaml.safe_load(path.read_text()) or {}
+    hosts = data.setdefault("hosts", {})
+    hosts[name] = entry
+    backup_dir = path.parent / "backups"
+    backup_dir.mkdir(exist_ok=True)
+    _shutil.copyfile(path, backup_dir / f"{path.stem}.node-add-{int(time.time())}.yaml")
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False, width=120)
+    )
+
+
+def slice_for_node(site: Site, name: str) -> dict[str, Any] | None:
+    """The node's backends slice, handed to the agent at join."""
+    host = site.hosts.get(name)
+    if not host:
+        return None
+    return {
+        "node": name,
+        "os": host.get("os"),
+        "memory_gb": host.get("memory_gb"),
+        "labels": host.get("labels") or {},
+        "backends": host.get("backend") or {},
+    }
+
+
+def remove_node(cluster_path: str, name: str) -> None:
+    """Remove a node, refusing if any placement would be stranded."""
+    import shutil as _shutil
+
+    import yaml
+
+    from .schema import SiteError, load_and_validate
+
+    path = Path(cluster_path)
+    data = yaml.safe_load(path.read_text()) or {}
+    hosts = data.get("hosts") or {}
+    if name not in hosts:
+        return
+    referencing = [
+        f"{model}.{i}"
+        for model, m in (data.get("models") or {}).items()
+        for i, p in enumerate(m.get("placements") or [])
+        if p.get("host") == name
+    ]
+    if referencing:
+        raise ValueError(
+            f"cannot remove node {name!r}: placements reference it ({', '.join(referencing)}); "
+            "remove or re-select those placements first"
+        )
+    # select placements: would removing strand them with zero matching hosts?
+    _pre_hosts = dict(hosts)
+    del _pre_hosts[name]
+    for model, m in (data.get("models") or {}).items():
+        for i, p in enumerate(m.get("placements") or []):
+            select = p.get("select")
+            if not select:
+                continue
+            survivors = [
+                h
+                for h, cfg in _pre_hosts.items()
+                if all(
+                    _matches(
+                        {**(cfg.get("labels") or {}), "memory_gb": cfg.get("memory_gb"), "os": cfg.get("os")}.get(k),
+                        v,
+                    )
+                    for k, v in select.items()
+                )
+            ]
+            if not survivors:
+                raise ValueError(
+                    f"cannot remove node {name!r}: models.{model}.placements[{i}] "
+                    f"select {select} would match no remaining host"
+                )
+    del hosts[name]
+    backup_dir = path.parent / "backups"
+    backup_dir.mkdir(exist_ok=True)
+    _shutil.copyfile(path, backup_dir / f"{path.stem}.node-rm-{int(time.time())}.yaml")
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False, width=120)
+    )
+    load_and_validate(str(path))  # the result must still validate
 
 
 def _tokens_path() -> Path:
