@@ -78,6 +78,38 @@ def test_status_reports_children():
     assert s["children"]["stub-a"]["healthy"] is True
 
 
+def test_children_survive_exec_rewrites_in_status_and_stop(tmp_path, monkeypatch):
+    """The litellm venv shim re-execs into a different cmdline; status must
+    still see the child and stop_children must actually stop it."""
+    monkeypatch.setenv("CUTTLE_RUN_DIR", str(tmp_path / "run"))
+    port = free_port()
+    child = Child(
+        name="stub-shim",
+        argv=["bash", "-c", f"exec {sys.executable} -m http.server {port}"],
+        port=port,
+        health_path="/",
+    )
+    d = make_daemon(child)
+    result = d.start_children(wait_s=15)
+    assert not result.get("error"), result
+    assert d.status()["children"]["stub-shim"]["alive"] is True
+    stopped = d.stop_children()
+    assert stopped["stopped"] == ["stub-shim"]
+    from cuttle import proc
+
+    assert not proc.running("stub-shim")
+
+
+def test_missing_binary_is_a_clear_error_not_a_traceback(tmp_path):
+    from cuttle.daemon import Child
+
+    d = make_daemon(Child(name="stub-missing", argv=["/nonexistent/binary-x"], port=free_port()))
+    result = d.start_children(wait_s=2)
+    assert result["error"]
+    assert "/nonexistent/binary-x" in result["error"]
+    assert "native" in result["error"]  # install hint
+
+
 def test_port_collision_is_a_clear_error_not_a_kill():
     a = stub_child("stub-a")
     d = make_daemon(a)
@@ -155,3 +187,51 @@ def test_env_file_is_loaded_and_merged(tmp_path):
     env_file.write_text("CLOUD_KEY=abc\n# comment\nEMPTY_LINE_OK=yes\n")
     env = load_env_file(env_file)
     assert env == {"CLOUD_KEY": "abc", "EMPTY_LINE_OK": "yes"}
+
+
+def test_dry_run_has_zero_side_effects(tmp_path, monkeypatch):
+    """up --dry-run from a foreign dir must not create files or inject keys."""
+    import argparse
+
+    from cuttle.cli import _cmd_up
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = argparse.Namespace(dry_run=True, doctor=False)
+    code = _cmd_up(args)
+    assert code == 1, "foreign dir without --init must refuse"
+    assert not (tmp_path / "cluster.yaml").exists()
+    assert not (tmp_path / "rendered").exists()
+    assert not (tmp_path / "backups").exists()
+
+
+def test_resolve_cluster_path_prefers_cwd_then_recorded(tmp_path, monkeypatch):
+    from cuttle import daemon as daemon_mod
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    cluster_dir = tmp_path / "cluster"
+    cluster_dir.mkdir()
+    (cluster_dir / "cluster.yaml").write_text("version: 2\n")
+
+    recorded = home / ".cuttle" / "cluster-path"
+    recorded.parent.mkdir(parents=True)
+    recorded.write_text(str(cluster_dir / "cluster.yaml"))
+
+    # cwd wins over recorded
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "cluster.yaml").write_text("version: 2\n")
+    monkeypatch.chdir(other)
+    assert daemon_mod.resolve_cluster_path() == str(other / "cluster.yaml")
+
+    # recorded used when cwd has none
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+    assert daemon_mod.resolve_cluster_path() == str(cluster_dir / "cluster.yaml")
+
+    # neither → None
+    recorded.unlink()
+    assert daemon_mod.resolve_cluster_path() is None

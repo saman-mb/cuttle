@@ -91,6 +91,31 @@ def running(name: str) -> bool:
         return False
 
 
+def owned(name: str) -> bool:
+    """Is this process ours and alive, exec-rewrite-proof?
+
+    Identity = the pgid recorded at spawn (start_new_session makes it ours):
+    venv shims and launchers re-exec into different cmdlines, but the process
+    group never changes. Legacy meta without a pgid falls back to strict
+    cmdline matching.
+    """
+    meta = _meta(name)
+    if not meta:
+        return False
+    try:
+        p = psutil.Process(int(meta["pid"]))
+        if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if meta.get("pgid"):
+            try:
+                return os.getpgid(p.pid) == int(meta["pgid"])
+            except (ProcessLookupError, PermissionError, OSError):
+                return False
+        return _live_process(meta) is not None
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
+        return False
+
+
 def running_pid(pid: int) -> bool:
     """Is this raw pid alive? (test/inspection helper)"""
     try:

@@ -145,25 +145,35 @@ class Daemon:
 
     # ---- lifecycle ----------------------------------------------------
     def start_children(self, wait_s: float = 25.0) -> dict:
+        # Missing binaries (e.g. litellm without the [native] extra) must be
+        # a clear error, never an unhandled Popen traceback.
+        for child in self.children:
+            binary = child.argv[0]
+            if not (Path(binary).exists() or shutil.which(binary)):
+                return {
+                    "started": [],
+                    "adopted": [],
+                    "error": (
+                        f"{binary} is not installed — {child.name} cannot start. "
+                        'Install the native extras: pip install "cuttle[native]"'
+                    ),
+                }
         started: list[str] = []
         adopted: list[str] = []
         for child in self.children:
-            info = proc.adopt(child.name)
-            if info:
+            if proc.owned(child.name):
                 adopted.append(child.name)
                 continue
             if port_in_use(child.port):
-                proc_meta = proc.adopt(child.name)
-                if proc_meta is None:
-                    return {
-                        "started": started,
-                        "adopted": adopted,
-                        "error": (
-                            f"port {child.port} is already in use by another process "
-                            f"and {child.name} is not running under cuttle — "
-                            "stop it or change the port"
-                        ),
-                    }
+                return {
+                    "started": started,
+                    "adopted": adopted,
+                    "error": (
+                        f"port {child.port} is already in use by another process "
+                        f"and {child.name} is not running under cuttle — "
+                        "stop it or change the port"
+                    ),
+                }
             proc.spawn(child.name, child.argv, env=child.env or None)
             started.append(child.name)
 
@@ -174,6 +184,11 @@ class Daemon:
             if pending:
                 time.sleep(0.5)
         unhealthy = [c.name for c in pending]
+        if not unhealthy:
+            # Exec-wrappers rewrite cmdlines (venv shims); re-record so
+            # strict adopt() also matches from now on.
+            for child in self.children:
+                proc.refresh_meta(child.name)
         return {
             "started": started,
             "adopted": adopted,
@@ -185,7 +200,7 @@ class Daemon:
         stopped: list[str] = []
         missing: list[str] = []
         for child in self.children:
-            if proc.alive(child.name):
+            if proc.owned(child.name):
                 proc.stop(child.name)
                 stopped.append(child.name)
             else:
@@ -196,9 +211,10 @@ class Daemon:
         children: dict[str, dict] = {}
         for child in self.children:
             info = proc.adopt(child.name)
+            alive = proc.owned(child.name)
             children[child.name] = {
-                "alive": info is not None,
-                "pid": info.pid if info else None,
+                "alive": alive,
+                "pid": info.pid if (info and alive) else (proc._meta(child.name) or {}).get("pid"),
                 "port": child.port,
                 "healthy": _health_ok(child.port, child.health_path),
             }
@@ -244,6 +260,31 @@ def ensure_master_key(cluster_path: str) -> str:
         yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False, width=120)
     )
     return key
+
+
+# ── cluster path resolution (cwd first, recorded fallback) ────────────
+def cluster_path_file() -> Path:
+    return Path.home() / ".cuttle" / "cluster-path"
+
+
+def record_cluster_path(cluster_path: str) -> None:
+    p = cluster_path_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(str(Path(cluster_path).resolve()))
+
+
+def resolve_cluster_path() -> str | None:
+    """The cluster config to operate on: ./cluster.yaml wins, then the
+    recorded path from the last successful `up`. None means neither."""
+    cwd = Path.cwd() / "cluster.yaml"
+    if cwd.exists():
+        return str(cwd)
+    recorded = cluster_path_file()
+    if recorded.exists():
+        candidate = Path(recorded.read_text().strip())
+        if candidate.exists():
+            return str(candidate)
+    return None
 
 
 # ── user-service install (macOS launchd / Linux systemd) ─────────────

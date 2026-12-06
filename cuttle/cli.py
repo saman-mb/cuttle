@@ -149,23 +149,40 @@ def _compose_path(args: argparse.Namespace) -> Path | None:
 
 
 def _cmd_up(args: argparse.Namespace) -> int:
+    from .daemon import Daemon, default_children, record_cluster_path, resolve_cluster_path
+
     root = Path.cwd()
     cluster_path = root / "cluster.yaml"
+    bootstrap = getattr(args, "init", False)
+
     if not cluster_path.exists():
-        info = probe()
-        cluster_path.write_text(
-            yaml.safe_dump(
-                starter_site(info),
-                sort_keys=False,
-                allow_unicode=True,
-                default_flow_style=False,
-                width=120,
+        recorded = resolve_cluster_path()
+        if recorded and not bootstrap:
+            cluster_path = Path(recorded)
+            print(f"no cluster.yaml here — using recorded cluster {cluster_path}")
+        elif bootstrap:
+            info = probe()
+            cluster_path.write_text(
+                yaml.safe_dump(
+                    starter_site(info, docker=False),
+                    sort_keys=False,
+                    allow_unicode=True,
+                    default_flow_style=False,
+                    width=120,
+                )
             )
-        )
-        detected = ", ".join(info["backends"]) or "none"
-        print(f"wrote {cluster_path} (detected backends: {detected})")
-        if not info["backends"]:
-            print("warning: no inference backend detected — edit cluster.yaml or start one, then rerun")
+            detected = ", ".join(info["backends"]) or "none"
+            print(f"wrote {cluster_path} (detected backends: {detected})")
+            if not info["backends"]:
+                print("warning: no inference backend detected — edit cluster.yaml or start one, then rerun")
+        else:
+            print(
+                f"error: no cluster.yaml in {root} and no recorded cluster.\n"
+                "  to set up a fresh cluster here:  cuttle up --init\n"
+                "  or run from your cluster directory (one containing cluster.yaml)",
+                file=sys.stderr,
+            )
+            return 1
 
     try:
         site = load_and_validate(str(cluster_path))
@@ -178,11 +195,17 @@ def _cmd_up(args: argparse.Namespace) -> int:
     controller_port = int(gateway.get("controller_port", 8099))
     litellm_port = int(gateway.get("litellm_port", 4001))
 
+    if args.dry_run:
+        print(f"cluster:   {cluster_path} ({len(site.hosts)} hosts, {len(site.models)} models)")
+        print(f"router:    127.0.0.1:{router_port}   controller: 127.0.0.1:{controller_port}")
+        print(f"litellm:   127.0.0.1:{litellm_port}")
+        print("children:  cuttle-controller, cuttle-litellm, cuttle-router")
+        print("validate + render would run; nothing is written on --dry-run")
+        return 0
+
     out = root / "rendered"
     render_all(site, str(out))
     key = ensure_master_key(str(cluster_path))
-
-    from .daemon import Daemon, default_children
 
     children = default_children(
         str(cluster_path),
@@ -194,15 +217,16 @@ def _cmd_up(args: argparse.Namespace) -> int:
     daemon = Daemon(str(cluster_path), children=children)
 
     print("+ cuttled native stack:", ", ".join(c.name for c in children), flush=True)
-    if args.dry_run:
-        return 0
 
     result = daemon.start_children()
     if result.get("error"):
         print(f"error: {result['error']}", file=sys.stderr)
+        if result.get("started"):
+            print(f"note: partially started: {', '.join(result['started'])} — re-run after fixing", file=sys.stderr)
         return 1
     print(f"  started:  {', '.join(result['started']) or '-'}")
     print(f"  adopted:  {', '.join(result['adopted']) or '-'}")
+    record_cluster_path(str(cluster_path))
 
     print()
     print("stack is up:")
@@ -220,16 +244,23 @@ def _cmd_up(args: argparse.Namespace) -> int:
 
 
 def _cmd_down(args: argparse.Namespace) -> int:
-    from .daemon import Daemon
+    from .daemon import Daemon, resolve_cluster_path
 
-    daemon = Daemon(str(Path.cwd() / "cluster.yaml"))
+    cluster = resolve_cluster_path()
+    if not cluster:
+        print(
+            "error: no cluster.yaml here and none recorded — nothing to stop.\n"
+            "run from your cluster directory, or start one with: cuttle up --init",
+            file=sys.stderr,
+        )
+        return 1
+    daemon = Daemon(cluster)
     result = daemon.stop_children()
     stopped = ", ".join(result["stopped"]) or "-"
     print(f"stopped: {stopped}")
     if result["not_running"]:
         print(f"not running: {', '.join(result['not_running'])}")
-    print("engines are left running by design — they serve independently of cuttled")
-    return 0
+    print("inference engines (your model servers) are left running by design")
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -237,15 +268,28 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     import urllib.request
 
-    from .daemon import Daemon
+    from .daemon import Daemon, resolve_cluster_path
 
-    daemon = Daemon(str(Path.cwd() / "cluster.yaml"))
+    cluster = resolve_cluster_path()
+    if not cluster:
+        print(
+            "error: no cluster.yaml here and none recorded.\n"
+            "run from your cluster directory, or start one with: cuttle up --init",
+            file=sys.stderr,
+        )
+        return 1
+    daemon = Daemon(cluster)
     state = daemon.status()
     print(f"cluster: {state['cluster']}")
     for name, info in state["children"].items():
-        mark = "up" if info["alive"] and info["healthy"] else ("alive" if info["alive"] else "down")
+        if info["alive"] and info["healthy"]:
+            mark = "up"
+        elif info["alive"]:
+            mark = "starting"
+        else:
+            mark = "down"
         pid = info["pid"] or "-"
-        print(f"  {name:<18} {mark:<6} pid {pid}  port {info['port']}")
+        print(f"  {name:<18} {mark:<9} pid {pid}  port {info['port']}")
     try:
         with urllib.request.urlopen("http://127.0.0.1:8099/state", timeout=3) as resp:
             ctl = _json.load(resp)
@@ -255,17 +299,33 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(f"  backends reporting: {len(ctl.get('backends', {}))}, models loaded: {loaded}")
         for key, b in ctl.get("backends", {}).items():
             err = b.get("error")
-            flag = f"  error: {err}" if err else ""
-            print(f"    {key}:{flag}")
+            if err:
+                if "refused" in str(err) or "unreachable" in str(err):
+                    note = "not running"
+                    if b["capabilities"].get("supervise"):
+                        note = "supervised, starts on demand"
+                    print(f"    {key}: {note}")
+                else:
+                    print(f"    {key}: unreachable ({err})")
+            else:
+                n = len(b.get("models", []))
+                print(f"    {key}: {n} loaded")
     except Exception:
         print("  controller state unavailable (is the stack up? run `cuttle up`)")
     return 0
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
-    from .daemon import Daemon, install_service, uninstall_service
+    from .daemon import Daemon, install_service, resolve_cluster_path, uninstall_service
 
-    cluster = str(Path.cwd() / "cluster.yaml")
+    cluster = resolve_cluster_path()
+    if not cluster and args.daemon_cmd != "uninstall":
+        print(
+            "error: no cluster.yaml here and none recorded.\n"
+            "run from your cluster directory, or start one with: cuttle up --init",
+            file=sys.stderr,
+        )
+        return 1
     if args.daemon_cmd == "run":
         daemon = Daemon(cluster)
         result = daemon.start_children()
@@ -278,6 +338,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     if args.daemon_cmd == "stop":
         result = Daemon(cluster).stop_children()
         print("stopped:", ", ".join(result["stopped"]) or "-")
+        if result["not_running"]:
+            print("not running:", ", ".join(result["not_running"]))
         return 0
     if args.daemon_cmd == "install":
         return install_service(cluster)
@@ -329,12 +391,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("probe", help="detect hardware/backends and print a starter cluster.yaml")
-    p.add_argument("--native", action="store_true", help="use localhost instead of host.docker.internal")
-    p.set_defaults(func=lambda args: probe_main(native=args.native))
+    p.add_argument("--docker", action="store_true", help="emit host.docker.internal URLs for a container-based stack (default is native localhost)")
+    p.set_defaults(func=lambda args: probe_main(native=not args.docker))
 
     p = sub.add_parser("up", help="validate, render, and start the native stack")
-    p.add_argument("--no-doctor", action="store_false", dest="doctor", default=True)
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--init", action="store_true", help="create a starter cluster.yaml here (probe + auto-config)")
+    p.add_argument("--no-doctor", action="store_false", dest="doctor", default=True, help="skip the health report after start")
+    p.add_argument("--dry-run", action="store_true", help="show the plan; write nothing, start nothing")
     p.set_defaults(func=_cmd_up)
 
     p = sub.add_parser("down", help="stop the native stack (engines keep running)")

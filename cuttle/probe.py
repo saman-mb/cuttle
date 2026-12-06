@@ -117,7 +117,7 @@ def _docker_base(base: str) -> str:
     return base.replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
 
 
-def starter_site(info: dict, docker: bool = True) -> dict:
+def starter_site(info: dict, docker: bool = False) -> dict:
     backends = info["backends"]
     host_backend: dict[str, dict] = {}
     for name, base in backends.items():

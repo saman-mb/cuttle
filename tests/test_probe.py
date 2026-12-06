@@ -41,7 +41,7 @@ def test_probe_uses_docker_host_for_containers():
         "os": "darwin", "chip": "m", "memory_gb": 64,
         "backends": {"omlx": "http://127.0.0.1:8000"},
         "models": {"omlx": [{"id": "m", "size_gb": 2}]},
-    })
+    }, docker=True)
     assert site["hosts"]["primary"]["backend"]["omlx"]["control_url"] == "http://host.docker.internal:8000"
 
 
