@@ -196,8 +196,10 @@ roadmap.
 
 ## Status
 
-v0.3 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
-`axum` control plane, `cuttled` supervisor). Running in production on a
+v0.4 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
+`axum` control plane, `cuttled` supervisor). Published on crates.io as
+[`cuttle-local-llm`](https://crates.io/crates/cuttle-local-llm)
+(`cargo install cuttle-local-llm`). Running in production on a
 two-machine home cluster (M5 Ultra Studio + AMD Framework). Full guide:
 [docs/install.md](docs/install.md).
 
