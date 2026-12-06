@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT_REQUESTS: usize = 50;
 const MAX_SPARKLINE_POINTS: usize = 60;
+const MAX_5M_BUCKETS: usize = 150;
 const MAX_TTFT_SAMPLES: usize = 100;
 const LIVE_WINDOW: Duration = Duration::from_secs(2);
 const MIN_DECODE_SECS: f64 = 0.05;
@@ -206,6 +207,7 @@ struct TelemetryInner {
     recent: VecDeque<RecentRequest>,
     historic: PersistedStats,
     cluster_buckets: VecDeque<(u64, f64)>,
+    cluster_buckets_5m: VecDeque<(u64, f64)>,
 }
 
 pub struct TelemetryStore {
@@ -232,6 +234,7 @@ impl TelemetryStore {
                 recent: VecDeque::new(),
                 historic,
                 cluster_buckets: VecDeque::new(),
+                cluster_buckets_5m: VecDeque::new(),
             }),
             stats_path,
         }
@@ -288,6 +291,23 @@ impl TelemetryStore {
         }
     }
 
+    fn record_bucket_5m(buckets: &mut VecDeque<(u64, f64)>, sec: u64, tps: f64) {
+        let slot = sec / 2;
+        if let Some((last_slot, last_val)) = buckets.back_mut() {
+            if *last_slot == slot {
+                if tps > *last_val {
+                    *last_val = tps;
+                }
+                return;
+            }
+        }
+        buckets.push_back((slot, tps));
+        let min_slot = slot.saturating_sub(MAX_5M_BUCKETS as u64 + 5);
+        while buckets.front().is_some_and(|(s, _)| *s < min_slot) {
+            buckets.pop_front();
+        }
+    }
+
     fn update_stream(&self, id: u64, delta_tokens: u64, usage: Option<UsageCounts>) {
         let now = Instant::now();
         let now_s = now_unix_sec();
@@ -331,6 +351,7 @@ impl TelemetryStore {
             .sum();
         if cluster_tps > 0.0 {
             Self::record_bucket(&mut guard.cluster_buckets, now_s, cluster_tps);
+            Self::record_bucket_5m(&mut guard.cluster_buckets_5m, now_s, cluster_tps);
         }
     }
 
@@ -372,6 +393,7 @@ impl TelemetryStore {
 
             if let Some(tps) = req_tps {
                 Self::record_bucket(&mut guard.cluster_buckets, now_s, tps);
+                Self::record_bucket_5m(&mut guard.cluster_buckets_5m, now_s, tps);
             }
 
             guard.recent.push_front(RecentRequest {
@@ -437,11 +459,14 @@ impl TelemetryStore {
                 "ttft_ms": st.first_token_at.map(|ft| round1(ft.duration_since(st.started_at).as_secs_f64() * 1000.0)),
                 "live_tps": live_tps.map(round1),
                 "completion_tokens": st.completion_tokens,
+                "prompt_tokens": st.prompt_tokens,
+                "cached_tokens": st.cached_tokens,
             }));
         }
 
         if cluster_live_tps > 0.0 {
             Self::record_bucket(&mut guard.cluster_buckets, now_s, cluster_live_tps);
+            Self::record_bucket_5m(&mut guard.cluster_buckets_5m, now_s, cluster_live_tps);
         }
 
         let start_sec = now_s.saturating_sub((MAX_SPARKLINE_POINTS as u64).saturating_sub(1));
@@ -455,6 +480,55 @@ impl TelemetryStore {
                     .unwrap_or(0)
             })
             .collect();
+
+        let now_slot = now_s / 2;
+        let start_slot = now_slot.saturating_sub((MAX_5M_BUCKETS as u64).saturating_sub(1));
+        let mut cluster_5m_min: Option<f64> = None;
+        let mut cluster_5m_max: Option<f64> = None;
+        let cluster_tps_history_5m: Vec<u64> = (start_slot..=now_slot)
+            .map(|slot| {
+                if let Some((_, v)) = guard.cluster_buckets_5m.iter().find(|(s, _)| *s == slot) {
+                    if *v > 0.0 {
+                        cluster_5m_min = Some(match cluster_5m_min {
+                            Some(cur) => cur.min(*v),
+                            None => *v,
+                        });
+                        cluster_5m_max = Some(match cluster_5m_max {
+                            Some(cur) => cur.max(*v),
+                            None => *v,
+                        });
+                    }
+                    v.round() as u64
+                } else {
+                    0
+                }
+            })
+            .collect();
+
+        let prefill_samples: Vec<f64> = guard
+            .recent
+            .iter()
+            .filter_map(|r| match (r.prompt_tokens, r.ttft_ms) {
+                (Some(p), Some(ttft)) if p > 0 && ttft >= 5.0 => Some((p as f64) / (ttft / 1000.0)),
+                _ => None,
+            })
+            .collect();
+        let cluster_avg_prefill_tps = if prefill_samples.is_empty() {
+            None
+        } else {
+            let sum: f64 = prefill_samples.iter().sum();
+            Some(round1(sum / (prefill_samples.len() as f64)))
+        };
+
+        let historic_tokens: u64 = guard
+            .historic
+            .models
+            .values()
+            .flat_map(|m| m.values())
+            .map(|ns| ns.total_completion_tokens)
+            .sum();
+        let active_tokens: u64 = guard.active.iter().map(|s| s.completion_tokens).sum();
+        let total_tokens_served = historic_tokens + active_tokens;
 
         let recent_requests: Vec<Value> = guard
             .recent
@@ -608,6 +682,11 @@ impl TelemetryStore {
             "active_count": guard.active.len(),
             "cluster_live_tps": round1(cluster_live_tps),
             "cluster_tps_history": cluster_tps_history,
+            "cluster_tps_history_5m": cluster_tps_history_5m,
+            "cluster_5m_min_tps": cluster_5m_min.map(round1),
+            "cluster_5m_max_tps": cluster_5m_max.map(round1),
+            "cluster_avg_prefill_tps": cluster_avg_prefill_tps,
+            "total_tokens_served": total_tokens_served,
             "active_streams": active_streams,
             "recent_requests": recent_requests,
             "models": Value::Object(models_out),

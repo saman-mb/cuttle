@@ -61,6 +61,10 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "dry-run auto-routing prompt test [t]",
     },
     CommandDef {
+        name: "metrics",
+        description: "toggle fullscreen live metrics cockpit [m]",
+    },
+    CommandDef {
         name: "dashboard",
         description: "open the cuttle web dashboard in your browser",
     },

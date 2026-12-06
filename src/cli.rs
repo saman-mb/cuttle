@@ -22,7 +22,7 @@ use crate::render::render_all;
 use crate::router::{routing_config, run_router, RouterService};
 use crate::schema::{load_and_validate, load_site, validate_site};
 use crate::skills::{default_dests, install_skills, skill_names, write_prompt, INSTALL_PROMPT};
-use crate::tui::{print_plain, run_top};
+use crate::tui::{print_plain, run_top_with_options};
 
 #[derive(Parser)]
 #[command(
@@ -142,6 +142,9 @@ pub enum Commands {
     Top {
         #[arg(long)]
         plain: bool,
+        /// Start in the fullscreen live metrics cockpit (toggle with m)
+        #[arg(short = 'm', long)]
+        metrics: bool,
     },
     /// Open the cuttle gateway UI in the default browser
     Gateway {
@@ -680,11 +683,11 @@ async fn dispatch(cmd: Commands) -> i32 {
             }
             0
         }
-        Commands::Top { plain } => {
+        Commands::Top { plain, metrics } => {
             let res = if plain {
                 print_plain().await
             } else {
-                run_top().await
+                run_top_with_options(metrics).await
             };
             match res {
                 Ok(rc) => rc,

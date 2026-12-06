@@ -184,6 +184,44 @@ struct Counters {
     fallbacks_used: u64,
 }
 
+#[derive(Debug, Default, Clone)]
+struct DecisioningHealth {
+    state: Option<String>,
+    down_since: Option<Instant>,
+    last_probe: Option<Instant>,
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim())
+        .and_then(|s| s.strip_suffix("```"))
+        .map(|s| s.trim())
+        .unwrap_or(trimmed);
+    if let Ok(v) = serde_json::from_str::<Value>(unfenced) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let start = unfenced.find('{')?;
+    let end = unfenced.rfind('}')?;
+    if end > start {
+        if let Ok(v) = serde_json::from_str::<Value>(&unfenced[start..=end]) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 pub struct RouterService {
     pub config: RwLock<RouterConfig>,
     pub litellm_url: String,
@@ -192,7 +230,7 @@ pub struct RouterService {
     proxy_client: reqwest::Client,
     counters: Mutex<Counters>,
     preflight_latencies: Mutex<Vec<f64>>,
-    decisioning_state: Mutex<Option<String>>,
+    decisioning_health: Mutex<DecisioningHealth>,
     pub decision_log_path: PathBuf,
     pub telemetry: Arc<TelemetryStore>,
 }
@@ -233,7 +271,7 @@ impl RouterService {
             proxy_client,
             counters: Mutex::new(Counters::default()),
             preflight_latencies: Mutex::new(Vec::new()),
-            decisioning_state: Mutex::new(None),
+            decisioning_health: Mutex::new(DecisioningHealth::default()),
             decision_log_path: log_path,
             telemetry,
         }
@@ -242,6 +280,7 @@ impl RouterService {
     pub async fn apply_config(&self, config: Value) {
         let mut guard = self.config.write().await;
         *guard = RouterConfig::from_value(&config);
+        *self.decisioning_health.lock().unwrap() = DecisioningHealth::default();
     }
 
     pub async fn decisioning_key(&self) -> String {
@@ -307,7 +346,7 @@ impl RouterService {
         let mut req = self
             .api_client
             .post(&url)
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12))
             .json(&json!({
                 "model": cfg.decisioning_model,
                 "messages": [{
@@ -315,6 +354,7 @@ impl RouterService {
                     "content": format!("{instruction}\n\nUser request: {snippet}"),
                 }],
                 "response_format": {"type": "json_object"},
+                "chat_template_kwargs": {"enable_thinking": false},
                 "max_tokens": 60,
                 "temperature": 0,
             }));
@@ -322,17 +362,30 @@ impl RouterService {
             req = req.header("Authorization", format!("Bearer {key}"));
         }
 
+        let mark_down = || {
+            let mut h = self.decisioning_health.lock().unwrap();
+            h.state = Some("down".to_string());
+            if h.down_since.is_none() {
+                h.down_since = Some(Instant::now());
+            }
+        };
+        let mark_up = || {
+            let mut h = self.decisioning_health.lock().unwrap();
+            h.state = Some("up".to_string());
+            h.down_since = None;
+        };
+
         let resp = match req.send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(_) | Err(_) => {
-                *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+                mark_down();
                 return None;
             }
         };
         let data: Value = match resp.json().await {
             Ok(d) => d,
             Err(_) => {
-                *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+                mark_down();
                 return None;
             }
         };
@@ -343,10 +396,10 @@ impl RouterService {
             .and_then(|m| m.get("content"))
             .and_then(|s| s.as_str())
             .unwrap_or("");
-        let parsed: Value = match serde_json::from_str(content) {
-            Ok(p) => p,
-            Err(_) => {
-                *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+        let parsed: Value = match extract_json_object(content) {
+            Some(p) => p,
+            None => {
+                mark_down();
                 return None;
             }
         };
@@ -361,16 +414,16 @@ impl RouterService {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.7);
         if cfg.criteria.contains_key(&tier) {
-            *self.decisioning_state.lock().unwrap() = Some("up".to_string());
+            mark_up();
             return Some((tier, confidence));
         }
         for name in cfg.criteria.keys() {
             if tier.contains(name.as_str()) {
-                *self.decisioning_state.lock().unwrap() = Some("up".to_string());
+                mark_up();
                 return Some((name.clone(), confidence));
             }
         }
-        *self.decisioning_state.lock().unwrap() = Some("down".to_string());
+        mark_down();
         None
     }
 
@@ -385,16 +438,52 @@ impl RouterService {
     }
 
     pub async fn decisioning_status(&self) -> String {
-        let cfg = self.config.read().await;
-        if cfg.decisioning_url.is_empty() || cfg.decisioning_model.is_empty() {
+        let (dec_url, dec_model) = {
+            let cfg = self.config.read().await;
+            (cfg.decisioning_url.clone(), cfg.decisioning_model.clone())
+        };
+        if dec_url.is_empty() || dec_model.is_empty() {
             return "heuristic".to_string();
         }
-        let state = self.decisioning_state.lock().unwrap().clone();
-        if state.as_deref() == Some("down") {
-            "down (heuristic fallback)".to_string()
-        } else {
-            "up".to_string()
+        let should_probe = {
+            let mut h = self.decisioning_health.lock().unwrap();
+            if h.state.as_deref() != Some("down") {
+                return "up".to_string();
+            }
+            let due = h
+                .last_probe
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+            if due {
+                h.last_probe = Some(Instant::now());
+            }
+            due
+        };
+
+        if should_probe {
+            let key = self.decisioning_key().await;
+            let url = format!("{}/models", dec_url.trim_end_matches('/'));
+            let mut req = self.api_client.get(&url).timeout(Duration::from_secs(2));
+            if !key.is_empty() {
+                req = req.header("Authorization", format!("Bearer {key}"));
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(data) = resp.json::<Value>().await {
+                        let matched = data
+                            .get("data")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|items| !items.is_empty());
+                        if matched {
+                            let mut h = self.decisioning_health.lock().unwrap();
+                            h.state = Some("up".to_string());
+                            h.down_since = None;
+                            return "up".to_string();
+                        }
+                    }
+                }
+            }
         }
+        "down (heuristic fallback)".to_string()
     }
 
     pub async fn wait_for(&self, model: &str) -> u64 {

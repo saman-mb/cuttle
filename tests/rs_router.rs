@@ -2,13 +2,17 @@ use axum::{
     body::Body,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use cuttle::router::{create_app, RouterService};
 use futures_util::stream;
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -113,6 +117,10 @@ async fn structured_decisioning_sends_auth_and_parses_tier() {
         );
         assert_eq!(body["model"], "decider");
         assert_eq!(body["response_format"], json!({"type": "json_object"}));
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
         json!({
             "choices": [{
                 "message": { "content": serde_json::to_string(&json!({"tier": "heavy", "confidence": 0.9})).unwrap() }
@@ -221,4 +229,97 @@ async fn auto_route_sse_streaming_injects_x_served_model() {
     assert!(body_text.contains("data: [DONE]"));
     let log_text = std::fs::read_to_string(&log_path).unwrap();
     assert!(log_text.contains("\"model\":\"small\"") || log_text.contains("\"model\": \"small\""));
+}
+
+#[tokio::test]
+async fn structured_decisioning_handles_fenced_json_and_auto_recovers_via_models_probe() {
+    let fail_classify = Arc::new(AtomicBool::new(false));
+    let models_ready = Arc::new(AtomicBool::new(false));
+
+    let fc = Arc::clone(&fail_classify);
+    let mr = Arc::clone(&models_ready);
+
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let fc = Arc::clone(&fc);
+                async move {
+                    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+                    if fc.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{ "message": { "content": "[ ]" } }]
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{
+                                "message": { "content": "```json\n{\"tier\": \"heavy\", \"confidence\": 0.92}\n```" }
+                            }]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(move || {
+                let mr = Arc::clone(&mr);
+                async move {
+                    if mr.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "object": "list",
+                                "data": [{"id": "decider", "object": "model"}]
+                            })),
+                        )
+                    } else {
+                        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "down"})))
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let r = make_router(&format!("http://127.0.0.1:{port}/v1"), "decider");
+
+    // 1. Fenced JSON classifies cleanly and stays up
+    let (tier, conf) = r.classify("design a new storage engine").await;
+    assert_eq!(tier, "heavy");
+    assert!((conf - 0.92).abs() < 1e-6);
+    assert_eq!(r.health().await["decisioning"], "up");
+
+    // 2. Corrupted classify flips to down (heuristic fallback) when /v1/models isn't ready
+    fail_classify.store(true, Ordering::SeqCst);
+    let (fallback_tier, _) = r.classify("architect a distributed system").await;
+    assert_eq!(fallback_tier, "heavy");
+    assert_eq!(
+        r.health().await["decisioning"],
+        "down (heuristic fallback)"
+    );
+
+    // 3. Once backend /v1/models responds 200 with model, reload resets probe cooldown or next due probe recovers
+    models_ready.store(true, Ordering::SeqCst);
+    r.apply_config(router_config_fixture(
+        &format!("http://127.0.0.1:{port}/v1"),
+        "decider",
+    ))
+    .await;
+    assert_eq!(r.health().await["decisioning"], "up");
+
+    // Trigger down again with /v1/models ALREADY ready, verify auto-recovery on immediate status check
+    fail_classify.store(true, Ordering::SeqCst);
+    let _ = r.classify("hello").await;
+    // First health() call sees last_probe == None, probes /v1/models, and auto-recovers!
+    assert_eq!(r.health().await["decisioning"], "up");
 }

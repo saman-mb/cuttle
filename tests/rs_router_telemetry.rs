@@ -178,3 +178,36 @@ async fn http_router_streams_sse_and_exposes_telemetry() {
     assert_eq!(tel["models"]["test-model"]["cache_hit_pct"], 80.0);
     assert!(tel["models"]["test-model"]["nodes"]["studio"].is_object());
 }
+
+#[test]
+fn five_min_waveform_prefill_and_live_prompt_tokens_exposed() {
+    let store = Arc::new(TelemetryStore::with_stats_path(None));
+    let mut tracker = store.begin_stream("qwen4-35b", "studio", Some("heavy".into()));
+    tracker.set_sse(true);
+
+    // Wait >= 15ms so TTFT >= 5ms for prefill calculation
+    std::thread::sleep(Duration::from_millis(20));
+    tracker.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+    std::thread::sleep(Duration::from_millis(65));
+    tracker.on_chunk(
+        b"data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n",
+    );
+
+    let live_snap = store.snapshot();
+    assert_eq!(live_snap["active_streams"][0]["prompt_tokens"], 120);
+    assert_eq!(live_snap["active_streams"][0]["cached_tokens"], 60);
+
+    tracker.finish(200);
+    let done_snap = store.snapshot();
+    assert_eq!(
+        done_snap["cluster_tps_history_5m"]
+            .as_array()
+            .unwrap()
+            .len(),
+        150
+    );
+    assert!(done_snap["cluster_5m_min_tps"].as_f64().is_some());
+    assert!(done_snap["cluster_5m_max_tps"].as_f64().is_some());
+    assert!(done_snap["cluster_avg_prefill_tps"].as_f64().unwrap() > 0.0);
+    assert_eq!(done_snap["total_tokens_served"], 8);
+}

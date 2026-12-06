@@ -47,6 +47,8 @@ pub struct ActiveStreamRow {
     pub ttft_ms: Option<f64>,
     pub live_tps: Option<f64>,
     pub completion_tokens: u64,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +71,11 @@ pub struct TelemetrySummary {
     pub active_count: usize,
     pub cluster_live_tps: f64,
     pub cluster_tps_history: Vec<u64>,
+    pub cluster_tps_history_5m: Vec<u64>,
+    pub cluster_5m_min_tps: Option<f64>,
+    pub cluster_5m_max_tps: Option<f64>,
+    pub cluster_avg_prefill_tps: Option<f64>,
+    pub total_tokens_served: u64,
     pub active_streams: Vec<ActiveStreamRow>,
     pub recent_requests: Vec<RecentRequestRow>,
 }
@@ -493,6 +500,20 @@ pub fn apply_telemetry(view: &mut ViewState, telemetry: &Value) {
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
         .unwrap_or_default();
+    let cluster_tps_history_5m = obj
+        .get("cluster_tps_history_5m")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+        .unwrap_or_default();
+    let cluster_5m_min_tps = obj.get("cluster_5m_min_tps").and_then(|v| v.as_f64());
+    let cluster_5m_max_tps = obj.get("cluster_5m_max_tps").and_then(|v| v.as_f64());
+    let cluster_avg_prefill_tps = obj
+        .get("cluster_avg_prefill_tps")
+        .and_then(|v| v.as_f64());
+    let total_tokens_served = obj
+        .get("total_tokens_served")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
     let active_streams: Vec<ActiveStreamRow> = obj
         .get("active_streams")
@@ -524,6 +545,8 @@ pub fn apply_telemetry(view: &mut ViewState, telemetry: &Value) {
                             .get("completion_tokens")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0),
+                        prompt_tokens: s.get("prompt_tokens").and_then(|v| v.as_u64()),
+                        cached_tokens: s.get("cached_tokens").and_then(|v| v.as_u64()),
                     })
                 })
                 .collect()
@@ -722,6 +745,11 @@ pub fn apply_telemetry(view: &mut ViewState, telemetry: &Value) {
         active_count,
         cluster_live_tps,
         cluster_tps_history,
+        cluster_tps_history_5m,
+        cluster_5m_min_tps,
+        cluster_5m_max_tps,
+        cluster_avg_prefill_tps,
+        total_tokens_served,
         active_streams,
         recent_requests,
     };

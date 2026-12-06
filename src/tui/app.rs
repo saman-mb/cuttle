@@ -28,6 +28,7 @@ use crate::daemon::{cluster_ports, load_env_file, resolve_cluster_path};
 use crate::tui::chromatophore::ChromatophoreRibbon;
 use crate::tui::decisions::{default_log_path, read_recent_decisions, DecisionEntry};
 use crate::tui::effects::EffectsEngine;
+use crate::tui::metrics;
 use crate::tui::palette;
 use crate::tui::state::{apply_telemetry, summarize, BackendRow, ModelRow, ViewState};
 use crate::tui::theme::{
@@ -182,6 +183,10 @@ pub struct CuttleApp {
     pub last_click: Option<(usize, Instant)>,
     pub layout: LayoutCache,
     pub should_quit: bool,
+
+    pub metrics_mode: bool,
+    pub metrics_target_idx: usize,
+    pub metrics_display_tps: f64,
 }
 
 impl CuttleApp {
@@ -214,7 +219,20 @@ impl CuttleApp {
             last_click: None,
             layout: LayoutCache::default(),
             should_quit: false,
+            metrics_mode: false,
+            metrics_target_idx: 0,
+            metrics_display_tps: 0.0,
         }
+    }
+
+    fn toggle_metrics(&mut self) {
+        self.metrics_mode = !self.metrics_mode;
+    }
+
+    fn cycle_metrics_target(&mut self, delta: isize) {
+        let n = metrics::target_count(self) as isize;
+        let cur = (self.metrics_target_idx as isize).min(n - 1);
+        self.metrics_target_idx = (cur + delta).rem_euclid(n) as usize;
     }
 
     pub fn push_event(&mut self, msg: impl Into<String>) {
@@ -243,6 +261,17 @@ impl CuttleApp {
             if Instant::now() >= t.expires_at {
                 self.toast = None;
             }
+        }
+        if self.metrics_target_idx >= metrics::target_count(self) {
+            self.metrics_target_idx = 0;
+        }
+        let target = metrics::spotlight(self).live_tps.max(0.0);
+        let diff = target - self.metrics_display_tps;
+        if self.reduced_motion || diff.abs() < 0.2 {
+            self.metrics_display_tps = target;
+        } else {
+            let alpha = 1.0 - (-dt.as_secs_f64() * 6.0).exp();
+            self.metrics_display_tps += diff * alpha;
         }
     }
 
@@ -419,6 +448,10 @@ impl CuttleApp {
             }
             "dashboard" => Some(AppAction::OpenDashboard),
             "gateway" => Some(AppAction::OpenGateway),
+            "metrics" => {
+                self.toggle_metrics();
+                None
+            }
             "help" => {
                 self.modal = Some(Modal::Help);
                 None
@@ -613,6 +646,44 @@ impl CuttleApp {
             }
         }
 
+        if key.code == KeyCode::Char('m') {
+            self.toggle_metrics();
+            return None;
+        }
+        if self.metrics_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    self.metrics_mode = false;
+                    return None;
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('[') => {
+                    self.cycle_metrics_target(-1);
+                    return None;
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char(']') => {
+                    self.cycle_metrics_target(1);
+                    return None;
+                }
+                KeyCode::Char('b') => {
+                    return match metrics::bench_target(self) {
+                        Some(m) => Some(AppAction::Bench(m)),
+                        None => {
+                            self.set_toast(ToastLevel::Warn, "no local model to bench");
+                            None
+                        }
+                    };
+                }
+                KeyCode::Char('q')
+                | KeyCode::Char('t')
+                | KeyCode::Char('p')
+                | KeyCode::Char('s')
+                | KeyCode::Char('r')
+                | KeyCode::Char(':')
+                | KeyCode::Char('?') => {}
+                _ => return None,
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') => {
                 self.should_quit = true;
@@ -756,7 +827,7 @@ impl CuttleApp {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<AppAction> {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.metrics_mode {
             return None;
         }
         let col = mouse.column;
@@ -858,6 +929,17 @@ impl CuttleApp {
         let d = self.depth;
         let bg = color_or_reset(Token::Ink, d);
         frame.render_widget(Block::default().style(Style::default().bg(bg)), area);
+
+        if self.metrics_mode {
+            metrics::render_cockpit(self, frame, area);
+            if self.modal.is_some() {
+                self.render_modal(frame, area);
+            }
+            if let Some(toast) = &self.toast {
+                self.render_toast(frame, area, toast.clone());
+            }
+            return;
+        }
 
         let fleet_height = (self.view.backends.len() as u16 + 3).clamp(4, 8);
         let narrow = area.width < RAIL_MIN_WIDTH;
@@ -2524,7 +2606,7 @@ impl CuttleApp {
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
         let line = Line::from(Span::styled(
-            " ↑↓ select · Tab focus · l/u load/unload · b bench · t route · p probe · s sweep · 1-5 tabs · : palette · ? help · q quit",
+            " ↑↓ select · Tab focus · l/u load/unload · b bench · t route · m metrics · p probe · s sweep · 1-5 tabs · : palette · ? help · q quit",
             Style::default().fg(color_or_reset(Token::Muted, d)),
         ));
         frame.render_widget(
@@ -2541,7 +2623,7 @@ impl CuttleApp {
             Modal::Palette { .. } => 16.min(area.height.saturating_sub(2)),
             Modal::ConfirmUnloadAll => 7,
             Modal::RouteTest { .. } => 13.min(area.height.saturating_sub(2)),
-            Modal::Help => 15.min(area.height.saturating_sub(2)),
+            Modal::Help => 16.min(area.height.saturating_sub(2)),
         };
         let popup = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
@@ -2569,6 +2651,7 @@ impl CuttleApp {
                     Line::from("  b / t         Bench selected model tok/s / Route test"),
                     Line::from("  s / p / r     Sweep idle / Probe fleet / Reload config"),
                     Line::from("  d             Toggle Routing Decisions tab"),
+                    Line::from("  m             Fullscreen metrics cockpit (↑↓ spotlight)"),
                     Line::from("  :             Fuzzy command palette"),
                     Line::from("  Mouse         Click row, double-click load/unload, scroll"),
                     Line::from(""),
@@ -3431,6 +3514,10 @@ fn restore_terminal() {
 }
 
 pub async fn run_top() -> Result<i32> {
+    run_top_with_options(false).await
+}
+
+pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
     let cluster = resolve_cluster_path().unwrap_or_else(|| PathBuf::from("cluster.yaml"));
     let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
     let api_key = resolve_gateway_key(Some(&cluster));
@@ -3445,6 +3532,7 @@ pub async fn run_top() -> Result<i32> {
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     let mut app = CuttleApp::new(cluster_name, reduced);
+    app.metrics_mode = start_metrics;
 
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

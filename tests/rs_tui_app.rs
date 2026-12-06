@@ -686,3 +686,136 @@ fn wide_layout_fills_space_with_dense_columns_cluster_vitals_and_live_traffic() 
     assert!(txt.contains("↑195"));
     assert!(txt.contains("91%"));
 }
+
+#[test]
+fn metrics_cockpit_toggle_spotlight_and_responsive_layouts() {
+    let mut app = CuttleApp::new("test-cluster", true);
+    let ctl = json!({
+        "backends": {
+            "studio/omlx": {
+                "host": "studio", "backend": "omlx",
+                "models": [{"id": "Qwen4", "size_gb": 34.0, "idle_seconds": 5.0}],
+                "used_gb": 34.0, "max_gb": 256.0, "error": null,
+                "capabilities": {"load": true, "unload": true, "supervise": false},
+            }
+        },
+        "models": {
+            "qwen4-35b": {
+                "memory_gb": 34.0,
+                "placements": [{"host": "studio", "backend": "omlx", "model_id": "Qwen4", "manual": false}],
+            },
+            "cloud-x": {"memory_gb": null, "placements": []}
+        },
+        "nodes": {
+            "studio": {
+                "host": "studio", "os": "macos", "chip": "Apple M5 Ultra", "online": true,
+                "source": "local", "cpu_pct": 12.0, "mem_used_gb": 80.0, "mem_total_gb": 256.0,
+                "gpu_util_pct": 40.0, "gpu_mem_used_gb": 40.0, "gpu_mem_total_gb": 256.0
+            },
+            "framework": {
+                "host": "framework", "os": "linux", "chip": "gfx1151", "online": true,
+                "source": "ssh", "cpu_pct": 4.0, "mem_used_gb": 10.0, "mem_total_gb": 124.0,
+                "gpu_util_pct": 0.0, "gpu_mem_used_gb": 1.0, "gpu_mem_total_gb": 124.0,
+                "gpu_temp_c": 29.0, "gpu_power_w": 15.0
+            }
+        }
+    });
+    app.apply_poll(ctl, json!({"decisioning": "up"}), vec![]);
+    let mut hist5 = vec![0u64; 150];
+    hist5[140] = 120;
+    hist5[149] = 175;
+    app.apply_telemetry_json(json!({
+        "active_count": 1,
+        "cluster_live_tps": 175.4,
+        "cluster_tps_history": [0, 120, 175],
+        "cluster_tps_history_5m": hist5,
+        "cluster_5m_min_tps": 120.0,
+        "cluster_5m_max_tps": 175.0,
+        "cluster_avg_prefill_tps": 1100.0,
+        "total_tokens_served": 48200,
+        "active_streams": [{"id": 1, "model": "qwen4-35b", "node": "studio", "phase": "streaming",
+            "live_tps": 175.4, "ttft_ms": 92.0, "completion_tokens": 30, "prompt_tokens": 100, "cached_tokens": 84}],
+        "recent_requests": [],
+        "models": {"qwen4-35b": {"active_streams": 1, "live_tps": 175.4, "phase": "streaming",
+            "avg_tps": 169.2, "max_tps": 184.6, "max_tps_node": "studio", "requests": 12,
+            "tps_history": [160, 170, 184]}}
+    }));
+
+    // m toggles in, Esc out, m back in
+    assert!(!app.metrics_mode);
+    app.handle_key(key(KeyCode::Char('m')));
+    assert!(app.metrics_mode);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.metrics_mode);
+    app.handle_key(key(KeyCode::Char('m')));
+    assert!(app.metrics_mode);
+
+    // reduced motion snaps the needle to the live value
+    app.tick(Duration::from_millis(33));
+    assert!((app.metrics_display_tps - 175.4).abs() < 0.01);
+
+    // spotlight cycles cluster -> qwen4-35b (cloud excluded) -> cluster
+    assert_eq!(cuttle::tui::metrics::target_count(&app), 2);
+    app.handle_key(key(KeyCode::Char(']')));
+    assert_eq!(app.metrics_target_idx, 1);
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('b'))),
+        Some(cuttle::tui::app::AppAction::Bench("qwen4-35b".into()))
+    );
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.metrics_target_idx, 0);
+    // Navigation keys in cockpit don't leak to the dashboard (l does nothing)
+    assert_eq!(app.handle_key(key(KeyCode::Char('l'))), None);
+
+    // Wide fullscreen
+    let mut wide = Terminal::new(TestBackend::new(168, 42)).unwrap();
+    wide.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let txt = buffer_text(&wide);
+    assert!(txt.contains("STREAMING"), "{txt}");
+    assert!(txt.contains("THROUGHPUT"));
+    assert!(txt.contains("TTFT · PREFILL"));
+    assert!(txt.contains("92 ms"));
+    assert!(txt.contains("KV hit 84%"));
+    assert!(txt.contains("LAST 5 MIN"));
+    assert!(txt.contains("48.2K tok served"));
+    assert!(txt.contains("studio"));
+    assert!(txt.contains("framework"));
+    assert!(txt.contains("█"), "big digits rendered");
+
+    // Split-pane and ultra-compact must render without panics and keep key info.
+    // Taller split panes fill the leftover rows with a compact recent feed and
+    // keep the 5-minute waveform; ultra-compact panes stay on the core readout.
+    for (w, h) in [(68u16, 38u16), (56, 28), (52, 22), (40, 12)] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+        let s = buffer_text(&t);
+        assert!(s.contains("175.4") || s.contains("█"), "{w}x{h}: {s}");
+        if h >= 20 {
+            assert!(s.contains("STREAMS · KV"), "{w}x{h}: {s}");
+            assert!(s.contains("studio"), "{w}x{h}: {s}");
+        }
+        if h >= 28 {
+            assert!(s.contains("DECODE TOK/S"), "{w}x{h}: {s}");
+        }
+        if h >= 34 {
+            assert!(s.contains("RECENT"), "{w}x{h}: {s}");
+        }
+    }
+
+    // Model spotlight renders its own history
+    app.metrics_target_idx = 1;
+    wide.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
+    let txt2 = buffer_text(&wide);
+    assert!(txt2.contains("QWEN4-35B"));
+    assert!(txt2.contains("LAST 3 RUNS"));
+}
+
+#[test]
+fn big_digit_font_and_dial_ceiling() {
+    let rows = cuttle::tui::metrics::big_digits("10.5");
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r.chars().count() == rows[0].chars().count()));
+    assert_eq!(cuttle::tui::metrics::dial_ceiling(43.0, 0.0), 100.0);
+    assert_eq!(cuttle::tui::metrics::dial_ceiling(175.0, 184.6), 300.0);
+    assert_eq!(cuttle::tui::metrics::dial_ceiling(0.0, 0.0), 100.0);
+}

@@ -2,8 +2,9 @@ pub mod app;
 pub mod chromatophore;
 pub mod decisions;
 pub mod effects;
+pub mod metrics;
 pub mod palette;
 pub mod state;
 pub mod theme;
 
-pub use app::{print_plain, run_top, CuttleApp};
+pub use app::{print_plain, run_top, run_top_with_options, CuttleApp};
