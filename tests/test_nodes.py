@@ -151,7 +151,13 @@ def test_remove_node_rewrites_config_safely(tmp_path):
         remove_node(str(path), "laptop")
     assert "small-model" in str(exc.value)
     # a node with no dependents removes cleanly
-    path.write_text(CLUSTER.replace("  laptop:", "  spare:").replace("gpu: apple, role: light", "gpu: none, role: spare"))
+    from cuttle.nodes import apply_node
+
+    apply_node(
+        str(path),
+        name="spare",
+        entry={"os": "linux", "memory_gb": 16, "backend": {"ollama": {"gateway_url": "http://127.0.0.1:11434/v1"}}},
+    )
     remove_node(str(path), "spare")
     site = load_and_validate(str(path))
     assert "spare" not in site.hosts
