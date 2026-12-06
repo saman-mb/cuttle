@@ -18,6 +18,52 @@ from typing import Any
 
 import psutil
 
+_WINDOWS = os.name == "nt"
+
+
+def _popen_kwargs() -> dict:
+    """Detached spawn, per-platform: own session on POSIX, new process group
+    on Windows (no sessions there)."""
+    if _WINDOWS:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _group_id(pid: int) -> int | None:
+    if _WINDOWS:
+        return None
+    try:
+        return os.getpgid(pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+
+
+def _signal_group(pid: int, sig: int) -> None:
+    """Terminate the process (and its group on POSIX; children on Windows)."""
+    if _WINDOWS:
+        p = psutil.Process(pid)
+        for child in p.children(recursive=True):
+            try:
+                child.terminate()
+            except psutil.Error:
+                pass
+        p.terminate()
+        return
+    os.killpg(os.getpgid(pid), sig)
+
+
+def _hard_kill_group(pid: int) -> None:
+    if _WINDOWS:
+        p = psutil.Process(pid)
+        for child in p.children(recursive=True):
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+        p.kill()
+        return
+    os.killpg(os.getpgid(pid), signal.SIGKILL)
+
 
 def run_dir() -> Path:
     return Path(os.environ.get("CUTTLE_RUN_DIR", "~/.cuttle/run")).expanduser()
@@ -58,20 +104,20 @@ def spawn(name: str, argv: list[str], env: dict[str, str] | None = None) -> Proc
             stdout=log,
             stderr=log,
             stdin=subprocess.DEVNULL,
-            start_new_session=True,
             env={**os.environ, **(env or {})},
+            **_popen_kwargs(),
         )
     finally:
         log.close()
     info = ProcInfo(pid=proc_.pid, argv=list(argv), started_ts=time.time())
-    # start_new_session guarantees pgid == pid at spawn; recording it lets
-    # stop() verify the group is still OURS even after exec-wrappers rewrite
-    # the cmdline, and never signal a recycled pid's group.
-    _meta_path(name).write_text(
-        json.dumps(
-            {"pid": info.pid, "pgid": proc_.pid, "argv": info.argv, "started_ts": info.started_ts}
-        )
-    )
+    # On POSIX, start_new_session guarantees pgid == pid at spawn; recording
+    # it lets stop() verify the group is still OURS even after exec-wrappers
+    # rewrite the cmdline, and never signal a recycled pid's group. Windows
+    # has no process groups to verify — identity falls back to cmdline match.
+    meta: dict[str, Any] = {"pid": info.pid, "argv": info.argv, "started_ts": info.started_ts}
+    if not _WINDOWS:
+        meta["pgid"] = proc_.pid
+    _meta_path(name).write_text(json.dumps(meta))
     return info
 
 
@@ -107,10 +153,7 @@ def owned(name: str) -> bool:
         if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
             return False
         if meta.get("pgid"):
-            try:
-                return os.getpgid(p.pid) == int(meta["pgid"])
-            except (ProcessLookupError, PermissionError, OSError):
-                return False
+            return _group_id(p.pid) == int(meta["pgid"])
         return _live_process(meta) is not None
     except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, KeyError):
         return False
@@ -207,17 +250,16 @@ def stop(name: str, timeout: float = 10.0) -> bool:
                 ours = _live_process(meta) is not None
         if ours and p is not None:
             try:
-                pgid = os.getpgid(p.pid)
-                os.killpg(pgid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
+                _signal_group(p.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, psutil.Error):
                 p.terminate()
             try:
                 p.wait(timeout=timeout)
             except psutil.TimeoutExpired:
                 try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, UnboundLocalError):
-                    p.kill()
+                    _hard_kill_group(p.pid)
+                except (psutil.Error, OSError):
+                    pass
                 p.wait(timeout=5)
         try:
             _meta_path(name).unlink(missing_ok=True)

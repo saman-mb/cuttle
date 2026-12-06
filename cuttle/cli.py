@@ -450,6 +450,45 @@ def _cmd_engine(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_skills(args: argparse.Namespace) -> int:
+    from .skills import default_dests, install_skills, skill_names
+
+    if args.skills_cmd == "list":
+        for name in skill_names():
+            print(f"  {name:<22} skills/{name}/SKILL.md")
+        return 0
+
+    if args.skills_cmd == "install":
+        dests = [args.dest] if args.dest else default_dests()
+        if not dests:
+            print(
+                "no known skills directory found — pass one explicitly:\n"
+                "  cuttle skills install --dest ~/.claude/skills",
+                file=sys.stderr,
+            )
+            return 1
+        for dest in dests:
+            installed = install_skills(dest=dest)
+            print(f"installed {', '.join(installed)} -> {dest}")
+        print("your agent now knows how to run cuttle for you.")
+        print("the canonical agent prompt:  cuttle install-prompt")
+        return 0
+    return 1
+
+
+def _cmd_install_prompt(args: argparse.Namespace) -> int:
+    from .skills import INSTALL_PROMPT
+
+    if getattr(args, "out", None):
+        from .skills import write_prompt
+
+        path = write_prompt(args.out)
+        print(f"wrote {path}")
+        return 0
+    print(INSTALL_PROMPT)
+    return 0
+
+
 def _cmd_daemon(args: argparse.Namespace) -> int:
     from .daemon import Daemon, install_service, resolve_cluster_path, uninstall_service
 
@@ -543,6 +582,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="show daemon children and backend health")
     p.add_argument("--cluster", help="path to cluster.yaml (default: ./cluster.yaml, then the recorded cluster)")
     p.set_defaults(func=_cmd_status)
+
+    p = sub.add_parser("skills", help="the cuttle agent skills")
+    ssub = p.add_subparsers(dest="skills_cmd", required=True)
+    ssub.add_parser("list", help="show the shipped skills")
+    inst = ssub.add_parser("install", help="install the skills into a harness skills directory")
+    inst.add_argument("--dest", help="target directory (default: every known harness dir)")
+    p.set_defaults(func=_cmd_skills)
+
+    p = sub.add_parser("install-prompt", help="print the canonical agent install prompt")
+    p.add_argument("--out", help="write it to a file instead of stdout")
+    p.set_defaults(func=_cmd_install_prompt)
 
     p = sub.add_parser("engine", help="engine helpers")
     esub = p.add_subparsers(dest="engine_cmd", required=True)

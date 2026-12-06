@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 native = ["litellm[proxy]>=1.40"]
-tui = ["textual>=0.60"]
+tui = ["textual>=8.2,<9"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
