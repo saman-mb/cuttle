@@ -448,6 +448,9 @@ pub enum DaemonCmd {
 pub enum HarnessTarget {
     Pi,
     Opencode,
+    #[value(alias = "claude-code")]
+    Claude,
+    Codex,
     All,
 }
 
@@ -455,7 +458,7 @@ pub enum HarnessTarget {
 pub enum HarnessCmd {
     /// Configure detected harnesses (or one named target)
     Install {
-        /// pi, opencode, or all (default: all detected)
+        /// pi, opencode, claude, codex, or all (default: all detected)
         #[arg(value_enum, ignore_case = true)]
         target: Option<HarnessTarget>,
         #[arg(long)]
@@ -463,16 +466,25 @@ pub enum HarnessCmd {
         #[arg(long)]
         pi_agent_dir: Option<PathBuf>,
         #[arg(long)]
+        claude_settings: Option<PathBuf>,
+        #[arg(long)]
+        codex_config: Option<PathBuf>,
+        #[arg(long)]
         no_set_default: bool,
         #[arg(long)]
         dry_run: bool,
     },
     /// Remove one harness integration (or all)
     Uninstall {
+        /// pi, opencode, claude, codex, or all (default: all)
         #[arg(value_enum, ignore_case = true)]
         target: Option<HarnessTarget>,
         #[arg(long)]
         pi_agent_dir: Option<PathBuf>,
+        #[arg(long)]
+        claude_settings: Option<PathBuf>,
+        #[arg(long)]
+        codex_config: Option<PathBuf>,
     },
     /// Show which harnesses are detected and configured
     Status {
@@ -1081,6 +1093,8 @@ async fn dispatch(cmd: Commands) -> i32 {
                 target,
                 site,
                 pi_agent_dir,
+                claude_settings,
+                codex_config,
                 no_set_default,
                 dry_run,
             } => {
@@ -1102,10 +1116,19 @@ async fn dispatch(cmd: Commands) -> i32 {
                 let want_pi = matches!(target, HarnessTarget::All | HarnessTarget::Pi);
                 let want_opencode =
                     matches!(target, HarnessTarget::All | HarnessTarget::Opencode);
+                let want_claude =
+                    matches!(target, HarnessTarget::All | HarnessTarget::Claude);
+                let want_codex =
+                    matches!(target, HarnessTarget::All | HarnessTarget::Codex);
                 let pi_present = pi_agent_dir.is_some()
                     || crate::proc::home_dir().join(".pi").join("agent").exists();
                 let opencode_present = crate::harness::opencode::detected();
+                let claude_present =
+                    claude_settings.is_some() || crate::harness::claude::detected();
+                let codex_present =
+                    codex_config.is_some() || crate::harness::codex::detected();
                 let mut installed_any = false;
+                let mut changed_any = false;
                 let mut code = 0;
 
                 if want_pi && pi_present {
@@ -1119,6 +1142,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                             }
                             println!("pi        virtual model {}", res.virtual_model);
                             installed_any = true;
+                            changed_any = true;
                         }
                         Err(e) => {
                             eprintln!("error: pi: {e}");
@@ -1141,6 +1165,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                             }
                             println!("opencode  {}  (model: auto)", res.url);
                             installed_any = true;
+                            changed_any = true;
                         }
                         Err(e) => {
                             eprintln!("error: opencode: {e}");
@@ -1152,52 +1177,90 @@ async fn dispatch(cmd: Commands) -> i32 {
                     code = 1;
                 }
 
+                if want_claude && claude_present {
+                    match crate::harness::claude::install(&s, claude_settings.as_deref(), dry_run) {
+                        Ok(res) => {
+                            for a in res.actions {
+                                println!("{a}");
+                            }
+                            for b in res.backups {
+                                println!("backup {}", b.display());
+                            }
+                            println!("claude    {}  (model: auto)", res.url);
+                            installed_any = true;
+                            if res.changed {
+                                changed_any = true;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("error: claude: {e}");
+                            code = 1;
+                        }
+                    }
+                } else if target == HarnessTarget::Claude {
+                    eprintln!(
+                        "error: Claude Code not detected (~/.claude missing and 'claude' not on PATH); pass --claude-settings"
+                    );
+                    code = 1;
+                }
+
+                if want_codex && codex_present {
+                    match crate::harness::codex::install(&s, codex_config.as_deref(), dry_run) {
+                        Ok(res) => {
+                            for a in res.actions {
+                                println!("{a}");
+                            }
+                            for b in res.backups {
+                                println!("backup {}", b.display());
+                            }
+                            println!(
+                                "codex     {}  (provider: {}, model: auto)",
+                                res.url,
+                                crate::harness::codex::PROVIDER_NAME
+                            );
+                            installed_any = true;
+                            if res.changed {
+                                changed_any = true;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("error: codex: {e}");
+                            code = 1;
+                        }
+                    }
+                } else if target == HarnessTarget::Codex {
+                    eprintln!(
+                        "error: Codex not detected (~/.codex missing and 'codex' not on PATH); pass --codex-config"
+                    );
+                    code = 1;
+                }
+
                 if !installed_any && code == 0 {
                     println!("no harness detected — nothing to configure");
                 }
 
-                let port = s
-                    .gateway_map()
-                    .and_then(|g| g.get(serde_yaml_ng::Value::from("port")))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(4000);
-                let key = s
-                    .gateway_map()
-                    .and_then(|g| g.get(serde_yaml_ng::Value::from("master_key")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .timeout(Duration::from_secs(3))
-                    .build()
-                    .ok();
-                if let Some(client) = client {
-                    let url = format!("http://127.0.0.1:{port}/v1/models");
-                    let mut req = client.get(url);
-                    if !key.is_empty() {
-                        req = req.header("Authorization", format!("Bearer {key}"));
+                let port = crate::harness::gateway_port(&s);
+                let base = crate::harness::gateway_base_url(&s);
+                let key = crate::harness::raw_gateway_master_key(&s);
+                match crate::harness::verify_gateway(&base, key.as_deref()).await {
+                    crate::harness::GatewayCheck::Ok { .. } => {
+                        println!("verified  gateway :{port} answers (model: auto)");
                     }
-                    match req.send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            println!("verified  gateway :{port} answers (model: auto)");
-                        }
-                        Ok(resp) => {
-                            let code = resp.status().as_u16();
-                            if code == 401 || code == 403 {
-                                println!(
-                                    "warning gateway :{port} rejected the key (HTTP {code}) —                                      check gateway.master_key in cluster.yaml"
-                                );
-                            } else {
-                                println!("warning gateway :{port} returned HTTP {code}");
-                            }
-                        }
-                        Err(_) => println!(
+                    crate::harness::GatewayCheck::AuthRejected { status, .. } => {
+                        println!(
+                            "warning   gateway :{port} rejected the key (HTTP {status}) — check gateway.master_key in cluster.yaml"
+                        );
+                    }
+                    crate::harness::GatewayCheck::HttpError { status, .. } => {
+                        println!("warning   gateway :{port} returned HTTP {status}");
+                    }
+                    crate::harness::GatewayCheck::Unreachable { .. } => {
+                        println!(
                             "note      gateway :{port} is not answering yet — run `cuttle up`"
-                        ),
+                        );
                     }
                 }
-                if installed_any && !dry_run && code == 0 {
+                if changed_any && !dry_run && code == 0 {
                     println!("restart the harness to pick up the provider");
                 }
                 code
@@ -1205,6 +1268,8 @@ async fn dispatch(cmd: Commands) -> i32 {
             HarnessCmd::Uninstall {
                 target,
                 pi_agent_dir,
+                claude_settings,
+                codex_config,
             } => {
                 let target = target.unwrap_or(HarnessTarget::All);
                 let mut code = 0;
@@ -1231,6 +1296,26 @@ async fn dispatch(cmd: Commands) -> i32 {
                         Ok(false) => println!("opencode: nothing to uninstall"),
                         Err(e) => {
                             eprintln!("error: opencode: {e}");
+                            code = 1;
+                        }
+                    }
+                }
+                if matches!(target, HarnessTarget::All | HarnessTarget::Claude) {
+                    match crate::harness::claude::uninstall(claude_settings.as_deref()) {
+                        Ok(true) => println!("claude: cuttle env removed"),
+                        Ok(false) => println!("claude: nothing to uninstall"),
+                        Err(e) => {
+                            eprintln!("error: claude: {e}");
+                            code = 1;
+                        }
+                    }
+                }
+                if matches!(target, HarnessTarget::All | HarnessTarget::Codex) {
+                    match crate::harness::codex::uninstall(codex_config.as_deref()) {
+                        Ok(true) => println!("codex: provider removed"),
+                        Ok(false) => println!("codex: nothing to uninstall"),
+                        Err(e) => {
+                            eprintln!("error: codex: {e}");
                             code = 1;
                         }
                     }
@@ -1266,6 +1351,10 @@ async fn dispatch(cmd: Commands) -> i32 {
                         .then_some(())
                 })
                 .is_some();
+                let claude_present = crate::harness::claude::detected();
+                let claude_configured = crate::harness::claude::is_configured(&s, None);
+                let codex_present = crate::harness::codex::detected();
+                let codex_configured = crate::harness::codex::is_configured(&s, None);
                 println!(
                     "pi        {}",
                     if pi_present { "detected" } else { "not detected" }
@@ -1280,12 +1369,30 @@ async fn dispatch(cmd: Commands) -> i32 {
                         "not detected"
                     }
                 );
-                let port = s
-                    .gateway_map()
-                    .and_then(|g| g.get(serde_yaml_ng::Value::from("port")))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(4000);
-                println!("gateway   http://127.0.0.1:{port}/v1  (model: auto)");
+                println!(
+                    "claude    {}",
+                    if claude_configured {
+                        "configured"
+                    } else if claude_present {
+                        "detected, not configured"
+                    } else {
+                        "not detected"
+                    }
+                );
+                println!(
+                    "codex     {}",
+                    if codex_configured {
+                        "configured"
+                    } else if codex_present {
+                        "detected, not configured"
+                    } else {
+                        "not detected"
+                    }
+                );
+                println!(
+                    "gateway   {}  (model: auto)",
+                    crate::harness::gateway_v1_url(&s)
+                );
                 0
             }
         },
