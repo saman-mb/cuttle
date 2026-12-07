@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::agent::{join as agent_join, run_agent, save_slice};
 use crate::controller::{build_config, run_server, Controller};
 use crate::cluster_edit::{
-    add_host, add_model, remove_model, set_local_only, set_tier, Change,
+    add_host, add_model, remove_model, set_host_hardware, set_local_only, set_tier, Change,
 };
 use crate::daemon::{
     cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
@@ -20,10 +20,16 @@ use crate::daemon::{
 use crate::dashboard::run_dashboard_with_hook;
 use crate::doctor::{print_report, run_doctor};
 use crate::engines::{install_llama_cpp, supervised_command};
+use crate::fit::{
+    day1_tps_priors, host_spec_from_site, rank_engines, recommend_placement, suggest_initial_tier,
+    EngineSelectionRequest, MeasuredSample, ModelTpsPrior, TpsPriorStatus,
+    DEFAULT_MIN_MEASURED_SAMPLES,
+};
 use crate::harness::{install_pi, uninstall_pi};
 use crate::nodes::{issue_join_token, remove_node};
-use crate::probe::{probe, starter_site};
+use crate::probe::{probe, probe_bandwidth_profile, starter_site};
 use crate::render::render_all;
+use crate::router::telemetry::{load_persisted_stats, PersistedStats};
 use crate::router::{routing_config, run_router, RouterService};
 use crate::schema::{load_and_validate, load_site, validate_site};
 use crate::skills::{default_dests, install_skills, skill_names, write_prompt, INSTALL_PROMPT};
@@ -292,10 +298,15 @@ pub enum ModelCmd {
     /// Add a model (or a placement for an existing model)
     Add {
         name: String,
+        /// Target host (auto-recommended via llmfit across cluster hosts if omitted)
         #[arg(long)]
-        host: String,
+        host: Option<String>,
+        /// Backend name (alias for --engine)
         #[arg(long)]
-        backend: String,
+        backend: Option<String>,
+        /// Explicit engine override (omlx, llama_swap, ollama, vllm, lmstudio, mtplx, supervised)
+        #[arg(long)]
+        engine: Option<String>,
         #[arg(long)]
         model_id: Option<String>,
         #[arg(long)]
@@ -304,6 +315,12 @@ pub enum ModelCmd {
         context: Option<u64>,
         #[arg(long)]
         model_file: Option<String>,
+        /// Explicit quantization override (e.g. Q4_K_M, Q8_0, mlx-4bit)
+        #[arg(long)]
+        quant: Option<String>,
+        /// Optional routing tier to assign (e.g. trivial/fast, normal/mid, heavy)
+        #[arg(long)]
+        tier: Option<String>,
         #[arg(long)]
         embedding: bool,
         #[arg(long)]
@@ -351,6 +368,18 @@ pub enum HostCmd {
         /// Supervised backend readiness path
         #[arg(long)]
         readiness_path: Option<String>,
+        /// CPU/chip name (e.g. "Apple M5 Ultra")
+        #[arg(long)]
+        chip: Option<String>,
+        /// GPU name/arch (e.g. "gfx1151", "NVIDIA GeForce RTX 4090")
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Verified host memory bandwidth in GB/s (e.g. 992)
+        #[arg(long)]
+        memory_bandwidth_gbps: Option<f64>,
+        /// llmfit hardware profile name or JSON path (e.g. apple-m5-ultra-256gb)
+        #[arg(long)]
+        hardware_profile: Option<String>,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -530,6 +559,7 @@ async fn dispatch(cmd: Commands) -> i32 {
     match cmd {
         Commands::Probe { docker } => {
             let info = probe().await;
+            let bw = probe_bandwidth_profile(&info);
             let site_val = starter_site(&info, docker);
             match serde_yaml_ng::to_string(&site_val) {
                 Ok(y) => print!("{y}"),
@@ -541,6 +571,7 @@ async fn dispatch(cmd: Commands) -> i32 {
             if let Ok(j) = serde_json::to_string(&info) {
                 eprintln!("# detected: {j}");
             }
+            eprintln!("# bandwidth: {}", bw.summary());
             0
         }
         Commands::Up {
@@ -597,20 +628,26 @@ async fn dispatch(cmd: Commands) -> i32 {
                 name,
                 host,
                 backend,
+                engine,
                 model_id,
                 memory_gb,
                 context,
                 model_file,
+                quant,
+                tier,
                 embedding,
                 cluster,
             } => cmd_model_add(
                 &name,
-                &host,
-                &backend,
+                host.as_deref(),
+                backend.as_deref(),
+                engine.as_deref(),
                 model_id.as_deref().unwrap_or(&name),
                 memory_gb,
                 context,
                 model_file.as_deref(),
+                quant.as_deref(),
+                tier.as_deref(),
                 embedding,
                 cluster,
             ),
@@ -630,6 +667,10 @@ async fn dispatch(cmd: Commands) -> i32 {
                 command,
                 port,
                 readiness_path,
+                chip,
+                gpu,
+                memory_bandwidth_gbps,
+                hardware_profile,
                 cluster,
             } => cmd_host_add(
                 &name,
@@ -644,6 +685,10 @@ async fn dispatch(cmd: Commands) -> i32 {
                 command.as_deref(),
                 port,
                 readiness_path.as_deref(),
+                chip.as_deref(),
+                gpu.as_deref(),
+                memory_bandwidth_gbps,
+                hardware_profile.as_deref(),
                 cluster,
             ),
         },
@@ -977,8 +1022,27 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
             }
             let r = RouterService::new(cfg, litellm, 4000);
-            let result = r.route(&prompt).await;
+            let mut result = r.route(&prompt).await;
+            let stats = load_persisted_stats();
+            let priors = day1_tps_priors(&s, stats.as_ref(), DEFAULT_MIN_MEASURED_SAMPLES);
+            let routed_model = result
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("None")
+                .to_string();
+            let model_priors: Vec<&ModelTpsPrior> = priors
+                .iter()
+                .filter(|p| p.model == routed_model)
+                .collect();
             if json {
+                if !model_priors.is_empty() {
+                    if let Some(obj) = result.as_object_mut() {
+                        obj.insert(
+                            "tps_priors".into(),
+                            serde_json::to_value(&model_priors).unwrap_or(Value::Null),
+                        );
+                    }
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
@@ -992,18 +1056,17 @@ async fn dispatch(cmd: Commands) -> i32 {
                     "extreme" => "\x1b[31m",
                     _ => "",
                 };
-                let model = result
-                    .get("model")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("None");
                 let preflight = result
                     .get("preflight")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
                 let wait_ms = result.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
                 println!("mode:      {color}{tier}\x1b[0m");
-                println!("model:     {model}");
+                println!("model:     {routed_model}");
                 println!("preflight: {preflight} · {wait_ms}ms");
+                for p in &model_priors {
+                    println!("prior:     {}/{} · {}", p.host, p.backend, p.summary);
+                }
                 if let Some(fbs) = result.get("fallbacks").and_then(|v| v.as_array()) {
                     if !fbs.is_empty() {
                         let list: Vec<&str> = fbs.iter().filter_map(|v| v.as_str()).collect();
@@ -1561,6 +1624,12 @@ async fn cmd_status(explicit: Option<PathBuf>, json_out: bool) -> i32 {
         _ => None,
     };
 
+    let stats = load_persisted_stats();
+    let tps_priors = load_site(&cluster)
+        .ok()
+        .map(|s| day1_tps_priors(&s, stats.as_ref(), DEFAULT_MIN_MEASURED_SAMPLES))
+        .unwrap_or_default();
+
     if json_out {
         let mut children = serde_json::Map::new();
         for (name, info) in &state.children {
@@ -1578,6 +1647,7 @@ async fn cmd_status(explicit: Option<PathBuf>, json_out: bool) -> i32 {
             "cluster": state.cluster,
             "children": Value::Object(children),
             "controller": ctl,
+            "tps_priors": tps_priors,
         });
         if let Ok(text) = serde_json::to_string_pretty(&out) {
             println!("{text}");
@@ -1654,6 +1724,12 @@ async fn cmd_status(explicit: Option<PathBuf>, json_out: bool) -> i32 {
         }
         None => {
             println!("  controller state unavailable (is the stack up? run `cuttle up`)");
+        }
+    }
+    if !tps_priors.is_empty() {
+        println!("  throughput priors:");
+        for p in &tps_priors {
+            println!("    {:<20} {}/{:<12} {}", p.model, p.host, p.backend, p.summary);
         }
     }
     0
@@ -1915,6 +1991,29 @@ fn print_change(change: Change, apply: Apply) {
     );
 }
 
+fn telemetry_samples_for_fit(stats: Option<&PersistedStats>) -> Vec<MeasuredSample> {
+    let Some(stats) = stats else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (model, nodes) in &stats.models {
+        for (node, ns) in nodes {
+            if let Some(tps) = ns.avg_tps() {
+                if let Some((host, engine)) = node.split_once('/') {
+                    out.push(MeasuredSample {
+                        host: host.to_string(),
+                        engine: engine.to_string(),
+                        model: model.clone(),
+                        tok_s: tps,
+                        samples: ns.requests as u32,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_host_add(
     name: &str,
@@ -1929,6 +2028,10 @@ fn cmd_host_add(
     command: Option<&str>,
     port: Option<u64>,
     readiness_path: Option<&str>,
+    chip: Option<&str>,
+    gpu: Option<&str>,
+    memory_bandwidth_gbps: Option<f64>,
+    hardware_profile: Option<&str>,
     explicit: Option<PathBuf>,
 ) -> i32 {
     let path = match site_or_default(explicit) {
@@ -1966,7 +2069,27 @@ fn cmd_host_add(
         port,
         readiness_path,
     ) {
-        Ok(change) => {
+        Ok(mut change) => {
+            if chip.is_some()
+                || gpu.is_some()
+                || memory_bandwidth_gbps.is_some()
+                || hardware_profile.is_some()
+            {
+                match set_host_hardware(
+                    &path,
+                    name,
+                    chip,
+                    gpu,
+                    memory_bandwidth_gbps,
+                    hardware_profile,
+                ) {
+                    Ok(hw_change) => change.summary = format!("{}; {}", change.summary, hw_change.summary),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                }
+            }
             print_change(change, Apply::Restart);
             0
         }
@@ -1980,12 +2103,15 @@ fn cmd_host_add(
 #[allow(clippy::too_many_arguments)]
 fn cmd_model_add(
     name: &str,
-    host: &str,
-    backend: &str,
+    host: Option<&str>,
+    backend: Option<&str>,
+    engine: Option<&str>,
     model_id: &str,
     memory_gb: Option<f64>,
     context: Option<u64>,
     model_file: Option<&str>,
+    quant: Option<&str>,
+    tier: Option<&str>,
     embedding: bool,
     explicit: Option<PathBuf>,
 ) -> i32 {
@@ -1996,11 +2122,156 @@ fn cmd_model_add(
             return 1;
         }
     };
+    let site = match load_and_validate(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let stats = load_persisted_stats();
+    let measured_samples = telemetry_samples_for_fit(stats.as_ref());
+    let engine_override = engine.or(backend).map(ToString::to_string);
+    let req = EngineSelectionRequest {
+        model_query: model_id.to_string(),
+        explicit_model: None,
+        gguf_path: model_file.map(PathBuf::from).filter(|p| p.exists()),
+        model_override: None,
+        available_engines: Vec::new(),
+        engine_override: engine_override.clone(),
+        context: context.and_then(|c| u32::try_from(c).ok()),
+        quant_override: quant.map(ToString::to_string),
+        measured_samples,
+        min_measured_samples: Some(DEFAULT_MIN_MEASURED_SAMPLES),
+    };
+
+    let (chosen_host, chosen_backend, inferred_mem, suggested_cluster_tier) = match host {
+        Some(h) => {
+            let Some(host_spec) = host_spec_from_site(&site, h) else {
+                eprintln!("error: unknown host '{h}' in {}", path.display());
+                return 1;
+            };
+            if let Some(ref ov) = engine_override {
+                // Explicit `--engine` or `--backend`: honor override and print source/estimate if available.
+                match rank_engines(&host_spec, &req) {
+                    Ok(ranking) => {
+                        println!("{}", ranking.summary_line);
+                        if let Some(warn) = &ranking.fallback_warning {
+                            eprintln!("warning: {warn}");
+                        }
+                        let (stier, _) = suggest_initial_tier(
+                            7.0,
+                            memory_gb.unwrap_or(ranking.chosen.memory_required_gb),
+                            ranking.chosen.effective_tps.unwrap_or(40.0),
+                            host_spec.effective_ceiling_gb(),
+                        );
+                        (
+                            h.to_string(),
+                            ov.clone(),
+                            Some(ranking.chosen.memory_required_gb),
+                            Some(stier.cluster_tier_name().to_string()),
+                        )
+                    }
+                    Err(e) => {
+                        // Still allow explicit `--backend` with explicit `--memory-gb` for remote hosts.
+                        if memory_gb.is_some() {
+                            (h.to_string(), ov.clone(), memory_gb, None)
+                        } else {
+                            eprintln!("error: {e}");
+                            return 1;
+                        }
+                    }
+                }
+            } else {
+                match rank_engines(&host_spec, &req) {
+                    Ok(ranking) => {
+                        println!("{}", ranking.summary_line);
+                        let (stier, sreason) = suggest_initial_tier(
+                            7.0,
+                            ranking.chosen.memory_required_gb,
+                            ranking.chosen.effective_tps.unwrap_or(40.0),
+                            host_spec.effective_ceiling_gb(),
+                        );
+                        if !embedding {
+                            println!("suggested tier: {sreason}");
+                        }
+                        (
+                            h.to_string(),
+                            ranking.chosen.engine,
+                            Some(ranking.chosen.memory_required_gb),
+                            Some(stier.cluster_tier_name().to_string()),
+                        )
+                    }
+                    Err(refusal) => {
+                        eprintln!("error: {refusal}");
+                        return 1;
+                    }
+                }
+            }
+        }
+        None => match recommend_placement(&site, &req) {
+            Ok(rec) => match rec.recommended {
+                Some(pick) => {
+                    println!("engine {}: ~{:.0} tok/s ({})", pick.engine, pick.effective_tps, match &pick.tps_source {
+                        crate::fit::TpsSource::Measured { samples, .. } => format!("measured, n={samples}"),
+                        crate::fit::TpsSource::LlmfitEstimate { .. } => "llmfit estimate".to_string(),
+                        crate::fit::TpsSource::ManualOverride { reason } => reason.clone(),
+                    });
+                    println!("placement: {}", pick.reasoning);
+                    (
+                        pick.host,
+                        pick.engine,
+                        Some(pick.estimated_memory_gb),
+                        Some(pick.cluster_tier),
+                    )
+                }
+                None => {
+                    let skipped: Vec<String> = rec
+                        .skipped_hosts
+                        .iter()
+                        .map(|s| format!("{}: {}", s.host, s.reason))
+                        .collect();
+                    eprintln!("error: no host fits '{model_id}' ({})", skipped.join("; "));
+                    return 1;
+                }
+            },
+            Err(refusal) => {
+                eprintln!("error: {refusal}");
+                return 1;
+            }
+        },
+    };
+
+    let resolved_mem = memory_gb.or(inferred_mem);
     match add_model(
-        &path, name, host, backend, model_id, memory_gb, context, model_file, embedding,
+        &path,
+        name,
+        &chosen_host,
+        &chosen_backend,
+        model_id,
+        resolved_mem,
+        context,
+        model_file,
+        embedding,
     ) {
         Ok(change) => {
             print_change(change, Apply::Restart);
+            let target_tier = tier.map(ToString::to_string).or_else(|| {
+                if host.is_none() && !embedding {
+                    suggested_cluster_tier
+                } else {
+                    None
+                }
+            });
+            if let Some(t) = target_tier {
+                if !embedding {
+                    if let Err(e) = set_tier(&path, &t, name, true) {
+                        eprintln!("warning: could not assign tier '{t}': {e}");
+                    } else {
+                        println!("assigned tier '{t}' -> {name}");
+                    }
+                }
+            }
             0
         }
         Err(e) => {
@@ -2073,6 +2344,13 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
             return 1;
         }
     };
+    let stats = load_persisted_stats();
+    let priors = day1_tps_priors(&site, stats.as_ref(), DEFAULT_MIN_MEASURED_SAMPLES);
+    let prior_map: std::collections::HashMap<(String, String, String), &ModelTpsPrior> = priors
+        .iter()
+        .map(|p| ((p.model.clone(), p.host.clone(), p.backend.clone()), p))
+        .collect();
+
     let mut out = Vec::new();
     if let Some(models) = site.models_map() {
         for (key, value) in models {
@@ -2089,11 +2367,35 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
                 .and_then(|v| v.as_f64());
             let mut placements = Vec::new();
             for p in site.placements(name) {
+                let h = p.get(serde_yaml_ng::Value::from("host")).and_then(|v| v.as_str());
+                let b = p.get(serde_yaml_ng::Value::from("backend")).and_then(|v| v.as_str());
+                let mid = p.get(serde_yaml_ng::Value::from("model_id")).and_then(|v| v.as_str());
+                let prior = h.zip(b).and_then(|(hn, bn)| {
+                    prior_map.get(&(name.to_string(), hn.to_string(), bn.to_string())).copied()
+                });
+                let (estimated_tps, tps_source, tps_summary) = match prior.map(|pr| &pr.status) {
+                    Some(TpsPriorStatus::Measured { tps, samples, .. }) => {
+                        (Some(*tps), Some(format!("measured, n={samples}")), prior.map(|p| p.summary.clone()))
+                    }
+                    Some(TpsPriorStatus::Estimated { tps, .. }) => {
+                        (Some(*tps), Some("llmfit".to_string()), prior.map(|p| p.summary.clone()))
+                    }
+                    Some(TpsPriorStatus::SkippedFallback { reason }) => {
+                        (None, Some(format!("skipped_fallback: {reason}")), prior.map(|p| p.summary.clone()))
+                    }
+                    Some(TpsPriorStatus::Unavailable { reason }) => {
+                        (None, Some(format!("unavailable: {reason}")), prior.map(|p| p.summary.clone()))
+                    }
+                    None => (None, None, None),
+                };
                 placements.push(serde_json::json!({
-                    "host": p.get(serde_yaml_ng::Value::from("host")).and_then(|v| v.as_str()),
-                    "backend": p.get(serde_yaml_ng::Value::from("backend")).and_then(|v| v.as_str()),
-                    "model_id": p.get(serde_yaml_ng::Value::from("model_id")).and_then(|v| v.as_str()),
+                    "host": h,
+                    "backend": b,
+                    "model_id": mid,
                     "context": p.get(serde_yaml_ng::Value::from("context")).and_then(|v| v.as_u64()),
+                    "estimated_tps": estimated_tps,
+                    "tps_source": tps_source,
+                    "tps_summary": tps_summary,
                 }));
             }
             out.push(serde_json::json!({
@@ -2192,12 +2494,16 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
             .map(|a| {
                 a.iter()
                     .filter_map(|p| {
-                        Some(format!(
+                        let base = format!(
                             "{}/{}:{}",
                             p["host"].as_str()?,
                             p["backend"].as_str()?,
                             p["model_id"].as_str().unwrap_or("?")
-                        ))
+                        );
+                        match p["tps_summary"].as_str() {
+                            Some(summary) => Some(format!("{base} [{summary}]")),
+                            None => Some(base),
+                        }
                     })
                     .collect()
             })

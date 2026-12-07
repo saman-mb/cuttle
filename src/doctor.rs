@@ -136,9 +136,85 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     }
 
     rows.extend(local_only_rows(site, &client).await);
+    rows.extend(fit_guard_and_audit_rows(site));
 
     let all_ok = rows.iter().all(|r| r.ok);
     (rows, all_ok)
+}
+
+/// Report per-host bandwidth verification (enforcing the fallback gate),
+/// pre-flight memory + KV-cache + warm-standby capacity guards, and
+/// `audit_fleet` upgrade suggestions.
+fn fit_guard_and_audit_rows(site: &Site) -> Vec<DoctorRow> {
+    let mut out = Vec::new();
+    let hosts = crate::fit::cluster_hosts_from_site(site);
+    for host in &hosts {
+        let bw = crate::fit::resolve_host_bandwidth(host);
+        out.push(DoctorRow {
+            name: format!("{} bandwidth", host.name),
+            ok: bw.verified && !bw.is_fallback,
+            detail: bw.summary(),
+        });
+    }
+
+    if !hosts.is_empty() {
+        let preflight = crate::fit::preflight_check_site(site, None);
+        if preflight.errors.is_empty() {
+            let detail = if preflight.warnings.is_empty() {
+                format!(
+                    "{} placement(s) fit host memory + KV-cache ceilings",
+                    preflight.placements.len()
+                )
+            } else {
+                preflight.warnings.join("; ")
+            };
+            out.push(DoctorRow {
+                name: "preflight memory/KV".to_string(),
+                ok: true,
+                detail,
+            });
+        } else {
+            for err in &preflight.errors {
+                out.push(DoctorRow {
+                    name: "preflight memory/KV".to_string(),
+                    ok: false,
+                    detail: err.clone(),
+                });
+            }
+        }
+        for sb in &preflight.standby_budgets {
+            if sb.ok {
+                out.push(DoctorRow {
+                    name: format!("{} warm-standby", sb.host),
+                    ok: true,
+                    detail: sb.reason.clone(),
+                });
+            }
+        }
+
+        let audit = crate::fit::audit_fleet(site);
+        for skip in &audit.skipped_hosts {
+            if skip.is_fallback_bandwidth {
+                out.push(DoctorRow {
+                    name: format!("{} fleet audit", skip.host),
+                    ok: true,
+                    detail: format!("skipped (fallback bandwidth): {}", skip.reason),
+                });
+            }
+        }
+        for s in &audit.suggestions {
+            out.push(DoctorRow {
+                name: format!("{}/{} upgrade", s.host, s.current_model),
+                ok: true,
+                detail: format!(
+                    "consider {} ({}) — {}",
+                    s.candidate_name, s.candidate_params, s.reason
+                ),
+            });
+        }
+    }
+
+    out
 }
 
 /// When local-only is on, audit that the guarantee actually holds: the

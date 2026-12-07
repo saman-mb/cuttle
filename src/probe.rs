@@ -248,6 +248,10 @@ fn docker_base(base: &str) -> String {
         .replace("localhost", "host.docker.internal")
 }
 
+pub fn probe_bandwidth_profile(info: &ProbeInfo) -> crate::fit::HostBandwidth {
+    crate::fit::resolve_local_bandwidth(&info.chip, None, info.memory_gb)
+}
+
 pub fn starter_site(info: &ProbeInfo, docker: bool) -> Value {
     let mut host_backend = Map::new();
     for (name, base) in &info.backends {
@@ -367,17 +371,26 @@ pub fn starter_site(info: &ProbeInfo, docker: bool) -> Value {
     } else {
         32.0
     };
+    let bw = probe_bandwidth_profile(info);
+    let mut primary_host = Map::new();
+    primary_host.insert("os".into(), json!(info.os));
+    primary_host.insert("chip".into(), json!(info.chip));
+    primary_host.insert("memory_gb".into(), json!(mem));
+    if bw.verified && !bw.is_fallback {
+        if let Some(gbps) = bw.gbps {
+            primary_host.insert("memory_bandwidth_gbps".into(), json!(gbps));
+        }
+        if let Some(ref prof) = bw.hardware_profile {
+            primary_host.insert("hardware_profile".into(), json!(prof));
+        }
+    }
+    primary_host.insert("backend".into(), Value::Object(host_backend));
 
     json!({
         "version": 2,
         "name": "my-cluster",
         "hosts": {
-            "primary": {
-                "os": info.os,
-                "chip": info.chip,
-                "memory_gb": mem,
-                "backend": Value::Object(host_backend),
-            }
+            "primary": Value::Object(primary_host)
         },
         "models": Value::Object(models),
         "routing": {

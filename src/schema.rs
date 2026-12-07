@@ -218,6 +218,29 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                     _ => errors.push(format!("hosts.{h_name}.ceiling_gb: must be > 0")),
                 }
             }
+            if let Some(bw_val) = h_map.get(Value::from("memory_bandwidth_gbps")) {
+                match bw_val.as_f64() {
+                    Some(bw) if bw.is_finite() && bw > 0.0 => {}
+                    _ => errors.push(format!(
+                        "hosts.{h_name}.memory_bandwidth_gbps: must be a finite number > 0"
+                    )),
+                }
+            }
+            for str_field in ["hardware_profile", "chip", "gpu"] {
+                if let Some(val) = h_map.get(Value::from(str_field)) {
+                    match val.as_str() {
+                        Some(s) if !s.trim().is_empty() => {}
+                        _ => errors.push(format!(
+                            "hosts.{h_name}.{str_field}: must be a non-empty string"
+                        )),
+                    }
+                }
+            }
+            if let Some(um_val) = h_map.get(Value::from("unified_memory")) {
+                if !um_val.is_bool() {
+                    errors.push(format!("hosts.{h_name}.unified_memory: must be a boolean"));
+                }
+            }
             if let Some(labels) = h_map.get(Value::from("labels")) {
                 match labels.as_mapping() {
                     None => errors.push(format!("hosts.{h_name}.labels: must be an object")),
@@ -281,6 +304,13 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                 match mem_val.as_f64() {
                     Some(x) if x > 0.0 => {}
                     _ => errors.push(format!("models.{m_name}.memory_gb: must be > 0")),
+                }
+            }
+            for flag_key in ["warm_standby", "standby"] {
+                if let Some(flag_val) = m_map.get(Value::from(flag_key)) {
+                    if !flag_val.is_bool() {
+                        errors.push(format!("models.{m_name}.{flag_key}: must be a boolean"));
+                    }
                 }
             }
             if let Some(cp_val) = m_map.get(Value::from("cloud_params")) {
@@ -544,6 +574,62 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                         }
                     }
                 }
+            }
+        }
+    }
+    if let Some(policy) = routing
+        .get(Value::from("policy"))
+        .and_then(|v| v.as_mapping())
+    {
+        for key in ["warm_standby", "standby"] {
+            let Some(ws) = policy.get(Value::from(key)) else {
+                continue;
+            };
+            if let Some(seq) = ws.as_sequence() {
+                for (idx, item) in seq.iter().enumerate() {
+                    match item.as_str() {
+                        Some(m) if model_names.contains(m) => {}
+                        Some(m) => errors.push(format!(
+                            "routing.policy.{key}[{idx}]: unknown model '{m}'"
+                        )),
+                        None => errors.push(format!(
+                            "routing.policy.{key}[{idx}]: must be a string"
+                        )),
+                    }
+                }
+            } else if let Some(map) = ws.as_mapping() {
+                if let Some(budget) = map.get(Value::from("budget_gb")) {
+                    match budget.as_f64() {
+                        Some(b) if b.is_finite() && b > 0.0 => {}
+                        _ => errors.push(format!(
+                            "routing.policy.{key}.budget_gb: must be a finite number > 0"
+                        )),
+                    }
+                }
+                if let Some(models_val) = map.get(Value::from("models")) {
+                    match models_val.as_sequence() {
+                        None => errors.push(format!(
+                            "routing.policy.{key}.models: must be an array"
+                        )),
+                        Some(seq) => {
+                            for (idx, item) in seq.iter().enumerate() {
+                                match item.as_str() {
+                                    Some(m) if model_names.contains(m) => {}
+                                    Some(m) => errors.push(format!(
+                                        "routing.policy.{key}.models[{idx}]: unknown model '{m}'"
+                                    )),
+                                    None => errors.push(format!(
+                                        "routing.policy.{key}.models[{idx}]: must be a string"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                errors.push(format!(
+                    "routing.policy.{key}: must be an array or object"
+                ));
             }
         }
     }
