@@ -846,6 +846,12 @@ fn extract_usage(val: &Value) -> Option<UsageCounts> {
     })
 }
 
+pub fn load_persisted_stats() -> Option<PersistedStats> {
+    let path = resolve_stats_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<PersistedStats>(&text).ok()
+}
+
 fn resolve_stats_path() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("CUTTLE_STATS_PATH") {
         let trimmed = v.trim();

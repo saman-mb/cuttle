@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod dashboard;
 pub mod doctor;
 pub mod engines;
+pub mod fit;
 pub mod harness;
 pub mod model_get;
 pub mod nodes;

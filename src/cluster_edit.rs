@@ -145,6 +145,13 @@ fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
             errors.join("\n  ")
         ));
     }
+    let preflight = crate::fit::preflight_check_site(&site, None);
+    if !preflight.ok {
+        return Err(anyhow!(
+            "refusing to write — pre-flight capacity check failed:\n  {}",
+            preflight.errors.join("\n  ")
+        ));
+    }
 
     let text = serde_yaml_ng::to_string(&raw)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -273,6 +280,40 @@ pub fn add_host(
         raw,
         format!("host {name} → {backend} at {gateway}"),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_host_hardware(
+    path: &Path,
+    name: &str,
+    chip: Option<&str>,
+    gpu: Option<&str>,
+    memory_bandwidth_gbps: Option<f64>,
+    hardware_profile: Option<&str>,
+) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
+    let mut raw = read_raw(path)?;
+    let root = raw
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
+    let hosts = map_entry(root, "hosts")?;
+    let host = hosts
+        .get_mut(Value::from(name))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown host '{name}'"))?;
+    if let Some(c) = chip.filter(|s| !s.trim().is_empty()) {
+        host.insert(Value::from("chip"), Value::from(c));
+    }
+    if let Some(g) = gpu.filter(|s| !s.trim().is_empty()) {
+        host.insert(Value::from("gpu"), Value::from(g));
+    }
+    if let Some(bw) = memory_bandwidth_gbps {
+        host.insert(Value::from("memory_bandwidth_gbps"), Value::from(bw));
+    }
+    if let Some(prof) = hardware_profile.filter(|s| !s.trim().is_empty()) {
+        host.insert(Value::from("hardware_profile"), Value::from(prof));
+    }
+    commit(path, raw, format!("host {name} hardware metadata updated"))
 }
 
 #[allow(clippy::too_many_arguments)]
