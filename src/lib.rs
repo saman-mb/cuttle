@@ -8,6 +8,7 @@ pub mod dashboard;
 pub mod doctor;
 pub mod engines;
 pub mod harness;
+pub mod netcheck;
 pub mod nodes;
 pub mod probe;
 pub mod proc;

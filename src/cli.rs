@@ -21,6 +21,7 @@ use crate::dashboard::run_dashboard_with_hook;
 use crate::doctor::{print_report, run_doctor};
 use crate::engines::{install_llama_cpp, supervised_command};
 use crate::harness::{install_pi, uninstall_pi};
+use crate::netcheck;
 use crate::nodes::{issue_join_token, remove_node};
 use crate::probe::{probe, starter_site};
 use crate::render::render_all;
@@ -159,6 +160,23 @@ pub enum Commands {
     },
     /// Check gateway and backend health
     Doctor { site: Option<PathBuf> },
+    /// Diagnose why a cluster peer or port is unreachable in plain language
+    Netcheck {
+        /// Target host, IP, host:port, or URL (omit to check configured cluster hosts or enrolled coordinator)
+        target: Option<String>,
+        /// Port to check when target omits a port (default: 8099)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Path to cluster.yaml when checking configured hosts
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        /// Per-probe timeout in milliseconds
+        #[arg(long, default_value_t = netcheck::DEFAULT_TIMEOUT_MS)]
+        timeout_ms: u64,
+        /// Machine-readable JSON output for agents and scripts
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the lifecycle controller (normally started by cuttled)
     Controller {
         #[arg(long)]
@@ -924,6 +942,13 @@ async fn dispatch(cmd: Commands) -> i32 {
             print_report(&rows);
             if ok { 0 } else { 1 }
         }
+        Commands::Netcheck {
+            target,
+            port,
+            cluster,
+            timeout_ms,
+            json,
+        } => cmd_netcheck(target, port, cluster, timeout_ms, json).await,
         Commands::Controller {
             site,
             config,
@@ -2528,6 +2553,47 @@ fn site_or_default(explicit: Option<PathBuf>) -> Result<PathBuf, String> {    ex
             default_cluster_path().display()
         )
     })
+}
+
+async fn cmd_netcheck(
+    target: Option<String>,
+    port: Option<u16>,
+    cluster: Option<PathBuf>,
+    timeout_ms: u64,
+    json_out: bool,
+) -> i32 {
+    let timeout = Duration::from_millis(timeout_ms.max(100));
+    let targets = if let Some(raw) = target {
+        match netcheck::parse_target(&raw, port, None) {
+            Ok(t) => vec![t],
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    } else if let Some(cluster_path) = cluster {
+        let site = match load_site(&cluster_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
+        netcheck::targets_from_site(&site)
+    } else {
+        let site = resolve_cluster_path().and_then(|p| load_site(&p).ok());
+        netcheck::discover_default_targets(site.as_ref())
+    };
+
+    let report = netcheck::run_netcheck(&targets, timeout).await;
+    if json_out {
+        if let Ok(text) = serde_json::to_string_pretty(&report) {
+            println!("{text}");
+        }
+    } else {
+        netcheck::print_report(&report);
+    }
+    if report.ok { 0 } else { 1 }
 }
 
 fn print_no_engines() {
