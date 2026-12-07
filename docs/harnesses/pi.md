@@ -1,5 +1,8 @@
 # Pi harness integration
 
+Part of [cuttle harness integrations](README.md) (Claude Code, Codex, OpenCode,
+and Pi).
+
 `cuttle harness install pi` wires Pi to the cuttle gateway: a virtual
 `cuttle/auto` model whose routing decisions come from the cuttle router
 (`model: "auto"`), with session stickiness so tool continuations keep the
@@ -10,8 +13,10 @@ All policy lives in `cluster.yaml`; the extension itself is static.
 ## Install
 
 ```bash
-cuttle harness install pi --site cluster.yaml
+cuttle harness install pi
 ```
+
+Pass `--site <path>` only if your `cluster.yaml` is outside normal resolution.
 
 Idempotent. It backs up `cuttle-router.ts`, `models.json`, and `settings.json`
 before rewriting them (`*.bak-<timestamp>`), and writes:

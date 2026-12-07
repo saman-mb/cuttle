@@ -10,9 +10,10 @@ Diagnose with the CLI, change nothing until you know the cause.
 ## Evidence first
 
 ```bash
-cuttle status --json     # children, ports, controller state
+cuttle status --json     # hosts, children, ports, controller state (works from coordinator or worker)
 cuttle doctor            # gateway, every backend, declared vs actual context
-cuttle model list        # what is configured, where it should run
+cuttle netcheck          # plain-language network diagnosis + one concrete fix per failure
+cuttle model list        # what is configured, where it should run (re-probes enrolled nodes)
 cuttle top --plain       # loaded models, memory, supervised pids
 ```
 
@@ -27,8 +28,14 @@ never restart blindly.
 - **Port 4000 / 4001 / 8099 in use.** Another server owns it. Change
   `gateway.port`, `litellm_port` or `controller_port`, then `cuttle up`.
   Do not kill the other process.
-- **A backend is unreachable.** Start that engine. Supervised backends show
-  `on demand` and start on first use — that is correct, not an error.
+- **A backend is unreachable.** Start that engine, or run `cuttle netcheck` to
+  see whether the failure is a missing route, different subnet / AP isolation,
+  a firewall refusing the port, Tailscale down, or DNS. Supervised backends
+  show `on demand` and start on first use — that is correct, not an error.
+- **Engine started on a worker after join is missing.** Run `cuttle node probe`
+  or `cuttle model list` — enrolled nodes are re-probed automatically
+  (including non-default/odd ports). Ensure the worker agent is running via
+  `cuttle agent service status`.
 - **`doctor` reports an engine context smaller than declared.** The model will
   reject real prompts. Unload it (`cuttle model unload <name>`), raise the
   engine's context to match the placement, then `cuttle model load <name>`.
@@ -50,11 +57,21 @@ never restart blindly.
 - **Routing keeps switching models.** Check that a solo model's fallbacks are
   cloud-only (rendered that way by `cuttle up`) and that `num_retries` is not
   raised. A cold load plus a retry is a swap storm.
-- **Enrollment fails.** The join token is single-use, expires in 10 minutes,
-  and the coordinator must be able to dial the agent back. Ensure `cuttle
-  agent run --token <t>` is live on the node, then issue a fresh token with
-  `cuttle node add`. Check the two machines share a network; use the
-  tailscale or `.local` address if the raw IP is wrong.
+- **Enrollment fails (`cuttle join`).** First run `cuttle netcheck` (or
+  `cuttle netcheck <coordinator-host>`) — it names the exact cause (no default
+  route, different subnet / AP isolation, firewall refusing port, Tailscale
+  down, or DNS) with one concrete fix. The pairing code is single-use and
+  expires in 10 minutes: issue a fresh one with `cuttle node add`, then run
+  `cuttle join <CODE>` (pass `--coordinator <url>` only if discovery cannot
+  cross networks). After joining, ensure the agent survives logout with
+  `cuttle agent service install` and check it with `cuttle agent service status`.
+- **Worker `cuttle status` cannot reach the coordinator.** Run `cuttle netcheck`
+  on the worker (it reads the enrolled coordinator URL from
+  `~/.cuttle/agent/node.json`) and check `cuttle agent service status`.
+- **Harness cannot reach the gateway or key is rejected.** Run
+  `cuttle harness status`, verify the gateway is up (`cuttle status`), and
+  re-run `cuttle harness install` (idempotent; merges only cuttle keys and
+  verifies the gateway for Claude Code, Codex, OpenCode, and Pi).
 - **The gateway does not answer.** `cuttle status`; if children are down,
   `cuttle up`. If it is up but slow, check `cuttle top --plain` for a backend
   stuck loading.
@@ -64,9 +81,10 @@ never restart blindly.
 ## Recovery
 
 ```bash
-cuttle down          # stop children; engines keep running by design
-cuttle up            # adopt or restart; re-renders config
-cuttle daemon install    # refresh the user service after a binary upgrade
+cuttle down                   # stop children; engines keep running by design
+cuttle up                     # adopt or restart; re-renders config
+cuttle daemon install         # refresh the coordinator user service after a binary upgrade
+cuttle agent service install  # refresh the worker agent user service after a binary upgrade
 ```
 
 Never delete `cluster.yaml` to "reset" — it is the user's cluster. Back it up
