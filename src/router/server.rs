@@ -933,21 +933,75 @@ pub fn model_fits(contexts: &HashMap<String, u64>, model: &str, need: u64) -> bo
 
 pub fn extract_last_user(messages: &[Value]) -> String {    for m in messages.iter().rev() {
         if m.get("role").and_then(|v| v.as_str()) == Some("user") {
-            match m.get("content") {
-                Some(Value::String(s)) => return s.clone(),
-                Some(Value::Array(arr)) => {
-                    let parts: Vec<&str> = arr
-                        .iter()
-                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
-                        .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-                        .collect();
-                    return parts.join(" ");
-                }
-                _ => return String::new(),
-            }
+            return message_text(m.get("content"));
         }
     }
     String::new()
+}
+
+/// Text of one message's content, flattened from multimodal parts. Never panics;
+/// non-text parts (images, tool blobs) are skipped.
+fn message_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<&str>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// Issue #40: the classifier sees the conversation, not just the last prompt:
+/// system (truncated) + first user turn + last assistant turn + last user turn,
+/// capped at ~2k tokens (~8k chars). Text-only; empty for empty input.
+/// Issue #40: the auto path classifies on the bounded transcript when messages
+/// are present, falling back to the last user message for prompt-only callers.
+fn classify_prompt(messages: &[Value]) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    build_classify_context(messages)
+}
+
+fn msg_role(m: &Value) -> Option<&str> {
+    m.get("role").and_then(|v| v.as_str())
+}
+
+pub fn build_classify_context(messages: &[Value]) -> String {
+    const MAX_CHARS: usize = 8_000;
+    let mut parts: Vec<(String, String)> = Vec::new();
+
+    if let Some(sys) = messages.iter().find(|m| msg_role(m) == Some("system")) {
+        let text = message_text(sys.get("content"));
+        let head: String = text.chars().take(MAX_CHARS / 4).collect();
+        parts.push(("system".into(), head));
+    }
+    if let Some(first) = messages.iter().find(|m| msg_role(m) == Some("user")) {
+        parts.push(("first user".into(), message_text(first.get("content"))));
+    }
+    if let Some(last_asst) = messages.iter().rev().find(|m| msg_role(m) == Some("assistant")) {
+        parts.push(("last assistant".into(), message_text(last_asst.get("content"))));
+    }
+    if let Some(last_user) = messages.iter().rev().find(|m| msg_role(m) == Some("user")) {
+        parts.push(("last user".into(), message_text(last_user.get("content"))));
+    }
+
+    let mut out = String::new();
+    for (label, text) in parts {
+        if text.trim().is_empty() {
+            continue;
+        }
+        if out.chars().count() + text.chars().count() > MAX_CHARS {
+            let room = MAX_CHARS.saturating_sub(out.chars().count());
+            out.push_str(&format!("\n{label}: {}", text.chars().take(room).collect::<String>()));
+            break;
+        }
+        out.push_str(&format!("\n{label}: {text}"));
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -1264,7 +1318,7 @@ async fn handle_chat_completions(
         .get("messages")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
-    let prompt = extract_last_user(msgs);
+    let prompt = classify_prompt(msgs);
     handle_model_request(st, headers, body, "/v1/chat/completions", prompt).await
 }
 
@@ -1278,7 +1332,7 @@ async fn handle_messages(
         .get("messages")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
-    let prompt = extract_last_user(msgs);
+    let prompt = classify_prompt(msgs);
     handle_model_request(st, headers, body, "/v1/messages", prompt).await
 }
 

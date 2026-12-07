@@ -742,3 +742,57 @@ async fn router_messages_and_responses_auto_route_and_forward_headers() {
     assert_eq!(resp_body["echo_model"], "small");
     assert_eq!(resp_body["authorization"], "Bearer sk-codex");
 }
+
+// --- issue #40: bounded transcript classification -------------------------
+
+#[test]
+fn build_classify_context_orders_system_first_user_last_assistant_last_user() {
+    let messages = vec![
+        json!({"role": "system", "content": "You are a terse assistant."}),
+        json!({"role": "user", "content": "refactor the controller"}),
+        json!({"role": "assistant", "content": "On it, starting with the schema."}),
+        json!({"role": "user", "content": "add tests too"}),
+        json!({"role": "assistant", "content": "tests added"}),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let ctx = cuttle::router::server::build_classify_context(&messages);
+    let sys = ctx.find("You are a terse assistant.").expect("system in ctx");
+    let first = ctx.find("refactor the controller").expect("first user in ctx");
+    let last_user = ctx.rfind("continue").expect("last user in ctx");
+    let last_assist = ctx.rfind("tests added").expect("last assistant in ctx");
+    assert!(sys < first && first < last_assist && last_assist < last_user,
+        "ordering wrong: sys={sys} first={first} last_assist={last_assist} last_user={last_user}\n{ctx}");
+    // The interrupted first assistant turn must not appear.
+    assert!(ctx.find("starting with the schema").is_none());
+}
+
+#[test]
+fn build_classify_context_truncates_long_system_prompt() {
+    let long = "S".repeat(20_000);
+    let messages = vec![
+        json!({"role": "system", "content": long}),
+        json!({"role": "user", "content": "hello"}),
+    ];
+    let ctx = cuttle::router::server::build_classify_context(&messages);
+    assert!(ctx.chars().count() <= 8_192, "ctx too long: {} chars", ctx.chars().count());
+    assert!(ctx.contains("hello"));
+}
+
+#[test]
+fn build_classify_context_extracts_text_from_multimodal_parts() {
+    let messages = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look at this diagram"},
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+        ],
+    })];
+    let ctx = cuttle::router::server::build_classify_context(&messages);
+    assert!(ctx.contains("look at this diagram"));
+    assert!(!ctx.contains("AAAA"));
+}
+
+#[test]
+fn build_classify_context_empty_input_returns_empty() {
+    assert_eq!(cuttle::router::server::build_classify_context(&[]), "");
+}
