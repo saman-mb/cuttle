@@ -6,7 +6,10 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::agent::{join as agent_join, run_agent, save_slice};
+use crate::agent::{
+    advertise_url as agent_advertise_url, join as agent_join, load_enrollment_for_status,
+    run_agent, save_node_enrollment, save_slice, NodeEnrollment,
+};
 use crate::controller::{build_config, run_server, Controller};
 use crate::cluster_edit::{
     add_host, add_model, remove_model, set_local_only, set_tier, Change,
@@ -70,13 +73,19 @@ pub enum Commands {
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
-    /// Show daemon children and backend health
+    /// Show daemon children, hosts, and backend health
     Status {
         #[arg(long)]
         cluster: Option<PathBuf>,
         /// Machine-readable output for agents and scripts
         #[arg(long)]
         json: bool,
+        /// Fetch status from the enrolled coordinator even if a local cluster.yaml exists
+        #[arg(long)]
+        remote: bool,
+        /// Fetch status from a specific coordinator URL (e.g. http://10.0.0.30:8099)
+        #[arg(long)]
+        coordinator: Option<String>,
     },
     /// Load, unload, and list models
     Model {
@@ -600,7 +609,12 @@ async fn dispatch(cmd: Commands) -> i32 {
             println!("inference engines (your model servers) are left running by design");
             0
         }
-        Commands::Status { cluster, json } => cmd_status(cluster, json).await,
+        Commands::Status {
+            cluster,
+            json,
+            remote,
+            coordinator,
+        } => cmd_status(cluster, json, remote, coordinator).await,
         Commands::Model { cmd } => match cmd {
             ModelCmd::Load {
                 name,
@@ -782,6 +796,19 @@ async fn dispatch(cmd: Commands) -> i32 {
                         .get("node")
                         .and_then(|v| v.as_str())
                         .unwrap_or(&name);
+                    let enrollment = NodeEnrollment {
+                        coordinator_url: crate::status::normalize_url(&coordinator),
+                        node_name: node_name.to_string(),
+                        agent_token: token.clone(),
+                        agent_host: "0.0.0.0".to_string(),
+                        agent_port: port,
+                        advertise_url: Some(agent_advertise_url(port)),
+                        discovery_method: Some("explicit".to_string()),
+                        joined_at: Some(chrono::Utc::now().to_rfc3339()),
+                    };
+                    if let Err(e) = save_node_enrollment(&enrollment) {
+                        eprintln!("warning: could not save ~/.cuttle/agent/node.json: {e}");
+                    }
                     println!("enrolled as {node_name} — slice saved to ~/.cuttle/agent/slice.json");
                     println!("next: run the agent service:  cuttle agent run --token {token}");
                     0
@@ -1560,128 +1587,112 @@ async fn cmd_up(
     0
 }
 
-async fn cmd_status(explicit: Option<PathBuf>, json_out: bool) -> i32 {
-    let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
-        eprintln!(
-            "error: no cluster.yaml here and none recorded.\n\
-             run from your cluster directory, or start one with: cuttle up --init"
-        );
-        return 1;
-    };
-    let daemon = Daemon::new(&cluster, None, "rendered");
-    let state = daemon.status();
-
-    let (_, controller_port, _) = cluster_ports(Some(&cluster));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .expect("status client");
-    let ctl = match client
-        .get(format!("http://127.0.0.1:{controller_port}/state"))
-        .send()
+async fn cmd_status(
+    explicit: Option<PathBuf>,
+    json_out: bool,
+    remote: bool,
+    coordinator: Option<String>,
+) -> i32 {
+    if let Some(coord_url) = coordinator {
+        let enrollment = load_enrollment_for_status();
+        let queried_from = enrollment
+            .as_ref()
+            .map(|e| e.node_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(crate::status::short_hostname);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("status client");
+        return match crate::status::fetch_coordinator_status(
+            &client,
+            &coord_url,
+            &queried_from,
+            "direct",
+        )
         .await
-    {
-        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
-        _ => None,
-    };
+        {
+            Ok(snap) => {
+                print_status(&snap, json_out);
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        };
+    }
 
-    if json_out {
-        let mut children = serde_json::Map::new();
-        for (name, info) in &state.children {
-            children.insert(
-                name.clone(),
-                serde_json::json!({
-                    "alive": info.alive,
-                    "healthy": info.healthy,
-                    "pid": info.pid,
-                    "port": info.port,
-                }),
+    if remote {
+        let Some(enrollment) = load_enrollment_for_status() else {
+            eprintln!(
+                "error: this machine is not enrolled with a coordinator (~/.cuttle/agent/node.json missing).\n\
+                 run `cuttle join <code>` to enroll, or pass --coordinator <url>"
             );
-        }
-        let out = serde_json::json!({
-            "cluster": state.cluster,
-            "children": Value::Object(children),
-            "controller": ctl,
-        });
-        if let Ok(text) = serde_json::to_string_pretty(&out) {
-            println!("{text}");
-        }
+            return 1;
+        };
+        return match crate::status::fetch_worker_status(&enrollment).await {
+            Ok(snap) => {
+                print_status(&snap, json_out);
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        };
+    }
+
+    if let Some(cluster) = explicit.or_else(resolve_cluster_path) {
+        let (_, controller_port, _) = cluster_ports(Some(&cluster));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("status client");
+        let ctl = match client
+            .get(format!("http://127.0.0.1:{controller_port}/state"))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+            _ => None,
+        };
+        let snap = crate::status::build_local_status(&cluster, ctl);
+        print_status(&snap, json_out);
         return 0;
     }
 
-    println!("cluster: {}", state.cluster);
-    let mut keys: Vec<&String> = state.children.keys().collect();
-    keys.sort();
-    for name in keys {
-        let info = &state.children[name];
-        let mark = if info.alive && info.healthy {
-            "up"
-        } else if info.alive {
-            "starting"
-        } else {
-            "down"
+    if let Some(enrollment) = load_enrollment_for_status() {
+        return match crate::status::fetch_worker_status(&enrollment).await {
+            Ok(snap) => {
+                print_status(&snap, json_out);
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
         };
-        let pid = info
-            .pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        println!(
-            "  {:<18} {:<9} pid {}  port {}",
-            name, mark, pid, info.port
-        );
     }
 
-    match ctl {
-        Some(ctl) => {
-            let backends = ctl.get("backends").and_then(|v| v.as_object());
-            let bcount = backends.map(|m| m.len()).unwrap_or(0);
-            let loaded: usize = backends
-                .map(|m| {
-                    m.values()
-                        .filter_map(|b| b.get("models").and_then(|x| x.as_array()).map(|a| a.len()))
-                        .sum()
-                })
-                .unwrap_or(0);
-            println!("  backends reporting: {bcount}, models loaded: {loaded}");
-            if let Some(bmap) = backends {
-                for (k, b) in bmap {
-                    let err = b
-                        .get("error")
-                        .filter(|v| !v.is_null())
-                        .and_then(|v| v.as_str());
-                    if let Some(e) = err {
-                        let sup = b
-                            .get("capabilities")
-                            .and_then(|c| c.get("supervise"))
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        if e.contains("refused") || e.contains("unreachable") {
-                            let note = if sup {
-                                "supervised, starts on demand"
-                            } else {
-                                "not running"
-                            };
-                            println!("    {k}: {note}");
-                        } else {
-                            println!("    {k}: unreachable ({e})");
-                        }
-                    } else {
-                        let n = b
-                            .get("models")
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.len())
-                            .unwrap_or(0);
-                        println!("    {k}: {n} loaded");
-                    }
-                }
-            }
+    eprintln!(
+        "error: no cluster.yaml here and this machine is not enrolled as a worker.\n\
+         run from your cluster directory, start one with `cuttle up --init`, or enroll with `cuttle join <code>`"
+    );
+    1
+}
+
+fn print_status(snap: &crate::status::StatusSnapshot, json_out: bool) {
+    if json_out {
+        let out = crate::status::render_status_json(snap);
+        if let Ok(text) = serde_json::to_string_pretty(&out) {
+            println!("{text}");
         }
-        None => {
-            println!("  controller state unavailable (is the stack up? run `cuttle up`)");
-        }
+    } else {
+        println!("{}", crate::status::render_status_human(snap));
     }
-    0
 }
 
 #[derive(Clone, Copy)]

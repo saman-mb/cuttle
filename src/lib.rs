@@ -16,6 +16,7 @@ pub mod render;
 pub mod router;
 pub mod schema;
 pub mod skills;
+pub mod status;
 pub mod tui;
 pub mod upgrade;
 pub mod vitals;
