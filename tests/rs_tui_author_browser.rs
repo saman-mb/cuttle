@@ -988,3 +988,55 @@ fn browser_plan_refuses_when_cluster_lacks_the_engine_backend() {
     let err = state.build_plan_for_selected().unwrap_err();
     assert!(err.contains("backend"), "unexpected error: {err}");
 }
+
+#[test]
+fn catalog_parsers_skip_non_generative_and_unsized_entries() {
+    let cache = json!({
+        "version": 4,
+        "models": [
+            {"name": "BAAI/bge-small-en-v1.5", "provider": "BAAI", "parameter_count": "33.4M", "min_vram_gb": 0.1, "format": "gguf"},
+            {"name": "cross-encoder/ms-marco-MiniLM", "parameter_count": "22.7M", "format": "gguf"},
+            {"name": "openai/whisper-large-v3", "parameter_count": "1.5B", "format": "gguf"},
+            {"name": "acme/Mystery-Model", "format": "gguf"},
+            {"name": "acme/Qwen3-8B-Instruct", "parameter_count": "8B", "format": "gguf"},
+            {"name": "acme/Mystery-Big", "min_vram_gb": 90.0, "format": "gguf"}
+        ]
+    })
+    .to_string();
+    let parsed = parse_llmfit_cache_json(&cache, "", 10);
+    let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"acme/Qwen3-8B-Instruct"), "{ids:?}");
+    assert!(ids.contains(&"acme/Mystery-Big"), "{ids:?}");
+    assert!(!ids.iter().any(|id| id.contains("bge")), "{ids:?}");
+    assert!(!ids.iter().any(|id| id.contains("whisper")), "{ids:?}");
+    assert!(!ids.contains(&"acme/Mystery-Model"), "{ids:?}");
+    let big = parsed.iter().find(|m| m.id == "acme/Mystery-Big").unwrap();
+    assert!(big.params_b > 100.0, "derived params from vram: {}", big.params_b);
+
+    let hf = json!([
+        {"id": "BAAI/bge-base-en-v1.5", "pipeline_tag": "feature-extraction", "tags": ["sentence-transformers"], "siblings": []},
+        {"id": "acme/Embed-X", "pipeline_tag": "feature-extraction", "siblings": []},
+        {"id": "acme/Llama-3-8B-Instruct", "pipeline_tag": "text-generation", "siblings": [{"rfilename": "model.Q4_K_M.gguf", "size": 5_000_000_000u64}]},
+        {"id": "acme/Unsized-Model", "pipeline_tag": "text-generation", "siblings": []}
+    ]);
+    let parsed_hf = parse_hf_hub_response(&hf);
+    assert_eq!(parsed_hf.len(), 1, "{:?}", parsed_hf.iter().map(|m| &m.id).collect::<Vec<_>>());
+    assert_eq!(parsed_hf[0].id, "acme/Llama-3-8B-Instruct");
+}
+
+#[test]
+fn browser_renders_search_error_instead_of_claiming_no_results() {
+    use cuttle::tui::browser::{render_browser_modal, BrowserState};
+    use cuttle::tui::theme::ColorDepth;
+    let mut state = BrowserState::with_hosts_and_catalog(sample_hosts(), vec![], None);
+    state.search_error = Some("Hugging Face unreachable (timed out)".into());
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    term.draw(|f| {
+        let area = f.area();
+        render_browser_modal(&state, f, area, ColorDepth::TrueColor);
+    })
+    .unwrap();
+    let txt = buffer_text(&term);
+    assert!(txt.contains("Search failed"), "{txt}");
+    assert!(txt.contains("unreachable"), "{txt}");
+}

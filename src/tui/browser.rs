@@ -320,14 +320,24 @@ pub struct HybridHfCatalogProvider;
 impl ModelCatalogProvider for HybridHfCatalogProvider {
     async fn search(&self, query: &str, client: &reqwest::Client) -> Result<Vec<CatalogModel>> {
         let mut results = search_local_llmfit_cache(query);
-        if let Ok(remote) = fetch_hf_hub_models(query, client).await {
-            let mut seen: HashSet<String> =
-                results.iter().map(|m| m.id.to_lowercase()).collect();
-            for item in remote {
-                if seen.insert(item.id.to_lowercase()) {
-                    results.push(item);
+        match fetch_hf_hub_models(query, client).await {
+            Ok(remote) => {
+                let mut seen: HashSet<String> =
+                    results.iter().map(|m| m.id.to_lowercase()).collect();
+                for item in remote {
+                    if seen.insert(item.id.to_lowercase()) {
+                        results.push(item);
+                    }
                 }
             }
+            Err(err) if results.is_empty() => {
+                // An empty list would read as "no such model"; say what actually
+                // happened instead of hiding an unreachable Hugging Face.
+                return Err(anyhow!(
+                    "Hugging Face unreachable ({err}); check the network or use a local llmfit cache"
+                ));
+            }
+            Err(_) => {}
         }
         Ok(results)
     }
@@ -1089,6 +1099,66 @@ pub fn search_local_llmfit_cache(query: &str) -> Vec<CatalogModel> {
     parse_llmfit_cache_json(&text, query, 40)
 }
 
+/// Conservative filter for the model browser: only standalone generative
+/// models are installable picks. Embedding, reranker, speech, vision-encoder
+/// and adapter repos would otherwise show up as "Perfect" fits because they
+/// are small.
+pub fn is_generative_catalog_entry(
+    id: &str,
+    pipeline_tag: Option<&str>,
+    tags: &[String],
+) -> bool {
+    const EXCLUDE: &[&str] = &[
+        "embed",
+        "bge-",
+        "e5-",
+        "gte-",
+        "cross-encoder",
+        "rerank",
+        "whisper",
+        "wav2vec",
+        "speech",
+        "-clip",
+        "clip-",
+        "vae",
+        "diffusion",
+        "stable-",
+        "sdxl",
+        "flux-",
+        "-lora",
+        "lora-",
+        "-adapter",
+        "adapter-",
+        "bert",
+        "t5",
+        "gpt2",
+        "vit-",
+        "-vit",
+        "vision-encoder",
+    ];
+    let idl = id.to_lowercase();
+    if EXCLUDE.iter().any(|p| idl.contains(p)) {
+        return false;
+    }
+    if tags.iter().any(|t| {
+        let t = t.to_lowercase();
+        t == "sentence-transformers" || t == "feature-extraction" || t == "sentence-similarity"
+    }) {
+        return false;
+    }
+    match pipeline_tag {
+        Some(p) => matches!(
+            p,
+            "text-generation"
+                | "image-text-to-text"
+                | "any-to-any"
+                | "text2text-generation"
+                | "visual-question-answering"
+        ),
+        None => true,
+    }
+}
+
 pub fn parse_llmfit_cache_json(text: &str, query: &str, limit: usize) -> Vec<CatalogModel> {
     let Ok(val) = serde_json::from_str::<JsonValue>(text) else {
         return Vec::new();
@@ -1113,6 +1183,9 @@ pub fn parse_llmfit_cache_json(text: &str, query: &str, limit: usize) -> Vec<Cat
             .unwrap_or("?")
             .to_string();
         let is_moe = m.get("is_moe").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !is_generative_catalog_entry(id, None, &[]) {
+            continue;
+        }
         if !q_lower.is_empty() {
             let matches = q_lower.split_whitespace().all(|tok| {
                 id.to_lowercase().contains(tok)
@@ -1125,10 +1198,17 @@ pub fn parse_llmfit_cache_json(text: &str, query: &str, limit: usize) -> Vec<Cat
             }
         }
         let params_raw = m.get("parameters_raw").and_then(|v| v.as_u64()).unwrap_or(0);
+        let min_vram_gb = m.get("min_vram_gb").and_then(|v| v.as_f64());
         let params_b = if params_raw > 0 {
             params_raw as f64 / 1_000_000_000.0
+        } else if let Some(p) = parse_params_b(&params_label) {
+            p
+        } else if let Some(vram) = min_vram_gb {
+            // Q4 weights need a little over their parameter count in GB.
+            (vram / 0.75).max(0.5)
         } else {
-            parse_params_b(&params_label).unwrap_or(8.0)
+            // Unknown size cannot be fitted or planned honestly; skip it.
+            continue;
         };
         let active_params_b = m
             .get("active_parameters")
@@ -1155,7 +1235,6 @@ pub fn parse_llmfit_cache_json(text: &str, query: &str, limit: usize) -> Vec<Cat
             .get("context_length")
             .and_then(|v| v.as_u64())
             .unwrap_or(32768);
-        let min_vram_gb = m.get("min_vram_gb").and_then(|v| v.as_f64());
         let release_date = m
             .get("release_date")
             .and_then(|v| v.as_str())
@@ -1236,6 +1315,10 @@ pub fn parse_hf_hub_response(json: &JsonValue) -> Vec<CatalogModel> {
             })
             .unwrap_or_default();
         let is_mlx = id.to_lowercase().contains("mlx") || tags.iter().any(|t| t == "mlx");
+        let pipeline_tag = item.get("pipeline_tag").and_then(|v| v.as_str());
+        if !is_generative_catalog_entry(id, pipeline_tag, &tags) {
+            continue;
+        }
         let is_moe = id.to_lowercase().contains("moe")
             || id.to_lowercase().contains("-a3b")
             || id.to_lowercase().contains("-a17b")
@@ -1249,8 +1332,11 @@ pub fn parse_hf_hub_response(json: &JsonValue) -> Vec<CatalogModel> {
             .unwrap_or(0);
         let params_b = if sf_total > 0 {
             sf_total as f64 / 1_000_000_000.0
+        } else if let Some(p) = parse_params_b(id) {
+            p
         } else {
-            parse_params_b(id).unwrap_or(8.0)
+            // Unknown size cannot be fitted or planned honestly; skip it.
+            continue;
         };
         let params_label = format!("{params_b:.1}B");
         let active_params_b = parse_active_params_b(id);
@@ -1856,8 +1942,15 @@ fn render_search_stage(state: &BrowserState, frame: &mut Frame, area: Rect, dept
     frame.render_widget(cand_block, body[0]);
 
     if state.candidates.is_empty() {
+        let msg = if state.searching {
+            "  Searching Hugging Face and the local llmfit cache…"
+        } else if state.search_error.is_some() {
+            "  Search failed. See the error below; retry with [Enter] or check the network."
+        } else {
+            "  No matching models found. Try a broader query (e.g. qwen, llama, moe)."
+        };
         frame.render_widget(
-            Paragraph::new("  No matching models found. Try a broader query (e.g. qwen, llama, moe).")
+            Paragraph::new(msg)
                 .style(Style::default().fg(color_or_reset(Token::Muted, depth)))
                 .wrap(Wrap { trim: false }),
             cand_inner,
@@ -2049,7 +2142,7 @@ fn render_search_stage(state: &BrowserState, frame: &mut Frame, area: Rect, dept
         frame.render_widget(Paragraph::new(dlines).wrap(Wrap { trim: false }), det_inner);
     }
 
-    let err_line = if let Some(err) = &state.error_banner {
+    let err_line = if let Some(err) = state.error_banner.as_ref().or(state.search_error.as_ref()) {
         Line::from(Span::styled(
             format!(" ✕ {err}"),
             Style::default()
