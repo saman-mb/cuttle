@@ -633,3 +633,112 @@ async fn approved_host_pins_the_deployment() {
     let body = request("small").await;
     assert_eq!(body["echo_model"], "small", "{body}");
 }
+
+#[tokio::test]
+async fn router_messages_and_responses_auto_route_and_forward_headers() {
+    let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("decisions.jsonl");
+
+    let upstream = Router::new()
+        .route(
+            "/v1/messages",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "endpoint": "messages",
+                        "echo_model": body["model"],
+                        "anthropic_version": headers.get("anthropic-version").and_then(|v| v.to_str().ok()),
+                        "anthropic_beta": headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+                        "x_api_key": headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                        "authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "endpoint": "responses",
+                        "echo_model": body["model"],
+                        "authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    })),
+                )
+            }),
+        );
+    let ul = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uport = ul.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(ul, upstream).await;
+    });
+
+    let mut cfg = router_config_fixture("", "");
+    cfg["controller_url"] = json!("http://127.0.0.1:1"); // fail_open = true
+    let _g = ENV_LOCK.lock().await;
+    std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+    let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
+    let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rport = rl.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(rl, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Claude Code: POST /v1/messages with model="auto" + Anthropic headers.
+    let msg_resp = client
+        .post(format!("http://127.0.0.1:{rport}/v1/messages"))
+        .header("Authorization", "Bearer sk-claude")
+        .header("x-api-key", "sk-x")
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "prompt-caching-2024-07-31")
+        .json(&json!({
+            "model": "auto",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "say hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        msg_resp.headers().get("x-served-model").and_then(|v| v.to_str().ok()),
+        Some("small")
+    );
+    let msg_body: Value = msg_resp.json().await.unwrap();
+    assert_eq!(msg_body["endpoint"], "messages");
+    assert_eq!(msg_body["echo_model"], "small");
+    assert_eq!(msg_body["anthropic_version"], "2023-06-01");
+    assert_eq!(msg_body["anthropic_beta"], "prompt-caching-2024-07-31");
+    assert_eq!(msg_body["x_api_key"], "sk-x");
+    assert_eq!(msg_body["authorization"], "Bearer sk-claude");
+
+    // Codex: POST /v1/responses with model="auto" + Bearer auth.
+    let resp = client
+        .post(format!("http://127.0.0.1:{rport}/v1/responses"))
+        .header("Authorization", "Bearer sk-codex")
+        .json(&json!({
+            "model": "auto",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "say hi"}]}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("x-served-model").and_then(|v| v.to_str().ok()),
+        Some("small")
+    );
+    let resp_body: Value = resp.json().await.unwrap();
+    assert_eq!(resp_body["endpoint"], "responses");
+    assert_eq!(resp_body["echo_model"], "small");
+    assert_eq!(resp_body["authorization"], "Bearer sk-codex");
+}
