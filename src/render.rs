@@ -721,6 +721,18 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                     }
                 }
             }
+            if let Some(agent_url) = opt_yaml_str(hmap, "agent_url") {
+                hobj.insert("agent_url".into(), json!(agent_url));
+                if address.is_none() {
+                    if let Some(host_part) = extract_url_host(&agent_url) {
+                        if matches!(host_part.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
+                            is_local = true;
+                        } else {
+                            address = Some(host_part);
+                        }
+                    }
+                }
+            }
             if !host_backends.is_empty() {
                 hobj.insert("backends".into(), JsonValue::Object(host_backends));
             }
