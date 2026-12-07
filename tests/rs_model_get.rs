@@ -7,12 +7,12 @@ use axum::{
     Json, Router,
 };
 use cuttle::model_get::{
-    build_install_plan_with_engine_probe, download_hf_files, download_plan_weights,
-    ensure_engine_installed, format_install_plan, hub_http_client,
+    build_install_plan, build_install_plan_with_engine_probe, download_hf_files,
+    download_plan_weights, ensure_engine_installed, format_install_plan, hub_http_client,
     init_minimal_cluster_for_plan, install_llama_cpp_no_clobber_with, load_and_verify,
-    place_and_apply, pull_ollama_model, resolve_model, search_models, ApplyOptions,
-    DownloadProgress, DownloadStatus, EngineEnsureOutcome, HubConfig, ModelFormat,
-    PlanOptions, RepoFile, TargetEngine,
+    place_and_apply, pull_ollama_model, resolve_model, resolved_from_summary, search_models,
+    ApplyOptions, DownloadProgress, DownloadStatus, EngineEnsureOutcome, GgufQuantVariant,
+    HfModelSummary, HubConfig, ModelFormat, PlanOptions, RepoFile, TargetEngine,
 };
 use cuttle::engines::{Release, ReleaseAsset};
 use cuttle::schema::load_and_validate;
@@ -1116,4 +1116,217 @@ async fn cli_model_get_preview_confirmation_and_yes_e2e() {
     assert!(search_out.status.success());
     let search_json: Value = serde_json::from_slice(&search_out.stdout).unwrap();
     assert!(search_json.as_array().unwrap().len() >= 2);
+}
+
+fn gguf_summary(id: &str, quant: &str, total_bytes: u64) -> HfModelSummary {
+    HfModelSummary {
+        id: id.to_string(),
+        author: Some("test".to_string()),
+        downloads: 100,
+        likes: 1,
+        tags: vec!["gguf".to_string()],
+        library_name: Some("gguf".to_string()),
+        pipeline_tag: Some("text-generation".to_string()),
+        format: ModelFormat::Gguf,
+        parameter_count: Some("14B".to_string()),
+        parameters_raw: Some(14_000_000_000),
+        is_moe: false,
+        context_length: Some(32768),
+        quant_variants: vec![GgufQuantVariant {
+            quant: quant.to_string(),
+            files: vec![RepoFile {
+                path: format!("model-{}.gguf", quant.to_lowercase()),
+                size_bytes: total_bytes,
+                sha256: None,
+            }],
+            total_bytes,
+            is_split: false,
+        }],
+        total_bytes: Some(total_bytes),
+        files: vec![],
+        release_date: None,
+        from_cache: false,
+    }
+}
+
+fn write_scoring_cluster(path: &Path, small_ceiling: f64) {
+    std::fs::write(
+        path,
+        format!(
+            r#"version: 2
+name: scoring
+gateway:
+  port: 4100
+  controller_port: 4101
+  litellm_port: 4102
+hosts:
+  small_local:
+    os: macos
+    memory_gb: 8
+    ceiling_gb: {small_ceiling}
+    backend:
+      llama_cpp:
+        kind: supervised
+        gateway_url: http://127.0.0.1:8081/v1
+        control_url: http://127.0.0.1:8081
+        command: llama-server --port 8081
+        port: 8081
+  big_remote:
+    os: linux
+    memory_gb: 128
+    ceiling_gb: 110
+    backend:
+      llama_cpp:
+        gateway_url: http://10.0.0.50:8081/v1
+        control_url: http://10.0.0.50:8081
+models:
+  existing-model:
+    memory_gb: 4
+    placements:
+      - host: small_local
+        backend: llama_cpp
+        model_id: existing-model
+routing:
+  tiers:
+    trivial: [existing-model]
+    normal: [existing-model]
+    heavy: []
+"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn host_scoring_prefers_a_fitting_host_over_a_local_one_that_cannot_hold_it() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cluster.yaml");
+    write_scoring_cluster(&path, 4.0);
+    let site = load_and_validate(&path).unwrap();
+    let summary = gguf_summary("test/Big-14B-GGUF", "Q4_K_M", 8_600_000_000);
+    let resolved = resolved_from_summary("test/Big-14B-GGUF", &summary, Some("Q4_K_M")).unwrap();
+    let cfg = HubConfig::with_base_url("http://127.0.0.1:1", tmp.path());
+    let plan = build_install_plan(
+        &cfg,
+        &resolved,
+        Some(&site),
+        &PlanOptions {
+            target_host: None,
+            engine: None,
+            model_name: None,
+            context: None,
+            tier: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.target_host, "big_remote");
+    assert!(!plan.target_host_is_local);
+
+    // When both hosts fit, locality still wins the tie.
+    write_scoring_cluster(&path, 110.0);
+    let site = load_and_validate(&path).unwrap();
+    let plan = build_install_plan(
+        &cfg,
+        &resolved,
+        Some(&site),
+        &PlanOptions {
+            target_host: None,
+            engine: None,
+            model_name: None,
+            context: None,
+            tier: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.target_host, "small_local");
+    assert!(plan.target_host_is_local);
+}
+
+#[test]
+fn plan_refuses_before_download_when_cluster_lacks_the_engine_backend() {
+    let tmp = TempDir::new().unwrap();
+    let path = sample_cluster(
+        tmp.path(),
+        "      omlx:\n        gateway_url: http://127.0.0.1:8000/v1\n        control_url: http://127.0.0.1:8000\n",
+    );
+    let site = load_and_validate(&path).unwrap();
+    let summary = gguf_summary("test/Small-1B-GGUF", "Q4_K_M", 700_000_000);
+    let resolved = resolved_from_summary("test/Small-1B-GGUF", &summary, Some("Q4_K_M")).unwrap();
+    let cfg = HubConfig::with_base_url("http://127.0.0.1:1", tmp.path());
+    let err = build_install_plan(
+        &cfg,
+        &resolved,
+        Some(&site),
+        &PlanOptions {
+            target_host: Some("studio".to_string()),
+            engine: Some(TargetEngine::LmStudio),
+            model_name: None,
+            context: None,
+            tier: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("lmstudio"), "unexpected error: {err}");
+    assert!(err.contains("cluster.yaml"), "unexpected error: {err}");
+}
+
+#[test]
+fn plan_refuses_before_download_when_the_model_exceeds_the_host_ceiling() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cluster.yaml");
+    std::fs::write(
+        &path,
+        r#"version: 2
+name: tiny
+gateway:
+  port: 4110
+  controller_port: 4111
+  litellm_port: 4112
+hosts:
+  studio:
+    os: macos
+    memory_gb: 8
+    ceiling_gb: 4
+    backend:
+      llama_cpp:
+        kind: supervised
+        gateway_url: http://127.0.0.1:8081/v1
+        control_url: http://127.0.0.1:8081
+        command: llama-server --port 8081
+        port: 8081
+models:
+  existing-model:
+    memory_gb: 2
+    placements:
+      - host: studio
+        backend: llama_cpp
+        model_id: existing-model
+routing:
+  tiers:
+    trivial: [existing-model]
+    normal: [existing-model]
+    heavy: []
+"#,
+    )
+    .unwrap();
+    let site = load_and_validate(&path).unwrap();
+    let summary = gguf_summary("test/Big-14B-GGUF", "Q4_K_M", 8_600_000_000);
+    let resolved = resolved_from_summary("test/Big-14B-GGUF", &summary, Some("Q4_K_M")).unwrap();
+    let cfg = HubConfig::with_base_url("http://127.0.0.1:1", tmp.path());
+    let err = build_install_plan(
+        &cfg,
+        &resolved,
+        Some(&site),
+        &PlanOptions {
+            target_host: Some("studio".to_string()),
+            engine: Some(TargetEngine::LlamaCpp),
+            model_name: None,
+            context: None,
+            tier: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ceiling"), "unexpected error: {err}");
 }

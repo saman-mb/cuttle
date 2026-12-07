@@ -1928,12 +1928,14 @@ fn choose_target_host(
             .map(|e| host_has_backend(site, hname, e.backend_name()))
             .unwrap_or(false);
 
+        // A host that can actually hold the model beats a local host that cannot:
+        // fitting is the primary criterion, locality only breaks ties.
         let mut score = 0i32;
+        if fits {
+            score += 200;
+        }
         if is_local {
             score += 100;
-        }
-        if fits {
-            score += 50;
         }
         if has_engine {
             score += 20;
@@ -2306,6 +2308,32 @@ where
         (None, None)
     };
 
+    // Refuse pre-download when the placement provably cannot be applied later.
+    // `place_and_apply` only auto-adds a backend for a local llama.cpp/ollama
+    // target; every other engine needs its backend to exist in cluster.yaml.
+    if let Some(site) = site {
+        let backend_present = site.host_backend(&target_host, &backend_key).is_some();
+        let auto_added = target_host_is_local
+            && matches!(engine, TargetEngine::LlamaCpp | TargetEngine::Ollama);
+        if !backend_present && !auto_added {
+            bail!(
+                "host '{target_host}' has no '{backend_key}' backend in cluster.yaml, so the \
+                 placement would fail after downloading; add the backend or pick another \
+                 host/engine"
+            );
+        }
+    }
+
+    if let Some(ceiling) = host_ceiling_gb {
+        if estimated_memory_gb > ceiling {
+            bail!(
+                "estimated memory {estimated_memory_gb:.2} GiB exceeds host '{target_host}' \
+                 ceiling {ceiling:.1} GiB; lower --context, choose a smaller quant, or pick \
+                 another host"
+            );
+        }
+    }
+
     let available_disk_bytes = if target_host_is_local {
         available_disk_bytes(&cfg.models_dir)
     } else {
@@ -2319,13 +2347,6 @@ where
                 "insufficient disk space: need {}, only {} free",
                 format_bytes(resolved.download_bytes),
                 format_bytes(avail)
-            ));
-        }
-    }
-    if let Some(ceiling) = host_ceiling_gb {
-        if estimated_memory_gb > ceiling {
-            warnings.push(format!(
-                "estimated memory {estimated_memory_gb:.2} GiB exceeds host '{target_host}' ceiling {ceiling:.1} GiB"
             ));
         }
     }
