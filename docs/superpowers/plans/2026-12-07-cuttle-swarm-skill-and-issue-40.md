@@ -24,10 +24,8 @@ skill packaging for Part B; `pi-subagents` (external, not modified) as the swarm
 
 ## Global Constraints
 
-- **Prerequisite:** `integrate/0.7-swarm` has unmerged paths (`src/agent.rs`, `src/cli.rs`,
-  `src/nodes.rs`, `src/render.rs`, `src/schema.rs`, `src/controller/runtime.rs`). Resolve the
-  merge (owner's call) or execute from a worktree off a clean ref before Task 2. Do not build on
-  a conflicted tree.
+- **Prerequisite:** none — tree is clean on `main` (the `integrate/0.7-swarm` merge was
+  resolved in 798d3ea before this plan was committed).
 - No hardcoded model ids anywhere in shipped skill content — roles bind from live cluster state
   (standing repo rule).
 - Never work around a cuttle guard (409 busy, memory ceiling). The swarm skill reports refusals.
@@ -225,9 +223,8 @@ or any `tool_calls` in history → ≥ normal, configurable `routing.agentic_flo
 
 ## Execution order
 
-1. Prerequisite: clean tree (merge resolution or worktree) — **owner decision**.
-2. Part A Tasks 1→4 (independent of Part B; shippable alone; closes #40).
-3. Part B Tasks 5→6 (needs Task 6's test to reference the committed skill dir).
+1. Part A Tasks 1→4 (independent of Part B; shippable alone; closes #40).
+2. Part B Tasks 5→6 (needs Task 6's test to reference the committed skill dir).
 
 ## Self-review
 
