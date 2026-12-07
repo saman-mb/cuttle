@@ -13,14 +13,20 @@ use crate::cluster_edit::{
 };
 use crate::daemon::{
     cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
-    service_is_current,
-    record_cluster_path, resolve_cluster_path, service_loaded, stop_service, uninstall_service,
-    Daemon,
+    port_in_use, record_cluster_path, resolve_cluster_path, service_is_current, service_loaded,
+    stop_service, uninstall_service, Daemon,
 };
 use crate::dashboard::run_dashboard_with_hook;
 use crate::doctor::{print_report, run_doctor};
 use crate::engines::{install_llama_cpp, supervised_command};
 use crate::harness::{install_pi, uninstall_pi};
+use crate::model_get::{
+    build_install_plan, check_missing_engine_guidance, download_plan_weights,
+    ensure_engine_installed, format_bytes, format_install_plan, hub_http_client,
+    init_minimal_cluster_for_plan, load_and_verify, place_and_apply, resolve_model,
+    search_models, ApplyOptions, DownloadProgress, DownloadStatus, EngineEnsureOutcome,
+    HubConfig, PlanOptions, TargetEngine,
+};
 use crate::nodes::{issue_join_token, remove_node};
 use crate::probe::{probe, starter_site};
 use crate::render::render_all;
@@ -314,6 +320,54 @@ pub enum ModelCmd {
         name: String,
         #[arg(long)]
         cluster: Option<PathBuf>,
+    },
+    /// Resolve, download, place, load, and verify a model
+    Get {
+        /// Hugging Face repo (`owner/repo`, optional `:quant`), search query, or Ollama tag
+        id: String,
+        /// Target host in cluster.yaml (defaults to best local/fitting host)
+        #[arg(long)]
+        host: Option<String>,
+        /// Target engine override (llama_cpp, llama_swap, ollama, omlx, lmstudio, vllm, mtplx)
+        #[arg(long)]
+        engine: Option<String>,
+        /// Preferred quantization (e.g. Q4_K_M, Q8_0, 4bit)
+        #[arg(long)]
+        quant: Option<String>,
+        /// Logical model name in cluster.yaml (defaults to derived slug)
+        #[arg(long)]
+        name: Option<String>,
+        /// Context window override
+        #[arg(long)]
+        context: Option<u64>,
+        /// Optional routing tier to assign (e.g. trivial, normal, heavy)
+        #[arg(long)]
+        tier: Option<String>,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Print the resolved install plan and exit without downloading or editing cluster.yaml
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip load and completion verification after placing
+        #[arg(long)]
+        no_verify: bool,
+        /// Use cached model catalogs only without contacting Hugging Face
+        #[arg(long)]
+        offline: bool,
+        /// Path to cluster.yaml
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
+    /// Search Hugging Face Hub (or offline cache) for models
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        offline: bool,
     },
 }
 
@@ -615,6 +669,42 @@ async fn dispatch(cmd: Commands) -> i32 {
                 cluster,
             ),
             ModelCmd::Remove { name, cluster } => cmd_model_remove(&name, cluster),
+            ModelCmd::Get {
+                id,
+                host,
+                engine,
+                quant,
+                name,
+                context,
+                tier,
+                yes,
+                dry_run,
+                no_verify,
+                offline,
+                cluster,
+            } => {
+                cmd_model_get(
+                    &id,
+                    host.as_deref(),
+                    engine.as_deref(),
+                    quant.as_deref(),
+                    name.as_deref(),
+                    context,
+                    tier.as_deref(),
+                    yes,
+                    dry_run,
+                    no_verify,
+                    offline,
+                    cluster,
+                )
+                .await
+            }
+            ModelCmd::Search {
+                query,
+                limit,
+                json,
+                offline,
+            } => cmd_model_search(&query, limit, json, offline).await,
         },
         Commands::Host { cmd } => match cmd {
             HostCmd::Add {
@@ -2205,6 +2295,374 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
         println!("{name:<24} {mem:<10} {}", placements.join(", "));
     }
     0
+}
+
+async fn cmd_model_search(query: &str, limit: usize, json_out: bool, offline: bool) -> i32 {
+    let cfg = HubConfig {
+        offline,
+        ..Default::default()
+    };
+    let client = match hub_http_client(&cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let results = match search_models(&client, &cfg, query, limit).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    if json_out {
+        if let Ok(text) = serde_json::to_string_pretty(&results) {
+            println!("{text}");
+        }
+        return 0;
+    }
+    if results.is_empty() {
+        println!("no models found matching '{query}'");
+        return 0;
+    }
+    for m in results {
+        let params = m.parameter_count.as_deref().unwrap_or("-");
+        let quants = if m.quant_variants.is_empty() {
+            m.total_bytes.map(format_bytes).unwrap_or_else(|| "-".into())
+        } else {
+            let names: Vec<&str> = m
+                .quant_variants
+                .iter()
+                .take(4)
+                .map(|q| q.quant.as_str())
+                .collect();
+            names.join(", ")
+        };
+        let src = if m.from_cache { " [cached]" } else { "" };
+        println!(
+            "{:<44} {:<7} {:<11} {:>7} dl  {}{src}",
+            m.id, params, m.format, m.downloads, quants
+        );
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_model_get(
+    id: &str,
+    host: Option<&str>,
+    engine: Option<&str>,
+    quant: Option<&str>,
+    name: Option<&str>,
+    context: Option<u64>,
+    tier: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+    no_verify: bool,
+    offline: bool,
+    explicit: Option<PathBuf>,
+) -> i32 {
+    use std::io::{IsTerminal, Write};
+
+    let parsed_engine = match engine.map(str::parse::<TargetEngine>).transpose() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let (cluster_path, site) = match explicit {
+        Some(path) => {
+            if !path.exists() {
+                eprintln!("error: site file not found: {}", path.display());
+                return 1;
+            }
+            match load_and_validate(&path) {
+                Ok(s) => (path, Some(s)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            }
+        }
+        None => match resolve_cluster_path() {
+            Some(path) => match load_and_validate(&path) {
+                Ok(s) => (path, Some(s)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            },
+            None => (default_cluster_path(), None),
+        },
+    };
+
+    let mut cfg = HubConfig {
+        offline,
+        ..Default::default()
+    };
+    if let (Some(s), Some(h)) = (site.as_ref(), host) {
+        if let Some(ctrl) = s
+            .host_backend(h, "ollama")
+            .and_then(|b| b.get(serde_yaml_ng::Value::from("control_url")).and_then(|v| v.as_str()))
+        {
+            cfg.ollama_api_base = ctrl.to_string();
+        }
+    }
+
+    let client = match hub_http_client(&cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let resolved = match resolve_model(&client, &cfg, id, quant, parsed_engine).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let plan_opts = PlanOptions {
+        target_host: host.map(ToString::to_string),
+        engine: parsed_engine,
+        model_name: name.map(ToString::to_string),
+        context,
+        tier: tier.map(ToString::to_string),
+    };
+    let mut plan = match build_install_plan(&cfg, &resolved, site.as_ref(), &plan_opts) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    if plan.engine == TargetEngine::Ollama {
+        if let Some(s) = site.as_ref() {
+            if let Some(ctrl) = s
+                .host_backend(&plan.target_host, "ollama")
+                .and_then(|b| b.get(serde_yaml_ng::Value::from("control_url")).and_then(|v| v.as_str()))
+            {
+                cfg.ollama_api_base = ctrl.to_string();
+            }
+        }
+    }
+
+    println!("{}", format_install_plan(&plan));
+    if site.is_none() {
+        println!(
+            "  cluster:  will create starter cluster at {}",
+            cluster_path.display()
+        );
+    }
+
+    if dry_run {
+        return 0;
+    }
+
+    // Check non-auto-installable engine guidance before prompting or downloading anything.
+    if let Some(missing) = check_missing_engine_guidance(&client, &cfg, &plan, site.as_ref()).await {
+        eprintln!("\nerror: {}", missing.guidance);
+        return 1;
+    }
+
+    if !yes {
+        print!("\nProceed with download and placement? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => {
+                eprintln!("error: confirmation required — pass --yes to proceed");
+                return 1;
+            }
+            Ok(_) => {
+                let ans = line.trim().to_ascii_lowercase();
+                if ans != "y" && ans != "yes" {
+                    println!("cancelled.");
+                    return 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("error reading confirmation: {e}");
+                return 1;
+            }
+        }
+    }
+
+    let engine_outcome = match ensure_engine_installed(&client, &cfg, &plan, site.as_ref()).await {
+        Ok(EngineEnsureOutcome::GuidanceRequired { info }) => {
+            eprintln!("\nerror: {}", info.guidance);
+            return 1;
+        }
+        Ok(other) => other,
+        Err(e) => {
+            eprintln!("\nerror: {e}");
+            return 1;
+        }
+    };
+
+    match &engine_outcome {
+        EngineEnsureOutcome::AlreadyPresent {
+            engine,
+            location,
+            path,
+        } => {
+            if let Some(p) = path {
+                println!("engine:   {engine} ready at {} ({location})", p.display());
+            } else {
+                println!("engine:   {engine} ready ({location})");
+            }
+        }
+        EngineEnsureOutcome::Installed { engine, path } => {
+            println!("engine:   installed {engine} -> {}", path.display());
+        }
+        EngineEnsureOutcome::GuidanceRequired { info } => {
+            eprintln!("error: {}", info.guidance);
+            return 1;
+        }
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
+    let is_tty = std::io::stdout().is_terminal();
+    let printer = tokio::spawn(async move {
+        let mut last_pct: Option<u64> = None;
+        while let Some(p) = rx.recv().await {
+            let pct = p
+                .downloaded_bytes
+                .saturating_mul(100)
+                .checked_div(p.total_bytes)
+                .unwrap_or(0)
+                .min(100);
+            let rate = if p.bytes_per_sec > 0.0 {
+                format!(" ({}/s)", format_bytes(p.bytes_per_sec as u64))
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "[{:>3}%] {} {} / {}{rate} [{}]",
+                pct,
+                p.file,
+                format_bytes(p.downloaded_bytes),
+                format_bytes(p.total_bytes),
+                p.status
+            );
+            if is_tty {
+                print!("\r{line:<78}");
+                let _ = std::io::stdout().flush();
+            } else if last_pct != Some(pct) || matches!(p.status, DownloadStatus::Completed | DownloadStatus::Verifying) {
+                println!("{line}");
+                last_pct = Some(pct);
+            }
+        }
+        if is_tty {
+            println!();
+        }
+    });
+
+    let download = match download_plan_weights(&client, &cfg, &plan, Some(tx)).await {
+        Ok(d) => {
+            let _ = printer.await;
+            d
+        }
+        Err(e) => {
+            let _ = printer.await;
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    println!(
+        "downloaded {} -> {}",
+        format_bytes(download.total_bytes),
+        download.dest_path.display()
+    );
+
+    let (router_port, controller_port, _) = cluster_ports(Some(&cluster_path));
+    let engine_binary = match engine_outcome {
+        EngineEnsureOutcome::Installed { path, .. } => Some(path),
+        EngineEnsureOutcome::AlreadyPresent { path, .. } => path,
+        EngineEnsureOutcome::GuidanceRequired { .. } => None,
+    };
+    let apply_opts = ApplyOptions {
+        render: true,
+        rendered_dir: None,
+        controller_url: port_in_use(controller_port)
+            .then(|| format!("http://127.0.0.1:{controller_port}")),
+        router_url: port_in_use(router_port)
+            .then(|| format!("http://127.0.0.1:{router_port}")),
+        supervised_port: None,
+        engine_binary,
+        start_supervised_if_no_controller: true,
+        load_wait_ms: 90_000,
+    };
+
+    if site.is_none() && !cluster_path.exists() {
+        plan.estimated_memory_gb = download.actual_memory_gb;
+        plan.context = download.actual_context;
+        if let Err(e) = init_minimal_cluster_for_plan(&cfg, &plan, &cluster_path, &apply_opts) {
+            eprintln!("error initializing cluster: {e}");
+            return 1;
+        }
+    }
+
+    let placement = match place_and_apply(&cfg, &plan, &download, &cluster_path, &apply_opts).await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error placing model: {e}");
+            return 1;
+        }
+    };
+    print_change(placement.change.clone(), Apply::Restart);
+    if placement.controller_reloaded {
+        println!("reloaded controller");
+    }
+    if placement.router_reloaded {
+        println!("reloaded router");
+    }
+    if crate::proc::owned("cuttle-litellm") {
+        println!("note: run `cuttle apply` so litellm picks up the new model route");
+    }
+
+    if no_verify {
+        return 0;
+    }
+
+    let updated_site = match load_and_validate(&cluster_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading updated cluster: {e}");
+            return 1;
+        }
+    };
+    match load_and_verify(&client, &plan, &placement, &updated_site, &apply_opts).await {
+        Ok(v) if v.completion_ok => {
+            let preview = v.response_preview.as_deref().unwrap_or("ok");
+            println!(
+                "verified: {} ({}ms) -> {:?}",
+                v.endpoint, v.latency_ms, preview
+            );
+            0
+        }
+        Ok(v) => {
+            eprintln!(
+                "verify failed ({}): {}",
+                v.endpoint,
+                v.error.unwrap_or_else(|| "unknown verification failure".into())
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!("verify failed: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_node(cmd: NodeCmd) -> i32 {
