@@ -8,8 +8,9 @@ natively under the `cuttled` daemon — no Docker required, no root.
 - **From crates.io (Rust):**
   ```bash
   cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
-  uv tool install 'litellm[proxy]'    # the only Python component; cuttled supervises it
-  cuttle up --init
+  uv tool install 'litellm[proxy]'                 # the only Python component; cuttled supervises it
+  cuttle up --init                                 # probe + auto-config + start
+  cuttle harness install                           # wire Claude Code, Codex, OpenCode & Pi
   ```
 - **Unreleased (git):** `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
 - **Prebuilt binary (no Rust):** download the release archive for your
@@ -142,19 +143,63 @@ Linux: enable lingering so the service survives logout:
 
 ## Adding a machine
 
+No IP typing required. On the coordinator:
+
 ```bash
-cuttle node add                          # on the coordinator: prints a token
-cuttle agent join http://<coord>:8099 --token <t> --name <node>
-cuttle agent run --token <t>             # on the new machine
+cuttle node add                 # prints a short pairing code (XXXX-XXXX, 10m single-use)
 ```
 
-Enrollment verifies the coordinator can dial the agent back; the node then
-appears in `cluster.yaml` with capability labels. Backends on that machine
-route by URL.
+On the worker machine:
+
+```bash
+cuttle join <CODE>              # discovers coordinator, completes dial-back, saves ~/.cuttle/agent/node.json
+cuttle agent service install    # installs launchd / systemd user unit so the agent restarts at login
+```
+
+`cuttle join` resolves the coordinator automatically in order:
+
+1. Tailscale peers
+2. mDNS (`_cuttle._tcp`)
+3. LAN UDP broadcast
+4. Interactive URL prompt (or pass `--coordinator <url>` directly; `--no-prompt` disables prompting)
+
+Discovery only finds addresses — the single-use pairing code still authorizes
+enrollment, and the coordinator still dials the agent back before writing
+anything to `cluster.yaml`. After dial-back, the coordinator probes the node's
+running engines (including non-default/odd ports) and records discovered
+backends automatically. Start a new engine later and `cuttle model list` (or
+`cuttle node probe`) picks it up automatically.
+
+Manage the worker agent service anytime:
+
+```bash
+cuttle agent service status     # check launchd / systemd unit health (--json supported)
+cuttle agent service uninstall  # remove the user service
+```
+
+On an enrolled worker, `cuttle status` queries the coordinator via the recorded
+URL (no SSH required) and prints the same fleet view, clearly marked with the
+coordinator and querying worker node. If two machines cannot reach each other,
+run `cuttle netcheck` for a plain-language verdict and one concrete fix.
 
 The agent listens on `0.0.0.0:8100` by design — the coordinator must be able
-to reach it. It is token-gated; keep it on your LAN or tailnet, not the open
-internet.
+to reach it. It is token-gated (credentials stay in `~/.cuttle/agent/node.json`
+with mode `0600`, never written into service unit files); keep it on your LAN
+or tailnet, not the open internet.
+
+## Wiring harnesses
+
+```bash
+cuttle harness install          # configures every detected harness (Claude Code, Codex, OpenCode, Pi)
+cuttle harness status           # shows detection and configuration state
+cuttle harness uninstall        # removes only cuttle entries (backs up first)
+```
+
+Pass a target (`claude`, `codex`, `opencode`, `pi`, or `all`) to scope to one
+harness, or `--dry-run` to preview without writing. Every integration detects
+the harness, merges only the cuttle provider/keys, backs up the existing file
+only when changed, verifies the gateway, and is strictly idempotent. Full
+reference: [docs/harnesses/](harnesses/README.md).
 
 ## Prebuilt binary (no Rust toolchain)
 
@@ -212,10 +257,13 @@ model weights.
 ## Day-2
 
 ```bash
-cuttle status          # children + backend health
+cuttle status          # fleet status (works on coordinator and enrolled workers)
 cuttle top             # the fleet console (TUI) — cuttle top --plain for text
-cuttle doctor cluster.yaml
-cuttle route cluster.yaml --prompt "refactor this module"
+cuttle doctor          # gateway, backends, declared vs actual context
+cuttle netcheck        # plain-language network diagnosis + one fix per verdict
+cuttle node probe      # re-probe enrolled nodes for newly started engines
+cuttle harness status  # detected and configured coding harnesses
+cuttle route --prompt "refactor this module"
 cuttle down            # stop children; engines keep running by design
 ```
 
@@ -241,6 +289,8 @@ them.
 | `litellm is not installed` / callback import error | `uv tool install 'litellm[proxy]'` (or `uv tool install --with 'langfuse>=4.7,<5' 'litellm[proxy]'` when Langfuse callbacks are enabled). |
 | A supervised engine did not start | Read its log: `~/.cuttle/run/<host>-<backend>.log`. |
 | `no cluster.yaml here and none recorded` | Run from your cluster directory, or `cuttle up --init` for a fresh one. |
+| Worker or host unreachable / join fails | Run `cuttle netcheck` (or `cuttle netcheck <target>`) for the named network cause and one concrete fix; pass `--coordinator <url>` if discovery cannot cross networks. |
+| Engine started on a worker after join is missing | Run `cuttle node probe` or `cuttle model list` — enrolled nodes are re-probed automatically (including odd ports). |
 | Decisioning shows `down (heuristic fallback)` | The configured decisioning model is unreachable; routing still works via the heuristic. |
 
 Docker packaging is **experimental and not covered by CI** — native

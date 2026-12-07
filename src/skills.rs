@@ -30,11 +30,21 @@ Change the cluster with the authoring commands (`cuttle host add`,
 `cuttle model add`, `cuttle tier add`) and `cuttle apply` — do not hand-edit
 cluster.yaml. Removing a model prunes its tiers and fallbacks.
 
-Steps: ensure `cuttle` and `litellm` are on PATH, run `cuttle up --init`,
-review what it created with the user, then verify with `cuttle doctor`,
-`cuttle status`, and one real completion with `model: \"auto\"` through the
-gateway — from a harness or `cuttle gateway` in the browser. Read the
-`x-served-model` header back and name the model that actually answered.
+Steps:
+1. Ensure `cuttle` and `litellm` are on PATH.
+2. Run `cuttle up --init` on the coordinator and review what it created with
+   the user.
+3. If adding another machine, run `cuttle node add` on the coordinator, then
+   `cuttle join <code>` and `cuttle agent service install` on the worker — no
+   IP typing needed (use `cuttle netcheck` if machines cannot reach each other).
+   Run `cuttle status` from any node to confirm the fleet.
+4. Run `cuttle harness install` to wire detected coding harnesses (Claude Code,
+   Codex, OpenCode, and Pi) idempotently with automatic backups and gateway
+   verification.
+5. Verify with `cuttle doctor`, `cuttle status`, and one real completion with
+   `model: \"auto\"` through the gateway — from a harness or `cuttle gateway` in
+   the browser. Read the `x-served-model` header back and name the model that
+   actually answered.
 
 Finish with an auditable report: what was detected, adopted, created, and
 changed. If anything is missing (an engine, a key, a decision), say so and

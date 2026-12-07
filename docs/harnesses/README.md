@@ -1,0 +1,60 @@
+# Harness integrations
+
+`cuttle harness install` wires your coding harnesses to the cuttle gateway in
+one command — no manual URLs, no copied API keys, no hand-edited config files.
+
+Every harness integration follows the same rules:
+
+1. **Detect** what is installed on this machine.
+2. **Merge only** the cuttle provider/keys — every other setting, provider,
+   hook, and comment stays untouched.
+3. **Back up** before mutating (only when a change is actually written).
+4. **Verify** the gateway responds on `/v1/models` with the configured key.
+5. **Idempotent** — running `cuttle harness install` twice is a clean no-op
+   and creates no duplicate backups.
+
+## Supported harnesses
+
+| Target | Harness | Detection | Config file touched | What cuttle merges |
+|---|---|---|---|---|
+| `claude` (alias `claude-code`) | Claude Code | `claude` on `PATH` or `~/.claude/` | `~/.claude/settings.json` | `env.ANTHROPIC_BASE_URL` (`http://127.0.0.1:<port>`), `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_MODEL` (`auto`), `env.ANTHROPIC_DEFAULT_HAIKU_MODEL` |
+| `codex` | Codex | `codex` on `PATH` or `~/.codex/` | `~/.codex/config.toml` | `[model_providers.cuttle]` (`base_url = "http://127.0.0.1:<port>/v1"`, `wire_api = "responses"`, `requires_openai_auth = false`, `http_headers` with Bearer token) |
+| `opencode` | OpenCode | `~/.config/opencode/opencode.json` | `~/.config/opencode/opencode.json` | `provider.litellm` pointing at `http://localhost:<port>/v1` (`model: "auto"`) |
+| `pi` | Pi | `~/.pi/agent` (or `--pi-agent-dir`) | `~/.pi/agent/{cuttle-router.json,extensions/cuttle-router.ts,models.json,settings.json}` | Virtual `cuttle/auto` model + router extension ([details](pi.md)) |
+
+Cuttle's router serves `model: "auto"` across OpenAI Chat Completions
+(`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic
+Messages (`/v1/messages`).
+
+## Commands
+
+```bash
+cuttle harness install              # configure every detected harness
+cuttle harness install claude       # configure one target: claude | codex | opencode | pi | all
+cuttle harness install --dry-run    # preview actions without writing anything
+cuttle harness status               # show detection and configuration state for all four
+cuttle harness uninstall            # remove cuttle entries from all harnesses (or pass a target)
+```
+
+Useful path/behavior overrides:
+
+- `--site <path>` — explicit `cluster.yaml` (normally resolved automatically)
+- `--claude-settings <path>` — non-default Claude Code `settings.json`
+- `--codex-config <path>` — non-default Codex `config.toml`
+- `--pi-agent-dir <path>` — non-default Pi agent directory
+- `--no-set-default` — do not set `cuttle/auto` as Pi's default model
+
+## Backups and uninstall
+
+Before modifying an existing file, cuttle copies it beside the original
+(`settings.json.bak-cuttle-<stamp>`, `config.toml.bak-cuttle-<stamp>`,
+`opencode.json.bak-cuttle-<stamp>`, or Pi's `*.bak-<timestamp>`). Re-running
+`install` when already configured makes no writes and creates no extra backup.
+
+`cuttle harness uninstall [target]` backs up before removing only the
+cuttle-owned keys/section (or restores Pi's extension/router config), leaving
+all other user settings intact.
+
+After installing, restart the harness (or start a new session) so it picks up
+the updated provider, then send a prompt with `model: "auto"` (or `cuttle/auto`
+in Pi).

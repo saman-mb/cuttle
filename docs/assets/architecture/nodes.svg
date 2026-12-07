@@ -61,10 +61,10 @@
 
   <!-- join flow -->
   <g font-family="Menlo, monospace" font-size="10.5">
-    <text x="245" y="365" text-anchor="middle" fill="#D9A441">1 · cuttle node add → one-time token (10 min, single use)</text>
-    <text x="245" y="383" text-anchor="middle" fill="#E8EEF6">2 · cuttle agent join &lt;url&gt; --token &lt;t&gt; --name &lt;n&gt;</text>
-    <text x="245" y="401" text-anchor="middle" fill="#179ED1">3 · coordinator dials the agent back — or enrollment aborts</text>
-    <text x="245" y="419" text-anchor="middle" fill="#10A26C">4 · node + labels written into cluster.yaml; slice handed back</text>
+    <text x="245" y="365" text-anchor="middle" fill="#D9A441">1 · cuttle node add → pairing code (10 min, single use)</text>
+    <text x="245" y="383" text-anchor="middle" fill="#E8EEF6">2 · cuttle join &lt;CODE&gt; (Tailscale → mDNS → UDP → URL)</text>
+    <text x="245" y="401" text-anchor="middle" fill="#179ED1">3 · coordinator dials back + probes engines (odd ports too)</text>
+    <text x="245" y="419" text-anchor="middle" fill="#10A26C">4 · node + labels saved; cuttle agent service install</text>
   </g>
 
   <!-- arrows: coordinator <-> agents -->

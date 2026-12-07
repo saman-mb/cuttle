@@ -6,18 +6,24 @@ description: Operate a running cuttle cluster — load/unload models, run sweeps
 # cuttle administration
 
 The cluster is live. Every action below is safe to run; guards protect you.
-Use the CLI — never curl the controller, never hand-edit config as a first move.
+Use the CLI — never hit the controller with ad-hoc HTTP requests, never
+hand-edit config as a first move.
 
 ## Read first
 
 ```bash
-cuttle status            # children + backend health
+cuttle status            # hosts, children, and backend health (works on coordinator or enrolled workers)
 cuttle status --json     # the same, machine-readable, for your decisions
 cuttle doctor            # gateway, backends, declared vs actual context
 cuttle top --plain       # one text snapshot
-cuttle model list        # models, placements, memory, context
+cuttle model list        # models, placements, memory, context (re-probes enrolled nodes)
 cuttle route --prompt "refactor this module"
 ```
+
+On an enrolled worker (with `~/.cuttle/agent/node.json`), `cuttle status`
+fetches the coordinator's fleet view automatically without SSH and marks the
+origin coordinator and worker node (pass `--remote` or `--coordinator <url>`
+to force remote status).
 
 State words are honest: `serving`, `on demand` (supervised, not started —
 correct, not an error), `down`, `busy`.
@@ -34,9 +40,33 @@ cuttle model unload <name>
 # Idle sweep (only engines with idle telemetry: oMLX, llama-swap)
 cuttle sweep --idle-minutes 15
 
+# Re-probe enrolled worker nodes for newly started engines (including odd ports)
+cuttle node probe
+
 # Reload controller and router config after a change
 cuttle validate
 cuttle reload
+```
+
+## Nodes, agents, and harnesses
+
+```bash
+# Add a new machine (prints short pairing code; run `cuttle join <CODE>` on the worker)
+cuttle node add
+cuttle node ls
+
+# Manage a worker node's background agent service (launchd / systemd user unit)
+cuttle agent service status
+cuttle agent service install
+cuttle agent service uninstall
+
+# Check or refresh coding harness integrations (Claude Code, Codex, OpenCode, Pi)
+cuttle harness status
+cuttle harness install
+cuttle harness uninstall
+
+# Check network reachability across configured hosts or to the coordinator
+cuttle netcheck
 ```
 
 ## Authoring (no YAML)

@@ -13,7 +13,7 @@
   <a href="https://crates.io/crates/cuttle-local-llm"><img src="https://img.shields.io/crates/v/cuttle-local-llm.svg" alt="crates.io"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/status-v0.4-orange.svg" alt="Status: v0.4">
+  <img src="https://img.shields.io/badge/status-v0.6-orange.svg" alt="Status: v0.6">
 </p>
 
 <p align="center"><strong>Local LLM orchestrator — serve every model on every machine you own at one address.</strong></p>
@@ -75,11 +75,18 @@ container-first users; it is not the runtime.
 
 ```bash
 cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
-uv tool install 'litellm[proxy]'    # litellm is the only Python piece; cuttled supervises it
-cuttle up --init                    # probe + auto-config + start
+uv tool install 'litellm[proxy]'                 # litellm is the only Python piece; cuttled supervises it
+cuttle up --init                                 # probe + auto-config + start
+cuttle harness install                           # wire Claude Code, Codex, OpenCode, and Pi
 ```
 
+Have a second machine? Run `cuttle node add` on the coordinator, then
+`cuttle join <CODE>` and `cuttle agent service install` on the worker — no IP
+typing required. Full walkthrough: [docs/quickstart.md](docs/quickstart.md) and
+[docs/harnesses/](docs/harnesses/README.md).
+
 Pre-release / unreleased: `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
+No Rust toolchain? Download a prebuilt release archive — see [docs/install.md#prebuilt-binary-no-rust-toolchain](docs/install.md#prebuilt-binary-no-rust-toolchain).
 
 No engines at all? Cloud-only is a first-class mode — an example cluster with
 zero hosts ships in [`examples/cloud-only/`](examples/cloud-only/cluster.yaml).
@@ -175,32 +182,37 @@ move between machines. Shipped examples: [`ollama-only`](examples/ollama-only/cl
 ## Nodes
 
 ```bash
-cuttle node add          # prints a single-use join token + one-liner
-# on the other machine:
-cuttle agent join http://10.0.0.30:8099 --token <t> --name framework
-cuttle agent run --token <t>
+cuttle node add                 # on the coordinator: prints a short pairing code (XXXX-XXXX)
+# on the other machine (no IP needed):
+cuttle join <CODE>              # discovers via Tailscale -> mDNS -> UDP broadcast -> URL prompt
+cuttle agent service install    # launchd / systemd user unit so the agent survives logout
+cuttle status                   # view the full fleet from any enrolled worker (no SSH)
 ```
 
-Enrollment only counts after the coordinator dials the agent back — no
-half-joined nodes. Each node carries capability labels; placements select by
-label instead of host name. Backends on other machines route by URL today;
-the agent data-plane proxy (engine traffic through the agent) is on the
-roadmap.
+Discovery only finds addresses — the single-use token still authorizes and the
+coordinator still dials the agent back before writing anything to
+`cluster.yaml`. Engines on the worker (including non-default ports, and engines
+started after joining) are probed automatically and appear in
+`cuttle model list` (or trigger on demand with `cuttle node probe`). When two
+machines cannot reach each other, `cuttle netcheck` names the exact network
+cause and one concrete fix. Each node carries capability labels so placements
+can select by capability instead of host name. Backends on other machines route
+by URL today; the agent data-plane proxy is on the roadmap.
 
 ## Where it's going
 
 - Agent data-plane proxy for loopback-only engines on remote nodes.
 - Windows native service install.
-- Single-binary release downloads (zero-install curl/brew).
 - A shared model catalog with RAM-fit estimates in the TUI.
 
 ## Status
 
-v0.4 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
+v0.6 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
 `axum` control plane, `cuttled` supervisor). Published on crates.io as
 [`cuttle-local-llm`](https://crates.io/crates/cuttle-local-llm)
-(`cargo install cuttle-local-llm`). Running in production on a
-two-machine home cluster (M5 Ultra Studio + AMD Framework). Full guide:
+(`cargo install cuttle-local-llm`), with prebuilt GitHub release binaries and
+`cuttle upgrade`. Running in production on a two-machine home cluster
+(M5 Ultra Studio + AMD Framework). Full guide:
 [docs/install.md](docs/install.md).
 
 ## License
