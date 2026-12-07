@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::{
-    advertise_url as agent_advertise_url, join as agent_join, load_enrollment_for_status,
-    run_agent, save_node_enrollment, save_slice, NodeEnrollment,
+    default_node_name, ensure_dialback_listener, generate_agent_token, join_with_agent_token,
+    load_enrollment_for_status, load_node_enrollment, run_agent, save_node_enrollment, save_slice,
+    NodeEnrollment, DEFAULT_AGENT_HOST,
 };
 use crate::controller::{build_config, run_server, Controller};
 use crate::cluster_edit::{
@@ -21,11 +22,15 @@ use crate::daemon::{
     Daemon,
 };
 use crate::dashboard::run_dashboard_with_hook;
+use crate::discovery::{
+    normalize_coordinator_url, resolve_coordinator, validate_join_secret, DiscoveryConfig,
+    DiscoveryMethod, DEFAULT_CONTROLLER_PORT,
+};
 use crate::doctor::{print_report, run_doctor};
 use crate::engines::{install_llama_cpp, supervised_command};
 use crate::harness::{install_pi, uninstall_pi};
 use crate::netcheck;
-use crate::nodes::{issue_join_token, remove_node};
+use crate::nodes::{issue_join_code, remove_node};
 use crate::probe::{probe, starter_site};
 use crate::render::render_all;
 use crate::router::{routing_config, run_router, RouterService};
@@ -124,6 +129,26 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: NodeCmd,
     },
+    /// Join a cluster using a short pairing code (zero-IP discovery)
+    Join {
+        /// Short pairing code from `cuttle node add` (or legacy join token)
+        code: String,
+        /// Node name in the cluster (defaults to local hostname)
+        #[arg(long)]
+        name: Option<String>,
+        /// Local agent port for coordinator dial-back
+        #[arg(long, default_value_t = 8100)]
+        port: u16,
+        /// Explicit coordinator URL (skips discovery)
+        #[arg(long)]
+        coordinator: Option<String>,
+        /// Local bind host for the dial-back listener
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        /// Do not interactively prompt for a URL if discovery finds nothing
+        #[arg(long)]
+        no_prompt: bool,
+    },
     /// Add or update a machine and its engine URL
     Host {
         #[command(subcommand)]
@@ -192,7 +217,7 @@ pub enum Commands {
         site: Option<PathBuf>,
         #[arg(long)]
         config: Option<PathBuf>,
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, default_value = "0.0.0.0")]
         host: String,
         #[arg(long, default_value_t = 8099)]
         port: u16,
@@ -428,8 +453,18 @@ pub enum EngineCmd {
 
 #[derive(Subcommand)]
 pub enum NodeCmd {
-    /// Issue a join token and print the enroll command
-    Add,
+    /// Issue a short pairing code and single-use join token
+    Add {
+        /// Pairing code lifetime in seconds
+        #[arg(long, default_value_t = 600)]
+        ttl: i64,
+        /// Path to cluster.yaml
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// List nodes (hosts) in the cluster
     Ls,
     /// Remove a node from cluster.yaml
@@ -792,52 +827,71 @@ async fn dispatch(cmd: Commands) -> i32 {
             },
         },
         Commands::Node { cmd } => cmd_node(cmd),
+        Commands::Join {
+            code,
+            name,
+            port,
+            coordinator,
+            host,
+            no_prompt,
+        } => cmd_join(&code, name, port, coordinator, &host, no_prompt).await,
         Commands::Agent { cmd } => match cmd {
             AgentCmd::Join {
                 coordinator,
                 token,
                 name,
                 port,
-            } => match agent_join(&coordinator, &token, &name, port).await {
-                Ok((200, payload)) if payload.get("slice").is_some_and(|s| !s.is_null()) => {
-                    if let Err(e) = save_slice(&payload["slice"]) {
-                        eprintln!("error saving slice: {e}");
-                        return 1;
+            } => {
+                let normalized_url = normalize_coordinator_url(&coordinator, DEFAULT_CONTROLLER_PORT)
+                    .unwrap_or_else(|_| coordinator.trim_end_matches('/').to_string());
+                match join_with_agent_token(&normalized_url, &token, &name, port, Some(&token)).await
+                {
+                    Ok((200, payload, advertise))
+                        if payload.get("slice").is_some_and(|s| !s.is_null()) =>
+                    {
+                        if let Err(e) = save_slice(&payload["slice"]) {
+                            eprintln!("error saving slice: {e}");
+                            return 1;
+                        }
+                        let node_name = payload
+                            .get("node")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&name)
+                            .to_string();
+                        let enrollment = NodeEnrollment {
+                            coordinator_url: normalized_url,
+                            node_name: node_name.clone(),
+                            agent_token: token.clone(),
+                            agent_host: DEFAULT_AGENT_HOST.to_string(),
+                            agent_port: port,
+                            advertise_url: Some(advertise),
+                            discovery_method: Some(DiscoveryMethod::Explicit.as_str().to_string()),
+                            joined_at: Some(chrono::Utc::now().to_rfc3339()),
+                        };
+                        if let Err(e) = save_node_enrollment(&enrollment) {
+                            eprintln!("error saving enrollment state: {e}");
+                            return 1;
+                        }
+                        println!(
+                            "enrolled as {node_name} — slice saved to ~/.cuttle/agent/slice.json"
+                        );
+                        println!("next: run the agent service:  cuttle agent run --token {token}");
+                        0
                     }
-                    let node_name = payload
-                        .get("node")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&name);
-                    let enrollment = NodeEnrollment {
-                        coordinator_url: crate::status::normalize_url(&coordinator),
-                        node_name: node_name.to_string(),
-                        agent_token: token.clone(),
-                        agent_host: "0.0.0.0".to_string(),
-                        agent_port: port,
-                        advertise_url: Some(agent_advertise_url(port)),
-                        discovery_method: Some("explicit".to_string()),
-                        joined_at: Some(chrono::Utc::now().to_rfc3339()),
-                    };
-                    if let Err(e) = save_node_enrollment(&enrollment) {
-                        eprintln!("warning: could not save ~/.cuttle/agent/node.json: {e}");
+                    Ok((code, payload, _)) => {
+                        let detail = payload
+                            .get("error")
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| payload.to_string());
+                        eprintln!("join failed ({code}): {detail}");
+                        1
                     }
-                    println!("enrolled as {node_name} — slice saved to ~/.cuttle/agent/slice.json");
-                    println!("next: run the agent service:  cuttle agent run --token {token}");
-                    0
+                    Err(e) => {
+                        eprintln!("join failed: {e}");
+                        1
+                    }
                 }
-                Ok((code, payload)) => {
-                    let detail = payload
-                        .get("error")
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| payload.to_string());
-                    eprintln!("join failed ({code}): {detail}");
-                    1
-                }
-                Err(e) => {
-                    eprintln!("join failed: {e}");
-                    1
-                }
-            },
+            }
             AgentCmd::Run { token, host, port } => match run_agent(&token, &host, port).await {
                 Ok(()) => 0,
                 Err(e) => {
@@ -2350,27 +2404,182 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
     0
 }
 
+async fn cmd_join(
+    raw_code: &str,
+    name: Option<String>,
+    port: u16,
+    coordinator: Option<String>,
+    host: &str,
+    no_prompt: bool,
+) -> i32 {
+    let secret = match validate_join_secret(raw_code) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let node_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_node_name);
+
+    let cfg = DiscoveryConfig {
+        allow_prompt: !no_prompt,
+        explicit_url: coordinator,
+        ..DiscoveryConfig::default()
+    };
+
+    let candidates = match resolve_coordinator(&cfg).await {
+        Ok(c) if !c.is_empty() => c,
+        Ok(_) => {
+            eprintln!("error: no coordinator found");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let agent_token = load_node_enrollment()
+        .map(|e| e.agent_token)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(generate_agent_token);
+
+    let _dialback_guard = match ensure_dialback_listener(host, port, &agent_token).await {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!(
+                "error: cannot bind local dial-back listener on {host}:{port}: {e} (try `--port <other>`)"
+            );
+            return 1;
+        }
+    };
+
+    let mut last_err: Option<String> = None;
+    for cand in &candidates {
+        match join_with_agent_token(&cand.url, &secret, &node_name, port, Some(&agent_token)).await
+        {
+            Ok((200, payload, advertise))
+                if payload.get("slice").is_some_and(|s| !s.is_null()) =>
+            {
+                if let Err(e) = save_slice(&payload["slice"]) {
+                    eprintln!("error saving slice: {e}");
+                    return 1;
+                }
+                let enrolled_name = payload
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&node_name)
+                    .to_string();
+                let enrollment = NodeEnrollment {
+                    coordinator_url: cand.url.clone(),
+                    node_name: enrolled_name.clone(),
+                    agent_token: agent_token.clone(),
+                    agent_host: host.to_string(),
+                    agent_port: port,
+                    advertise_url: Some(advertise),
+                    discovery_method: Some(cand.method.as_str().to_string()),
+                    joined_at: Some(chrono::Utc::now().to_rfc3339()),
+                };
+                if let Err(e) = save_node_enrollment(&enrollment) {
+                    eprintln!("error saving enrollment state: {e}");
+                    return 1;
+                }
+                println!(
+                    "enrolled as {enrolled_name} via {} ({})",
+                    cand.method, cand.url
+                );
+                println!("  state  ~/.cuttle/agent/node.json");
+                println!("  slice  ~/.cuttle/agent/slice.json");
+                println!("next: run the agent:  cuttle agent run --token {agent_token}");
+                return 0;
+            }
+            Ok((401, payload, _)) if candidates.len() > 1 => {
+                // Another coordinator on the network didn't issue this code; try the next candidate.
+                let detail = payload
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unauthorized");
+                last_err = Some(format!("{} rejected code (401): {detail}", cand.url));
+                continue;
+            }
+            Ok((code, payload, _)) => {
+                let detail = payload
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| payload.to_string());
+                eprintln!("join failed ({code}) at {}: {detail}", cand.url);
+                return 1;
+            }
+            Err(e) => {
+                last_err = Some(format!("{} unreachable: {e}", cand.url));
+            }
+        }
+    }
+
+    eprintln!(
+        "join failed: {}",
+        last_err.unwrap_or_else(|| "no candidate coordinator accepted the pairing code".into())
+    );
+    1
+}
+
 fn cmd_node(cmd: NodeCmd) -> i32 {
     let cluster = resolve_cluster_path();
-    if cluster.is_none() && !matches!(cmd, NodeCmd::Add) {
+    if cluster.is_none() && !matches!(cmd, NodeCmd::Add { .. }) {
         eprintln!("error: no cluster.yaml here and none recorded.");
         return 1;
     }
 
     match cmd {
-        NodeCmd::Add => {
-            if cluster.is_none() {
+        NodeCmd::Add {
+            ttl,
+            cluster: explicit_cluster,
+            json: json_out,
+        } => {
+            let target_cluster = explicit_cluster.or(cluster);
+            if target_cluster.is_none() {
                 eprintln!("error: no cluster to enroll into — run `cuttle up --init` first.");
                 return 1;
             }
-            match issue_join_token(600) {
-                Ok(token) => {
+            let (_, controller_port, _) = cluster_ports(target_cluster.as_deref());
+            match issue_join_code(ttl) {
+                Ok(cred) => {
                     let base = advertise_base();
+                    let coordinator_url = format!("{base}:{controller_port}");
+                    if json_out {
+                        let out = json!({
+                            "code": cred.code,
+                            "token": cred.token,
+                            "coordinator_url": coordinator_url,
+                            "port": controller_port,
+                            "expires_in": cred.ttl_seconds,
+                        });
+                        if let Ok(s) = serde_json::to_string_pretty(&out) {
+                            println!("{s}");
+                        }
+                        return 0;
+                    }
+                    let mins = (cred.ttl_seconds.max(1) + 59) / 60;
                     println!("enroll the new machine with one command:");
                     println!();
-                    println!("  cuttle agent join {base}:8099 --token {token} --name <node-name>");
+                    println!("  cuttle join {}", cred.code);
                     println!();
-                    println!("the token is single-use and expires in 10 minutes.");
+                    println!(
+                        "pairing code: {}  (single-use, expires in {} {})",
+                        cred.code,
+                        mins,
+                        if mins == 1 { "minute" } else { "minutes" }
+                    );
+                    println!("if discovery cannot reach this host, pass the coordinator URL:");
+                    println!(
+                        "  cuttle join {} --coordinator {coordinator_url}",
+                        cred.code
+                    );
                     0
                 }
                 Err(e) => {
