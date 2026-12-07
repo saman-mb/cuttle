@@ -990,16 +990,17 @@ pub fn build_classify_context(messages: &[Value]) -> String {
     }
 
     let mut out = String::new();
-    for (label, text) in parts {
+    for (_label, text) in parts {
         if text.trim().is_empty() {
             continue;
         }
         if out.chars().count() + text.chars().count() > MAX_CHARS {
             let room = MAX_CHARS.saturating_sub(out.chars().count());
-            out.push_str(&format!("\n{label}: {}", text.chars().take(room).collect::<String>()));
+            out.push_str(&text.chars().take(room).collect::<String>());
             break;
         }
-        out.push_str(&format!("\n{label}: {text}"));
+        out.push('\n');
+        out.push_str(&text);
     }
     out
 }
@@ -1197,7 +1198,19 @@ async fn handle_model_request(
         .unwrap_or("")
         .to_string();
 
-    let need_tokens = estimate_tokens(&prompt);
+    // The context guard measures the actual request payload, not the bounded
+    // classification transcript (which is capped and would under-count).
+    let empty_msgs: Vec<Value> = Vec::new();
+    let body_msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_msgs);
+    let guard_text = if body_msgs.is_empty() {
+        prompt.clone()
+    } else {
+        extract_last_user(body_msgs)
+    };
+    let need_tokens = estimate_tokens(&guard_text);
 
     if model != "auto" {
         {
