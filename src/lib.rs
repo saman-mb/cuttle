@@ -5,6 +5,7 @@ pub mod cluster_edit;
 pub mod controller;
 pub mod daemon;
 pub mod dashboard;
+pub mod discovery;
 pub mod doctor;
 pub mod engines;
 pub mod harness;

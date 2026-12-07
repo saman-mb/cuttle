@@ -3,6 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::BTreeMap;
@@ -271,7 +272,14 @@ fn tokens_path() -> PathBuf {
     proc::home_dir().join(".cuttle").join("join-tokens.json")
 }
 
-pub fn issue_join_token(ttl_seconds: i64) -> Result<String> {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JoinCredential {
+    pub code: String,
+    pub token: String,
+    pub ttl_seconds: i64,
+}
+
+pub fn issue_join_code(ttl_seconds: i64) -> Result<JoinCredential> {
     let mut bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut bytes);
     let token = format!("cuttle-join-{}", URL_SAFE_NO_PAD.encode(bytes));
@@ -289,9 +297,33 @@ pub fn issue_join_token(ttl_seconds: i64) -> Result<String> {
             .and_then(|v| v.as_f64())
             .is_some_and(|exp| exp >= now)
     });
-    data.insert(token.clone(), json!({ "expires": now + ttl_seconds as f64 }));
+
+    // Ensure the short pairing code does not collide with an active entry.
+    let mut code = crate::discovery::generate_pairing_code();
+    while data
+        .values()
+        .any(|meta| meta.get("code").and_then(|v| v.as_str()) == Some(code.as_str()))
+    {
+        code = crate::discovery::generate_pairing_code();
+    }
+
+    data.insert(
+        token.clone(),
+        json!({
+            "expires": now + ttl_seconds as f64,
+            "code": code,
+        }),
+    );
     fs::write(&path, serde_json::to_string(&data)?)?;
-    Ok(token)
+    Ok(JoinCredential {
+        code,
+        token,
+        ttl_seconds,
+    })
+}
+
+pub fn issue_join_token(ttl_seconds: i64) -> Result<String> {
+    Ok(issue_join_code(ttl_seconds)?.token)
 }
 
 pub fn verify_join_token(token: &str) -> bool {
@@ -302,7 +334,19 @@ pub fn verify_join_token(token: &str) -> bool {
     let Ok(mut data) = serde_json::from_str::<JsonMap<String, JsonValue>>(&text) else {
         return false;
     };
-    let Some(meta) = data.remove(token) else {
+    let trimmed = token.trim();
+    let meta = if let Some(m) = data.remove(trimmed) {
+        m
+    } else if let Some(norm_code) = crate::discovery::normalize_pairing_code(trimmed) {
+        let matched_key = data
+            .iter()
+            .find(|(_, v)| v.get("code").and_then(|c| c.as_str()) == Some(norm_code.as_str()))
+            .map(|(k, _)| k.clone());
+        match matched_key.and_then(|k| data.remove(&k)) {
+            Some(m) => m,
+            None => return false,
+        }
+    } else {
         return false;
     };
     let valid = meta
@@ -348,7 +392,11 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = bool>,
 {
-    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let token = body
+        .get("token")
+        .or_else(|| body.get("code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let advertise = body
         .get("advertise_url")

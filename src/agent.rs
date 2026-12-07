@@ -7,30 +7,136 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 use crate::daemon::shutdown_signal;
 use crate::probe::{detect_backends, detect_chip, detect_memory_gb, detect_os};
 use crate::proc;
 
 pub const AGENT_PORT: u16 = 8100;
+pub const DEFAULT_AGENT_HOST: &str = "0.0.0.0";
+
+fn default_agent_host() -> String {
+    DEFAULT_AGENT_HOST.to_string()
+}
+
+fn default_agent_port() -> u16 {
+    AGENT_PORT
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeEnrollment {
+    pub coordinator_url: String,
+    pub node_name: String,
+    pub agent_token: String,
+    #[serde(default = "default_agent_host")]
+    pub agent_host: String,
+    #[serde(default = "default_agent_port")]
+    pub agent_port: u16,
+    #[serde(default)]
+    pub advertise_url: Option<String>,
+    #[serde(default)]
+    pub discovery_method: Option<String>,
+    #[serde(default)]
+    pub joined_at: Option<String>,
+}
+
+pub fn generate_agent_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    format!("cuttle-agent-{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub fn default_node_name() -> String {
+    let raw = sysinfo::System::host_name().unwrap_or_default();
+    let short = raw.split('.').next().unwrap_or("").trim();
+    let sanitized: String = short
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "node".to_string()
+    } else {
+        trimmed
+    }
+}
 
 /// The address a coordinator should dial back to reach this node.
 /// Enrollment used to advertise loopback, so a remote join always failed.
-pub fn advertise_url_from(ip: Option<std::net::IpAddr>, port: u16) -> String {
+pub fn advertise_url_from(ip: Option<IpAddr>, port: u16) -> String {
     match ip {
-        Some(ip) => format!("http://{ip}:{port}"),
+        Some(IpAddr::V4(v4)) => format!("http://{v4}:{port}"),
+        Some(IpAddr::V6(v6)) => format!("http://[{v6}]:{port}"),
         None => format!("http://127.0.0.1:{port}"),
     }
 }
 
 pub fn advertise_url(port: u16) -> String {
     advertise_url_from(detect_local_ip(), port)
+}
+
+/// Choose the local egress IP that routes to `coordinator_url` so LAN joins advertise
+/// our LAN IP and Tailscale joins advertise our Tailscale IP.
+pub fn advertise_url_for_coordinator(coordinator_url: &str, port: u16) -> String {
+    if let Some(ip) = detect_egress_ip_for_url(coordinator_url) {
+        return advertise_url_from(Some(ip), port);
+    }
+    advertise_url(port)
+}
+
+fn parse_url_host_port(url: &str) -> Option<(String, u16)> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next()?;
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(8099);
+        return Some((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse::<u16>().unwrap_or(8099))),
+        None => Some((authority.to_string(), 8099)),
+    }
+}
+
+fn detect_egress_ip_for_url(coordinator_url: &str) -> Option<IpAddr> {
+    let (host, port) = parse_url_host_port(coordinator_url)?;
+    let target_ip: IpAddr = host.parse().ok()?;
+    if target_ip.is_loopback() {
+        return Some(target_ip);
+    }
+    let bind = if target_ip.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind).ok()?;
+    sock.connect(SocketAddr::new(target_ip, port.max(1))).ok()?;
+    sock.local_addr().ok().map(|a| a.ip())
 }
 
 fn detect_local_ip() -> Option<std::net::IpAddr> {
@@ -58,6 +164,33 @@ fn detect_local_ip() -> Option<std::net::IpAddr> {
 
 pub type FingerprintFn = Arc<dyn Fn() -> Value + Send + Sync>;
 
+pub fn node_state_path() -> PathBuf {
+    proc::home_dir()
+        .join(".cuttle")
+        .join("agent")
+        .join("node.json")
+}
+
+pub fn load_node_enrollment() -> Option<NodeEnrollment> {
+    fs::read_to_string(node_state_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+pub fn save_node_enrollment(state: &NodeEnrollment) -> Result<()> {
+    let p = node_state_path();
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&p, serde_json::to_string_pretty(state)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 pub fn slice_path() -> PathBuf {
     proc::home_dir()
         .join(".cuttle")
@@ -81,6 +214,20 @@ pub fn save_slice(slice: &Value) -> Result<()> {
     Ok(())
 }
 
+fn agent_memory_gb() -> f64 {
+    let probed = detect_memory_gb();
+    if probed > 0.0 {
+        return probed;
+    }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    if total > 0 {
+        return (((total as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0).max(1.0);
+    }
+    16.0
+}
+
 pub async fn default_fingerprint() -> Value {
     let backends_vec = detect_backends(None).await;
     let mut backends_map = Map::new();
@@ -90,7 +237,7 @@ pub async fn default_fingerprint() -> Value {
     json!({
         "os": detect_os(),
         "chip": detect_chip(),
-        "memory_gb": detect_memory_gb(),
+        "memory_gb": agent_memory_gb(),
         "backends": Value::Object(backends_map),
     })
 }
@@ -185,26 +332,80 @@ pub async fn run_agent(token: &str, host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-pub async fn join(
+pub struct DialbackServerGuard {
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for DialbackServerGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Ensure an agent HTTP server is listening on `host:port` so the coordinator's
+/// dial-back (`GET /healthz`) succeeds during `cuttle join`. If an agent is already
+/// answering on `127.0.0.1:port/healthz`, returns `Ok(None)`.
+pub async fn ensure_dialback_listener(
+    host: &str,
+    port: u16,
+    agent_token: &str,
+) -> Result<Option<DialbackServerGuard>> {
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
+        .build()
+    {
+        let health = format!("http://127.0.0.1:{port}/healthz");
+        if let Ok(resp) = client.get(&health).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if v.get("role").and_then(|r| r.as_str()) == Some("agent") {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    let listener = TcpListener::bind(format!("{host}:{port}")).await?;
+    let app = make_agent_app(agent_token, None);
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    Ok(Some(DialbackServerGuard { shutdown: Some(tx) }))
+}
+
+pub async fn join_with_agent_token(
     coordinator_url: &str,
     token: &str,
     name: &str,
     port: u16,
-) -> Result<(u16, Value)> {
-    let advertise = advertise_url(port);
+    agent_token: Option<&str>,
+) -> Result<(u16, Value, String)> {
+    let advertise = advertise_url_for_coordinator(coordinator_url, port);
     let fp = default_fingerprint().await;
-    let body = json!({
+    let mut body = json!({
         "token": token,
         "name": name,
         "advertise_url": advertise,
         "entry": {
             "os": detect_os(),
-            "memory_gb": detect_memory_gb(),
+            "memory_gb": agent_memory_gb(),
             "labels": {},
             "backend": {},
         },
         "fingerprint": fp,
     });
+    if let Some(at) = agent_token {
+        body["agent_token"] = json!(at);
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(20))
@@ -216,6 +417,17 @@ pub async fn join(
         .json::<Value>()
         .await
         .unwrap_or_else(|_| json!({ "error": "invalid coordinator response" }));
+    Ok((status, payload, advertise))
+}
+
+pub async fn join(
+    coordinator_url: &str,
+    token: &str,
+    name: &str,
+    port: u16,
+) -> Result<(u16, Value)> {
+    let (status, payload, _) =
+        join_with_agent_token(coordinator_url, token, name, port, None).await?;
     Ok((status, payload))
 }
 

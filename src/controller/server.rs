@@ -53,7 +53,10 @@ struct SweepQuery {
 }
 
 async fn healthz() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({ "status": "ok" })))
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "role": "coordinator" })),
+    )
 }
 
 async fn handle_reload(State(state): State<AppState>) -> impl IntoResponse {
@@ -218,6 +221,13 @@ pub async fn run_server(
             }
         }
     });
+
+    let cluster_name = site_path
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|t| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&t).ok())
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(ToString::to_string));
+    let _discovery = crate::discovery::start_coordinator_discovery(port, cluster_name).await;
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
