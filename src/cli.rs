@@ -6,7 +6,10 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::agent::{join as agent_join, run_agent, save_slice};
+use crate::agent::{
+    agent_service_status, install_agent_service, join as agent_join, resolve_agent_run_config,
+    run_agent, save_slice, uninstall_agent_service,
+};
 use crate::controller::{build_config, run_server, Controller};
 use crate::cluster_edit::{
     add_host, add_model, remove_model, set_local_only, set_tier, Change,
@@ -21,7 +24,7 @@ use crate::dashboard::run_dashboard_with_hook;
 use crate::doctor::{print_report, run_doctor};
 use crate::engines::{install_llama_cpp, supervised_command};
 use crate::harness::{install_pi, uninstall_pi};
-use crate::nodes::{issue_join_token, remove_node};
+use crate::nodes::{issue_join_token, probe_enrolled_nodes, remove_node, ProbeSyncResult};
 use crate::probe::{probe, starter_site};
 use crate::render::render_all;
 use crate::router::{routing_config, run_router, RouterService};
@@ -407,6 +410,38 @@ pub enum NodeCmd {
     Ls,
     /// Remove a node from cluster.yaml
     Remove { name: String },
+    /// Re-probe enrolled node agents for running engines (including odd ports)
+    Probe {
+        /// Optional node name to probe (defaults to all enrolled nodes)
+        name: Option<String>,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AgentServiceCmd {
+    /// Install and start the cuttle-agent user service (launchd/systemd)
+    Install {
+        /// Agent auth token to persist in ~/.cuttle/agent/node.json
+        #[arg(long)]
+        token: Option<String>,
+        /// Bind address to persist (defaults to ~/.cuttle/agent/node.json or 0.0.0.0)
+        #[arg(long)]
+        host: Option<String>,
+        /// Bind port to persist (defaults to ~/.cuttle/agent/node.json or 8100)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Stop and remove the cuttle-agent user service
+    Uninstall,
+    /// Show whether the cuttle-agent user service is installed and running
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -421,14 +456,22 @@ pub enum AgentCmd {
         #[arg(long, default_value_t = 8100)]
         port: u16,
     },
-    /// Run the agent service
+    /// Run the agent service in the foreground
     Run {
+        /// Agent auth token (defaults to ~/.cuttle/agent/node.json or CUTTLE_AGENT_TOKEN)
         #[arg(long)]
-        token: String,
-        #[arg(long, default_value = "0.0.0.0")]
-        host: String,
-        #[arg(long, default_value_t = 8100)]
-        port: u16,
+        token: Option<String>,
+        /// Bind address (defaults to ~/.cuttle/agent/node.json or 0.0.0.0)
+        #[arg(long)]
+        host: Option<String>,
+        /// Bind port (defaults to ~/.cuttle/agent/node.json or 8100)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Manage the persistent agent user service (launchd/systemd)
+    Service {
+        #[command(subcommand)]
+        cmd: AgentServiceCmd,
     },
 }
 
@@ -747,7 +790,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
             },
         },
-        Commands::Node { cmd } => cmd_node(cmd),
+        Commands::Node { cmd } => cmd_node(cmd).await,
         Commands::Agent { cmd } => match cmd {
             AgentCmd::Join {
                 coordinator,
@@ -764,8 +807,9 @@ async fn dispatch(cmd: Commands) -> i32 {
                         .get("node")
                         .and_then(|v| v.as_str())
                         .unwrap_or(&name);
-                    println!("enrolled as {node_name} — slice saved to ~/.cuttle/agent/slice.json");
-                    println!("next: run the agent service:  cuttle agent run --token {token}");
+                    println!("enrolled as {node_name} — state saved to ~/.cuttle/agent/");
+                    println!("next: install the persistent agent service:  cuttle agent service install");
+                    println!("      (or run in the foreground:  cuttle agent run)");
                     0
                 }
                 Ok((code, payload)) => {
@@ -781,11 +825,86 @@ async fn dispatch(cmd: Commands) -> i32 {
                     1
                 }
             },
-            AgentCmd::Run { token, host, port } => match run_agent(&token, &host, port).await {
-                Ok(()) => 0,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
+            AgentCmd::Run { token, host, port } => {
+                match resolve_agent_run_config(token.as_deref(), host.as_deref(), port) {
+                    Ok((tok, h, p)) => match run_agent(&tok, &h, p).await {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                }
+            }
+            AgentCmd::Service { cmd } => match cmd {
+                AgentServiceCmd::Install { token, host, port } => {
+                    match install_agent_service(token.as_deref(), host.as_deref(), port) {
+                        Ok(rc) => rc,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            1
+                        }
+                    }
+                }
+                AgentServiceCmd::Uninstall => match uninstall_agent_service() {
+                    Ok(rc) => rc,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                },
+                AgentServiceCmd::Status { json } => {
+                    let st = agent_service_status(true);
+                    if json {
+                        if let Ok(text) = serde_json::to_string_pretty(&st) {
+                            println!("{text}");
+                        }
+                        return if st.installed || st.reachable { 0 } else { 1 };
+                    }
+                    println!(
+                        "cuttle-agent service: {}",
+                        if st.loaded {
+                            "running"
+                        } else if st.installed {
+                            "installed (not loaded)"
+                        } else {
+                            "not installed"
+                        }
+                    );
+                    println!("  unit:        {}", st.unit_path);
+                    println!(
+                        "  listen:      {}:{} ({})",
+                        st.host,
+                        st.port,
+                        if st.reachable {
+                            "reachable"
+                        } else {
+                            "not listening"
+                        }
+                    );
+                    println!(
+                        "  token:       {}",
+                        if st.token_configured {
+                            "configured (~/.cuttle/agent/node.json)"
+                        } else {
+                            "not configured"
+                        }
+                    );
+                    if let Some(ref node) = st.node_name {
+                        println!("  node:        {node}");
+                    }
+                    if let Some(ref coord) = st.coordinator_url {
+                        println!("  coordinator: {coord}");
+                    }
+                    if st.installed || st.reachable {
+                        0
+                    } else {
+                        1
+                    }
                 }
             },
         },
@@ -2061,11 +2180,46 @@ async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32 {
     cmd_up(false, false, no_daemon, true, false, Some(cluster)).await
 }
 
+async fn sync_enrolled_nodes_via_controller_or_local(
+    cluster: &Path,
+    controller_port: u16,
+    target_node: Option<&str>,
+) -> Option<ProbeSyncResult> {
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(6))
+        .build()
+    {
+        let url = match target_node {
+            Some(n) => format!(
+                "http://127.0.0.1:{controller_port}/nodes/probe?node={}",
+                urlencoding::encode(n)
+            ),
+            None => format!("http://127.0.0.1:{controller_port}/nodes/probe"),
+        };
+        if let Ok(resp) = client.post(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(parsed) = resp.json::<ProbeSyncResult>().await {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    probe_enrolled_nodes(cluster, target_node).await.ok()
+}
+
 async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
     let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
         return 1;
     };
+    let (_, controller_port, _) = cluster_ports(Some(&cluster));
+
+    // Re-probe enrolled node agents so engines started after join are written
+    // into cluster.yaml and immediately visible in `cuttle model list`.
+    let probe_sync =
+        sync_enrolled_nodes_via_controller_or_local(&cluster, controller_port, None).await;
+
     let site = match load_and_validate(&cluster) {
         Ok(s) => s,
         Err(e) => {
@@ -2074,6 +2228,11 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
         }
     };
     let mut out = Vec::new();
+    let mut configured_placements: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    let mut configured_backends: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+
     if let Some(models) = site.models_map() {
         for (key, value) in models {
             let Some(name) = key.as_str() else { continue };
@@ -2089,10 +2248,27 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
                 .and_then(|v| v.as_f64());
             let mut placements = Vec::new();
             for p in site.placements(name) {
+                let host = p.get(serde_yaml_ng::Value::from("host")).and_then(|v| v.as_str());
+                let backend = p
+                    .get(serde_yaml_ng::Value::from("backend"))
+                    .and_then(|v| v.as_str());
+                let model_id = p
+                    .get(serde_yaml_ng::Value::from("model_id"))
+                    .and_then(|v| v.as_str());
+                if let (Some(h), Some(b)) = (host, backend) {
+                    configured_backends.insert((h.to_string(), b.to_string()));
+                    if let Some(mid) = model_id {
+                        configured_placements.insert((
+                            h.to_string(),
+                            b.to_string(),
+                            mid.to_string(),
+                        ));
+                    }
+                }
                 placements.push(serde_json::json!({
-                    "host": p.get(serde_yaml_ng::Value::from("host")).and_then(|v| v.as_str()),
-                    "backend": p.get(serde_yaml_ng::Value::from("backend")).and_then(|v| v.as_str()),
-                    "model_id": p.get(serde_yaml_ng::Value::from("model_id")).and_then(|v| v.as_str()),
+                    "host": host,
+                    "backend": backend,
+                    "model_id": model_id,
                     "context": p.get(serde_yaml_ng::Value::from("context")).and_then(|v| v.as_u64()),
                 }));
             }
@@ -2104,9 +2280,60 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
             }));
         }
     }
+
+    // Surface live models & newly discovered backends found on enrolled agents.
+    let mut empty_discovered_backends: Vec<(String, String, String)> = Vec::new();
+    if let Some(ref sync) = probe_sync {
+        for db in &sync.discovered_backends {
+            if db.models.is_empty() {
+                if !configured_backends.contains(&(db.host.clone(), db.backend.clone())) {
+                    empty_discovered_backends.push((
+                        db.host.clone(),
+                        db.backend.clone(),
+                        db.control_url.clone(),
+                    ));
+                    out.push(serde_json::json!({
+                        "name": format!("{}/{}", db.host, db.backend),
+                        "cloud": false,
+                        "memory_gb": Value::Null,
+                        "discovered": true,
+                        "backend_only": true,
+                        "placements": [{
+                            "host": db.host,
+                            "backend": db.backend,
+                            "model_id": Value::Null,
+                            "control_url": db.control_url,
+                        }],
+                    }));
+                }
+                continue;
+            }
+            for m in &db.models {
+                if configured_placements.contains(&(
+                    db.host.clone(),
+                    db.backend.clone(),
+                    m.id.clone(),
+                )) {
+                    continue;
+                }
+                out.push(serde_json::json!({
+                    "name": m.id,
+                    "cloud": false,
+                    "memory_gb": m.size_gb,
+                    "discovered": true,
+                    "placements": [{
+                        "host": db.host,
+                        "backend": db.backend,
+                        "model_id": m.id,
+                        "control_url": db.control_url,
+                    }],
+                }));
+            }
+        }
+    }
+
     // Free memory per host: live soft-limit headroom from the controller,
     // so placement decisions can be sanity-checked from the CLI.
-    let (_, controller_port, _) = cluster_ports(Some(&cluster));
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -2178,6 +2405,9 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
         println!();
     }
     for m in out {
+        if m["backend_only"].as_bool() == Some(true) {
+            continue;
+        }
         let name = m["name"].as_str().unwrap_or("?");
         let mem = m["memory_gb"]
             .as_f64()
@@ -2187,27 +2417,96 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
             println!("{name:<24} cloud");
             continue;
         }
+        let discovered = m["discovered"].as_bool() == Some(true);
         let placements: Vec<String> = m["placements"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .filter_map(|p| {
-                        Some(format!(
+                        let base = format!(
                             "{}/{}:{}",
                             p["host"].as_str()?,
                             p["backend"].as_str()?,
                             p["model_id"].as_str().unwrap_or("?")
-                        ))
+                        );
+                        if discovered {
+                            if let Some(url) = p["control_url"].as_str() {
+                                return Some(format!("{base} ({url}) [discovered]"));
+                            }
+                            return Some(format!("{base} [discovered]"));
+                        }
+                        Some(base)
                     })
                     .collect()
             })
             .unwrap_or_default();
         println!("{name:<24} {mem:<10} {}", placements.join(", "));
     }
+    for (host, backend, url) in empty_discovered_backends {
+        let label = format!("{host}/{backend}");
+        println!("{label:<24} {:<10} {url} [discovered backend]", "-");
+    }
     0
 }
 
-fn cmd_node(cmd: NodeCmd) -> i32 {
+async fn cmd_node(cmd: NodeCmd) -> i32 {
+    if let NodeCmd::Probe {
+        name,
+        cluster: explicit,
+        json: json_out,
+    } = cmd
+    {
+        let Some(c) = explicit.or_else(resolve_cluster_path) else {
+            eprintln!("error: no cluster.yaml here and none recorded.");
+            return 1;
+        };
+        let (_, controller_port, _) = cluster_ports(Some(&c));
+        let res = match sync_enrolled_nodes_via_controller_or_local(
+            &c,
+            controller_port,
+            name.as_deref(),
+        )
+        .await
+        {
+            Some(r) => r,
+            None => match probe_enrolled_nodes(&c, name.as_deref()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            },
+        };
+        if json_out {
+            if let Ok(text) = serde_json::to_string_pretty(&res) {
+                println!("{text}");
+            }
+            return 0;
+        }
+        if res.probed_nodes.is_empty() {
+            println!("no enrolled agent nodes to probe");
+            return 0;
+        }
+        println!("probed: {}", res.probed_nodes.join(", "));
+        if res.added_backends.is_empty() {
+            println!("new backends: none");
+        } else {
+            for b in &res.added_backends {
+                println!(
+                    "  + {}/{} -> {} ({} models)",
+                    b.host,
+                    b.backend,
+                    b.control_url,
+                    b.models.len()
+                );
+            }
+        }
+        if !res.unreachable_nodes.is_empty() {
+            println!("unreachable: {}", res.unreachable_nodes.join(", "));
+        }
+        return 0;
+    }
+
     let cluster = resolve_cluster_path();
     if cluster.is_none() && !matches!(cmd, NodeCmd::Add) {
         eprintln!("error: no cluster.yaml here and none recorded.");
@@ -2215,6 +2514,7 @@ fn cmd_node(cmd: NodeCmd) -> i32 {
     }
 
     match cmd {
+        NodeCmd::Probe { .. } => unreachable!(),
         NodeCmd::Add => {
             if cluster.is_none() {
                 eprintln!("error: no cluster to enroll into — run `cuttle up --init` first.");

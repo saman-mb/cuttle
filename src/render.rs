@@ -684,15 +684,29 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
             }
             let mut is_local = false;
             let mut address: Option<String> = None;
+            let mut host_backends = Map::new();
             if let Some(bmap) = hmap
                 .get(YamlValue::from("backend"))
                 .and_then(|v| v.as_mapping())
             {
-                for (_, bv) in bmap {
+                for (bk, bv) in bmap {
                     let Some(bm) = bv.as_mapping() else { continue };
-                    let url_str = opt_yaml_str(bm, "control_url")
-                        .or_else(|| opt_yaml_str(bm, "gateway_url"));
-                    if let Some(u) = url_str {
+                    let gw_url = opt_yaml_str(bm, "gateway_url");
+                    let ctl_url = opt_yaml_str(bm, "control_url").or_else(|| gw_url.clone());
+                    if let Some(bname) = bk.as_str() {
+                        let mut bentry = Map::new();
+                        if let Some(ref g) = gw_url {
+                            bentry.insert("gateway_url".into(), json!(g));
+                        }
+                        if let Some(ref c) = ctl_url {
+                            bentry.insert("control_url".into(), json!(c));
+                        }
+                        if let Some(kind) = opt_yaml_str(bm, "kind") {
+                            bentry.insert("kind".into(), json!(kind));
+                        }
+                        host_backends.insert(bname.to_string(), JsonValue::Object(bentry));
+                    }
+                    if let Some(u) = ctl_url {
                         if let Some(host_part) = extract_url_host(&u) {
                             if matches!(host_part.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
                                 is_local = true;
@@ -702,6 +716,21 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                         }
                     }
                 }
+            }
+            if let Some(agent_url) = opt_yaml_str(hmap, "agent_url") {
+                hobj.insert("agent_url".into(), json!(agent_url));
+                if address.is_none() {
+                    if let Some(host_part) = extract_url_host(&agent_url) {
+                        if matches!(host_part.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
+                            is_local = true;
+                        } else {
+                            address = Some(host_part);
+                        }
+                    }
+                }
+            }
+            if !host_backends.is_empty() {
+                hobj.insert("backends".into(), JsonValue::Object(host_backends));
             }
             hobj.insert("is_local".into(), json!(is_local));
             if let Some(addr) = address {

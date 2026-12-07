@@ -1,6 +1,7 @@
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Command;
 use std::time::Duration;
 
@@ -85,29 +86,320 @@ pub fn detect_chip() -> String {
     std::env::consts::ARCH.to_string()
 }
 
-pub async fn detect_backends(backends: Option<&[(&str, &str, &str)]>) -> Vec<(String, String)> {
-    let list = backends.unwrap_or(DEFAULT_BACKENDS);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub process: Option<String>,
+}
+
+/// Normalize a disambiguated backend key like `"ollama_11435"` back to its
+/// canonical engine kind (`"ollama"`).
+pub fn backend_kind(name: &str) -> &str {
+    match name {
+        "omlx" | "vllm" | "ollama" | "lmstudio" | "llama_swap" | "mtplx" | "llama_cpp"
+        | "supervised" => name,
+        _ => {
+            if let Some((prefix, suffix)) = name.rsplit_once('_') {
+                if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                    return prefix;
+                }
+            }
+            name
+        }
+    }
+}
+
+fn is_cuttle_or_proxy_process(comm: Option<&str>) -> bool {
+    let Some(c) = comm else { return false };
+    let lower = c.to_ascii_lowercase();
+    lower.contains("cuttle") || lower.contains("litellm")
+}
+
+/// Parse `lsof -nP -iTCP -sTCP:LISTEN -F pcn` output into candidate local listening ports.
+pub fn parse_lsof_listeners(output: &str) -> Vec<ListeningPort> {
+    let mut by_port: BTreeMap<u16, Option<String>> = BTreeMap::new();
+    let mut current_comm: Option<String> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix('p') {
+            if !rest.is_empty() {
+                current_comm = None;
+            }
+        } else if let Some(comm) = line.strip_prefix('c') {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                current_comm = Some(trimmed.to_string());
+            }
+        } else if let Some(name) = line.strip_prefix('n') {
+            let local = name.split("->").next().unwrap_or(name).trim();
+            let Some((_, port_str)) = local.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            if port < 1024 {
+                continue;
+            }
+            by_port
+                .entry(port)
+                .and_modify(|existing| {
+                    if existing.is_none() {
+                        *existing = current_comm.clone();
+                    }
+                })
+                .or_insert_with(|| current_comm.clone());
+        }
+    }
+
+    by_port
+        .into_iter()
+        .map(|(port, process)| ListeningPort { port, process })
+        .collect()
+}
+
+/// Parse Linux `/proc/net/tcp` or `/proc/net/tcp6` contents into listening ports (>= 1024).
+pub fn parse_proc_net_tcp(content: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    let mut seen = HashSet::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        // State 0A = TCP_LISTEN
+        if !cols[3].eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some((_, hex_port)) = cols[1].rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(hex_port, 16) else {
+            continue;
+        };
+        if port >= 1024 && seen.insert(port) {
+            ports.push(port);
+        }
+    }
+    ports.sort_unstable();
+    ports
+}
+
+/// Enumerate local listening TCP ports (>= 1024) on this machine.
+pub fn list_listening_tcp_ports() -> Vec<ListeningPort> {
+    if let Ok(out) = Command::new("lsof")
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed = parse_lsof_listeners(&stdout);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    let mut by_port: BTreeMap<u16, Option<String>> = BTreeMap::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for port in parse_proc_net_tcp(&text) {
+                by_port.entry(port).or_insert(None);
+            }
+        }
+    }
+    by_port
+        .into_iter()
+        .map(|(port, process)| ListeningPort { port, process })
+        .collect()
+}
+
+async fn get_json_with_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Option<Value> {
+    let resp = client.get(url).timeout(timeout).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// Identify which inference engine (if any) is listening at `base`.
+/// Uses strict endpoint + JSON payload checks so unrelated local services and
+/// cuttle's own processes are never misclassified as engines.
+pub async fn probe_port_engine(
+    client: &reqwest::Client,
+    base: &str,
+    process_hint: Option<&str>,
+) -> Option<String> {
+    if is_cuttle_or_proxy_process(process_hint) {
+        return None;
+    }
+    let b = base.trim_end_matches('/');
+    let t = Duration::from_millis(500);
+
+    if let Some(v) = get_json_with_timeout(client, &format!("{b}/admin/api/models"), t).await {
+        if v.get("models").is_some_and(|m| m.is_array()) {
+            return Some("omlx".to_string());
+        }
+    }
+    if let Some(v) = get_json_with_timeout(client, &format!("{b}/api/tags"), t).await {
+        if v.get("models").is_some_and(|m| m.is_array()) {
+            return Some("ollama".to_string());
+        }
+    }
+    if let Some(v) = get_json_with_timeout(client, &format!("{b}/api/v0/models"), t).await {
+        if v.get("data").is_some_and(|m| m.is_array()) {
+            return Some("lmstudio".to_string());
+        }
+    }
+    if let Some(v) = get_json_with_timeout(client, &format!("{b}/running"), t).await {
+        if v.get("running").is_some_and(|m| m.is_array()) {
+            return Some("llama_swap".to_string());
+        }
+    }
+    if let Some(v) = get_json_with_timeout(client, &format!("{b}/v1/models"), t).await {
+        if v.get("data").is_some_and(|m| m.is_array()) {
+            // Avoid mistaking cuttle's own agent/router/controller or LiteLLM for an engine.
+            if let Some(hz) = get_json_with_timeout(client, &format!("{b}/healthz"), t).await {
+                if hz.get("role").and_then(|r| r.as_str()) == Some("agent") {
+                    return None;
+                }
+            }
+            if let Ok(live) = client
+                .get(format!("{b}/health/liveliness"))
+                .timeout(t)
+                .send()
+                .await
+            {
+                if live.status().is_success() {
+                    return None;
+                }
+            }
+            let proc_lower = process_hint.unwrap_or("").to_ascii_lowercase();
+            if proc_lower.contains("mtplx") || b.ends_with(":8004") {
+                return Some("mtplx".to_string());
+            }
+            if let Some(props) = get_json_with_timeout(client, &format!("{b}/props"), t).await {
+                if props.get("default_generation_settings").is_some()
+                    || props.get("total_slots").is_some()
+                {
+                    return Some("llama_cpp".to_string());
+                }
+            }
+            return Some("vllm".to_string());
+        }
+    }
+    None
+}
+
+fn default_probe_ports() -> Vec<u16> {
+    vec![8000, 11434, 1234, 8080, 8004]
+}
+
+/// Probe default engine ports plus a caller-provided set of listening TCP ports
+/// (excluding any ports in `exclude_ports`, such as the agent's own listener).
+pub async fn detect_backends_with_candidates(
+    candidates: &[ListeningPort],
+    exclude_ports: &[u16],
+) -> Vec<(String, String)> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(1500))
         .build()
         .expect("probe client");
-    let mut found = Vec::new();
-    let mut claimed = HashSet::new();
 
-    for &(name, base, path) in list {
-        if claimed.contains(base) {
-            continue;
-        }
-        let url = format!("{}{}", base.trim_end_matches('/'), path);
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().as_u16() < 500 {
-                found.push((name.to_string(), base.to_string()));
-                claimed.insert(base);
-            }
+    let excluded: HashSet<u16> = exclude_ports.iter().copied().collect();
+    let mut proc_by_port: HashMap<u16, Option<String>> = HashMap::new();
+    for c in candidates {
+        proc_by_port
+            .entry(c.port)
+            .and_modify(|existing| {
+                if existing.is_none() {
+                    *existing = c.process.clone();
+                }
+            })
+            .or_insert_with(|| c.process.clone());
+    }
+
+    let mut ordered_ports: Vec<u16> = Vec::new();
+    let mut seen_ports: HashSet<u16> = HashSet::new();
+    for p in default_probe_ports() {
+        if !excluded.contains(&p) && seen_ports.insert(p) {
+            ordered_ports.push(p);
         }
     }
+    let mut extra_ports: Vec<u16> = candidates
+        .iter()
+        .map(|c| c.port)
+        .filter(|p| *p >= 1024 && !excluded.contains(p) && seen_ports.insert(*p))
+        .collect();
+    extra_ports.sort_unstable();
+    ordered_ports.extend(extra_ports);
+
+    let futs = ordered_ports.into_iter().map(|port| {
+        let client = client.clone();
+        let hint = proc_by_port.get(&port).cloned().flatten();
+        async move {
+            let base = format!("http://127.0.0.1:{port}");
+            let kind = probe_port_engine(&client, &base, hint.as_deref()).await;
+            (port, base, kind)
+        }
+    });
+
+    let results = join_all(futs).await;
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+    for (port, base, kind) in results {
+        let Some(kind) = kind else { continue };
+        let key = if used_names.insert(kind.clone()) {
+            kind
+        } else {
+            let suffixed = format!("{kind}_{port}");
+            used_names.insert(suffixed.clone());
+            suffixed
+        };
+        found.push((key, base));
+    }
     found
+}
+
+/// Probe both default engine ports and all local listening TCP ports (odd ports
+/// included), skipping any ports listed in `exclude_ports`.
+pub async fn detect_backends_excluding(exclude_ports: &[u16]) -> Vec<(String, String)> {
+    let listeners = tokio::task::spawn_blocking(list_listening_tcp_ports)
+        .await
+        .unwrap_or_default();
+    detect_backends_with_candidates(&listeners, exclude_ports).await
+}
+
+pub async fn detect_backends(backends: Option<&[(&str, &str, &str)]>) -> Vec<(String, String)> {
+    if let Some(list) = backends {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(1500))
+            .build()
+            .expect("probe client");
+        let mut found = Vec::new();
+        let mut claimed = HashSet::new();
+
+        for &(name, base, path) in list {
+            if claimed.contains(base) {
+                continue;
+            }
+            let url = format!("{}{}", base.trim_end_matches('/'), path);
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().as_u16() < 500 {
+                    found.push((name.to_string(), base.to_string()));
+                    claimed.insert(base);
+                }
+            }
+        }
+        return found;
+    }
+
+    detect_backends_excluding(&[]).await
 }
 
 pub async fn detect_models(client: &reqwest::Client, name: &str, base: &str) -> Vec<ProbedModel> {
@@ -125,7 +417,7 @@ pub async fn detect_models(client: &reqwest::Client, name: &str, base: &str) -> 
         resp.json::<Value>().await.ok()
     };
 
-    match name {
+    match backend_kind(name) {
         "omlx" => {
             let Some(data) = get(format!("{b}/admin/api/models")).await else {
                 return vec![];
@@ -180,7 +472,7 @@ pub async fn detect_models(client: &reqwest::Client, name: &str, base: &str) -> 
                 })
                 .unwrap_or_default()
         }
-        "llama_swap" | "mtplx" | "vllm" | "supervised" => {
+        "llama_swap" | "mtplx" | "vllm" | "llama_cpp" | "supervised" => {
             let Some(data) = get(format!("{b}/v1/models")).await else {
                 return vec![];
             };

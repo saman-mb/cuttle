@@ -199,6 +199,32 @@ impl Controller {
             }
         }
 
+        // Also surface host backends that do not yet have a configured model placement
+        // (for example, an engine started on a worker after joining).
+        for (host, hval) in &cfg.hosts {
+            let Some(bmap) = hval.get("backends").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            for (backend, bval) in bmap {
+                let key = format!("{host}/{backend}");
+                if seen.insert(key.clone()) {
+                    let control_url = bval
+                        .get("control_url")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| bval.get("gateway_url").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    let mut p = Map::new();
+                    p.insert("host".into(), json!(host));
+                    p.insert("backend".into(), json!(backend));
+                    p.insert("control_url".into(), json!(control_url));
+                    if let Some(kind) = bval.get("kind").and_then(|v| v.as_str()) {
+                        p.insert("kind".into(), json!(kind));
+                    }
+                    unique_backends.push((key, Value::Object(p)));
+                }
+            }
+        }
+
         let futs = unique_backends.into_iter().map(|(key, p)| {
             let client = self.client.clone();
             let adapter = self.adapter_for(&p);

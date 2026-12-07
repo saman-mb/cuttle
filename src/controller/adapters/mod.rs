@@ -104,7 +104,7 @@ pub trait Adapter: Send + Sync {
 }
 
 pub fn adapter_for(name: &str) -> Box<dyn Adapter> {
-    match name {
+    match crate::probe::backend_kind(name) {
         "omlx" => Box::new(omlx::OmlxAdapter),
         "llama_swap" => Box::new(llama_swap::LlamaSwapAdapter),
         "mtplx" => Box::new(mtplx::MtplxAdapter),

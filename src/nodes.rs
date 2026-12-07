@@ -3,15 +3,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use serde_yaml_ng::{Mapping, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::probe::{backend_kind, detect_models, ProbedModel};
 use crate::proc;
 use crate::schema::{load_and_validate, Site};
 
@@ -264,6 +266,7 @@ pub fn remove_node(cluster_path: impl AsRef<Path>, name: &str) -> Result<()> {
     fs::copy(path, backup_dir.join(format!("{stem}.node-rm-{ts}.yaml")))?;
     fs::write(path, serde_yaml_ng::to_string(&data)?)?;
     load_and_validate(path)?;
+    let _ = remove_enrolled_agent(name);
     Ok(())
 }
 
@@ -313,6 +316,92 @@ pub fn verify_join_token(token: &str) -> bool {
     valid
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnrolledAgent {
+    pub agent_url: String,
+    pub agent_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiscoveredModel {
+    pub host: String,
+    pub backend: String,
+    pub model_id: String,
+    pub size_gb: Option<f64>,
+    pub control_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiscoveredBackend {
+    pub host: String,
+    pub backend: String,
+    pub control_url: String,
+    pub gateway_url: String,
+    pub newly_added: bool,
+    pub models: Vec<ProbedModel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProbeSyncResult {
+    pub probed_nodes: Vec<String>,
+    pub updated_nodes: Vec<String>,
+    pub added_backends: Vec<DiscoveredBackend>,
+    pub discovered_backends: Vec<DiscoveredBackend>,
+    pub discovered_models: Vec<DiscoveredModel>,
+    pub unreachable_nodes: Vec<String>,
+}
+
+pub fn agents_registry_path() -> PathBuf {
+    proc::home_dir().join(".cuttle").join("agents.json")
+}
+
+#[cfg(unix)]
+fn set_private_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_mode(_path: &Path) {}
+
+pub fn load_enrolled_agents() -> BTreeMap<String, EnrolledAgent> {
+    fs::read_to_string(agents_registry_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn record_enrolled_agent(name: &str, agent_url: &str, agent_token: &str) -> Result<()> {
+    let path = agents_registry_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut map = load_enrolled_agents();
+    map.insert(
+        name.to_string(),
+        EnrolledAgent {
+            agent_url: agent_url.trim_end_matches('/').to_string(),
+            agent_token: agent_token.to_string(),
+        },
+    );
+    fs::write(&path, serde_json::to_string_pretty(&map)?)?;
+    set_private_mode(&path);
+    Ok(())
+}
+
+pub fn remove_enrolled_agent(name: &str) -> Result<()> {
+    let path = agents_registry_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut map = load_enrolled_agents();
+    if map.remove(name).is_some() {
+        fs::write(&path, serde_json::to_string_pretty(&map)?)?;
+        set_private_mode(&path);
+    }
+    Ok(())
+}
+
 /// Host part of an advertised agent URL, so engine backends enrolled from a
 /// remote node point at that node rather than at the coordinator's loopback.
 fn url_host(url: &str) -> Option<String> {
@@ -329,14 +418,128 @@ fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-fn port_hint(backend: &str) -> &'static str {    match backend {
-        "omlx" | "vllm" => ":8000",
-        "ollama" => ":11434",
-        "lmstudio" => ":1234",
-        "llama_swap" => ":8080",
-        "mtplx" => ":8004",
-        _ => ":8000",
+fn url_port(url: &str) -> Option<u16> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next()?;
+    if let Some(v6) = authority.strip_prefix('[') {
+        let after = v6.split(']').nth(1)?;
+        return after.strip_prefix(':')?.parse::<u16>().ok();
     }
+    let (_, port) = authority.rsplit_once(':')?;
+    port.parse::<u16>().ok()
+}
+
+fn port_hint(backend: &str) -> u16 {
+    match backend_kind(backend) {
+        "omlx" | "vllm" => 8000,
+        "ollama" => 11434,
+        "lmstudio" => 1234,
+        "llama_swap" | "llama_cpp" => 8080,
+        "mtplx" => 8004,
+        _ => 8000,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "::")
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Resolve `(control_url, gateway_url)` for a backend discovered on a node.
+/// Preserves odd/non-default ports reported by the agent and rewrites loopback
+/// hosts to the node's advertised address.
+pub fn rewrite_backend_urls(
+    backend_name: &str,
+    raw_value: &JsonValue,
+    node_host: &str,
+) -> (String, String) {
+    let raw_url = raw_value.as_str().or_else(|| {
+        let obj = raw_value.as_object()?;
+        obj.get("control_url")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("url").and_then(|v| v.as_str()))
+            .or_else(|| obj.get("gateway_url").and_then(|v| v.as_str()))
+    });
+
+    let explicit_port = raw_url
+        .and_then(url_port)
+        .or_else(|| {
+            raw_value
+                .as_object()
+                .and_then(|o| o.get("port"))
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+        })
+        .unwrap_or_else(|| port_hint(backend_name));
+
+    let effective_host = match raw_url.and_then(url_host) {
+        Some(h) if !is_loopback_host(&h) => h,
+        _ => node_host.to_string(),
+    };
+
+    let scheme = raw_url
+        .filter(|u| u.trim_start().starts_with("https://"))
+        .map(|_| "https")
+        .unwrap_or("http");
+    let control_url = format!("{scheme}://{}", format_host_port(&effective_host, explicit_port));
+    let gateway_url = format!("{control_url}/v1");
+    (control_url, gateway_url)
+}
+
+pub fn backend_entries_from_fingerprint(
+    fingerprint: &JsonValue,
+    advertise: &str,
+) -> JsonMap<String, JsonValue> {
+    let mut bmap = JsonMap::new();
+    let Some(fp_backends) = fingerprint
+        .get("backends")
+        .and_then(|v| v.as_object())
+    else {
+        return bmap;
+    };
+    let node_host = url_host(advertise).unwrap_or_else(|| "127.0.0.1".to_string());
+    for (backend, raw_val) in fp_backends {
+        let (control_url, gateway_url) = rewrite_backend_urls(backend, raw_val, &node_host);
+        bmap.insert(
+            backend.clone(),
+            json!({
+                "gateway_url": gateway_url,
+                "control_url": control_url,
+            }),
+        );
+    }
+    bmap
+}
+
+/// Probe a live enrolled agent at `agent_url/fingerprint` using `X-Cuttle-Token`.
+pub async fn fetch_agent_fingerprint(agent_url: String, agent_token: String) -> Option<JsonValue> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .ok()?;
+    let url = format!("{}/fingerprint", agent_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .header("X-Cuttle-Token", agent_token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<JsonValue>().await.ok()
 }
 
 pub async fn handle_join<F, Fut>(
@@ -348,7 +551,27 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = bool>,
 {
+    handle_join_with_probe(cluster_path, body, dial_back, |_, _| async { None }).await
+}
+
+pub async fn handle_join_with_probe<F, Fut, P, PFut>(
+    cluster_path: impl AsRef<Path>,
+    body: &JsonValue,
+    dial_back: F,
+    post_probe: P,
+) -> (u16, JsonValue)
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = bool>,
+    P: FnOnce(String, String) -> PFut,
+    PFut: Future<Output = Option<JsonValue>>,
+{
     let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let agent_token = body
+        .get("agent_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(token);
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let advertise = body
         .get("advertise_url")
@@ -374,7 +597,12 @@ where
         );
     }
 
-    let fingerprint = body.get("fingerprint").and_then(|v| v.as_object());
+    // Post-dial-back live probe against the node's agent (odd ports included).
+    let live_fp = post_probe(advertise.to_string(), agent_token.to_string()).await;
+    let body_fp = body.get("fingerprint");
+    let merged_fp = merge_fingerprints(body_fp, live_fp.as_ref());
+    let fingerprint = merged_fp.as_object();
+
     let mut host_entry = body
         .get("entry")
         .and_then(|v| v.as_object())
@@ -405,30 +633,22 @@ where
             }
         }
     }
-    let has_backend = host_entry
+    host_entry.insert(
+        "agent_url".into(),
+        json!(advertise.trim_end_matches('/')),
+    );
+
+    let mut bmap = host_entry
         .get("backend")
         .and_then(|v| v.as_object())
-        .is_some_and(|m| !m.is_empty());
-    if !has_backend {
-        if let Some(fp_backends) = fingerprint
-            .and_then(|f| f.get("backends"))
-            .and_then(|v| v.as_object())
-        {
-            let node_host = url_host(advertise).unwrap_or_else(|| "127.0.0.1".to_string());
-            let mut bmap = JsonMap::new();
-            for backend in fp_backends.keys() {
-                let hint = port_hint(backend);
-                bmap.insert(
-                    backend.clone(),
-                    json!({
-                        "gateway_url": format!("http://{node_host}{hint}/v1"),
-                        "control_url": format!("http://{node_host}{hint}"),
-                    }),
-                );
-            }
-            host_entry.insert("backend".into(), JsonValue::Object(bmap));
-        }
+        .cloned()
+        .unwrap_or_default();
+    let discovered = backend_entries_from_fingerprint(&merged_fp, advertise);
+    for (k, v) in discovered {
+        bmap.entry(k).or_insert(v);
     }
+    let backends_found: Vec<String> = bmap.keys().cloned().collect();
+    host_entry.insert("backend".into(), JsonValue::Object(bmap));
 
     let cpath = cluster_path.as_ref();
     if let Err(e) = apply_node(cpath, name, &JsonValue::Object(host_entry)) {
@@ -446,6 +666,240 @@ where
             )
         }
     };
+    let _ = record_enrolled_agent(name, advertise, agent_token);
     let slice = slice_for_node(&site, name);
-    (200, json!({ "ok": true, "node": name, "slice": slice }))
+    (
+        200,
+        json!({
+            "ok": true,
+            "node": name,
+            "slice": slice,
+            "backends_found": backends_found,
+        }),
+    )
+}
+
+fn merge_fingerprints(body_fp: Option<&JsonValue>, live_fp: Option<&JsonValue>) -> JsonValue {
+    let mut out = body_fp
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut merged_backends = out
+        .get("backends")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(live_obj) = live_fp.and_then(|v| v.as_object()) {
+        for (k, v) in live_obj {
+            if k == "backends" {
+                if let Some(lb) = v.as_object() {
+                    for (bk, bv) in lb {
+                        merged_backends.insert(bk.clone(), bv.clone());
+                    }
+                }
+            } else if !v.is_null() {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if !merged_backends.is_empty() {
+        out.insert("backends".into(), JsonValue::Object(merged_backends));
+    }
+    JsonValue::Object(out)
+}
+
+fn models_from_fingerprint(fp: &JsonValue, backend_name: &str) -> Option<Vec<ProbedModel>> {
+    let arr = fp.get("models")?.get(backend_name)?.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let size_gb = item.get("size_gb").and_then(|v| v.as_f64());
+        out.push(ProbedModel {
+            id: id.to_string(),
+            size_gb,
+        });
+    }
+    Some(out)
+}
+
+/// Re-probe enrolled agent nodes and write any newly discovered backends
+/// (including odd/non-default ports) into `cluster.yaml`, preserving existing
+/// backends and creating a timestamped backup before writing.
+pub async fn probe_enrolled_nodes(
+    cluster_path: impl AsRef<Path>,
+    target_node: Option<&str>,
+) -> Result<ProbeSyncResult> {
+    probe_enrolled_nodes_with(cluster_path, target_node, fetch_agent_fingerprint).await
+}
+
+pub async fn probe_enrolled_nodes_with<P, PFut>(
+    cluster_path: impl AsRef<Path>,
+    target_node: Option<&str>,
+    mut probe_fn: P,
+) -> Result<ProbeSyncResult>
+where
+    P: FnMut(String, String) -> PFut,
+    PFut: Future<Output = Option<JsonValue>>,
+{
+    let path = cluster_path.as_ref();
+    let text = fs::read_to_string(path)?;
+    let mut data: Value =
+        serde_yaml_ng::from_str(&text).unwrap_or_else(|_| Value::Mapping(Mapping::new()));
+
+    let agents = load_enrolled_agents();
+    let mut targets: Vec<(String, String, String)> = Vec::new();
+    let mut seen_nodes: HashSet<String> = HashSet::new();
+
+    if let Some(hosts) = data.get("hosts").and_then(|v| v.as_mapping()) {
+        for (hk, hv) in hosts {
+            let Some(hname) = hk.as_str() else { continue };
+            if let Some(filter) = target_node {
+                if hname != filter {
+                    continue;
+                }
+            }
+            let agent_url_from_yaml = hv
+                .as_mapping()
+                .and_then(|m| m.get(Value::from("agent_url")))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            if let Some(entry) = agents.get(hname) {
+                let url = agent_url_from_yaml.unwrap_or_else(|| entry.agent_url.clone());
+                seen_nodes.insert(hname.to_string());
+                targets.push((hname.to_string(), url, entry.agent_token.clone()));
+            } else if let Some(url) = agent_url_from_yaml {
+                seen_nodes.insert(hname.to_string());
+                targets.push((hname.to_string(), url, String::new()));
+            }
+        }
+    }
+
+    if let Some(filter) = target_node {
+        if !seen_nodes.contains(filter) {
+            if let Some(entry) = agents.get(filter) {
+                targets.push((
+                    filter.to_string(),
+                    entry.agent_url.clone(),
+                    entry.agent_token.clone(),
+                ));
+            }
+        }
+    }
+
+    let mut result = ProbeSyncResult::default();
+    if targets.is_empty() {
+        return Ok(result);
+    }
+
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok();
+    let mut dirty = false;
+
+    for (node_name, agent_url, agent_token) in targets {
+        result.probed_nodes.push(node_name.clone());
+        let Some(fp) = probe_fn(agent_url.clone(), agent_token.clone()).await else {
+            result.unreachable_nodes.push(node_name);
+            continue;
+        };
+
+        let discovered_map = backend_entries_from_fingerprint(&fp, &agent_url);
+        let mut node_changed = false;
+
+        let mut existing_backends = data
+            .as_mapping_mut()
+            .and_then(|root| root.get_mut(Value::from("hosts")))
+            .and_then(|h| h.as_mapping_mut())
+            .and_then(|hosts| hosts.get_mut(Value::from(node_name.as_str())))
+            .and_then(|host| host.as_mapping_mut())
+            .map(|host_map| {
+                host_map
+                    .entry(Value::from("backend"))
+                    .or_insert_with(|| Value::Mapping(Mapping::new()))
+            })
+            .and_then(|b| b.as_mapping_mut());
+
+        for (bname, bval) in &discovered_map {
+            let control_url = bval
+                .get("control_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let gateway_url = bval
+                .get("gateway_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+
+            let mut newly_added = false;
+            if let Some(ref mut bmap) = existing_backends {
+                if !bmap.contains_key(Value::from(bname.as_str())) {
+                    if let Ok(yaml_entry) = serde_json::from_value::<Value>(bval.clone()) {
+                        bmap.insert(Value::from(bname.as_str()), yaml_entry);
+                        newly_added = true;
+                        node_changed = true;
+                    }
+                }
+            }
+
+            let models = match models_from_fingerprint(&fp, bname) {
+                Some(m) => m,
+                None => match http_client.as_ref() {
+                    Some(c) if !control_url.is_empty() => {
+                        detect_models(c, bname, &control_url).await
+                    }
+                    _ => Vec::new(),
+                },
+            };
+
+            for m in &models {
+                result.discovered_models.push(DiscoveredModel {
+                    host: node_name.clone(),
+                    backend: bname.clone(),
+                    model_id: m.id.clone(),
+                    size_gb: m.size_gb,
+                    control_url: control_url.clone(),
+                });
+            }
+
+            let disc_backend = DiscoveredBackend {
+                host: node_name.clone(),
+                backend: bname.clone(),
+                control_url,
+                gateway_url,
+                newly_added,
+                models,
+            };
+            if newly_added {
+                result.added_backends.push(disc_backend.clone());
+            }
+            result.discovered_backends.push(disc_backend);
+        }
+
+        if node_changed {
+            dirty = true;
+            result.updated_nodes.push(node_name);
+        }
+    }
+
+    if dirty {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let backup_dir = parent.join("backups");
+        fs::create_dir_all(&backup_dir)?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cluster");
+        let ts = now_secs() as u64;
+        fs::copy(path, backup_dir.join(format!("{stem}.node-probe-{ts}.yaml")))?;
+        fs::write(path, serde_yaml_ng::to_string(&data)?)?;
+        load_and_validate(path)?;
+    }
+
+    Ok(result)
 }
