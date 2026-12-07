@@ -79,6 +79,15 @@ async fn handle_state(State(state): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(state.controller.state().await))
 }
 
+async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = crate::status::build_controller_status(
+        &state.controller,
+        state.site_path.as_deref(),
+    )
+    .await;
+    (StatusCode::OK, Json(snap))
+}
+
 async fn handle_ensure(
     State(state): State<AppState>,
     Query(q): Query<EnsureQuery>,
@@ -184,6 +193,7 @@ pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> R
         .route("/healthz", get(healthz))
         .route("/reload", get(handle_reload).post(handle_reload))
         .route("/state", get(handle_state))
+        .route("/status", get(handle_status))
         .route("/ensure", get(handle_ensure).post(handle_ensure))
         .route("/unload", get(handle_unload).post(handle_unload))
         .route("/sweep", get(handle_sweep).post(handle_sweep))

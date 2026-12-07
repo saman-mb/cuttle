@@ -1,0 +1,691 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::agent::NodeEnrollment;
+use crate::controller::runtime::{Controller, ControllerConfig};
+use crate::daemon::{ChildStatus, Daemon};
+use crate::render::render_controller;
+use crate::schema::load_site;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusSource {
+    /// `"local"` on the coordinator, `"remote"` on an enrolled worker or remote client.
+    pub mode: String,
+    /// Node name of the coordinator that produced the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator: Option<String>,
+    /// Coordinator base URL (set for remote queries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_url: Option<String>,
+    /// Worker node name from which `cuttle status` was queried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queried_from: Option<String>,
+    /// Transport used for remote queries: `"agent"` or `"direct"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub cluster: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator: Option<String>,
+    #[serde(default)]
+    pub children: BTreeMap<String, ChildStatus>,
+    #[serde(default)]
+    pub hosts: Vec<HostSummary>,
+    #[serde(default)]
+    pub controller: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StatusSource>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteStatusError {
+    pub coordinator_url: String,
+    pub queried_from: Option<String>,
+    pub detail: String,
+}
+
+impl fmt::Display for RemoteStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "error: coordinator unreachable at {} ({})",
+            self.coordinator_url, self.detail
+        )?;
+        if let Some(node) = self.queried_from.as_deref().filter(|s| !s.is_empty()) {
+            writeln!(f, "node: {node}")?;
+        }
+        write!(
+            f,
+            "hint: check that the coordinator is running (`cuttle up` on the coordinator) and run `cuttle netcheck` to diagnose connectivity"
+        )
+    }
+}
+
+impl std::error::Error for RemoteStatusError {}
+
+pub fn short_hostname() -> String {
+    sysinfo::System::host_name()
+        .and_then(|h| {
+            let trimmed = h.trim();
+            let short = trimmed.split('.').next().unwrap_or(trimmed).trim();
+            (!short.is_empty()).then(|| short.to_string())
+        })
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+pub fn normalize_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+pub fn coordinator_name_from_hosts(hosts: &Map<String, Value>) -> String {
+    let local_hosts: Vec<&str> = hosts
+        .iter()
+        .filter_map(|(name, val)| {
+            let is_local = val
+                .get("is_local")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            is_local.then_some(name.as_str())
+        })
+        .collect();
+    if local_hosts.len() == 1 {
+        return local_hosts[0].to_string();
+    }
+    if local_hosts.len() > 1 {
+        let self_host = short_hostname().to_ascii_lowercase();
+        if let Some(matched) = local_hosts
+            .iter()
+            .find(|h| h.eq_ignore_ascii_case(&self_host))
+        {
+            return (*matched).to_string();
+        }
+        return local_hosts[0].to_string();
+    }
+    short_hostname()
+}
+
+pub fn coordinator_name_from_config(cfg: &ControllerConfig) -> String {
+    coordinator_name_from_hosts(&cfg.hosts)
+}
+
+pub fn hosts_from_state(
+    site_hosts: Option<&Map<String, Value>>,
+    ctl_state: Option<&Value>,
+) -> Vec<HostSummary> {
+    #[derive(Default)]
+    struct Acc {
+        os: Option<String>,
+        chip: Option<String>,
+        memory_gb: Option<f64>,
+        online: Option<bool>,
+        backends: BTreeSet<String>,
+    }
+
+    let mut by_name: BTreeMap<String, Acc> = BTreeMap::new();
+
+    if let Some(hosts) = site_hosts {
+        for (name, hval) in hosts {
+            let acc = by_name.entry(name.clone()).or_default();
+            if let Some(os) = hval.get("os").and_then(|v| v.as_str()) {
+                acc.os = Some(os.to_string());
+            }
+            if let Some(chip) = hval
+                .get("chip")
+                .or_else(|| hval.get("gpu"))
+                .and_then(|v| v.as_str())
+            {
+                acc.chip = Some(chip.to_string());
+            }
+            if let Some(mem) = hval.get("memory_gb").and_then(|v| v.as_f64()) {
+                acc.memory_gb = Some(mem);
+            }
+            if let Some(bmap) = hval.get("backends").and_then(|v| v.as_object()) {
+                for bname in bmap.keys() {
+                    acc.backends.insert(bname.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(ctl) = ctl_state {
+        if let Some(nodes) = ctl.get("nodes").and_then(|v| v.as_object()) {
+            for (name, nval) in nodes {
+                let acc = by_name.entry(name.clone()).or_default();
+                if acc.os.is_none() {
+                    if let Some(os) = nval
+                        .get("os")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        acc.os = Some(os.to_string());
+                    }
+                }
+                if acc.chip.is_none() {
+                    if let Some(chip) = nval
+                        .get("chip")
+                        .or_else(|| nval.get("gpu_name"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        acc.chip = Some(chip.to_string());
+                    }
+                }
+                if acc.memory_gb.is_none() {
+                    if let Some(mem) = nval.get("mem_total_gb").and_then(|v| v.as_f64()) {
+                        acc.memory_gb = Some(mem);
+                    }
+                }
+                if let Some(online) = nval.get("online").and_then(|v| v.as_bool()) {
+                    acc.online = Some(online);
+                }
+            }
+        }
+
+        if let Some(backends) = ctl.get("backends").and_then(|v| v.as_object()) {
+            for (key, bval) in backends {
+                let host = bval
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| key.split_once('/').map(|(h, _)| h));
+                let backend = bval
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| key.split_once('/').map(|(_, b)| b));
+                if let Some(h) = host {
+                    let acc = by_name.entry(h.to_string()).or_default();
+                    if let Some(b) = backend {
+                        acc.backends.insert(b.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    by_name
+        .into_iter()
+        .map(|(name, acc)| HostSummary {
+            name,
+            os: acc.os,
+            chip: acc.chip,
+            memory_gb: acc.memory_gb,
+            online: acc.online,
+            backends: acc.backends.into_iter().collect(),
+        })
+        .collect()
+}
+
+pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSnapshot {
+    let daemon = Daemon::new(cluster, None, "rendered");
+    let state = daemon.status();
+    let children: BTreeMap<String, ChildStatus> = state.children.into_iter().collect();
+
+    let (cluster_name, site_hosts) = match load_site(cluster) {
+        Ok(site) => {
+            let cname = site
+                .raw
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let hosts = render_controller(&site)
+                .ok()
+                .and_then(|v| v.get("hosts").and_then(|h| h.as_object()).cloned());
+            (cname, hosts)
+        }
+        Err(_) => (None, None),
+    };
+
+    let coordinator = site_hosts
+        .as_ref()
+        .map(coordinator_name_from_hosts)
+        .unwrap_or_else(short_hostname);
+    let hosts = hosts_from_state(site_hosts.as_ref(), ctl_state.as_ref());
+
+    StatusSnapshot {
+        cluster: state.cluster,
+        cluster_name,
+        coordinator: Some(coordinator.clone()),
+        children,
+        hosts,
+        controller: ctl_state,
+        source: Some(StatusSource {
+            mode: "local".to_string(),
+            coordinator: Some(coordinator),
+            coordinator_url: None,
+            queried_from: None,
+            via: None,
+        }),
+    }
+}
+
+pub async fn build_controller_status(
+    controller: &Controller,
+    site_path: Option<&Path>,
+) -> StatusSnapshot {
+    let ctl_state = controller.state().await;
+    let cfg = controller.config_snapshot().await;
+
+    let cluster_name = cfg
+        .raw
+        .get("cluster_name")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .or_else(|| {
+            site_path.and_then(|p| {
+                load_site(p)
+                    .ok()
+                    .and_then(|s| s.raw.get("name").and_then(|v| v.as_str()).map(ToString::to_string))
+            })
+        });
+
+    let (cluster, children) = match site_path {
+        Some(p) => {
+            let owned = p.to_path_buf();
+            let status = tokio::task::spawn_blocking(move || {
+                Daemon::new(&owned, None, "rendered").status()
+            })
+            .await
+            .ok();
+            match status {
+                Some(st) => (st.cluster, st.children.into_iter().collect()),
+                None => (p.to_string_lossy().into_owned(), BTreeMap::new()),
+            }
+        }
+        None => (
+            cluster_name.clone().unwrap_or_else(|| "cluster".to_string()),
+            BTreeMap::new(),
+        ),
+    };
+
+    let coordinator = coordinator_name_from_config(&cfg);
+    let hosts = hosts_from_state(Some(&cfg.hosts), Some(&ctl_state));
+
+    StatusSnapshot {
+        cluster,
+        cluster_name,
+        coordinator: Some(coordinator),
+        children,
+        hosts,
+        controller: Some(ctl_state),
+        source: None,
+    }
+}
+
+pub async fn fetch_coordinator_status(
+    client: &reqwest::Client,
+    coordinator_url: &str,
+    queried_from: &str,
+    via: &str,
+) -> Result<StatusSnapshot, RemoteStatusError> {
+    let base = normalize_url(coordinator_url);
+    let q_from = if queried_from.trim().is_empty() {
+        short_hostname()
+    } else {
+        queried_from.trim().to_string()
+    };
+
+    let status_url = format!("{base}/status");
+    let resp = client.get(&status_url).send().await.map_err(|e| RemoteStatusError {
+        coordinator_url: base.clone(),
+        queried_from: Some(q_from.clone()),
+        detail: e.to_string(),
+    })?;
+
+    if resp.status().is_success() {
+        let mut snap = resp
+            .json::<StatusSnapshot>()
+            .await
+            .map_err(|e| RemoteStatusError {
+                coordinator_url: base.clone(),
+                queried_from: Some(q_from.clone()),
+                detail: format!("invalid status payload from coordinator: {e}"),
+            })?;
+        if snap.hosts.is_empty() {
+            snap.hosts = hosts_from_state(None, snap.controller.as_ref());
+        }
+        snap.source = Some(StatusSource {
+            mode: "remote".to_string(),
+            coordinator: snap.coordinator.clone(),
+            coordinator_url: Some(base),
+            queried_from: Some(q_from),
+            via: Some(via.to_string()),
+        });
+        return Ok(snap);
+    }
+
+    // Backwards compatibility with older coordinators that only expose `/state`.
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let state_url = format!("{base}/state");
+        let state_resp =
+            client
+                .get(&state_url)
+                .send()
+                .await
+                .map_err(|e| RemoteStatusError {
+                    coordinator_url: base.clone(),
+                    queried_from: Some(q_from.clone()),
+                    detail: e.to_string(),
+                })?;
+        if !state_resp.status().is_success() {
+            return Err(RemoteStatusError {
+                coordinator_url: base,
+                queried_from: Some(q_from),
+                detail: format!("HTTP {}", state_resp.status().as_u16()),
+            });
+        }
+        let ctl_state = state_resp
+            .json::<Value>()
+            .await
+            .map_err(|e| RemoteStatusError {
+                coordinator_url: base.clone(),
+                queried_from: Some(q_from.clone()),
+                detail: format!("invalid state payload from coordinator: {e}"),
+            })?;
+        let hosts = hosts_from_state(None, Some(&ctl_state));
+        return Ok(StatusSnapshot {
+            cluster: base.clone(),
+            cluster_name: None,
+            coordinator: None,
+            children: BTreeMap::new(),
+            hosts,
+            controller: Some(ctl_state),
+            source: Some(StatusSource {
+                mode: "remote".to_string(),
+                coordinator: None,
+                coordinator_url: Some(base),
+                queried_from: Some(q_from),
+                via: Some(via.to_string()),
+            }),
+        });
+    }
+
+    Err(RemoteStatusError {
+        coordinator_url: base,
+        queried_from: Some(q_from),
+        detail: format!("HTTP {}", resp.status().as_u16()),
+    })
+}
+
+pub async fn fetch_worker_status(
+    enrollment: &NodeEnrollment,
+) -> Result<StatusSnapshot, RemoteStatusError> {
+    let base = normalize_url(&enrollment.coordinator_url);
+    let q_from = if enrollment.node_name.trim().is_empty() {
+        short_hostname()
+    } else {
+        enrollment.node_name.trim().to_string()
+    };
+
+    // First try the local node agent proxy if we have a token and port.
+    if !enrollment.agent_token.is_empty() && enrollment.agent_port > 0 {
+        if let Ok(agent_client) = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(15))
+            .build()
+        {
+            let agent_url = format!("http://127.0.0.1:{}/status", enrollment.agent_port);
+            if let Ok(resp) = agent_client
+                .get(&agent_url)
+                .header("X-Cuttle-Token", &enrollment.agent_token)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(mut snap) = resp.json::<StatusSnapshot>().await {
+                        let matches_coord = snap
+                            .source
+                            .as_ref()
+                            .and_then(|s| s.coordinator_url.as_deref())
+                            .map(|u| normalize_url(u) == base)
+                            .unwrap_or(false);
+                        if matches_coord {
+                            if let Some(src) = snap.source.as_mut() {
+                                src.via = Some("agent".to_string());
+                                if src.queried_from.is_none() {
+                                    src.queried_from = Some(q_from.clone());
+                                }
+                            }
+                            return Ok(snap);
+                        }
+                    }
+                } else if matches!(
+                    resp.status(),
+                    reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                ) {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        let matches_coord = body
+                            .get("coordinator_url")
+                            .and_then(|v| v.as_str())
+                            .map(|u| normalize_url(u) == base)
+                            .unwrap_or(false);
+                        if matches_coord {
+                            let detail = body
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("agent could not reach coordinator")
+                                .to_string();
+                            return Err(RemoteStatusError {
+                                coordinator_url: base,
+                                queried_from: Some(q_from),
+                                detail,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| RemoteStatusError {
+            coordinator_url: base.clone(),
+            queried_from: Some(q_from.clone()),
+            detail: e.to_string(),
+        })?;
+    fetch_coordinator_status(&client, &base, &q_from, "direct").await
+}
+
+fn format_gb(gb: f64) -> String {
+    if (gb.fract()).abs() < 0.05 {
+        format!("{} GB", gb.round() as i64)
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+pub fn render_status_human(snapshot: &StatusSnapshot) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("cluster: {}", snapshot.cluster));
+
+    if let Some(src) = &snapshot.source {
+        if src.mode == "remote" {
+            let url = src.coordinator_url.as_deref().unwrap_or("");
+            let coord_label = match (src.coordinator.as_deref().filter(|s| !s.is_empty()), url) {
+                (Some(c), u) if !u.is_empty() => format!("{c} ({u})"),
+                (Some(c), _) => c.to_string(),
+                (None, u) => u.to_string(),
+            };
+            let queried = src
+                .queried_from
+                .as_deref()
+                .filter(|s| !s.is_empty());
+            match queried {
+                Some(q) => lines.push(format!(
+                    "source: coordinator {coord_label} — queried from {q}"
+                )),
+                None => lines.push(format!("source: coordinator {coord_label}")),
+            }
+        }
+    }
+
+    for (name, info) in &snapshot.children {
+        let mark = if info.alive && info.healthy {
+            "up"
+        } else if info.alive {
+            "starting"
+        } else {
+            "down"
+        };
+        let pid = info
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "  {:<18} {:<9} pid {}  port {}",
+            name, mark, pid, info.port
+        ));
+    }
+
+    if !snapshot.hosts.is_empty() {
+        lines.push(format!("  hosts: {}", snapshot.hosts.len()));
+        for h in &snapshot.hosts {
+            let os = h.os.as_deref().unwrap_or("-");
+            let mem = h
+                .memory_gb
+                .map(format_gb)
+                .unwrap_or_else(|| "-".to_string());
+            let state = match h.online {
+                Some(true) => "online",
+                Some(false) => "offline",
+                None => "-",
+            };
+            let backends = if h.backends.is_empty() {
+                "-".to_string()
+            } else {
+                h.backends.join(", ")
+            };
+            lines.push(format!(
+                "    {:<16} {:<7} {:<8} {:<8} backends: {}",
+                h.name, os, mem, state, backends
+            ));
+        }
+    }
+
+    match &snapshot.controller {
+        Some(ctl) => {
+            let backends = ctl.get("backends").and_then(|v| v.as_object());
+            let bcount = backends.map(|m| m.len()).unwrap_or(0);
+            let loaded: usize = backends
+                .map(|m| {
+                    m.values()
+                        .filter_map(|b| b.get("models").and_then(|x| x.as_array()).map(|a| a.len()))
+                        .sum()
+                })
+                .unwrap_or(0);
+            lines.push(format!(
+                "  backends reporting: {bcount}, models loaded: {loaded}"
+            ));
+            if let Some(bmap) = backends {
+                let mut bkeys: Vec<&String> = bmap.keys().collect();
+                bkeys.sort();
+                for k in bkeys {
+                    let b = &bmap[k];
+                    let err = b
+                        .get("error")
+                        .filter(|v| !v.is_null())
+                        .and_then(|v| v.as_str());
+                    if let Some(e) = err {
+                        let sup = b
+                            .get("capabilities")
+                            .and_then(|c| c.get("supervise"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if e.contains("refused") || e.contains("unreachable") {
+                            let note = if sup {
+                                "supervised, starts on demand"
+                            } else {
+                                "not running"
+                            };
+                            lines.push(format!("    {k}: {note}"));
+                        } else {
+                            lines.push(format!("    {k}: unreachable ({e})"));
+                        }
+                    } else {
+                        let n = b
+                            .get("models")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        lines.push(format!("    {k}: {n} loaded"));
+                    }
+                }
+            }
+        }
+        None => {
+            lines.push(
+                "  controller state unavailable (is the stack up? run `cuttle up`)".to_string(),
+            );
+        }
+    }
+
+    lines.join("\n")
+}
+
+pub fn render_status_json(snapshot: &StatusSnapshot) -> Value {
+    let mut children = Map::new();
+    for (name, info) in &snapshot.children {
+        children.insert(
+            name.clone(),
+            json!({
+                "alive": info.alive,
+                "healthy": info.healthy,
+                "pid": info.pid,
+                "port": info.port,
+            }),
+        );
+    }
+
+    let mut out = Map::new();
+    out.insert("cluster".into(), json!(snapshot.cluster));
+    if let Some(cname) = &snapshot.cluster_name {
+        out.insert("cluster_name".into(), json!(cname));
+    }
+    if let Some(coord) = &snapshot.coordinator {
+        out.insert("coordinator".into(), json!(coord));
+    }
+    if let Some(src) = &snapshot.source {
+        out.insert(
+            "source".into(),
+            serde_json::to_value(src).unwrap_or(Value::Null),
+        );
+    }
+    out.insert("children".into(), Value::Object(children));
+    out.insert(
+        "hosts".into(),
+        serde_json::to_value(&snapshot.hosts).unwrap_or_else(|_| json!([])),
+    );
+    out.insert(
+        "controller".into(),
+        snapshot.controller.clone().unwrap_or(Value::Null),
+    );
+    Value::Object(out)
+}

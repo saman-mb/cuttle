@@ -7,6 +7,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -79,6 +80,104 @@ pub fn save_slice(slice: &Value) -> Result<()> {
     }
     fs::write(p, serde_json::to_string_pretty(slice)?)?;
     Ok(())
+}
+
+fn default_agent_host() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_agent_port() -> u16 {
+    AGENT_PORT
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeEnrollment {
+    pub coordinator_url: String,
+    pub node_name: String,
+    #[serde(default)]
+    pub agent_token: String,
+    #[serde(default = "default_agent_host")]
+    pub agent_host: String,
+    #[serde(default = "default_agent_port")]
+    pub agent_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_at: Option<String>,
+}
+
+pub fn node_state_path() -> PathBuf {
+    proc::home_dir()
+        .join(".cuttle")
+        .join("agent")
+        .join("node.json")
+}
+
+pub fn load_node_enrollment() -> Option<NodeEnrollment> {
+    let text = fs::read_to_string(node_state_path()).ok()?;
+    let enrollment: NodeEnrollment = serde_json::from_str(&text).ok()?;
+    if enrollment.coordinator_url.trim().is_empty() {
+        return None;
+    }
+    Some(enrollment)
+}
+
+pub fn save_node_enrollment(enrollment: &NodeEnrollment) -> Result<()> {
+    let p = node_state_path();
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&p, serde_json::to_string_pretty(enrollment)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Loads node enrollment for remote status queries (`node.json`, with a
+/// defensive fallback to `slice.json` if it carries `coordinator_url`).
+pub fn load_enrollment_for_status() -> Option<NodeEnrollment> {
+    if let Some(enrollment) = load_node_enrollment() {
+        return Some(enrollment);
+    }
+    let slice = load_slice();
+    let coord = slice
+        .get("coordinator_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let node_name = slice
+        .get("node")
+        .or_else(|| slice.get("node_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(crate::status::short_hostname);
+    let agent_token = slice
+        .get("agent_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let agent_port = slice
+        .get("agent_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(AGENT_PORT);
+    Some(NodeEnrollment {
+        coordinator_url: coord.to_string(),
+        node_name,
+        agent_token,
+        agent_host: default_agent_host(),
+        agent_port,
+        advertise_url: None,
+        discovery_method: None,
+        joined_at: None,
+    })
 }
 
 pub async fn default_fingerprint() -> Value {
@@ -161,6 +260,50 @@ async fn handle_put_slice(_headers: HeaderMap, Json(body): Json<Value>) -> impl 
     }
 }
 
+async fn handle_status() -> impl IntoResponse {
+    let Some(enrollment) = load_enrollment_for_status() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "node is not enrolled with a coordinator — join first" })),
+        );
+    };
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+        }
+    };
+    match crate::status::fetch_coordinator_status(
+        &client,
+        &enrollment.coordinator_url,
+        &enrollment.node_name,
+        "agent",
+    )
+    .await
+    {
+        Ok(snap) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": err.detail,
+                "coordinator_url": err.coordinator_url,
+                "queried_from": err.queried_from,
+                "hint": "run `cuttle netcheck` to diagnose connectivity",
+            })),
+        ),
+    }
+}
+
 pub fn make_agent_app(token: impl Into<String>, fingerprint: Option<FingerprintFn>) -> Router {
     let state = AgentState {
         token: token.into(),
@@ -171,6 +314,7 @@ pub fn make_agent_app(token: impl Into<String>, fingerprint: Option<FingerprintF
         .route("/vitals", get(handle_vitals))
         .route("/fingerprint", get(handle_fingerprint))
         .route("/slice", get(handle_get_slice).post(handle_put_slice))
+        .route("/status", get(handle_status))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate))
         .with_state(state)
 }
