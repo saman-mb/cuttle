@@ -535,3 +535,64 @@ pub fn set_tier(path: &Path, tier: &str, model: &str, present: bool) -> Result<C
         ),
     )
 }
+
+/// Validate a candidate `cluster.yaml` YAML tree without touching disk.
+pub fn validate_yaml_value(path: &Path, raw: &Value) -> Result<()> {
+    let site = Site::from_value(path.to_path_buf(), raw.clone())?;
+    let errors = validate_site(&site);
+    if !errors.is_empty() {
+        return Err(anyhow!(
+            "invalid cluster.yaml:\n  {}",
+            errors.join("\n  ")
+        ));
+    }
+    Ok(())
+}
+
+/// Validate, back up, and atomically write a full `cluster.yaml` YAML tree under
+/// the advisory edit lock.
+pub fn apply_yaml_value(path: &Path, raw: Value, summary: impl Into<String>) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
+    commit(path, raw, summary.into())
+}
+
+/// Update a scalar or map value under `routing.policy.<key>` with full validation
+/// and backup protection.
+pub fn set_policy_value(path: &Path, key: &str, value: Value) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
+    let mut raw = read_raw(path)?;
+    let root = raw
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
+    let routing = map_entry(root, "routing")?;
+    let policy = map_entry(routing, "policy")?;
+    policy.insert(Value::from(key), value);
+    commit(path, raw, format!("policy.{key} updated"))
+}
+
+/// Update or clear `hosts.<host>.ceiling_gb` with full validation and backup protection.
+pub fn set_host_ceiling(path: &Path, host: &str, ceiling_gb: Option<f64>) -> Result<Change> {
+    let _lock = EditLock::acquire(path)?;
+    let mut raw = read_raw(path)?;
+    let root = raw
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
+    let hosts = map_entry(root, "hosts")?;
+    let host_map = hosts
+        .get_mut(Value::from(host))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown host '{host}'"))?;
+    if let Some(ceiling) = ceiling_gb {
+        host_map.insert(Value::from("ceiling_gb"), Value::from(ceiling));
+    } else {
+        host_map.remove(Value::from("ceiling_gb"));
+    }
+    commit(
+        path,
+        raw,
+        match ceiling_gb {
+            Some(c) => format!("host {host} ceiling_gb → {c}"),
+            None => format!("host {host} ceiling_gb cleared"),
+        },
+    )
+}

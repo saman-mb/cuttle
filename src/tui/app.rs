@@ -25,6 +25,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::daemon::{cluster_ports, load_env_file, resolve_cluster_path};
+use crate::tui::author::{
+    self, discover_untracked_models, execute_save_to_disk, reload_cluster_services,
+    AuthorApplyOutcome, AuthorCommand, AuthorFocus, AuthorStage, AuthorState, DiscoveredModel,
+};
+use crate::tui::browser::{
+    self, execute_install_plan, BrowserCommand, BrowserOutcome, BrowserState, CatalogModel,
+    DownloadProgress, HybridHfCatalogProvider, InstallPlan, ModelCatalogProvider,
+};
 use crate::tui::chromatophore::ChromatophoreRibbon;
 use crate::tui::decisions::{default_log_path, read_recent_decisions, DecisionEntry};
 use crate::tui::effects::EffectsEngine;
@@ -54,7 +62,7 @@ pub enum DrawerTab {
     Nodes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppAction {
     Load(String),
     Unload(String),
@@ -66,6 +74,14 @@ pub enum AppAction {
     RouteTest(String),
     OpenGateway,
     OpenDashboard,
+    DiscoverModels,
+    AuthorSaveApply {
+        cluster_path: PathBuf,
+        draft_value: serde_yaml_ng::Value,
+        summary: String,
+    },
+    BrowserSearch(String),
+    BrowserInstall(Box<InstallPlan>),
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +132,8 @@ pub enum Modal {
         result: Option<RouteTestResult>,
         error: Option<String>,
     },
+    Author(Box<AuthorState>),
+    Browser(Box<BrowserState>),
     Help,
 }
 
@@ -149,6 +167,27 @@ pub enum AppEvent {
     RouteTestDone {
         work_id: u64,
         result: Result<RouteTestResult, String>,
+    },
+    AuthorDiscovered {
+        work_id: u64,
+        items: Vec<DiscoveredModel>,
+    },
+    AuthorApplied {
+        work_id: u64,
+        result: Result<AuthorApplyOutcome, String>,
+    },
+    BrowserSearchDone {
+        work_id: u64,
+        query: String,
+        result: Result<Vec<CatalogModel>, String>,
+    },
+    BrowserProgress {
+        work_id: u64,
+        progress: DownloadProgress,
+    },
+    BrowserInstallDone {
+        work_id: u64,
+        result: Result<BrowserOutcome, String>,
     },
 }
 
@@ -187,6 +226,11 @@ pub struct CuttleApp {
     pub metrics_mode: bool,
     pub metrics_target_idx: usize,
     pub metrics_display_tps: f64,
+
+    pub cluster_path: Option<PathBuf>,
+    pub controller_port: u16,
+    pub router_port: u16,
+    pub gateway_key: Option<String>,
 }
 
 impl CuttleApp {
@@ -222,7 +266,54 @@ impl CuttleApp {
             metrics_mode: false,
             metrics_target_idx: 0,
             metrics_display_tps: 0.0,
+            cluster_path: None,
+            controller_port: 8099,
+            router_port: 4000,
+            gateway_key: None,
         }
+    }
+
+    pub fn set_cluster_context(
+        &mut self,
+        cluster_path: Option<PathBuf>,
+        controller_port: u16,
+        router_port: u16,
+        gateway_key: Option<String>,
+    ) {
+        self.cluster_path = cluster_path;
+        self.controller_port = controller_port;
+        self.router_port = router_port;
+        self.gateway_key = gateway_key;
+    }
+
+    pub fn open_author_modal(&mut self, initial_focus: AuthorFocus) -> Option<AppAction> {
+        let selected = if initial_focus == AuthorFocus::Discovered {
+            None
+        } else {
+            self.selected_model().map(|m| m.name.clone())
+        };
+        let mut state = AuthorState::open(
+            self.cluster_path.clone(),
+            &self.view,
+            selected.as_deref(),
+            initial_focus,
+        );
+        state.loading_discovery = true;
+        self.modal = Some(Modal::Author(Box::new(state)));
+        Some(AppAction::DiscoverModels)
+    }
+
+    pub fn open_browser_modal(&mut self) -> Option<AppAction> {
+        let mut state = BrowserState::open(
+            self.cluster_path.clone(),
+            &self.view,
+            self.controller_port,
+            self.router_port,
+            self.gateway_key.clone(),
+        );
+        state.searching = true;
+        self.modal = Some(Modal::Browser(Box::new(state)));
+        Some(AppAction::BrowserSearch(String::new()))
     }
 
     fn toggle_metrics(&mut self) {
@@ -446,6 +537,9 @@ impl CuttleApp {
                 });
                 None
             }
+            "discover" => self.open_author_modal(AuthorFocus::Discovered),
+            "author" => self.open_author_modal(AuthorFocus::Tiers),
+            "browse" | "get" => self.open_browser_modal(),
             "dashboard" => Some(AppAction::OpenDashboard),
             "gateway" => Some(AppAction::OpenGateway),
             "metrics" => {
@@ -643,6 +737,50 @@ impl CuttleApp {
                         return None;
                     }
                 },
+                Modal::Author(mut state) => {
+                    let cmd = state.handle_key(key);
+                    match cmd {
+                        Some(AuthorCommand::Close) => return None,
+                        Some(AuthorCommand::RefreshDiscovery) => {
+                            self.modal = Some(Modal::Author(state));
+                            return Some(AppAction::DiscoverModels);
+                        }
+                        Some(AuthorCommand::SaveAndApply {
+                            cluster_path,
+                            draft_value,
+                            summary,
+                        }) => {
+                            self.modal = Some(Modal::Author(state));
+                            return Some(AppAction::AuthorSaveApply {
+                                cluster_path,
+                                draft_value,
+                                summary,
+                            });
+                        }
+                        None => {
+                            self.modal = Some(Modal::Author(state));
+                            return None;
+                        }
+                    }
+                }
+                Modal::Browser(mut state) => {
+                    let cmd = state.handle_key(key);
+                    match cmd {
+                        Some(BrowserCommand::Close) => return None,
+                        Some(BrowserCommand::Search(q)) => {
+                            self.modal = Some(Modal::Browser(state));
+                            return Some(AppAction::BrowserSearch(q));
+                        }
+                        Some(BrowserCommand::ConfirmInstall(plan)) => {
+                            self.modal = Some(Modal::Browser(state));
+                            return Some(AppAction::BrowserInstall(plan));
+                        }
+                        None => {
+                            self.modal = Some(Modal::Browser(state));
+                            return None;
+                        }
+                    }
+                }
             }
         }
 
@@ -811,6 +949,9 @@ impl CuttleApp {
             KeyCode::Char('s') => Some(AppAction::Sweep),
             KeyCode::Char('p') => Some(AppAction::Probe),
             KeyCode::Char('r') => Some(AppAction::Reload),
+            KeyCode::Char('D') => self.open_author_modal(AuthorFocus::Discovered),
+            KeyCode::Char('a') => self.open_author_modal(AuthorFocus::Tiers),
+            KeyCode::Char('f') | KeyCode::Char('H') => self.open_browser_modal(),
             KeyCode::Char(':') => {
                 self.modal = Some(Modal::Palette {
                     query: String::new(),
@@ -2605,8 +2746,13 @@ impl CuttleApp {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
+        let text = if area.width >= 120 {
+            " ↑↓ sel · Tab focus · l/u load · b bench · D discover · a author · f/H hf-get · t route · m metrics · p probe · : cmd · ? help · q"
+        } else {
+            " ↑↓ · l/u · b bench · D disc · a author · f/H hf-get · t route · m · p · : cmd · ? · q"
+        };
         let line = Line::from(Span::styled(
-            " ↑↓ select · Tab focus · l/u load/unload · b bench · t route · m metrics · p probe · s sweep · 1-5 tabs · : palette · ? help · q quit",
+            text,
             Style::default().fg(color_or_reset(Token::Muted, d)),
         ));
         frame.render_widget(
@@ -2618,12 +2764,21 @@ impl CuttleApp {
     fn render_modal(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
         let Some(modal) = &self.modal else { return };
+        if let Modal::Author(state) = modal {
+            author::render_author_modal(state, frame, area, d);
+            return;
+        }
+        if let Modal::Browser(state) = modal {
+            browser::render_browser_modal(state, frame, area, d);
+            return;
+        }
         let w = area.width.clamp(30.min(area.width), 70);
         let h = match modal {
             Modal::Palette { .. } => 16.min(area.height.saturating_sub(2)),
             Modal::ConfirmUnloadAll => 7,
             Modal::RouteTest { .. } => 13.min(area.height.saturating_sub(2)),
-            Modal::Help => 16.min(area.height.saturating_sub(2)),
+            Modal::Help => 18.min(area.height.saturating_sub(2)),
+            Modal::Author(_) | Modal::Browser(_) => unreachable!(),
         };
         let popup = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
@@ -2650,6 +2805,8 @@ impl CuttleApp {
                     Line::from("  u / z         Unload model / Undo within 5s"),
                     Line::from("  b / t         Bench selected model tok/s / Route test"),
                     Line::from("  s / p / r     Sweep idle / Probe backends / Reload config"),
+                    Line::from("  D / a         Discover untracked models / Author cluster.yaml"),
+                    Line::from("  f / H         Hugging Face model browser + llmfit auto-pick"),
                     Line::from("  d             Toggle Routing Decisions tab"),
                     Line::from("  m             Fullscreen metrics cockpit (↑↓ spotlight)"),
                     Line::from("  :             Fuzzy command palette"),
@@ -2794,6 +2951,7 @@ impl CuttleApp {
                 );
                 frame.render_stateful_widget(list, parts[1], &mut lstate);
             }
+            Modal::Author(_) | Modal::Browser(_) => {}
         }
     }
 
@@ -3118,15 +3276,27 @@ async fn run_route_test(
     })
 }
 
-async fn run_action(
-    client: &reqwest::Client,
+struct ActionContext<'a> {
+    client: &'a reqwest::Client,
     controller_port: u16,
     router_port: u16,
-    api_key: Option<&str>,
+    api_key: Option<&'a str>,
+    cluster_path: Option<&'a Path>,
+    view: &'a ViewState,
+}
+
+async fn run_action(
+    ctx: ActionContext<'_>,
     action: AppAction,
     work_id: u64,
     tx: mpsc::Sender<AppEvent>,
 ) {
+    let client = ctx.client;
+    let controller_port = ctx.controller_port;
+    let router_port = ctx.router_port;
+    let api_key = ctx.api_key;
+    let cluster_path = ctx.cluster_path;
+    let view = ctx.view;
     let base = format!("http://127.0.0.1:{controller_port}");
     let ev = match action {
         AppAction::Load(model) => {
@@ -3408,6 +3578,65 @@ async fn run_action(
                 },
             }
         }
+        AppAction::DiscoverModels => {
+            let items = discover_untracked_models(cluster_path, view, client).await;
+            AppEvent::AuthorDiscovered { work_id, items }
+        }
+        AppAction::AuthorSaveApply {
+            cluster_path,
+            draft_value,
+            summary,
+        } => {
+            let res = match execute_save_to_disk(&cluster_path, draft_value, &summary) {
+                Ok((path, backup, summary)) => {
+                    let (reloaded_controller, reloaded_router) =
+                        reload_cluster_services(client, controller_port, router_port).await;
+                    Ok(AuthorApplyOutcome {
+                        path,
+                        backup,
+                        summary,
+                        reloaded_controller,
+                        reloaded_router,
+                    })
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            AppEvent::AuthorApplied {
+                work_id,
+                result: res,
+            }
+        }
+        AppAction::BrowserSearch(query) => {
+            let provider = HybridHfCatalogProvider;
+            let res = provider
+                .search(&query, client)
+                .await
+                .map_err(|e| e.to_string());
+            AppEvent::BrowserSearchDone {
+                work_id,
+                query,
+                result: res,
+            }
+        }
+        AppAction::BrowserInstall(plan) => {
+            let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+            let fwd_tx = tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(progress) = prx.recv().await {
+                    let _ = fwd_tx
+                        .send(AppEvent::BrowserProgress { work_id, progress })
+                        .await;
+                }
+            });
+            let res = execute_install_plan(*plan, client, ptx)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = fwd.await;
+            AppEvent::BrowserInstallDone {
+                work_id,
+                result: res,
+            }
+        }
     };
     let _ = tx.send(ev).await;
 }
@@ -3424,6 +3653,16 @@ fn action_label(action: &AppAction) -> String {
         AppAction::RouteTest(_) => "testing route".to_string(),
         AppAction::OpenGateway => "opening gateway docs".to_string(),
         AppAction::OpenDashboard => "opening dashboard".to_string(),
+        AppAction::DiscoverModels => "discovering engine models".to_string(),
+        AppAction::AuthorSaveApply { .. } => "saving & applying cluster.yaml".to_string(),
+        AppAction::BrowserSearch(q) => {
+            if q.trim().is_empty() {
+                "searching HF catalog".to_string()
+            } else {
+                format!("searching HF: {q}")
+            }
+        }
+        AppAction::BrowserInstall(plan) => format!("installing {}", plan.model_alias),
     }
 }
 
@@ -3533,6 +3772,12 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
         .unwrap_or(false);
     let mut app = CuttleApp::new(cluster_name, reduced);
     app.metrics_mode = start_metrics;
+    app.set_cluster_context(
+        Some(cluster.clone()),
+        controller_port,
+        router_port,
+        api_key.clone(),
+    );
 
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -3698,6 +3943,108 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                             });
                         }
                     }
+                    AppEvent::AuthorDiscovered { work_id, items } => {
+                        app.ribbon.remove(work_id);
+                        let count = items.len();
+                        if let Some(Modal::Author(state)) = &mut app.modal {
+                            state.set_discovered(items);
+                        }
+                        app.push_event(format!("discovered {count} untracked model(s)"));
+                    }
+                    AppEvent::AuthorApplied { work_id, result } => {
+                        app.ribbon.remove(work_id);
+                        match result {
+                            Ok(outcome) => {
+                                app.push_event(format!("saved {}: {}", outcome.path.display(), outcome.summary));
+                                app.set_toast(ToastLevel::Ok, format!("saved & applied {}", outcome.summary));
+                                if let Some(Modal::Author(state)) = &mut app.modal {
+                                    state.original_yaml = state.draft_yaml();
+                                    state.apply_outcome = Some(outcome);
+                                    state.stage = AuthorStage::Saved;
+                                }
+                                let tx_r = tx.clone();
+                                let c_r = client.clone();
+                                let lp_r = log_path.clone();
+                                tokio::spawn(async move {
+                                    let (ctl, health) = fetch_state(&c_r, controller_port, router_port).await;
+                                    let decisions = read_recent_decisions(&lp_r, 30);
+                                    let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
+                                });
+                            }
+                            Err(err) => {
+                                app.push_event(format!("author save failed: {err}"));
+                                app.set_toast(ToastLevel::Err, "author save failed");
+                                if let Some(Modal::Author(state)) = &mut app.modal {
+                                    state.save_error = Some(err);
+                                    state.stage = AuthorStage::DiffPreview;
+                                }
+                            }
+                        }
+                    }
+                    AppEvent::BrowserSearchDone { work_id, query, result } => {
+                        app.ribbon.remove(work_id);
+                        if let Some(Modal::Browser(state)) = &mut app.modal {
+                            if state.query == query {
+                                match result {
+                                    Ok(catalog) => {
+                                        state.search_error = None;
+                                        state.set_catalog(catalog);
+                                    }
+                                    Err(err) => {
+                                        state.searching = false;
+                                        state.search_error = Some(err);
+                                    }
+                                }
+                            } else {
+                                state.searching = false;
+                            }
+                        }
+                    }
+                    AppEvent::BrowserProgress { work_id: _, progress } => {
+                        if let Some(Modal::Browser(state)) = &mut app.modal {
+                            state.update_progress(progress);
+                        }
+                    }
+                    AppEvent::BrowserInstallDone { work_id, result } => {
+                        app.ribbon.remove(work_id);
+                        match result {
+                            Ok(outcome) => {
+                                app.push_event(outcome.message.clone());
+                                app.set_toast(ToastLevel::Ok, outcome.message.clone());
+                                if let Some(Modal::Browser(state)) = &mut app.modal {
+                                    state.finish_install(outcome);
+                                }
+                                let tx_r = tx.clone();
+                                let c_r = client.clone();
+                                let lp_r = log_path.clone();
+                                tokio::spawn(async move {
+                                    let (ctl, health) = fetch_state(&c_r, controller_port, router_port).await;
+                                    let decisions = read_recent_decisions(&lp_r, 30);
+                                    let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
+                                });
+                            }
+                            Err(err) => {
+                                app.push_event(format!("install failed: {err}"));
+                                app.set_toast(ToastLevel::Err, "model install failed");
+                                if let Some(Modal::Browser(state)) = &mut app.modal {
+                                    state.finish_install(BrowserOutcome {
+                                        ok: false,
+                                        model_alias: String::new(),
+                                        target_host: state.current_host().host,
+                                        engine: state
+                                            .current_engine_override()
+                                            .unwrap_or("auto")
+                                            .to_string(),
+                                        message: err,
+                                        verified: false,
+                                        sample_reply: None,
+                                        measured_tps: None,
+                                        backup_path: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
             maybe_ev = events.next() => {
@@ -3711,18 +4058,15 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                 };
                 if let Some(action) = dispatched {
                     let work_id = app.ribbon.push(action_label(&action));
-                    let tx_a = tx.clone();
-                    let c_a = client.clone();
-                    let key_a = api_key.clone();
-                    tokio::spawn(run_action_task(
-                        c_a,
+                    let owned_ctx = OwnedActionContext {
+                        client: client.clone(),
                         controller_port,
                         router_port,
-                        key_a,
-                        action,
-                        work_id,
-                        tx_a,
-                    ));
+                        api_key: api_key.clone(),
+                        cluster_path: app.cluster_path.clone(),
+                        view: app.view.clone(),
+                    };
+                    tokio::spawn(run_action_task(owned_ctx, action, work_id, tx.clone()));
                 }
             }
         }
@@ -3732,25 +4076,30 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
     Ok(0)
 }
 
-async fn run_action_task(
+struct OwnedActionContext {
     client: reqwest::Client,
     controller_port: u16,
     router_port: u16,
     api_key: Option<String>,
+    cluster_path: Option<PathBuf>,
+    view: ViewState,
+}
+
+async fn run_action_task(
+    owned: OwnedActionContext,
     action: AppAction,
     work_id: u64,
     tx: mpsc::Sender<AppEvent>,
 ) {
-    run_action(
-        &client,
-        controller_port,
-        router_port,
-        api_key.as_deref(),
-        action,
-        work_id,
-        tx,
-    )
-    .await;
+    let ctx = ActionContext {
+        client: &owned.client,
+        controller_port: owned.controller_port,
+        router_port: owned.router_port,
+        api_key: owned.api_key.as_deref(),
+        cluster_path: owned.cluster_path.as_deref(),
+        view: &owned.view,
+    };
+    run_action(ctx, action, work_id, tx).await;
 }
 
 pub async fn print_plain() -> Result<i32> {
