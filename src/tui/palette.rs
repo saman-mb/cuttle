@@ -61,6 +61,22 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "dry-run auto-routing prompt test [t]",
     },
     CommandDef {
+        name: "discover",
+        description: "discover untracked engine models & author cluster.yaml [D]",
+    },
+    CommandDef {
+        name: "author",
+        description: "edit cluster.yaml tiers & policies [a]",
+    },
+    CommandDef {
+        name: "browse",
+        description: "search Hugging Face models with llmfit auto-pick [f]",
+    },
+    CommandDef {
+        name: "get",
+        description: "browse & install model from Hugging Face [H]",
+    },
+    CommandDef {
         name: "metrics",
         description: "toggle fullscreen live metrics cockpit [m]",
     },

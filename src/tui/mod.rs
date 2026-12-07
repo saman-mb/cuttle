@@ -1,4 +1,6 @@
 pub mod app;
+pub mod author;
+pub mod browser;
 pub mod chromatophore;
 pub mod decisions;
 pub mod effects;
