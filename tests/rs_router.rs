@@ -835,7 +835,7 @@ fn sticky_key_is_stable_across_trailing_turns() {
 
 #[test]
 fn sticky_store_expires_by_ttl_and_evicts_lru() {
-    let mut store = cuttle::router::server::StickyTiers::with_ttl(
+    let store = cuttle::router::server::StickyTiers::with_ttl(
         std::time::Duration::from_secs(60),
         2,
     );
@@ -849,7 +849,7 @@ fn sticky_store_expires_by_ttl_and_evicts_lru() {
     assert!(store.get("k2").is_none(), "k2 was the LRU and must be evicted");
 
     // Expiry: a store with a negative-ish ttl is expired immediately on access.
-    let mut expired = cuttle::router::server::StickyTiers::with_ttl(
+    let expired = cuttle::router::server::StickyTiers::with_ttl(
         std::time::Duration::from_secs(0),
         8,
     );
