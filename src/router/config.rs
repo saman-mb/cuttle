@@ -209,6 +209,20 @@ pub fn routing_config(site: &Site) -> Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
+    // Issue #40 knobs live at `routing.<key>` in cluster.yaml and are read from
+    // `routing.<key>` in the router config. Forward them verbatim so a cluster
+    // author can tune them; omitted keys fall back to RouterConfig defaults.
+    let mut tuning = Map::new();
+    for key in ["agentic_floor", "context_floor_tokens", "tier_header"] {
+        if let Some(val) = routing
+            .and_then(|r| r.get(YamlValue::from(key)))
+            .and_then(|v| serde_json::to_value(v).ok())
+            .filter(|v| !v.is_null())
+        {
+            tuning.insert(key.to_string(), val);
+        }
+    }
+
     let dec_val = decisioning
         .and_then(|m| serde_json::to_value(m).ok())
         .or_else(|| legacy.and_then(|m| serde_json::to_value(m).ok()))
@@ -301,5 +315,6 @@ pub fn routing_config(site: &Site) -> Value {
         "contexts": Value::Object(contexts),
         "local_only": Value::Bool(local_only),
         "cloud_models": Value::Array(cloud_models),
+        "routing": Value::Object(tuning),
     })
 }

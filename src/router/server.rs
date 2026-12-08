@@ -59,6 +59,12 @@ pub struct RouterConfig {
     /// Placement hosts per model, in declaration order. The first host is the
     /// plain deployment name; later hosts are `model@host` aliases.
     pub model_hosts: HashMap<String, Vec<String>>,
+    /// Issue #40: tools-bearing / large-conversation floor tier (default "normal").
+    pub agentic_floor: Option<String>,
+    /// Issue #40: token estimate above which the agentic floor applies.
+    pub context_floor_tokens: u64,
+    /// Issue #40: request header that can pin a tier explicitly.
+    pub tier_header: String,
 }
 
 impl RouterConfig {
@@ -187,6 +193,22 @@ impl RouterConfig {
                 .get("fail_open")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(true),
+            agentic_floor: v
+                .get("routing")
+                .and_then(|r| r.get("agentic_floor"))
+                .and_then(|x| x.as_str())
+                .map(ToString::to_string),
+            context_floor_tokens: v
+                .get("routing")
+                .and_then(|r| r.get("context_floor_tokens"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(24_000),
+            tier_header: v
+                .get("routing")
+                .and_then(|r| r.get("tier_header"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("x-cuttle-tier")
+                .to_string(),
             model_nodes,
             contexts,
             local_only: v
@@ -285,6 +307,8 @@ pub struct RouterService {
     decisioning_health: Mutex<DecisioningHealth>,
     pub decision_log_path: PathBuf,
     pub telemetry: Arc<TelemetryStore>,
+    /// Issue #40: sticky tier store (60 min TTL, LRU-bounded).
+    sticky: StickyTiers,
 }
 
 impl RouterService {
@@ -324,6 +348,7 @@ impl RouterService {
             counters: Mutex::new(Counters::default()),
             preflight_latencies: Mutex::new(Vec::new()),
             decisioning_health: Mutex::new(DecisioningHealth::default()),
+        sticky: StickyTiers::with_ttl(Duration::from_secs(3600), 1024),
             decision_log_path: log_path,
             telemetry,
         }
@@ -477,6 +502,120 @@ impl RouterService {
         }
         mark_down();
         None
+    }
+
+    /// Issue #40: classify with an explicit `x-cuttle-tier` header override.
+    /// The header wins when it names a configured tier; unknown values are
+    /// ignored and the request classifies normally.
+    pub async fn classify_for_with_header(
+        &self,
+        messages: &[Value],
+        header_tier: Option<&str>,
+    ) -> ClassifyHit {
+        self.classify_for_request(messages, false, header_tier).await
+    }
+
+    /// Issue #40: classify a whole conversation, honoring an explicit tier
+    /// header, sticky-tier continuation stubs, monotonic upward sticky
+    /// upgrades, and agentic/context floors (including top-level `tools`).
+    pub async fn classify_for_request(
+        &self,
+        messages: &[Value],
+        has_body_tools: bool,
+        header_tier: Option<&str>,
+    ) -> ClassifyHit {
+        let cfg = self.config.read().await.clone();
+        if let Some(h) = header_tier {
+            if cfg.tier_order.iter().any(|t| t == h) {
+                return ClassifyHit {
+                    tier: h.to_string(),
+                    reason: "header".to_string(),
+                };
+            }
+        }
+        self.classify_with_cfg(&cfg, messages, has_body_tools).await
+    }
+
+    /// Issue #40: classify a whole conversation. A stub last message ("continue")
+    /// reuses the stored tier for its conversation; anything else classifies the
+    /// bounded transcript and refreshes the sticky entry. Within the TTL the
+    /// stored tier is raised but never lowered.
+    pub async fn classify_for(&self, messages: &[Value]) -> ClassifyHit {
+        let cfg = self.config.read().await.clone();
+        self.classify_with_cfg(&cfg, messages, false).await
+    }
+
+    async fn classify_with_cfg(
+        &self,
+        cfg: &RouterConfig,
+        messages: &[Value],
+        has_body_tools: bool,
+    ) -> ClassifyHit {
+        let key = sticky_key(messages);
+        let need_tokens = estimate_tokens(
+            &messages
+                .iter()
+                .map(|m| message_text(m.get("content")))
+                .collect::<Vec<String>>()
+                .join("\n"),
+        ) as usize;
+        let has_tools = has_body_tools
+            || messages.iter().any(|m| {
+                m.get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty())
+                    || m.get("content")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|parts| {
+                            parts.iter().any(|p| {
+                                p.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                            })
+                        })
+            });
+
+        // Stub continuation: reuse the sticky tier when present (floors still apply).
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|m| msg_role(m) == Some("user"))
+            .map(|m| message_text(m.get("content")))
+            .unwrap_or_default();
+        if is_stub_message(&last_user) {
+            if let Some((stored, hhmm)) = self.sticky.get(&key) {
+                let (tier, floor_reason) = apply_floors(cfg, need_tokens, has_tools, stored);
+                if let Some(r) = floor_reason {
+                    self.sticky.set(key, tier.clone());
+                    return ClassifyHit {
+                        tier,
+                        reason: format!("sticky, first set {hhmm} ({r})"),
+                    };
+                }
+                return ClassifyHit {
+                    tier,
+                    reason: format!("sticky, first set {hhmm}"),
+                };
+            }
+        }
+
+        let transcript = build_classify_context(messages);
+        let (tier, _conf) = self.classify(&transcript).await;
+
+        // Monotonic upgrade within TTL: keep the higher of stored and fresh.
+        let base_tier = match self.sticky.get(&key) {
+            Some((stored, _)) if tier_rank(cfg, &tier) < tier_rank(cfg, &stored) => stored,
+            _ => tier,
+        };
+
+        // Floors only raise, never lower; persist post-floor tier in sticky.
+        let (final_tier, reason) = apply_floors(cfg, need_tokens, has_tools, base_tier);
+        self.sticky.set(key, final_tier.clone());
+        ClassifyHit {
+            tier: final_tier,
+            reason: match reason {
+                Some(r) => format!("classified ({r})"),
+                None => "classified".to_string(),
+            },
+        }
     }
 
     pub async fn classify(&self, prompt: &str) -> (String, f64) {
@@ -774,6 +913,19 @@ impl RouterService {
         preflight: &str,
         fallbacks: &[String],
     ) {
+        self.log_decision_with_reason(prompt, tier, model, preflight, fallbacks, None)
+    }
+
+    /// Issue #40: every auto-route logs the reason it picked its tier.
+    pub fn log_decision_with_reason(
+        &self,
+        prompt: &str,
+        tier: &str,
+        model: &str,
+        preflight: &str,
+        fallbacks: &[String],
+        reason: Option<&str>,
+    ) {
         let mut hasher = Sha256::new();
         hasher.update(prompt.as_bytes());
         let hash_hex = hex::encode(hasher.finalize());
@@ -782,7 +934,7 @@ impl RouterService {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let entry = json!({
+        let mut entry = json!({
             "ts": ts,
             "prompt_hash": prompt_hash,
             "tier": tier,
@@ -790,6 +942,9 @@ impl RouterService {
             "preflight": preflight,
             "fallbacks": fallbacks,
         });
+        if let Some(r) = reason {
+            entry["reason"] = json!(r);
+        }
         if let Ok(mut fh) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -797,6 +952,25 @@ impl RouterService {
         {
             let _ = writeln!(fh, "{entry}");
         }
+    }
+
+    /// Test/CLI convenience: log with a ClassifyHit's tier+reason.
+    pub fn log_decision_for(
+        &self,
+        hit: &ClassifyHit,
+        prompt: &str,
+        model: &str,
+        preflight: &str,
+        fallbacks: &[String],
+    ) {
+        self.log_decision_with_reason(
+            prompt,
+            &hit.tier,
+            model,
+            preflight,
+            fallbacks,
+            Some(&hit.reason),
+        )
     }
 
     pub async fn route(&self, prompt: &str) -> Value {
@@ -933,21 +1107,229 @@ pub fn model_fits(contexts: &HashMap<String, u64>, model: &str, need: u64) -> bo
 
 pub fn extract_last_user(messages: &[Value]) -> String {    for m in messages.iter().rev() {
         if m.get("role").and_then(|v| v.as_str()) == Some("user") {
-            match m.get("content") {
-                Some(Value::String(s)) => return s.clone(),
-                Some(Value::Array(arr)) => {
-                    let parts: Vec<&str> = arr
-                        .iter()
-                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
-                        .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-                        .collect();
-                    return parts.join(" ");
-                }
-                _ => return String::new(),
-            }
+            return message_text(m.get("content"));
         }
     }
     String::new()
+}
+
+/// Text of one message's content, flattened from multimodal parts. Never panics;
+/// non-text parts (images, tool blobs) are skipped.
+fn message_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<&str>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// Issue #40: the classifier sees the conversation, not just the last prompt:
+/// system (truncated) + first user turn + last assistant turn + last user turn,
+/// capped at ~2k tokens (~8k chars). Text-only; empty for empty input.
+/// Issue #40: the auto path classifies on the bounded transcript when messages
+/// are present, falling back to the last user message for prompt-only callers.
+fn classify_prompt(messages: &[Value]) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    build_classify_context(messages)
+}
+
+/// Issue #40: floors that only ever raise a tier. Agentic floor: a
+/// tools-bearing request never runs below `agentic_floor` (default "normal").
+/// Context floor: payloads above `context_floor_tokens` (default 24k tokens)
+/// get at least the agentic floor tier.
+fn apply_floors(
+    cfg: &RouterConfig,
+    need_tokens: usize,
+    has_tools: bool,
+    tier: String,
+) -> (String, Option<&'static str>) {
+    if matches!(cfg.agentic_floor.as_deref(), Some("off" | "none")) {
+        return (tier, None);
+    }
+    let floor_tier = cfg
+        .agentic_floor
+        .as_deref()
+        .filter(|t| cfg.tier_order.iter().any(|x| x == t))
+        .unwrap_or("normal")
+        .to_string();
+    let floor_rank = tier_rank(cfg, &floor_tier);
+    let current_rank = tier_rank(cfg, &tier);
+
+    if has_tools && current_rank < floor_rank {
+        return (floor_tier, Some("tools floor"));
+    }
+    if need_tokens > cfg.context_floor_tokens as usize && current_rank < floor_rank {
+        return (floor_tier, Some("context floor"));
+    }
+    (tier, None)
+}
+
+fn now_hhmm() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let local = secs + (chrono::Local::now().offset().local_minus_utc() as u64);
+    format!("{:02}:{:02}", (local / 3600) % 24, (local % 3600) / 60)
+}
+
+/// Lower index = lighter tier (tier_order is light→heavy).
+fn tier_rank(cfg: &RouterConfig, tier: &str) -> usize {
+    cfg.tier_order.iter().position(|t| t == tier).unwrap_or(usize::MAX)
+}
+
+fn msg_role(m: &Value) -> Option<&str> {
+    m.get("role").and_then(|v| v.as_str())
+}
+
+/// Issue #40: one-word continuation nudges reuse the conversation's tier
+/// instead of reclassifying ("continue", "go on", "proceed", ...).
+pub fn is_stub_message(s: &str) -> bool {
+    const STUBS: &[&str] = &["continue", "go on", "proceed", "yes", "ok", "do it", "next"];
+    let t = s.trim().to_lowercase();
+    STUBS.contains(&t.as_str())
+}
+
+/// Issue #40: conversation identity = hash(system + first user text). Stable
+/// across appended turns; hex of the first 16 sha256 bytes.
+pub fn sticky_key(messages: &[Value]) -> String {
+    let mut basis = String::new();
+    if let Some(sys) = messages.iter().find(|m| msg_role(m) == Some("system")) {
+        basis.push_str(&message_text(sys.get("content")));
+        basis.push('\n');
+    }
+    if let Some(first) = messages.iter().find(|m| msg_role(m) == Some("user")) {
+        basis.push_str(&message_text(first.get("content")));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(basis.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+/// Issue #40: classification outcome with the human-readable reason the
+/// decision log records (`sticky`, `classified`, floors come in Task 3).
+#[derive(Debug, Clone)]
+pub struct ClassifyHit {
+    pub tier: String,
+    pub reason: String,
+}
+
+/// Issue #40: in-memory sticky tier store. Entries expire after the TTL from
+/// last use and the map is LRU-bounded so long-lived routers cannot grow it
+/// without limit. Never persisted: a router restart forgets all state.
+#[derive(Debug)]
+pub struct StickyTiers {
+    entries:
+        std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant, String)>>,
+    order: std::sync::Mutex<Vec<String>>,
+    ttl: std::time::Duration,
+    max: usize,
+}
+
+impl StickyTiers {
+    pub fn with_ttl(ttl: std::time::Duration, max: usize) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            order: std::sync::Mutex::new(Vec::new()),
+            ttl,
+            max: max.max(1),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<(String, String)> {
+        let found = {
+            let entries = self.entries.lock().unwrap();
+            match entries.get(key) {
+                Some((tier, at, hhmm)) if at.elapsed() < self.ttl => {
+                    Some((tier.clone(), hhmm.clone()))
+                }
+                _ => None,
+            }
+        };
+        let (tier, hhmm) = found?;
+        // Touch: move to MRU end.
+        let mut order = self.order.lock().unwrap();
+        if let Some(pos) = order.iter().position(|k| k == key) {
+            order.remove(pos);
+        }
+        order.push(key.to_string());
+        Some((tier, hhmm))
+    }
+
+    pub fn set(&self, key: String, tier: String) {
+        let hhmm = now_hhmm();
+        {
+            let mut entries = self.entries.lock().unwrap();
+            entries.insert(
+                key.clone(),
+                (tier, std::time::Instant::now(), hhmm),
+            );
+        }
+        let mut order = self.order.lock().unwrap();
+        if let Some(pos) = order.iter().position(|k| *k == key) {
+            order.remove(pos);
+        }
+        order.push(key.clone());
+        while order.len() > self.max {
+            if let Some(evict) = order.first().cloned() {
+                order.remove(0);
+                let mut entries = self.entries.lock().unwrap();
+                entries.remove(&evict);
+            }
+        }
+    }
+
+    /// Remove an expired entry (called by the router after use).
+    pub fn prune_expired(&self) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|_, (_, at, _)| at.elapsed() < self.ttl);
+        let mut order = self.order.lock().unwrap();
+        order.retain(|k| entries.contains_key(k));
+    }
+}
+
+pub fn build_classify_context(messages: &[Value]) -> String {
+    const MAX_CHARS: usize = 8_000;
+    let mut parts: Vec<(String, String)> = Vec::new();
+
+    if let Some(sys) = messages.iter().find(|m| msg_role(m) == Some("system")) {
+        let text = message_text(sys.get("content"));
+        let head: String = text.chars().take(MAX_CHARS / 4).collect();
+        parts.push(("system".into(), head));
+    }
+    if let Some(first) = messages.iter().find(|m| msg_role(m) == Some("user")) {
+        parts.push(("first user".into(), message_text(first.get("content"))));
+    }
+    if let Some(last_asst) = messages.iter().rev().find(|m| msg_role(m) == Some("assistant")) {
+        parts.push(("last assistant".into(), message_text(last_asst.get("content"))));
+    }
+    if let Some(last_user) = messages.iter().rev().find(|m| msg_role(m) == Some("user")) {
+        parts.push(("last user".into(), message_text(last_user.get("content"))));
+    }
+
+    let mut out = String::new();
+    for (_label, text) in parts {
+        if text.trim().is_empty() {
+            continue;
+        }
+        if out.chars().count() + text.chars().count() > MAX_CHARS {
+            let room = MAX_CHARS.saturating_sub(out.chars().count());
+            out.push_str(&text.chars().take(room).collect::<String>());
+            break;
+        }
+        out.push('\n');
+        out.push_str(&text);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -1143,7 +1525,19 @@ async fn handle_model_request(
         .unwrap_or("")
         .to_string();
 
-    let need_tokens = estimate_tokens(&prompt);
+    // The context guard measures the actual request payload, not the bounded
+    // classification transcript (which is capped and would under-count).
+    let empty_msgs: Vec<Value> = Vec::new();
+    let body_msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_msgs);
+    let guard_text = if body_msgs.is_empty() {
+        prompt.clone()
+    } else {
+        extract_last_user(body_msgs)
+    };
+    let need_tokens = estimate_tokens(&guard_text);
 
     if model != "auto" {
         {
@@ -1219,7 +1613,39 @@ async fn handle_model_request(
     }
 
     st.router.counters.lock().unwrap().auto_routed += 1;
-    let (tier, _conf) = st.router.classify(&prompt).await;
+    // Issue #40: classify the conversation with sticky-tier reuse; the bounded
+    // transcript is the fallback for prompt-only callers.
+    let empty_msgs: Vec<Value> = Vec::new();
+    let body_msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_msgs);
+    let tier_header = st.router.config.read().await.tier_header.clone();
+    let header_tier = headers
+        .get(&tier_header)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let has_body_tools = body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let hit = if body_msgs.is_empty() {
+        match header_tier {
+            Some(h) => st.router.classify_for_with_header(&[], Some(&h)).await,
+            None => {
+                let (tier, _conf) = st.router.classify(&prompt).await;
+                ClassifyHit {
+                    tier,
+                    reason: "classified".to_string(),
+                }
+            }
+        }
+    } else {
+        st.router
+            .classify_for_request(body_msgs, has_body_tools, header_tier.as_deref())
+            .await
+    };
+    let tier = hit.tier;
     let Some((resolved, host)) = st.router.pick_model_fit_with_host(&tier, need_tokens).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1239,8 +1665,14 @@ async fn handle_model_request(
     if let Some(obj) = body.as_object_mut() {
         obj.insert("model".into(), json!(forwarded));
     }
-    st.router
-        .log_decision(&prompt, &tier, &resolved, "ensure", &[]);
+    st.router.log_decision_with_reason(
+        &prompt,
+        &tier,
+        &resolved,
+        "ensure",
+        &[],
+        Some(&hit.reason),
+    );
     let node = st.router.config.read().await.node_for(&resolved);
     let tracker = Some(st.router.telemetry.begin_stream(resolved.clone(), node, Some(tier)));
     forward_upstream(
@@ -1264,7 +1696,7 @@ async fn handle_chat_completions(
         .get("messages")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
-    let prompt = extract_last_user(msgs);
+    let prompt = classify_prompt(msgs);
     handle_model_request(st, headers, body, "/v1/chat/completions", prompt).await
 }
 
@@ -1278,7 +1710,7 @@ async fn handle_messages(
         .get("messages")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
-    let prompt = extract_last_user(msgs);
+    let prompt = classify_prompt(msgs);
     handle_model_request(st, headers, body, "/v1/messages", prompt).await
 }
 

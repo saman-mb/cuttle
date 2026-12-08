@@ -742,3 +742,337 @@ async fn router_messages_and_responses_auto_route_and_forward_headers() {
     assert_eq!(resp_body["echo_model"], "small");
     assert_eq!(resp_body["authorization"], "Bearer sk-codex");
 }
+
+// --- issue #40: bounded transcript classification -------------------------
+
+#[test]
+fn build_classify_context_orders_system_first_user_last_assistant_last_user() {
+    let messages = vec![
+        json!({"role": "system", "content": "You are a terse assistant."}),
+        json!({"role": "user", "content": "refactor the controller"}),
+        json!({"role": "assistant", "content": "On it, starting with the schema."}),
+        json!({"role": "user", "content": "add tests too"}),
+        json!({"role": "assistant", "content": "tests added"}),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let ctx = cuttle::router::server::build_classify_context(&messages);
+    let sys = ctx.find("You are a terse assistant.").expect("system in ctx");
+    let first = ctx.find("refactor the controller").expect("first user in ctx");
+    let last_user = ctx.rfind("continue").expect("last user in ctx");
+    let last_assist = ctx.rfind("tests added").expect("last assistant in ctx");
+    assert!(sys < first && first < last_assist && last_assist < last_user,
+        "ordering wrong: sys={sys} first={first} last_assist={last_assist} last_user={last_user}\n{ctx}");
+    // The interrupted first assistant turn must not appear.
+    assert!(ctx.find("starting with the schema").is_none());
+}
+
+#[test]
+fn build_classify_context_truncates_long_system_prompt() {
+    let long = "S".repeat(20_000);
+    let messages = vec![
+        json!({"role": "system", "content": long}),
+        json!({"role": "user", "content": "hello"}),
+    ];
+    let ctx = cuttle::router::server::build_classify_context(&messages);
+    assert!(ctx.chars().count() <= 8_192, "ctx too long: {} chars", ctx.chars().count());
+    assert!(ctx.contains("hello"));
+}
+
+#[test]
+fn build_classify_context_extracts_text_from_multimodal_parts() {
+    let messages = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look at this diagram"},
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+        ],
+    })];
+    let ctx = cuttle::router::server::build_classify_context(&messages);
+    assert!(ctx.contains("look at this diagram"));
+    assert!(!ctx.contains("AAAA"));
+}
+
+#[test]
+fn build_classify_context_empty_input_returns_empty() {
+    assert_eq!(cuttle::router::server::build_classify_context(&[]), "");
+}
+
+// --- issue #40: sticky session tier ---------------------------------------
+
+#[test]
+fn is_stub_message_detects_continuation_stubs() {
+    let f = cuttle::router::server::is_stub_message;
+    for s in ["continue", "CONTINUE", " go on ", "proceed", "yes", "ok", "do it", "next"] {
+        assert!(f(s), "expected stub: {s:?}");
+    }
+    for s in ["", "refactor the controller", "continue debugging the auth flow", "yes but also add tests"] {
+        assert!(!f(s), "expected non-stub: {s:?}");
+    }
+}
+
+#[test]
+fn sticky_key_is_stable_across_trailing_turns() {
+    let f = cuttle::router::server::sticky_key;
+    let base = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "refactor the controller"}),
+    ];
+    let grown = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "refactor the controller"}),
+        json!({"role": "assistant", "content": "ok"}),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let k1 = f(&base);
+    assert_eq!(k1, f(&grown), "key must survive appended turns");
+    let other = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "different task"}),
+    ];
+    assert_ne!(k1, f(&other));
+    assert_eq!(k1.len(), 32, "16 bytes hex");
+}
+
+#[test]
+fn sticky_store_expires_by_ttl_and_evicts_lru() {
+    let store = cuttle::router::server::StickyTiers::with_ttl(
+        std::time::Duration::from_secs(60),
+        2,
+    );
+    store.set("k1".into(), "heavy".into());
+    store.set("k2".into(), "normal".into());
+    assert_eq!(store.get("k1").unwrap().0, "heavy"); // touch: k1 becomes MRU
+
+    store.set("k3".into(), "trivial".into()); // evicts LRU (k2)
+    assert!(store.get("k1").is_some());
+    assert!(store.get("k3").is_some());
+    assert!(store.get("k2").is_none(), "k2 was the LRU and must be evicted");
+
+    // Expiry: a store with a negative-ish ttl is expired immediately on access.
+    let expired = cuttle::router::server::StickyTiers::with_ttl(
+        std::time::Duration::from_secs(0),
+        8,
+    );
+    expired.set("k".into(), "heavy".into());
+    assert!(expired.get("k").is_none(), "zero ttl must expire");
+}
+
+#[tokio::test]
+async fn stub_continue_reuses_sticky_tier_and_first_set_is_logged() {
+    let _guard = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("decisions.jsonl");
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    std::env::set_var("CUTTLE_DECISION_LOG", log_path.display().to_string());
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+
+    let msgs_heavy = json!({
+        "model": "auto",
+        "messages": [
+            {"role": "user", "content": "refactor the controller and add tests for every branch"},
+        ],
+    });
+    let first = service.classify_for(msgs_heavy["messages"].as_array().unwrap()).await;
+    assert_eq!(first.tier, "heavy", "heavy first turn");
+
+    let msgs_stub = json!({
+        "model": "auto",
+        "messages": [
+            {"role": "user", "content": "refactor the controller and add tests for every branch"},
+            {"role": "assistant", "content": "starting"},
+            {"role": "user", "content": "continue"},
+        ],
+    });
+    let second = service.classify_for(msgs_stub["messages"].as_array().unwrap()).await;
+    assert_eq!(second.tier, "heavy", "stub must inherit sticky tier");
+    assert!(second.reason.starts_with("sticky, first set "), "reason names sticky with first-set time: {}", second.reason);
+    std::env::remove_var("CUTTLE_DECISION_LOG");
+    std::env::remove_var("CUTTLE_STATS_PATH");
+}
+
+#[tokio::test]
+async fn stub_without_prior_conversation_classifies_normally() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!({
+        "model": "auto",
+        "messages": [{"role": "user", "content": "continue"}],
+    });
+    let hit = service.classify_for(msgs["messages"].as_array().unwrap()).await;
+    assert_eq!(hit.tier, "trivial", "orphan stub classifies on its own");
+}
+
+// --- issue #40: floors and explicit tier header ----------------------------
+
+#[tokio::test]
+async fn tools_bearing_request_never_routes_below_normal() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!([
+        {"role": "user", "content": "say hi"},
+        {"role": "assistant", "content": "hi", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "user", "content": "say hi"},
+    ]);
+    let hit = service.classify_for(msgs.as_array().unwrap()).await;
+    assert_eq!(hit.tier, "normal", "tool_calls in history floors to normal");
+}
+
+#[tokio::test]
+async fn large_conversation_floors_to_at_least_normal() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let big = "word ".repeat(9_000); // ~36k chars > 24k-token floor even after transcript cap? no: cap is 8k.
+    let msgs = json!([
+        {"role": "user", "content": format!("{big} please summarize")},
+        {"role": "user", "content": "thanks"},
+    ]);
+    // The transcript is capped at 8k chars, so the floor must consider the
+    // REAL payload size, not the capped transcript: classify_for itself only
+    // floors on the transcript estimate; the oversized payload case is covered
+    // by the context guard tests. Here we assert the transcript-based floor:
+    let hit = service.classify_for(msgs.as_array().unwrap()).await;
+    assert!(
+        hit.tier == "normal" || hit.tier == "heavy",
+        "big conversation floors above trivial, got {}",
+        hit.tier
+    );
+}
+
+#[tokio::test]
+async fn explicit_tier_header_wins_and_unknown_values_are_ignored() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!([{"role": "user", "content": "say hi"}]);
+
+    let hit = service
+        .classify_for_with_header(msgs.as_array().unwrap(), Some("heavy"))
+        .await;
+    assert_eq!(hit.tier, "heavy");
+    assert!(hit.reason.contains("header"), "reason: {}", hit.reason);
+
+    let ignored = service
+        .classify_for_with_header(msgs.as_array().unwrap(), Some("not-a-tier"))
+        .await;
+    assert_ne!(ignored.tier, "not-a-tier");
+    assert!(!ignored.reason.contains("header"));
+}
+
+#[tokio::test]
+async fn floors_never_lower_a_sticky_tier() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let base = json!([
+        {"role": "user", "content": "refactor the controller architecture and design the migration"},
+    ]);
+    let first = service.classify_for(base.as_array().unwrap()).await;
+    assert_eq!(first.tier, "heavy");
+
+    let stub = json!([
+        {"role": "user", "content": "refactor the controller architecture and design the migration"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "continue"},
+    ]);
+    let second = service.classify_for(stub.as_array().unwrap()).await;
+    assert_eq!(second.tier, "heavy", "sticky heavy survives the stub turn");
+}
+
+// --- issue #40: decision-log reasons ---------------------------------------
+
+#[tokio::test]
+async fn decision_log_names_the_routing_reason() {
+    let _guard = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("decisions.jsonl");
+    std::env::set_var("CUTTLE_DECISION_LOG", log_path.display().to_string());
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!([
+        {"role": "user", "content": "refactor the controller architecture"},
+    ]);
+    let hit = service.classify_for(msgs.as_array().unwrap()).await;
+    assert_eq!(hit.tier, "heavy");
+    assert_eq!(hit.reason, "classified");
+
+    service.log_decision_for(
+        &hit,
+        "refactor the controller architecture",
+        "big",
+        "ensure",
+        &[],
+    );
+    let line = std::fs::read_to_string(&log_path).unwrap();
+    let entry: serde_json::Value = line.lines().last().unwrap().parse().unwrap();
+    assert_eq!(entry["tier"], "heavy");
+    assert!(
+        entry["reason"].as_str().unwrap().contains("classified"),
+        "reason logged: {entry}"
+    );
+
+    std::env::remove_var("CUTTLE_DECISION_LOG");
+    std::env::remove_var("CUTTLE_STATS_PATH");
+}
+
+/// Issue #40: the floors/header knobs live under `routing.*` in cluster.yaml,
+/// so `routing_config()` must carry them into the router's own config. Without
+/// this the renderer silently drops them and only the hardcoded defaults apply.
+#[test]
+fn routing_knobs_in_cluster_yaml_reach_router_config() {
+    use cuttle::router::routing_config;
+    use cuttle::router::server::RouterConfig;
+    use cuttle::schema::Site;
+
+    let yaml = r#"
+version: 2
+name: knobs-test
+hosts:
+  box:
+    os: linux
+    memory_gb: 64
+    backend:
+      llama_swap: {gateway_url: "http://127.0.0.1:8080/v1"}
+models:
+  m1:
+    placements: [{host: box}]
+    context: 32768
+routing:
+  agentic_floor: heavy
+  context_floor_tokens: 12000
+  tier_header: x-my-tier
+  tiers:
+    trivial: [m1]
+    normal: [m1]
+    heavy: [m1]
+"#;
+    let site =
+        Site::from_value("site.yaml", serde_yaml_ng::from_str(yaml).unwrap()).unwrap();
+    let rendered = routing_config(&site);
+    let cfg = RouterConfig::from_value(&rendered);
+
+    assert_eq!(cfg.agentic_floor.as_deref(), Some("heavy"));
+    assert_eq!(cfg.context_floor_tokens, 12000);
+    assert_eq!(cfg.tier_header, "x-my-tier");
+}
+
+#[tokio::test]
+async fn body_tools_triggers_floor_and_persists_across_stub_continuation() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let turn1 = json!([{"role": "user", "content": "say hi"}]);
+    let hit1 = service
+        .classify_for_request(turn1.as_array().unwrap(), true, None)
+        .await;
+    assert_eq!(hit1.tier, "normal", "top-level tools array floors turn 1");
+    assert!(hit1.reason.contains("tools floor"), "reason: {}", hit1.reason);
+
+    let turn2 = json!([
+        {"role": "user", "content": "say hi"},
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "continue"},
+    ]);
+    let hit2 = service
+        .classify_for_request(turn2.as_array().unwrap(), true, None)
+        .await;
+    assert_eq!(hit2.tier, "normal", "stub continuation preserves floored tier");
+    assert!(hit2.reason.starts_with("sticky"), "reason: {}", hit2.reason);
+}

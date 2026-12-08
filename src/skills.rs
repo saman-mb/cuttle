@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,15 +68,26 @@ pub fn install_skills(dest: &str) -> Result<Vec<String>> {
     let target = proc::expand_tilde(dest);
     fs::create_dir_all(&target)?;
     let mut installed = Vec::new();
-    for name in skill_names() {
-        let asset_path = format!("{name}/SKILL.md");
-        let file = SkillsAssets::get(&asset_path)
-            .ok_or_else(|| anyhow!("missing skill asset {asset_path}"))?;
-        let out_dir = target.join(&name);
-        fs::create_dir_all(&out_dir)?;
-        fs::write(out_dir.join("SKILL.md"), file.data.as_ref())?;
-        installed.push(name);
+    // Write every embedded file under skills/, preserving relative paths, so
+    // reference docs and scripts survive install (not just SKILL.md).
+    for path in <SkillsAssets as rust_embed::RustEmbed>::iter() {
+        let rel = path.as_ref();
+        let Some((name, _)) = rel.split_once('/') else {
+            continue;
+        };
+        let Some(file) = SkillsAssets::get(rel) else {
+            continue;
+        };
+        let out_path = target.join(rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&out_path, file.data.as_ref())?;
+        if !installed.iter().any(|n: &String| n == name) {
+            installed.push(name.to_string());
+        }
     }
+    installed.sort();
     Ok(installed)
 }
 

@@ -108,6 +108,12 @@ fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Spread-first coarse score for an unobservable placement that lists the model.
+/// Deliberately larger than any realistic host headroom (no host has > 2 TB of
+/// headroom), so an idle, unobservable placement always beats a healthy,
+/// busy omlx placement regardless of the omlx headroom formula.
+const IDLE_UNOBSERVABLE_SCORE: f64 = 2_000_000_000_000.0; // 2 TB
+
 fn is_supervised(placement: &Value) -> bool {
     placement.get("kind").and_then(|v| v.as_str()) == Some("supervised")
 }
@@ -571,89 +577,164 @@ impl Controller {
             );
         }
 
-        if check_only {
-            let mut errors = Vec::new();
-            for p in &placements {
-                let adapter = self.adapter_for(p);
-                let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
-                let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
-                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
-                match adapter.available(&self.client, base).await {
-                    Ok(avail) => {
-                        if avail.iter().any(|id| id == model_id) {
-                            let loaded = adapter
-                                .models(&self.client, base)
-                                .await
-                                .map(|ms| ms.into_iter().any(|m| m.id == model_id && m.loaded))
-                                .unwrap_or(false);
-                            return (
-                                200,
-                                json!({
-                                    "model": model,
-                                    "backend": backend,
-                                    "status": if loaded { "loaded" } else { "available" },
-                                }),
-                            );
-                        }
-                    }
-                    Err(e) => errors.push(e.to_string()),
-                }
-            }
-            let mut detail = Map::new();
-            detail.insert("model".into(), json!(model));
-            detail.insert("status".into(), json!("unavailable"));
-            if !errors.is_empty() {
-                detail.insert("errors".into(), json!(errors));
-            }
-            return (409, Value::Object(detail));
-        }
-
         let controllable: Vec<&Value> = placements
             .iter()
             .filter(|p| !p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false))
             .collect();
 
-        // Pass 1: already loaded somewhere — serve from there with zero
-        // memory churn, even if another host has more free memory.
-        for p in &controllable {
-            let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
-            let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
-            let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
-            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
-            let adapter = self.adapter_for(p);
-            let Ok(models) = adapter.models(&self.client, base).await else {
-                continue; // unreachable host: the next placement gets its turn
+        // Scored selection: every controllable, non-supervised placement is
+        // scored once, in configured order. Supervised placements are excluded
+        // entirely — their models() reports loaded:true for anything, which
+        // would pin them to score 0; their start-up path is unchanged via the
+        // Pass 3 fallback → ensure_supervised.
+        let (ranked, errors) = self
+            .score_placements(&controllable, cfg.headroom_gb)
+            .await;
+
+        // Winner = highest score; ties break by configured order (the first
+        // declared placement wins).
+        let winner = ranked
+            .iter()
+            .fold(None, |best, cand| match best {
+                None => Some((cand.0, cand.1, cand.2)),
+                Some((best_score, _, _)) if cand.0 > best_score => {
+                    Some((cand.0, cand.1, cand.2))
+                }
+                Some(best) => Some(best),
+            });
+
+        if check_only {
+            let Some((_, winner_p, winner_loaded_flag)) = winner else {
+                // No scored winner — but if the controllable set holds a
+                // supervised placement, probe it (never start the process):
+                // available() lists the model means it's loaded, so answer 200.
+                if let Some(p) = controllable.iter().find(|p| is_supervised(p)) {
+                    let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+                    let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                    let sup = adapter_for("supervised");
+                    if let Ok(avail) = sup.available(&self.client, base).await {
+                        if avail.iter().any(|id| id == model_id) {
+                            return (
+                                200,
+                                json!({
+                                    "model": model,
+                                    "backend": "supervised",
+                                    "host": host,
+                                    "status": "loaded",
+                                    "reason": "loaded_best_fit",
+                                }),
+                            );
+                        }
+                    }
+                }
+                let mut detail = Map::new();
+                detail.insert("model".into(), json!(model));
+                detail.insert("status".into(), json!("unavailable"));
+                if !errors.is_empty() {
+                    detail.insert("errors".into(), json!(errors));
+                }
+                return (409, Value::Object(detail));
             };
-            if models.iter().any(|m| m.id == model_id && m.loaded) {
-                return (
-                    200,
-                    json!({
-                        "model": model,
-                        "backend": backend,
-                        "host": host,
-                        "status": "loaded",
-                    }),
-                );
-            }
+            // Inspect-only — never load.
+            let backend = winner_p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+            let host = winner_p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+            let model_id = winner_p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+            let loaded = self.winner_loaded(winner_p, model_id, winner_loaded_flag).await;
+            let status = if loaded { "loaded" } else { "available" };
+            let reason = if loaded {
+                "loaded_best_fit"
+            } else {
+                "spread_best_fit"
+            };
+            return (
+                200,
+                json!({
+                    "model": model,
+                    "backend": backend,
+                    "host": host,
+                    "status": status,
+                    "reason": reason,
+                }),
+            );
         }
 
-        // Pass 2: a placement with room for the model plus headroom — score
-        // every host against live free memory, take the first that fits
-        // without evicting anything.
-        for p in &controllable {
+        let Some((_, winner_p, winner_loaded_flag)) = winner else {
+            // Pass 3: nothing fits anywhere — fall back to the first controllable
+            // placement so its guard produces the refusal (with eviction semantics
+            // preserved for the single-host case).
+            return self.pass3_fallback(&controllable, model, wait, &cfg).await;
+        };
+
+        let backend = winner_p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+        let model_id = winner_p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+        let host = winner_p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+
+        if backend == "omlx" {
+            // Status strings and JSON shape preserved (no reason field); it
+            // performs the load.
+            return self.ensure_omlx(winner_p, model_id, wait, cfg.headroom_gb).await;
+        }
+
+        let loaded = self.winner_loaded(winner_p, model_id, winner_loaded_flag).await;
+        let status = if loaded { "loaded" } else { "available" };
+        let reason = if loaded {
+            "loaded_best_fit"
+        } else {
+            "spread_best_fit"
+        };
+        (
+            200,
+            json!({
+                "model": model,
+                "backend": backend,
+                "host": host,
+                "status": status,
+                "reason": reason,
+            }),
+        )
+    }
+
+    /// Score every controllable, non-supervised placement for the request.
+    /// Omlx placements: models() + activity(); ceiling = soft > 0 ? soft : max;
+    /// ceiling == 0 stays in the loop with score 0 (the zero-limits branch —
+    /// it only wins when nothing else is a candidate, and ensure_omlx takes
+    /// over); placements that would evict (used + size + headroom > ceiling)
+    /// are excluded. Every other placement: one available() call; an
+    /// available-but-absent model scores the spread-first coarse value.
+    /// Error responses are collected for the check_only 409 path.
+    async fn score_placements<'a>(
+        &self,
+        controllable: &[&'a Value],
+        headroom_gb: f64,
+    ) -> (Vec<(f64, &'a Value, Option<bool>)>, Vec<String>) {
+        let mut ranked = Vec::new();
+        let mut errors = Vec::new();
+        for p in controllable.iter().copied() {
+            if is_supervised(p) {
+                continue;
+            }
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
             let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
             if backend == "omlx" {
                 let omlx = adapter_for("omlx");
-                let (Ok(models), Ok(act)) = (
-                    omlx.models(&self.client, base).await,
-                    omlx.activity(&self.client, base).await,
-                ) else {
-                    continue;
+                let models = match omlx.models(&self.client, base).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        continue;
+                    }
                 };
                 let Some(target) = models.iter().find(|m| m.id == model_id) else {
                     continue;
+                };
+                let act = match omlx.activity(&self.client, base).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        continue;
+                    }
                 };
                 let ceiling = if act.soft_bytes > 0 {
                     act.soft_bytes
@@ -661,46 +742,72 @@ impl Controller {
                     act.max_bytes
                 };
                 if ceiling == 0 {
-                    // No reported limits: nothing to score, let ensure_omlx proceed.
-                    return self.ensure_omlx(p, model_id, wait, cfg.headroom_gb).await;
+                    ranked.push((0.0, p, Some(target.loaded)));
+                    continue;
                 }
-                let needed =
-                    target.size_bytes + (cfg.headroom_gb * 1024_f64.powi(3)) as u64;
-                if act.used_bytes.saturating_add(needed) <= ceiling {
-                    return self.ensure_omlx(p, model_id, wait, cfg.headroom_gb).await;
+                let needed = target.size_bytes + (headroom_gb * 1024_f64.powi(3)) as u64;
+                if act.used_bytes.saturating_add(needed) > ceiling {
+                    continue; // eviction risk — leave this host serving
                 }
-                continue; // full: try the next placement
-            }
-            if is_supervised(p) {
-                return self.ensure_supervised(p, wait).await;
+                let score = ceiling.saturating_sub(act.used_bytes) as f64;
+                ranked.push((score, p, Some(target.loaded)));
+                continue;
             }
             let adapter = self.adapter_for(p);
-            let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
-            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
-            match adapter.available(&self.client, base).await {
-                Ok(avail) if avail.iter().any(|id| id == model_id) => {
-                    return (
-                        200,
-                        json!({
-                            "model": model,
-                            "backend": backend,
-                            "host": host,
-                            "status": "available",
-                        }),
-                    );
+            let avail = match adapter.available(&self.client, base).await {
+                Ok(a) => a,
+                Err(e) => {
+                    errors.push(e.to_string());
+                    continue;
                 }
-                Ok(_) => continue,
-                Err(_) => continue,
+            };
+            if !avail.iter().any(|id| id == model_id) {
+                continue;
             }
+            // Unobservable backend — idle placements spread-first; score
+            // deliberately exceeds any realistic omlx headroom.
+            ranked.push((IDLE_UNOBSERVABLE_SCORE, p, None));
         }
+        (ranked, errors)
+    }
 
-        // Pass 3: nothing fits anywhere — fall back to the first controllable
-        // placement so its guard produces the refusal (with eviction semantics
-        // preserved for the single-host case).
+    /// Resolve the winner's loaded flag: omlx keeps the models() read from the
+    /// scoring loop; other backends get one extra models() call (winner only).
+    async fn winner_loaded(
+        &self,
+        placement: &Value,
+        model_id: &str,
+        already: Option<bool>,
+    ) -> bool {
+        if let Some(loaded) = already {
+            return loaded;
+        }
+        let base = placement.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+        let adapter = self.adapter_for(placement);
+        adapter
+            .models(&self.client, base)
+            .await
+            .map(|ms| ms.iter().any(|m| m.id == model_id && m.loaded))
+            .unwrap_or(false)
+    }
+
+    /// Pass 3: nothing fit anywhere — fall back to the first controllable
+    /// placement so its guard produces the refusal (with eviction semantics
+    /// preserved for the single-host case).
+    async fn pass3_fallback(
+        &self,
+        controllable: &[&Value],
+        model: &str,
+        wait: u64,
+        cfg: &ControllerConfig,
+    ) -> (u16, Value) {
+        // Supervised placements are excluded from the scored loop, so the
+        // first controllable placement is almost never one — find the first
+        // supervised placement anywhere in the set before falling back.
+        if let Some(p) = controllable.iter().find(|p| is_supervised(p)) {
+            return self.ensure_supervised(p, wait).await;
+        }
         if let Some(p) = controllable.first() {
-            if is_supervised(p) {
-                return self.ensure_supervised(p, wait).await;
-            }
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
             let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
