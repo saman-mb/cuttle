@@ -1713,7 +1713,13 @@ async fn dispatch(cmd: Commands) -> i32 {
                         return 1;
                     }
                 };
-                let pi_present = crate::proc::home_dir().join(".pi").join("agent").exists();
+                let pi_dir = crate::proc::home_dir().join(".pi").join("agent");
+                let pi_present = pi_dir.exists();
+                let pi_configured = pi_dir.join("cuttle-router.json").exists()
+                    && pi_dir
+                        .join("extensions")
+                        .join("cuttle-router.ts")
+                        .exists();
                 let oc_present = crate::harness::opencode::detected();
                 let oc_configured = std::fs::read_to_string(
                     crate::harness::opencode::config_path(),
@@ -1733,7 +1739,13 @@ async fn dispatch(cmd: Commands) -> i32 {
                 let codex_configured = crate::harness::codex::is_configured(&s, None);
                 println!(
                     "pi        {}",
-                    if pi_present { "detected" } else { "not detected" }
+                    if pi_configured {
+                        "configured"
+                    } else if pi_present {
+                        "detected, not configured"
+                    } else {
+                        "not detected"
+                    }
                 );
                 println!(
                     "opencode  {}",

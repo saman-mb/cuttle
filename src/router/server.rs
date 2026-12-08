@@ -997,6 +997,7 @@ impl RouterService {
             .map(|ms| {
                 ms.iter()
                     .filter(|m| model.as_deref() != Some(m.as_str()))
+                    .filter(|m| !(cfg.local_only && cfg.cloud_models.contains(*m)))
                     .cloned()
                     .collect()
             })

@@ -288,6 +288,7 @@ fn langfuse_host(site: &Site) -> Option<String> {
 
 pub fn render_litellm(site: &Site) -> Result<JsonValue> {
     let mut model_list = Vec::new();
+    let mut deployment_aliases: Vec<(String, String)> = Vec::new();
     if let Some(models) = site.models_map() {
         for (k, v) in models {
             let Some(name) = k.as_str() else { continue };
@@ -342,7 +343,9 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
                 let deployment_name = if index == 0 {
                     name.to_string()
                 } else {
-                    format!("{name}@{host}")
+                    let alias = format!("{name}@{host}");
+                    deployment_aliases.push((name.to_string(), alias.clone()));
+                    alias
                 };
                 model_list.push(placement_deployment(
                     site,
@@ -392,31 +395,66 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         litellm_settings.remove("failure_callback");
     }
 
+    let local_only = gateway_local_only(site);
+    let mut fallback_list = Vec::new();
     if let Some(routing) = site.routing_map() {
         if let Some(fallbacks) = routing
             .get(YamlValue::from("fallbacks"))
             .and_then(|v| v.as_mapping())
         {
-            let local_only = gateway_local_only(site);
-            let list = filter_fallbacks(site, fallbacks, |s, src, tgt| {
+            fallback_list = filter_fallbacks(site, fallbacks, |s, src, tgt| {
                 local_fallback_allowed(s, local_only, src, tgt)
             });
-            if !list.is_empty() {
-                litellm_settings.insert("fallbacks".into(), JsonValue::Array(list));
-            }
         }
         if let Some(ctx_fb) = routing
             .get(YamlValue::from("context_window_fallbacks"))
             .and_then(|v| v.as_mapping())
         {
-            let local_only = gateway_local_only(site);
-            let list = filter_fallbacks(site, ctx_fb, |s, src, tgt| {
+            let mut list = filter_fallbacks(site, ctx_fb, |s, src, tgt| {
                 context_fallback_allowed(s, local_only, src, tgt)
             });
+            for (base_model, alias) in &deployment_aliases {
+                let mut targets = vec![JsonValue::String(base_model.clone())];
+                if let Some(seq) = ctx_fb
+                    .get(YamlValue::from(base_model.as_str()))
+                    .and_then(|v| v.as_sequence())
+                {
+                    for t in seq.iter().filter_map(|v| v.as_str()) {
+                        if context_fallback_allowed(site, local_only, base_model, t) {
+                            targets.push(JsonValue::String(t.to_string()));
+                        }
+                    }
+                }
+                let mut entry = Map::new();
+                entry.insert(alias.clone(), JsonValue::Array(targets));
+                list.push(JsonValue::Object(entry));
+            }
             if !list.is_empty() {
                 litellm_settings.insert("context_window_fallbacks".into(), JsonValue::Array(list));
             }
         }
+    }
+    for (base_model, alias) in &deployment_aliases {
+        let mut targets = vec![JsonValue::String(base_model.clone())];
+        if let Some(fallbacks) = site
+            .routing_map()
+            .and_then(|r| r.get(YamlValue::from("fallbacks")))
+            .and_then(|v| v.as_mapping())
+            .and_then(|m| m.get(YamlValue::from(base_model.as_str())))
+            .and_then(|v| v.as_sequence())
+        {
+            for t in fallbacks.iter().filter_map(|v| v.as_str()) {
+                if local_fallback_allowed(site, local_only, base_model, t) {
+                    targets.push(JsonValue::String(t.to_string()));
+                }
+            }
+        }
+        let mut entry = Map::new();
+        entry.insert(alias.clone(), JsonValue::Array(targets));
+        fallback_list.push(JsonValue::Object(entry));
+    }
+    if !fallback_list.is_empty() {
+        litellm_settings.insert("fallbacks".into(), JsonValue::Array(fallback_list));
     }
 
     Ok(json!({
