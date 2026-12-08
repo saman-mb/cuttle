@@ -50,7 +50,35 @@ function userTexts(messages: readonly Message[]): string[] {
   return texts;
 }
 
-async function askRouter(prompt: string): Promise<string> {
+function serializeMessages(messages: readonly Message[]): Array<{ role: string; content: string }> {
+  const out: Array<{ role: string; content: string }> = [];
+  for (const m of messages) {
+    const role = (m as { role?: string }).role ?? "user";
+    const c = (m as { content?: unknown }).content as
+      | string
+      | { type?: string; text?: string }[]
+      | undefined;
+    let text = "";
+    if (typeof c === "string") {
+      text = c;
+    } else if (Array.isArray(c)) {
+      text = c
+        .filter((b) => b && (b.type === "text" || typeof b.text === "string"))
+        .map((b) => b.text ?? "")
+        .join("\n");
+    }
+    if (text.trim().length > 0) {
+      out.push({ role, content: text });
+    }
+  }
+  return out;
+}
+
+async function askRouter(
+  prompt: string,
+  messages: Array<{ role: string; content: string }>,
+  hasTools: boolean,
+): Promise<string> {
   const f = (globalThis as unknown as {
     fetch?: (u: string, i?: unknown) => Promise<{ ok: boolean; json: () => Promise<{ model?: string }> }>;
   }).fetch;
@@ -59,7 +87,7 @@ async function askRouter(prompt: string): Promise<string> {
     const res = await f(`${CONFIG.router_url.replace(/\/$/, "")}/route`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify({ prompt, messages, has_tools: hasTools }),
     });
     if (!res.ok) return CONFIG.default_model;
     const data = await res.json();
@@ -92,7 +120,10 @@ export default (pi: ExtensionAPI): void => {
       }
 
       const prompt = userTexts(request.messages).at(-1) ?? "";
-      const modelName = await askRouter(prompt);
+      const serialized = serializeMessages(request.messages);
+      const reqTools = (request as { tools?: unknown[] }).tools;
+      const hasTools = Array.isArray(reqTools) && reqTools.length > 0;
+      const modelName = await askRouter(prompt, serialized, hasTools);
       const model = ctx.modelRegistry.find("gateway", modelName);
 
       if (!model) {

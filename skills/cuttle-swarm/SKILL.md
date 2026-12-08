@@ -43,17 +43,15 @@ In harnesses without it, follow the same phases manually and say so.
    ```
 
 3. Otherwise bind by these rules, in order:
+   - **coordinator (main agent)** → run on your **strongest planner/orchestrator model** (frontier cloud when `local-only: off`, or your strongest local heavyweight when `local-only: on`). Spec locking and arbitration quality dominate swarm outcome.
+   - **solo-model host constraint** → never schedule smaller parallel subagents onto a host actively serving a solo model (>60% host RAM, e.g. a 181 GB model on a 256 GB host) or they will evict each other. Keep parallel local authors/reviewers on non-solo hosts or secondary engines.
    - **families**: infer from model-id prefixes (e.g. `glm-*` → glm family, `qwen*` → qwen,
-     `inkling*` → inkling, `muse*` → muse). Two models share a family when their prefixes match.
-   - **scout / wiki** → the smallest/fastest loaded model (fewest GB in `cuttle model list`).
-   - **author-\<slice\>** → a strong local coder; if several coders are loaded, spread them
-     across distinct backends/hosts so parallel authors don't stack on one GPU.
-   - **author-\<core\>** → the strongest local coder available.
+     `inkling*` → inkling, `muse*` → muse, `bonsai*` → bonsai). Two models share a family when their prefixes match.
+   - **scout / wiki** → the smallest/fastest local model (fewest GB in `cuttle model list`, e.g. on an auxiliary engine so it never evicts authors).
+   - **author-\<slice\>** → a strong local coder; spread authors across distinct backends/hosts so parallel authors don't stack on one GPU.
+   - **author-\<core\>** → the strongest non-solo local coder available (or strongest coder on a dedicated host).
    - **reviewer** → a model from a **different family than the authors**. This is the whole
-     point: same-family self-review has blind spots. If no local cross-family model is
-     loaded, *offer* loading one via `cuttle model load` (then wait for readiness) or a
-     cloud fallback; never
-     silently review with a same-family model.
+     point: same-family self-review has blind spots. If a bound local model is currently idle/unloaded and fits within host headroom, load it via `cuttle model load` (or let router auto-ensure load it); never silently review with a same-family model.
 4. State the binding to the user in 2–3 lines before dispatching.
 
 ## Phase 1 — lock the spec (grill-spec)

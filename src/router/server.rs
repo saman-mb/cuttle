@@ -701,11 +701,144 @@ impl RouterService {
             return (Self::heuristic(&cfg, prompt), 0.5);
         }
         if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {
-            if let Some(hit) = self.classify_structured(&cfg, prompt).await {
-                return hit;
+            // Issue #29: never load an unloaded classifier over a tight or actively
+            // serving host (e.g. solo GLM-5.3) where doing so could trigger eviction.
+            if self.decisioning_fits_without_eviction(&cfg).await {
+                if let Some(hit) = self.classify_structured(&cfg, prompt).await {
+                    return hit;
+                }
             }
         }
         (Self::heuristic(&cfg, prompt), 0.5)
+    }
+
+    async fn decisioning_fits_without_eviction(&self, cfg: &RouterConfig) -> bool {
+        if !crate::render::host_is_local(&cfg.decisioning_url) || cfg.controller_url.is_empty() {
+            return true;
+        }
+        let state_url = format!("{}/state", cfg.controller_url.trim_end_matches('/'));
+        let Ok(resp) = self
+            .api_client
+            .get(&state_url)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await
+        else {
+            return true;
+        };
+        if !resp.status().is_success() {
+            return true;
+        }
+        let Ok(state) = resp.json::<Value>().await else {
+            return true;
+        };
+
+        fn url_authority(raw: &str) -> String {
+            let trimmed = raw
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            trimmed.split('/').next().unwrap_or("").to_ascii_lowercase()
+        }
+
+        let dec_auth = url_authority(&cfg.decisioning_url);
+        let headroom_gb = state
+            .get("headroom_gb")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(8.0);
+
+        let mut target_backends: Vec<String> = Vec::new();
+        let mut dec_mem_gb: Option<f64> = None;
+
+        if let Some(models) = state.get("models").and_then(|v| v.as_object()) {
+            for (alias, info) in models {
+                let mem = info.get("memory_gb").and_then(|v| v.as_f64());
+                let Some(placements) = info.get("placements").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for p in placements {
+                    let mid = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let matches_model = alias.eq_ignore_ascii_case(&cfg.decisioning_model)
+                        || mid.eq_ignore_ascii_case(&cfg.decisioning_model);
+                    if !matches_model {
+                        continue;
+                    }
+                    let gw = p.get("gateway_url").and_then(|v| v.as_str()).unwrap_or("");
+                    let cu = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+                    let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                    let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                    if dec_auth.is_empty()
+                        || url_authority(gw) == dec_auth
+                        || url_authority(cu) == dec_auth
+                    {
+                        target_backends.push(format!("{host}/{backend}"));
+                        if dec_mem_gb.is_none() {
+                            dec_mem_gb = mem;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(backends) = state.get("backends").and_then(|v| v.as_object()) else {
+            return true;
+        };
+        for (bkey, entry) in backends {
+            if !target_backends.is_empty() && !target_backends.contains(bkey) {
+                continue;
+            }
+            if target_backends.is_empty() {
+                continue;
+            }
+            let loaded_models = entry
+                .get("models")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            // Already resident in memory — safe to call immediately.
+            if loaded_models.iter().any(|m| {
+                m.get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&cfg.decisioning_model))
+            }) {
+                return true;
+            }
+            if loaded_models.is_empty() {
+                continue;
+            }
+            // Classifier is NOT loaded, while another model IS loaded on this backend.
+            let active_reqs = entry
+                .get("active_requests")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if active_reqs > 0 {
+                return false;
+            }
+            let used_gb = entry.get("used_gb").and_then(|v| v.as_f64()).unwrap_or_else(|| {
+                loaded_models
+                    .iter()
+                    .filter_map(|m| m.get("size_gb").and_then(|v| v.as_f64()))
+                    .sum()
+            });
+            let ceiling_gb = entry
+                .get("soft_gb")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0)
+                .or_else(|| {
+                    entry
+                        .get("max_gb")
+                        .and_then(|v| v.as_f64())
+                        .filter(|&v| v > 0.0)
+                })
+                .unwrap_or(0.0);
+            if ceiling_gb > 0.0 {
+                let needed = dec_mem_gb.unwrap_or(16.0) + headroom_gb;
+                if used_gb + needed > ceiling_gb || used_gb > ceiling_gb * 0.60 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub async fn decisioning_status(&self) -> String {
@@ -1050,8 +1183,48 @@ impl RouterService {
 
     pub async fn route(&self, prompt: &str) -> Value {
         let (tier, confidence) = self.classify(prompt).await;
+        self.finish_route(tier, confidence, None, estimate_tokens(prompt))
+            .await
+    }
+
+    pub async fn route_payload(&self, body: &Value, explicit_tier: Option<&str>) -> Value {
+        if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
+            if !msgs.is_empty() {
+                let has_tools = body
+                    .get("has_tools")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || body
+                        .get("tools")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|t| !t.is_empty());
+                let hit = self
+                    .classify_for_request(msgs, has_tools, explicit_tier)
+                    .await;
+                let need_tokens = estimate_tokens(
+                    &msgs
+                        .iter()
+                        .map(|m| message_text(m.get("content")))
+                        .collect::<Vec<String>>()
+                        .join("\n"),
+                );
+                return self
+                    .finish_route(hit.tier, 1.0, Some(hit.reason), need_tokens)
+                    .await;
+            }
+        }
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+        self.route(prompt).await
+    }
+
+    async fn finish_route(
+        &self,
+        tier: String,
+        confidence: f64,
+        reason: Option<String>,
+        need_tokens: u64,
+    ) -> Value {
         let cfg = self.config.read().await.clone();
-        let need_tokens = estimate_tokens(prompt);
         let mut picked = self.pick_model_fit_with_host(&tier, need_tokens).await;
         if picked.is_none() {
             if let Some(last_tier) = cfg.tier_order.last() {
@@ -1080,6 +1253,7 @@ impl RouterService {
         let conf_rounded = (confidence * 1000.0).round() / 1000.0;
         json!({
             "tier": tier,
+            "reason": reason.unwrap_or_else(|| "classified".to_string()),
             "confidence": conf_rounded,
             "model": model,
             "host": host,
@@ -1741,9 +1915,19 @@ struct AppState {
     site_path: Option<PathBuf>,
 }
 
-async fn handle_route(State(st): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
-    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-    let res = st.router.route(prompt).await;
+async fn handle_route(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let tier_hdr = {
+        let header_name = st.router.config.read().await.tier_header.clone();
+        headers
+            .get(header_name.as_str())
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let res = st.router.route_payload(&body, tier_hdr.as_deref()).await;
     (StatusCode::OK, Json(res))
 }
 

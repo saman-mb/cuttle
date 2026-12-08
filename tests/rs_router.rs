@@ -1177,3 +1177,163 @@ fn session_context_includes_middle_user_turns_despite_long_system_prompt() {
     assert!(cuttle::router::server::is_stub_message("ok."));
     assert!(cuttle::router::server::is_stub_message("go ahead"));
 }
+
+#[tokio::test]
+async fn decisioning_skips_when_classifier_would_evict_serving_model_and_calls_when_resident() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let _guard = ENV_LOCK.lock().await;
+    let decider_hits = Arc::new(AtomicUsize::new(0));
+    let decider_hits_c = decider_hits.clone();
+    let dec_url = start_decider(move |_h, _b| {
+        let hits = decider_hits_c.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            json!({"choices": [{"message": {"content": "{\"tier\":\"normal\",\"confidence\":0.95}"}}]})
+        }
+    })
+    .await;
+
+    let classifier_loaded = Arc::new(AtomicBool::new(false));
+    let cl_flag = classifier_loaded.clone();
+    let app = Router::new().route(
+        "/state",
+        axum::routing::get(move || {
+            let loaded = cl_flag.load(Ordering::SeqCst);
+            async move {
+                let models_arr = if loaded {
+                    json!([{"id": "GLM-4.7-Flash-4bit", "size_gb": 16.5}])
+                } else {
+                    json!([{"id": "GLM-5.3-Flash-oQ4e-mtp", "size_gb": 181.0}])
+                };
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "headroom_gb": 8.0,
+                        "models": {
+                            "glm-4.7-flash": {
+                                "memory_gb": 16.5,
+                                "placements": [{
+                                    "host": "studio",
+                                    "backend": "omlx",
+                                    "model_id": "GLM-4.7-Flash-4bit",
+                                    "gateway_url": "http://127.0.0.1:19876/v1",
+                                    "control_url": "http://127.0.0.1:19876"
+                                }]
+                            }
+                        },
+                        "backends": {
+                            "studio/omlx": {
+                                "used_gb": if loaded { 16.5 } else { 181.0 },
+                                "soft_gb": 201.0,
+                                "max_gb": 256.0,
+                                "active_requests": 0,
+                                "models": models_arr
+                            }
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_port = ctl_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(ctl_listener, app).await;
+    });
+
+    // Point router controller_url at mock controller and decisioning_url at mock decider;
+    // align gateway_url authority by overriding controller_url + matching authority.
+    let mut cfg = router_config_fixture(&dec_url, "GLM-4.7-Flash-4bit");
+    cfg["controller_url"] = json!(format!("http://127.0.0.1:{ctl_port}"));
+
+    // Wait: dec_url authority is ephemeral port; register that authority on mock state via dec_url.
+    let dec_auth = dec_url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let cl_flag2 = classifier_loaded.clone();
+    let dec_auth2 = dec_auth.clone();
+    let app2 = Router::new().route(
+        "/state",
+        axum::routing::get(move || {
+            let loaded = cl_flag2.load(Ordering::SeqCst);
+            let da = dec_auth2.clone();
+            async move {
+                let models_arr = if loaded {
+                    json!([{"id": "GLM-4.7-Flash-4bit", "size_gb": 16.5}])
+                } else {
+                    json!([{"id": "GLM-5.3-Flash-oQ4e-mtp", "size_gb": 181.0}])
+                };
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "headroom_gb": 8.0,
+                        "models": {
+                            "glm-4.7-flash": {
+                                "memory_gb": 16.5,
+                                "placements": [{
+                                    "host": "studio",
+                                    "backend": "omlx",
+                                    "model_id": "GLM-4.7-Flash-4bit",
+                                    "gateway_url": format!("http://{da}/v1"),
+                                    "control_url": format!("http://{da}")
+                                }]
+                            }
+                        },
+                        "backends": {
+                            "studio/omlx": {
+                                "used_gb": if loaded { 16.5 } else { 181.0 },
+                                "soft_gb": 201.0,
+                                "max_gb": 256.0,
+                                "active_requests": 0,
+                                "models": models_arr
+                            }
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+    let ctl2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl2_port = ctl2.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(ctl2, app2).await;
+    });
+    cfg["controller_url"] = json!(format!("http://127.0.0.1:{ctl2_port}"));
+
+    let svc = cuttle::router::server::RouterService::new(cfg, "http://127.0.0.1:4001", 4000);
+    // 1. Solo GLM-5.3 serving (181 GB / 201 GB): classifier unloaded -> MUST skip LLM decider
+    let (tier_evict_safe, _) = svc.classify("refactor a distributed service").await;
+    assert_eq!(decider_hits.load(Ordering::SeqCst), 0, "must not call unloaded classifier over solo model");
+    assert_eq!(tier_evict_safe, "heavy");
+
+    // 2. Classifier is resident -> safe to call decider LLM
+    classifier_loaded.store(true, Ordering::SeqCst);
+    let (tier_res, _) = svc.classify("say hello").await;
+    assert_eq!(decider_hits.load(Ordering::SeqCst), 1, "resident classifier should be called");
+    assert_eq!(tier_res, "normal");
+}
+
+#[tokio::test]
+async fn route_payload_honors_messages_and_has_tools() {
+    let _guard = ENV_LOCK.lock().await;
+    let svc = make_router("http://127.0.0.1:1/v1", "");
+    let res = svc
+        .route_payload(
+            &json!({
+                "prompt": "ok",
+                "messages": [
+                    {"role": "user", "content": "Refactor our authentication pipeline."},
+                    {"role": "assistant", "content": "Working on the refactor plan."},
+                    {"role": "user", "content": "ok"}
+                ],
+                "has_tools": true
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(res["tier"], "trivial", "tools + multi-turn ok must not drop to trivial: {res}");
+}
