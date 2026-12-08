@@ -137,6 +137,15 @@ fn prune_backups(path: &Path) {
 }
 
 fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
+    commit_with_preflight(path, raw, summary, true)
+}
+
+fn commit_with_preflight(
+    path: &Path,
+    raw: Value,
+    summary: String,
+    run_preflight: bool,
+) -> Result<Change> {
     let site = Site::from_value(path.to_path_buf(), raw.clone())?;
     let errors = validate_site(&site);
     if !errors.is_empty() {
@@ -145,12 +154,14 @@ fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
             errors.join("\n  ")
         ));
     }
-    let preflight = crate::fit::preflight_check_site(&site, None);
-    if !preflight.ok {
-        return Err(anyhow!(
-            "refusing to write — pre-flight capacity check failed:\n  {}",
-            preflight.errors.join("\n  ")
-        ));
+    if run_preflight {
+        let preflight = crate::fit::preflight_check_site(&site, None);
+        if !preflight.ok {
+            return Err(anyhow!(
+                "refusing to write — pre-flight capacity check failed:\n  {}",
+                preflight.errors.join("\n  ")
+            ));
+        }
     }
 
     let text = serde_yaml_ng::to_string(&raw)?;
@@ -465,7 +476,7 @@ pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
             }
         }
     }
-    commit(path, raw, format!("removed model {name}"))
+    commit_with_preflight(path, raw, format!("removed model {name}"), false)
 }
 
 pub fn set_local_only(path: &Path, enabled: bool) -> Result<Change> {
