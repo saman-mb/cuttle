@@ -76,8 +76,8 @@ Expected: FAIL with host == "busy" (the current behavior).
 
 - [ ] **Step 1: Remove the Pass 1 block** ("already loaded somewhere — serve from there") entirely.
 - [ ] **Step 2: Replace the Pass 2 block** with a single scored loop over `controllable` placements (non-manual), in configured order:
-  - omlx placement: query `models()` (target lookup, loaded flag, size_bytes) + `activity()` (used_bytes, ceiling = soft_bytes > 0 ? soft_bytes : max_bytes). Skip if unreachable/missing target. Exclude eviction risk: `used + needed > ceiling` where `needed = target.size_bytes + headroom_gb GiB`. Score = ceiling − used (larger = better). If `ceiling == 0` (no limits reported): keep the existing "no reported limits" behavior — fall through to `ensure_omlx(p, ...)` directly.
-  - Other placements: query `models()` (target lookup + loaded flag). Skip if unreachable/missing target. Score = 0 if the model is `loaded` here; else `1_000_000_000` if available.
+  - omlx placement: query `models()` (target lookup, loaded flag, size_bytes) + `activity()` (used_bytes, ceiling = soft_bytes > 0 ? soft_bytes : max_bytes). Skip if unreachable/missing target. Exclude eviction risk: `used + needed > ceiling` where `needed = target.size_bytes + headroom_gb GiB`. Score = ceiling − used (larger = better). If `ceiling == 0` (no limits reported): score 0 in the loop; if it wins (nothing else is a candidate), fall through to `ensure_omlx(p, ...)` directly.
+  - Other placements: one `available()` call per placement (target present → candidate, else skip; the winner's `loaded` flag is resolved via `models()` only at emit time for status/reason). Score = `IDLE_UNOBSERVABLE_SCORE` (2 TB, `2_000_000_000_000.0` bytes — deliberately above any realistic omlx headroom), so an idle placement always wins. Loaded vs idle is not distinguished at scoring time.
   - Track `(score, index)`; after the loop, winner = max score, ties broken by configured order.
 - [ ] **Step 3: Emit the winner** (replacing the Pass 2 return):
   - omlx winner → `ensure_omlx(p, model_id, wait, cfg.headroom_gb).await` (unchanged — it performs the load and returns the same JSON; 200/202).

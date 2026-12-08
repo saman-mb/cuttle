@@ -42,13 +42,17 @@ configured order:
    the model without evicting anything: `used_bytes + needed > ceiling`
    (ceiling = soft_bytes or max_bytes), and score them by
    `ceiling - used_bytes` — the remaining headroom (larger = better).
+   Ceiling == 0 (no limits reported): score 0 — the placement only wins
+   if nothing else is a candidate, in which case `ensure_omlx` proceeds
+   directly.
 3. For all **other** (unobservable) backends: do **not** score on a fake
-   headroom. Prefer placements that do not already serve the model (spread);
-   a loaded placement scores low. Exactly:
-   - loaded here (model reports `loaded`): score = 0
-   - not loaded (available but not resident): score = 1_000_000_000
-   Ties break by configured order. Unreachable/eviction-risk placements
-   stay out.
+   headroom. Every placement that lists the model scores
+   `IDLE_UNOBSERVABLE_SCORE` (2 TB — `2_000_000_000_000.0` bytes) —
+   deliberately above any realistic host headroom, so an idle placement
+   always wins, regardless of headroom anywhere else. Loaded vs idle is
+   not distinguished at scoring time; the loaded flag is resolved only at
+   emit time for the winner's `status`/`reason`. Ties break by
+   configured order. Unreachable/eviction-risk placements stay out.
 4. Return the highest-scoring placement (`status`: `loaded`/`loading`/
    `available`) with the same JSON shape as today plus a `reason` field
    naming the selection (e.g. `spread_best_fit`).
@@ -58,17 +62,22 @@ configured order:
    selection.
 
 The current "already loaded anywhere → return it" short-circuit (Pass 1)
-is **removed**. A loaded omlx placement still wins when it has the most
-remaining headroom — it comes out of the same formula, not from a veto.
+is **removed**. A loaded omlx placement still wins on headroom against
+another omlx placement — it comes out of the same formula, not from a veto.
+Against an idle unobservable placement, the idle placement wins by
+construction (the 2 TB sentinel).
 
 ## Why this shape
 
 - Spread is judged by live headroom, not by configured preference. Studio
-  at 14 GB headroom loses to an idle framework (1e9). Busy-but-healthy
-  studio still wins when it's genuinely the roomiest host.
+  at 14 GB headroom loses to an idle framework (idle unobservable placements
+  score `IDLE_UNOBSERVABLE_SCORE`, 2 TB, above any realistic headroom).
+  Busy-but-healthy studio wins only on a head-to-head with another omlx
+  placement — against an idle unobservable placement it loses by
+  construction.
 - Both omlx and unobservable backends participate; unobservable backends
   get the honest coarse score instead of a fabricated number. The
-  coarse/unobservable path (1e9) means an idle llama_swap placement always
+  coarse/unobservable path (2 TB sentinel) means an idle llama_swap placement always
   wins a head-to-head — that's the directive (spread as much as possible),
   and it's documented as a heuristic, not a measurement.
 - The eviction-risk check (omlx) still guards serving models on the busy
