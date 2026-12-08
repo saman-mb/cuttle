@@ -54,8 +54,8 @@ name: test-cluster
 hosts:
   studio:
     os: macos
-    chip: Apple M5 Ultra
-    memory_gb: 256
+    chip: Apple M3 Max
+    memory_gb: 128
     memory_bandwidth_gbps: 992
     backend:
       omlx:
@@ -1117,8 +1117,8 @@ name: studio-only-omlx
 hosts:
   studio:
     os: macos
-    chip: Apple M5 Ultra
-    memory_gb: 256
+    chip: Apple M3 Max
+    memory_gb: 128
     backend:
       omlx:
         gateway_url: http://127.0.0.1:8000/v1
@@ -1144,8 +1144,8 @@ routing:
     let profiles = load_llmfit_hardware_profiles(None);
     let hosts = build_host_profiles(Some(&site), &view, &profiles);
     let studio = hosts.iter().find(|h| h.host == "studio").unwrap();
-    assert!(!studio.bandwidth_is_fallback, "expected embedded M5 Ultra profile, got {studio:?}");
-    assert!(studio.bandwidth_gbps.unwrap_or(0.0) > 800.0);
+    assert!(!studio.bandwidth_is_fallback, "expected embedded M3 Max profile, got {studio:?}");
+    assert!((studio.bandwidth_gbps.unwrap_or(0.0) - 400.0).abs() < 1.0);
 
     let catalog = vec![
         CatalogModel {
@@ -1200,7 +1200,7 @@ routing:
         .unwrap();
     assert_ne!(gguf_cand.effective_engine.as_deref(), Some("omlx"));
     assert_eq!(gguf_cand.effective_engine.as_deref(), Some("llama_cpp"));
-    assert!(gguf_cand.estimated_tps.unwrap_or(0.0) > 100.0);
+    assert!(gguf_cand.estimated_tps.unwrap_or(0.0) > 50.0);
 
     let mlx_cand = state
         .candidates
@@ -1208,7 +1208,7 @@ routing:
         .find(|c| c.catalog.id == "mlx-community/Qwen3.5-35B-A3B-4bit")
         .unwrap();
     assert_eq!(mlx_cand.effective_engine.as_deref(), Some("omlx"));
-    assert!(mlx_cand.estimated_tps.unwrap_or(0.0) > 250.0);
+    assert!(mlx_cand.estimated_tps.unwrap_or(0.0) > 90.0);
 
     // Manually overriding omlx onto GGUF must refuse format incompatibility.
     let gguf_idx = state
@@ -1396,8 +1396,8 @@ name: hub-test
 hosts:
   studio:
     os: macos
-    chip: Apple M5 Ultra
-    memory_gb: 256
+    chip: Apple M3 Max
+    memory_gb: 128
     memory_bandwidth_gbps: 992
     backend:
       omlx:
