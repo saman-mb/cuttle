@@ -136,6 +136,13 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     }
 
     rows.extend(local_only_rows(site, &client).await);
+    for c in crate::cache_guard::enforce_engine_cache_caps(site, false).await {
+        rows.push(DoctorRow {
+            name: c.name,
+            ok: c.ok,
+            detail: c.detail,
+        });
+    }
     rows.extend(fit_guard_and_audit_rows(site));
 
     let all_ok = rows.iter().all(|r| r.ok);

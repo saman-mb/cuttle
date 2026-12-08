@@ -1999,6 +1999,12 @@ async fn cmd_up(
     );
     let _ = record_cluster_path(&cluster_path);
 
+    for c in crate::cache_guard::enforce_engine_cache_caps(&site, true).await {
+        if c.updated {
+            println!("  cache cap  {}: {}", c.name, c.detail);
+        }
+    }
+
     if !no_daemon {
         if service_loaded() && service_is_current(&cluster_path) {
             println!("  service    already running");
