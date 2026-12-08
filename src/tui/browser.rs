@@ -1715,7 +1715,7 @@ pub async fn execute_install_plan(
         extra_tier_added = true;
     }
     if extra_tier_added && (ctrl_url.is_some() || rtr_url.is_some()) {
-        let _ = reload_cluster_services(&hub_client, plan.controller_port, plan.router_port).await;
+        let _ = reload_cluster_services(&hub_client, "127.0.0.1", plan.controller_port, plan.router_port).await;
     }
 
     let _ = progress_tx.send(DownloadProgress {

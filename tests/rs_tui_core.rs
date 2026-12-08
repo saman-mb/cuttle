@@ -188,3 +188,14 @@ fn state_summarizer_identifies_the_coordinator_node() {
     );
     assert_eq!(worker_view.coordinator, None);
 }
+
+#[test]
+fn coordinator_host_parsing_accepts_urls_and_bare_hosts() {
+    use cuttle::tui::app::parse_coordinator_host;
+    assert_eq!(parse_coordinator_host("http://10.0.0.30:8099"), "10.0.0.30");
+    assert_eq!(parse_coordinator_host("10.0.0.30:8099"), "10.0.0.30");
+    assert_eq!(parse_coordinator_host("http://studio.local:8099/"), "studio.local");
+    assert_eq!(parse_coordinator_host("studio"), "studio");
+    assert_eq!(parse_coordinator_host("http://[::1]:8099"), "[::1]");
+    assert_eq!(parse_coordinator_host(""), "127.0.0.1");
+}

@@ -436,7 +436,7 @@ async fn author_live_discovery_and_reload_against_mock_servers() {
     assert_eq!(items[0].context, Some(32768));
     assert!(!items[0].memory_estimated);
 
-    let (ctl_ok, rtr_ok) = reload_cluster_services(&client, port, port).await;
+    let (ctl_ok, rtr_ok) = reload_cluster_services(&client, "127.0.0.1", port, port).await;
     assert!(ctl_ok && rtr_ok);
     assert_eq!(*reloaded.lock().unwrap(), 2);
 }

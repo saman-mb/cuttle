@@ -265,6 +265,10 @@ pub enum Commands {
         /// Start in the fullscreen live metrics cockpit (toggle with m)
         #[arg(short = 'm', long)]
         metrics: bool,
+        /// Coordinator URL to query when running the console from a worker
+        /// node (e.g. http://10.0.0.30:8099). Ports still come from cluster.yaml.
+        #[arg(long)]
+        coordinator: Option<String>,
     },
     /// Open the cuttle gateway UI in the default browser
     Gateway {
@@ -1427,11 +1431,15 @@ async fn dispatch(cmd: Commands) -> i32 {
             }
             0
         }
-        Commands::Top { plain, metrics } => {
+        Commands::Top {
+            plain,
+            metrics,
+            coordinator,
+        } => {
             let res = if plain {
-                print_plain().await
+                print_plain(coordinator.as_deref()).await
             } else {
-                run_top_with_options(metrics).await
+                run_top_with_options(metrics, coordinator.as_deref()).await
             };
             match res {
                 Ok(rc) => rc,

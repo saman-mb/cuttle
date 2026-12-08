@@ -1104,17 +1104,18 @@ pub fn execute_save_to_disk(
 
 pub async fn reload_cluster_services(
     client: &reqwest::Client,
+    host: &str,
     controller_port: u16,
     router_port: u16,
 ) -> (bool, bool) {
     let ctl_ok = client
-        .post(format!("http://127.0.0.1:{controller_port}/reload"))
+        .post(format!("http://{host}:{controller_port}/reload"))
         .timeout(Duration::from_secs(10))
         .send()
         .await
         .is_ok_and(|r| r.status().is_success());
     let rtr_ok = client
-        .post(format!("http://127.0.0.1:{router_port}/reload"))
+        .post(format!("http://{host}:{router_port}/reload"))
         .timeout(Duration::from_secs(10))
         .send()
         .await

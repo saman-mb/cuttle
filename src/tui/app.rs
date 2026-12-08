@@ -3027,9 +3027,14 @@ impl CuttleApp {
     }
 }
 
-async fn fetch_state(client: &reqwest::Client, controller_port: u16, router_port: u16) -> (Value, Value) {
+async fn fetch_state(
+    client: &reqwest::Client,
+    host: &str,
+    controller_port: u16,
+    router_port: u16,
+) -> (Value, Value) {
     let ctl = match client
-        .get(format!("http://127.0.0.1:{controller_port}/state"))
+        .get(format!("{}/state", api_base(host, controller_port)))
         .timeout(Duration::from_secs(8))
         .send()
         .await
@@ -3041,7 +3046,7 @@ async fn fetch_state(client: &reqwest::Client, controller_port: u16, router_port
     };
 
     let health = match client
-        .get(format!("http://127.0.0.1:{router_port}/healthz"))
+        .get(format!("{}/healthz", api_base(host, router_port)))
         .timeout(Duration::from_secs(4))
         .send()
         .await
@@ -3053,9 +3058,32 @@ async fn fetch_state(client: &reqwest::Client, controller_port: u16, router_port
     (ctl, health)
 }
 
-async fn fetch_telemetry(client: &reqwest::Client, router_port: u16) -> Value {
+/// Base URL for a coordinator service. A TUI running on a worker node points at
+/// the coordinator's address; everything else stays on loopback.
+fn api_base(host: &str, port: u16) -> String {
+    format!("http://{host}:{port}")
+}
+
+/// Extract the host from a coordinator URL, tolerating a missing scheme, a
+/// trailing path, or an IPv6 literal in brackets.
+pub fn parse_coordinator_host(url: &str) -> String {
+    let s = url.trim();
+    let s = s.split("://").nth(1).unwrap_or(s);
+    let s = s.split('/').next().unwrap_or(s);
+    let host = match s.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => s,
+    };
+    if host.is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+async fn fetch_telemetry(client: &reqwest::Client, host: &str, router_port: u16) -> Value {
     match client
-        .get(format!("http://127.0.0.1:{router_port}/telemetry"))
+        .get(format!("{}/telemetry", api_base(host, router_port)))
         .timeout(Duration::from_millis(1500))
         .send()
         .await
@@ -3103,6 +3131,7 @@ pub fn resolve_gateway_key(cluster: Option<&Path>) -> Option<String> {
 
 pub async fn run_bench_request(
     client: &reqwest::Client,
+    host: &str,
     controller_port: u16,
     router_port: u16,
     api_key: Option<&str>,
@@ -3111,7 +3140,8 @@ pub async fn run_bench_request(
     let time_str = Local::now().format("%H:%M:%S").to_string();
     if controller_port > 0 {
         let ensure_url = format!(
-            "http://127.0.0.1:{controller_port}/ensure?model={}&wait_ms=60000",
+            "{}/ensure?model={}&wait_ms=60000",
+            api_base(host, controller_port),
             urlencoding::encode(model)
         );
         if let Ok(er) = client
@@ -3140,7 +3170,7 @@ pub async fn run_bench_request(
         }
     }
 
-    let url = format!("http://127.0.0.1:{router_port}/v1/chat/completions");
+    let url = format!("{}/v1/chat/completions", api_base(host, router_port));
     let start = Instant::now();
     let mut req = client
         .post(&url)
@@ -3279,10 +3309,11 @@ pub async fn run_bench_request(
 
 async fn run_route_test(
     client: &reqwest::Client,
+    host: &str,
     router_port: u16,
     prompt: &str,
 ) -> Result<RouteTestResult, String> {
-    let url = format!("http://127.0.0.1:{router_port}/route");
+    let url = format!("{}/route", api_base(host, router_port));
     let resp = client
         .post(&url)
         .timeout(Duration::from_secs(12))
@@ -3324,6 +3355,7 @@ async fn run_route_test(
 
 struct ActionContext<'a> {
     client: &'a reqwest::Client,
+    host: &'a str,
     controller_port: u16,
     router_port: u16,
     api_key: Option<&'a str>,
@@ -3338,12 +3370,13 @@ async fn run_action(
     tx: mpsc::Sender<AppEvent>,
 ) {
     let client = ctx.client;
+    let host = ctx.host.to_string();
     let controller_port = ctx.controller_port;
     let router_port = ctx.router_port;
     let api_key = ctx.api_key;
     let cluster_path = ctx.cluster_path;
     let view = ctx.view;
-    let base = format!("http://127.0.0.1:{controller_port}");
+    let base = api_base(&host, controller_port);
     let ev = match action {
         AppAction::Load(model) => {
             let url = format!(
@@ -3533,15 +3566,15 @@ async fn run_action(
         }
         AppAction::Bench(model) => {
             let result =
-                run_bench_request(client, controller_port, router_port, api_key, &model).await;
+                run_bench_request(client, &host, controller_port, router_port, api_key, &model).await;
             AppEvent::BenchDone { work_id, result }
         }
         AppAction::RouteTest(prompt) => {
-            let result = run_route_test(client, router_port, &prompt).await;
+            let result = run_route_test(client, &host, router_port, &prompt).await;
             AppEvent::RouteTestDone { work_id, result }
         }
         AppAction::OpenGateway => {
-            let url = format!("http://127.0.0.1:{router_port}/docs");
+            let url = format!("{}/docs", api_base(&host, router_port));
             match crate::cli::open_in_browser(&url) {
                 Ok(()) => AppEvent::ActionDone {
                     work_id,
@@ -3674,7 +3707,7 @@ async fn run_action(
             let res = match execute_save_to_disk(&cluster_path, draft_value, &summary) {
                 Ok((path, backup, summary)) => {
                     let (reloaded_controller, reloaded_router) =
-                        reload_cluster_services(client, controller_port, router_port).await;
+                        reload_cluster_services(client, &host, controller_port, router_port).await;
                     Ok(AuthorApplyOutcome {
                         path,
                         backup,
@@ -3898,11 +3931,14 @@ fn restore_terminal() {
 }
 
 pub async fn run_top() -> Result<i32> {
-    run_top_with_options(false).await
+    run_top_with_options(false, None).await
 }
 
-pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
+pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>) -> Result<i32> {
     let cluster = resolve_cluster_path().unwrap_or_else(|| PathBuf::from("cluster.yaml"));
+    let host = coordinator
+        .map(parse_coordinator_host)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
     let api_key = resolve_gateway_key(Some(&cluster));
     let cluster_name = cluster
@@ -3944,8 +3980,9 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
     let tx_init = tx.clone();
     let c_init = client.clone();
     let lp_init = log_path.clone();
+    let host_1 = host.clone();
     tokio::spawn(async move {
-        let (ctl, health) = fetch_state(&c_init, controller_port, router_port).await;
+        let (ctl, health) = fetch_state(&c_init, &host_1, controller_port, router_port).await;
         let decisions = read_recent_decisions(&lp_init, 30);
         let _ = tx_init
             .send(AppEvent::PollResult {
@@ -3954,7 +3991,7 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                 decisions,
             })
             .await;
-        let tel = fetch_telemetry(&c_init, router_port).await;
+        let tel = fetch_telemetry(&c_init, &host_1, router_port).await;
         let _ = tx_init.send(AppEvent::TelemetryResult(tel)).await;
     });
 
@@ -3985,9 +4022,10 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                     let tx_p = tx.clone();
                     let c_p = client.clone();
                     let lp_p = log_path.clone();
+    let host_2 = host.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let (ctl, health) = fetch_state(&c_p, controller_port, router_port).await;
+                        let (ctl, health) = fetch_state(&c_p, &host_2, controller_port, router_port).await;
                         let decisions = read_recent_decisions(&lp_p, 30);
                         let _ = tx_p.send(AppEvent::PollResult { ctl, health, decisions }).await;
                     });
@@ -3997,9 +4035,10 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                 if let Ok(permit) = telemetry_sem.clone().try_acquire_owned() {
                     let tx_t = tx.clone();
                     let c_t = client.clone();
+    let host_3 = host.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let tel = fetch_telemetry(&c_t, router_port).await;
+                        let tel = fetch_telemetry(&c_t, &host_3, router_port).await;
                         let _ = tx_t.send(AppEvent::TelemetryResult(tel)).await;
                     });
                 }
@@ -4028,10 +4067,11 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                         let tx_r = tx.clone();
                         let c_r = client.clone();
                         let lp_r = log_path.clone();
+    let host_4 = host.clone();
                         tokio::spawn(async move {
-                            let tel = fetch_telemetry(&c_r, router_port).await;
+                            let tel = fetch_telemetry(&c_r, &host_4, router_port).await;
                             let _ = tx_r.send(AppEvent::TelemetryResult(tel)).await;
-                            let (ctl, health) = fetch_state(&c_r, controller_port, router_port).await;
+                            let (ctl, health) = fetch_state(&c_r, &host_4, controller_port, router_port).await;
                             let decisions = read_recent_decisions(&lp_r, 30);
                             let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                         });
@@ -4081,8 +4121,9 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                             let tx_r = tx.clone();
                             let c_r = client.clone();
                             let lp_r = log_path.clone();
+    let host_5 = host.clone();
                             tokio::spawn(async move {
-                                let (ctl, health) = fetch_state(&c_r, controller_port, router_port).await;
+                                let (ctl, health) = fetch_state(&c_r, &host_5, controller_port, router_port).await;
                                 let decisions = read_recent_decisions(&lp_r, 30);
                                 let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                             });
@@ -4110,8 +4151,9 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                                 let tx_r = tx.clone();
                                 let c_r = client.clone();
                                 let lp_r = log_path.clone();
+    let host_6 = host.clone();
                                 tokio::spawn(async move {
-                                    let (ctl, health) = fetch_state(&c_r, controller_port, router_port).await;
+                                    let (ctl, health) = fetch_state(&c_r, &host_6, controller_port, router_port).await;
                                     let decisions = read_recent_decisions(&lp_r, 30);
                                     let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                                 });
@@ -4162,8 +4204,9 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                                 let tx_r = tx.clone();
                                 let c_r = client.clone();
                                 let lp_r = log_path.clone();
+    let host_7 = host.clone();
                                 tokio::spawn(async move {
-                                    let (ctl, health) = fetch_state(&c_r, controller_port, router_port).await;
+                                    let (ctl, health) = fetch_state(&c_r, &host_7, controller_port, router_port).await;
                                     let decisions = read_recent_decisions(&lp_r, 30);
                                     let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                                 });
@@ -4205,6 +4248,7 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                     let work_id = app.ribbon.push(action_label(&action));
                     let owned_ctx = OwnedActionContext {
                         client: client.clone(),
+                        host: host.clone(),
                         controller_port,
                         router_port,
                         api_key: api_key.clone(),
@@ -4223,6 +4267,7 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
 
 struct OwnedActionContext {
     client: reqwest::Client,
+    host: String,
     controller_port: u16,
     router_port: u16,
     api_key: Option<String>,
@@ -4238,6 +4283,7 @@ async fn run_action_task(
 ) {
     let ctx = ActionContext {
         client: &owned.client,
+        host: &owned.host,
         controller_port: owned.controller_port,
         router_port: owned.router_port,
         api_key: owned.api_key.as_deref(),
@@ -4247,14 +4293,17 @@ async fn run_action_task(
     run_action(ctx, action, work_id, tx).await;
 }
 
-pub async fn print_plain() -> Result<i32> {
+pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
+    let host = coordinator
+        .map(parse_coordinator_host)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let Some(cluster) = resolve_cluster_path() else {
         println!("error: no cluster.yaml here and none recorded");
         return Ok(1);
     };
     let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
     let client = reqwest::Client::builder().no_proxy().build()?;
-    let (ctl, health) = fetch_state(&client, controller_port, router_port).await;
+    let (ctl, health) = fetch_state(&client, &host, controller_port, router_port).await;
     let view = summarize(&ctl, &health);
     println!("cuttle · cluster {}", cluster.display());
     println!("decisioning: {}", view.summary.decisioning);

@@ -621,12 +621,12 @@ async fn bench_request_sends_bearer_token_to_auth_enforcing_router() {
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     // Without key -> 401
-    let fail = run_bench_request(&client, 0, port, None, "glm-4.7-flash").await;
+    let fail = run_bench_request(&client, "127.0.0.1", 0, port, None, "glm-4.7-flash").await;
     assert!(!fail.ok);
     assert!(fail.error.unwrap().contains("401"));
 
     // With Bearer key -> 200 OK with exact 24 tokens
-    let ok = run_bench_request(&client, 0, port, Some("sk-secret-bench"), "glm-4.7-flash").await;
+    let ok = run_bench_request(&client, "127.0.0.1", 0, port, Some("sk-secret-bench"), "glm-4.7-flash").await;
     assert!(ok.ok, "expected ok, got {:?}", ok.error);
     assert_eq!(ok.tokens, 24);
     assert!(ok.ttft_ms.is_some());
