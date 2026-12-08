@@ -727,3 +727,535 @@ async fn omlx_ensure_loaded_anywhere_is_a_fast_no_op() {
     assert!(st1.lock().unwrap().loads.is_empty(), "already loaded");
     assert!(st2.lock().unwrap().loads.is_empty(), "no churn elsewhere");
 }
+
+#[tokio::test]
+async fn ensure_prefers_idle_placement_over_loaded_busy_omlx() {
+    // Mock omlx: model loaded, 90% used (soft 95, max 100) → busy.
+    // Mock llama_swap: model available, not loaded → idle.
+    // ensure("m", None, false) must return the llama_swap host, not omlx.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": true, "actual_size": gib(100)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 100,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+}
+
+#[tokio::test]
+async fn ensure_prefers_idle_placement_over_healthy_busy_omlx() {
+    // The loaded-busy-omlx fixture above exercises the eviction-exclusion path;
+    // this one exercises the score comparison: a healthy-ish omlx host with real
+    // headroom (80 used, 95 soft ceiling, model 10 GiB fits → score 15 GiB,
+    // NOT eviction-excluded) must still lose to an idle llama_swap placement.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": false, "actual_size": gib(10)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(80),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 10,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 5,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+}
+
+#[tokio::test]
+async fn ensure_excludes_omlx_placement_that_would_evict() {
+    // Busy omlx (loaded, 90 used / 95 soft, model 100 GiB + 8 GiB headroom =
+    // 198 > 95) cannot fit: it must be skipped entirely, not merely outscored.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": true, "actual_size": gib(100)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 100,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+    assert_eq!(body["status"], "available", "{body}");
+    assert!(
+        busy.lock().unwrap().loads.is_empty(),
+        "eviction-risk placement must never be loaded, loads={:?}",
+        busy.lock().unwrap().loads
+    );
+}
+
+#[tokio::test]
+async fn ensure_check_only_returns_same_winner() {
+    // Same fixture shape as the eviction-exclusion test: busy omlx + idle
+    // llama_swap. check_only must return the same winner without loading.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": true, "actual_size": gib(100)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 100,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+    assert_eq!(body["status"], "available", "{body}");
+    assert!(
+        busy.lock().unwrap().loads.is_empty(),
+        "check_only must never attempt a load, loads={:?}",
+        busy.lock().unwrap().loads
+    );
+}
+
+#[tokio::test]
+async fn ensure_single_placement_unavailable_still_409() {
+    // One llama_swap placement whose available() misses the model: Pass 3
+    // fallback must still produce the 409 refusal (documents untouched Pass 3).
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "some-other-model"}]})),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": base,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["model"], "m", "{body}");
+    assert_eq!(body["backend"], "llama_swap", "{body}");
+    assert_eq!(body["status"], "unavailable", "{body}");
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(err.contains("does not list model m"), "{err}");
+}
+
+#[tokio::test]
+async fn omlx_two_hosts_eviction_exclusion_picks_healthy_host() {
+    // Two omlx placements. Placement A is busy (used 90 GiB, soft 95 GiB, model
+    // 10 GiB + 5 GiB headroom = 90+15 = 105 > 95 → excluded entirely). Placement
+    // B is healthy (used 10 GiB, soft 95 GiB → 10+15 = 25 ≤ 95, score 85 GiB).
+    // The winner must be B; A is skipped, not merely outscored.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": false, "actual_size": gib(10)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let healthy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = healthy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": false, "actual_size": gib(10)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(10),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let healthy_base = start_mock(healthy.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 10,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "healthy", "backend": "omlx", "model_id": "m", "control_url": healthy_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 5,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert!(
+        code == 200 || code == 202,
+        "the healthy host must serve: {code} {body}"
+    );
+    assert_eq!(body["host"], "healthy", "{body}");
+    assert!(
+        busy.lock().unwrap().loads.is_empty(),
+        "eviction-excluded placement must never be loaded, loads={:?}",
+        busy.lock().unwrap().loads
+    );
+    assert_eq!(
+        healthy.lock().unwrap().loads,
+        vec!["m".to_string()],
+        "the healthy host must perform the load"
+    );
+}
+
+#[tokio::test]
+async fn check_only_supervised_only_model_returns_loaded_not_409() {
+    // Supervised placements are excluded from the scored loop; with no scored
+    // winner, check_only must probe the first supervised placement (never start
+    // a process) and answer 200 when available() lists the model — the
+    // pre-change supervised check_only behavior.
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_cpp",
+                    "kind": "supervised",
+                    "model_id": "m",
+                    "control_url": base,
+                    "gateway_url": base,
+                    "port": 0,
+                    "command": "true",
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 500},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["backend"], "supervised", "{body}");
+    assert_eq!(body["host"], "h", "{body}");
+    assert_eq!(body["status"], "loaded", "{body}");
+    assert_eq!(body["reason"], "loaded_best_fit", "{body}");
+    assert!(
+        st.lock().unwrap().loads.is_empty(),
+        "check_only must never start a load"
+    );
+}
+
+#[tokio::test]
+async fn pass3_reaches_supervised_when_first_controllable_is_omlx() {
+    // Omlx placement first (unreachable → no scored winner), supervised
+    // placement second (available lists the model): pass3_fallback must call
+    // ensure_supervised on the supervised placement, not refuse on the omlx.
+    let omlx_st = Arc::new(Mutex::new(MockEngine::default()));
+    let omlx_base = start_mock(omlx_st.clone()).await;
+    let sup_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = sup_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let sup_base = start_mock(sup_st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [
+                    {"host": "omlx-host", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+                    {"host": "h", "backend": "llama_cpp", "kind": "supervised", "model_id": "m", "control_url": sup_base, "gateway_url": sup_base, "port": 0, "command": "true"},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 500},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "loaded", "{body}");
+    assert!(
+        omlx_st.lock().unwrap().loads.is_empty(),
+        "the unreachable omlx must never be touched"
+    );
+}
