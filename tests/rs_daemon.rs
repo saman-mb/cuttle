@@ -11,7 +11,7 @@ use tempfile::TempDir;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn setup_env() -> (std::sync::MutexGuard<'static, ()>, TempDir) {
-    let g = ENV_LOCK.lock().unwrap();
+    let g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new().unwrap();
     std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
     std::env::set_var("HOME", dir.path());
@@ -272,9 +272,63 @@ fn untracked_child_holding_its_port_is_still_stopped_and_restarted() {
     let _ = d.stop_children();
 }
 
+/// The 2026-12-08 outage: after a reboot the recorded pid was recycled by an
+/// unrelated session leader, so `owned` claimed it as our child, the daemon
+/// "adopted" a process that was not there, and the whole stack failed to
+/// start in a restart loop. A stale record must be replaced, never adopted,
+/// and the stranger must be left alone.
+#[cfg(unix)]
 #[test]
-fn foreign_listener_on_the_port_is_still_refused() {
-    let (_g, _dir) = setup_env();
+fn start_children_replaces_recycled_pid_instead_of_adopting_a_stranger() {
+    use std::os::unix::process::CommandExt;
+    let (_g, dir) = setup_env();
+    let child = stub_child("stub-recycled");
+
+    // A stranger that leads its own process group, like a launchd/system
+    // daemon that inherited the old pid after the reboot.
+    let mut bystander = std::process::Command::new("sleep");
+    bystander.arg("60");
+    unsafe {
+        bystander.pre_exec(|| {
+            nix::unistd::setsid().map_err(std::io::Error::other)?;
+            Ok(())
+        });
+    }
+    let mut bystander = bystander.spawn().unwrap();
+    let pid = bystander.id();
+
+    let meta_dir = dir.path().join("run");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    std::fs::write(
+        meta_dir.join("stub-recycled.json"),
+        serde_json::json!({
+            "pid": pid,
+            "argv": child.argv,
+            "started_ts": 1_700_000_000.0,
+            "pgid": pid,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let d = Daemon::new("/nonexistent", Some(vec![child.clone()]), "rendered");
+    let res = d.start_children(15.0);
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(res.adopted.is_empty(), "a stranger must never be adopted");
+    assert_eq!(res.started, vec!["stub-recycled".to_string()]);
+    assert!(port_in_use(child.port));
+    assert!(
+        proc::running_pid(pid),
+        "the unrelated process must never be signalled"
+    );
+
+    let _ = d.stop_children();
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+}
+
+#[test]
+fn foreign_listener_on_the_port_is_still_refused() {    let (_g, _dir) = setup_env();
     let child = stub_child("stub-foreign");
     // A listener that is NOT our child: a plain socket owned by this test.
     let listener = TcpListener::bind(("127.0.0.1", child.port)).unwrap();

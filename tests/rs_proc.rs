@@ -7,7 +7,7 @@ use tempfile::TempDir;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn setup_run_dir() -> (std::sync::MutexGuard<'static, ()>, TempDir) {
-    let g = ENV_LOCK.lock().unwrap();
+    let g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new().unwrap();
     std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
     (g, dir)
@@ -57,18 +57,33 @@ fn adopt_returns_none_for_dead_process() {
     assert!(proc::adopt("t-sleep").is_none());
 }
 
+/// Legacy records (no start time) are identified by their command line, and
+/// that comparison must be exact, not a substring match.
 #[test]
 fn adopt_rejects_cmdline_mismatch_and_substring() {
     let (_g, dir) = setup_run_dir();
     let info = proc::spawn("t-real", &["sleep".into(), "300".into()], None).unwrap();
     let meta_path = dir.path().join("run/t-real.json");
     let raw = std::fs::read_to_string(&meta_path).unwrap();
-    std::fs::write(&meta_path, raw.replace("\"300\"", "\"999\"")).unwrap();
+    // Simulate a record written before start times were captured.
+    let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    val.as_object_mut().unwrap().remove("start_time");
+    let legacy = serde_json::to_string(&val).unwrap();
+
+    std::fs::write(
+        &meta_path,
+        legacy.replace("\"300\"", "\"999\""),
+    )
+    .unwrap();
     assert!(proc::adopt("t-real").is_none());
 
     // Substring "30" vs "300" must also reject
-    std::fs::write(&meta_path, raw.replace("\"300\"", "\"30\"")).unwrap();
+    std::fs::write(&meta_path, legacy.replace("\"300\"", "\"30\"")).unwrap();
     assert!(proc::adopt("t-real").is_none());
+
+    // With the untouched record the child is still ours (start time).
+    std::fs::write(&meta_path, &raw).unwrap();
+    assert!(proc::adopt("t-real").is_some());
 
     #[cfg(unix)]
     {
@@ -79,27 +94,112 @@ fn adopt_rejects_cmdline_mismatch_and_substring() {
     }
 }
 
-#[test]
-fn stop_refuses_foreign_pgid() {
-    let (_g, dir) = setup_run_dir();
-    let info = proc::spawn("t-pgid", &["sleep".into(), "300".into()], None).unwrap();
-    let meta_path = dir.path().join("run/t-pgid.json");
-    let mut val: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
-    val["pgid"] = serde_json::json!(info.pid + 1000);
-    std::fs::write(&meta_path, serde_json::to_string(&val).unwrap()).unwrap();
-
-    proc::stop("t-pgid", Duration::from_secs(2));
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(proc::running_pid(info.pid));
-
-    #[cfg(unix)]
-    {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(info.pid as i32),
-            nix::sys::signal::Signal::SIGTERM,
-        );
+#[cfg(unix)]
+fn spawn_session_leader(argv: &[&str]) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid().map_err(std::io::Error::other)?;
+            Ok(())
+        });
     }
+    cmd.spawn().unwrap()
+}
+
+fn write_meta(dir: &TempDir, name: &str, val: serde_json::Value) {
+    let path = dir.path().join("run").join(format!("{name}.json"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_string(&val).unwrap()).unwrap();
+}
+
+/// The 2026-12-08 outage: after a reboot the recorded pid was recycled by an
+/// unrelated session leader (pgid == pid), so `owned` claimed a stranger as
+/// our child and cuttled never started the stack. A matching process group is
+/// not identity; the command line is.
+#[cfg(unix)]
+#[test]
+fn owned_rejects_recycled_pid_that_merely_shares_its_group() {
+    let (_g, dir) = setup_run_dir();
+    let mut stranger = spawn_session_leader(&["sleep", "60"]);
+    let pid = stranger.id();
+    write_meta(
+        &dir,
+        "recycled-controller",
+        serde_json::json!({
+            "pid": pid,
+            "argv": ["/usr/local/bin/cuttle", "controller", "--port", "8099"],
+            "started_ts": 1_700_000_000.0,
+            "pgid": pid,
+        }),
+    );
+
+    assert!(!proc::owned("recycled-controller"));
+    assert!(!proc::alive("recycled-controller"));
+
+    // `down` must never signal a stranger, especially not its whole group.
+    proc::stop("recycled-controller", Duration::from_secs(1));
+    assert!(proc::running_pid(pid), "a recycled pid must not be killed");
+
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+}
+
+/// A process started after our recorded child cannot be that child, even if
+/// its argv was spoofed to match.
+#[test]
+fn owned_rejects_mismatched_start_time() {
+    let (_g, dir) = setup_run_dir();
+    let info = proc::spawn("t-started", &["sleep".into(), "300".into()], None).unwrap();
+    let path = dir.path().join("run/t-started.json");
+    let mut val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    val["start_time"] = serde_json::json!(1);
+    std::fs::write(&path, serde_json::to_string(&val).unwrap()).unwrap();
+
+    assert!(!proc::owned("t-started"));
+
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(info.pid as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+}
+
+/// Identity is stable across exec: `bash -c "exec sleep"` keeps the same pid
+/// and start time, so it must still count as ours after the rewrite.
+#[test]
+fn owned_survives_exec_argv_rewrite() {
+    let (_g, _dir) = setup_run_dir();
+    proc::spawn(
+        "t-exec",
+        &["bash".into(), "-c".into(), "exec sleep 300".into()],
+        None,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(proc::owned("t-exec"), "exec keeps pid and start time");
+    assert!(proc::stop("t-exec", Duration::from_secs(5)));
+}
+
+/// A stale process-group id must not send the signal to the wrong group, but
+/// the identified process itself is still stoppable.
+#[cfg(unix)]
+#[test]
+fn stop_with_stale_pgid_kills_only_the_pid() {
+    let (_g, dir) = setup_run_dir();
+    let info = proc::spawn("t-stale-pgid", &["sleep".into(), "300".into()], None).unwrap();
+    let path = dir.path().join("run/t-stale-pgid.json");
+    let mut val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    val["pgid"] = serde_json::json!(info.pid + 1000);
+    std::fs::write(&path, serde_json::to_string(&val).unwrap()).unwrap();
+
+    assert!(proc::stop("t-stale-pgid", Duration::from_secs(5)));
+    assert!(!proc::running_pid(info.pid));
 }
 
 #[test]

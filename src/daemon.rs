@@ -317,6 +317,12 @@ impl Daemon {
                 adopted.push(child.name.clone());
                 continue;
             }
+            if proc::recorded_pid(&child.name).is_some() {
+                // The record survived but the process it names did not (reboot,
+                // crash, pid reuse). Drop it before spawning so nothing can
+                // adopt the stale number.
+                proc::forget(&child.name);
+            }
             if port_in_use(child.port) {
                 // The port is held but the child is not tracked: if the
                 // listener's command line is ours, the metadata was lost
@@ -444,9 +450,10 @@ impl Daemon {
             let info = proc::adopt(&child.name);
             let alive = proc::owned(&child.name);
             let pid = if alive {
-                info.map(|i| i.pid).or_else(|| proc::recorded_pid(&child.name))
+                info.map(|i| i.pid)
             } else {
-                proc::recorded_pid(&child.name)
+                // A stale record must not surface as a live pid.
+                None
             };
             children.insert(
                 child.name.clone(),
@@ -479,6 +486,18 @@ impl Daemon {
                 }
                 backoff.insert(child.name.clone(), now + Duration::from_secs(30));
                 if port_in_use(child.port) {
+                    let owner = proc::pid_listening_on(child.port);
+                    let ours = owner
+                        .map(|pid| proc::pid_matches_argv(pid, &child.argv))
+                        .unwrap_or(false);
+                    if !ours {
+                        eprintln!(
+                            "warning: port {} for {} is held by pid {} which cuttle does not own — not starting it",
+                            child.port,
+                            child.name,
+                            owner.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+                        );
+                    }
                     continue;
                 }
                 let env = if child.env.is_empty() {

@@ -24,6 +24,11 @@ struct ProcMeta {
     started_ts: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pgid: Option<i32>,
+    /// Process start time in seconds since the UNIX epoch. Stable across
+    /// `exec`, unlike argv, and therefore the primary identity signal for a
+    /// tracked child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_time: Option<u64>,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -148,6 +153,17 @@ fn group_id(_pid_u32: u32) -> Option<i32> {
     None
 }
 
+/// Start time of a live process, in seconds since the UNIX epoch.
+fn live_start_time(pid_u32: u32) -> Option<u64> {
+    let (sys, pid) = refresh_pid(pid_u32)?;
+    let proc_ = sys.process(pid)?;
+    if proc_.status() == ProcessStatus::Zombie {
+        return None;
+    }
+    let start = proc_.start_time();
+    (start > 0).then_some(start)
+}
+
 fn live_process_matches(meta: &ProcMeta) -> bool {
     let Some(cmd) = live_cmdline(meta.pid) else {
         return false;
@@ -158,6 +174,25 @@ fn live_process_matches(meta: &ProcMeta) -> bool {
     let live_args = cmd[1..].join(" ");
     let rec_args = meta.argv[1..].join(" ");
     !rec_args.is_empty() && rec_args == live_args
+}
+
+/// Is the process behind this record still the one we spawned?
+///
+/// A pid alone proves nothing: after a reboot or a crash another process can
+/// inherit the same number. Process groups are no better — launchd and other
+/// daemons are session leaders, so a recycled pid often has `pgid == pid`
+/// too. The process start time is what identifies it: the kernel never reuses
+/// a pid while it lives, a pid can only be recycled by a process started
+/// later, and `exec` does not change the start time. Legacy records without
+/// one fall back to the command line.
+fn identity_matches(meta: &ProcMeta) -> bool {
+    if !is_alive_non_zombie(meta.pid) {
+        return false;
+    }
+    match meta.start_time {
+        Some(recorded) => live_start_time(meta.pid) == Some(recorded),
+        None => live_process_matches(meta),
+    }
 }
 
 pub fn spawn(
@@ -201,6 +236,16 @@ pub fn spawn(
         .with_context(|| format!("failed to spawn {} ({})", name, argv[0]))?;
     let pid = child.id();
     let started_ts = now_ts();
+    // The identity signal. Give the kernel a moment to publish the new
+    // process; without it the child would be re-adopted by argv only.
+    let mut start_time = None;
+    for _ in 0..20 {
+        start_time = live_start_time(pid);
+        if start_time.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let info = ProcInfo {
         pid,
         argv: argv.to_vec(),
@@ -211,6 +256,7 @@ pub fn spawn(
         argv: info.argv.clone(),
         started_ts,
         pgid: if cfg!(unix) { Some(pid as i32) } else { None },
+        start_time,
     };
     fs::write(meta_path(name), serde_json::to_string(&meta)?)?;
     Ok(info)
@@ -220,7 +266,7 @@ pub fn running(name: &str) -> bool {
     let Some(meta) = read_meta(name) else {
         return false;
     };
-    is_alive_non_zombie(meta.pid)
+    identity_matches(&meta)
 }
 
 pub fn running_pid(pid: u32) -> bool {
@@ -231,19 +277,22 @@ pub fn owned(name: &str) -> bool {
     let Some(meta) = read_meta(name) else {
         return false;
     };
-    if !is_alive_non_zombie(meta.pid) {
-        return false;
-    }
-    if let Some(pgid) = meta.pgid {
-        return group_id(meta.pid) == Some(pgid);
-    }
-    live_process_matches(&meta)
+    identity_matches(&meta)
+}
+
+/// Drop a record that does not describe a live child, so a stale pid can
+/// never be adopted (or shown) again.
+pub fn forget(name: &str) {
+    let _ = fs::remove_file(meta_path(name));
 }
 
 pub fn refresh_meta(name: &str) -> Option<ProcInfo> {
     let mut meta = read_meta(name)?;
     let live = live_cmdline(meta.pid)?;
     meta.argv = live.clone();
+    if meta.start_time.is_none() {
+        meta.start_time = live_start_time(meta.pid);
+    }
     if let Ok(json) = serde_json::to_string(&meta) {
         let _ = fs::write(meta_path(name), json);
     }
@@ -377,7 +426,7 @@ pub fn stop_pid(pid: u32, timeout: Duration) -> bool {
 
 pub fn adopt(name: &str) -> Option<ProcInfo> {
     let meta = read_meta(name)?;
-    if !live_process_matches(&meta) {
+    if !identity_matches(&meta) {
         return None;
     }
     Some(ProcInfo {
@@ -393,43 +442,33 @@ pub fn alive(name: &str) -> bool {
 
 pub fn stop(name: &str, timeout: Duration) -> bool {
     if let Some(meta) = read_meta(name) {
-        let is_alive = is_alive_non_zombie(meta.pid);
-        let ours = if is_alive {
-            if let Some(pgid) = meta.pgid {
-                group_id(meta.pid) == Some(pgid)
-            } else {
-                live_process_matches(&meta)
-            }
-        } else {
-            false
-        };
-
-        if ours {
+        if identity_matches(&meta) {
             #[cfg(unix)]
             {
                 use nix::sys::signal::{kill, killpg, Signal};
                 use nix::unistd::Pid as NixPid;
                 let nix_pid = NixPid::from_raw(meta.pid as i32);
-                if let Some(pg) = group_id(meta.pid) {
-                    if killpg(NixPid::from_raw(pg), Signal::SIGTERM).is_err() {
-                        let _ = kill(nix_pid, Signal::SIGTERM);
+                // Only signal the group when the live group is still the one
+                // recorded at spawn. A recycled or reparented process must be
+                // signalled on its pid alone — never on a borrowed group.
+                let recorded_group = meta.pgid.filter(|pg| group_id(meta.pid) == Some(*pg));
+                let signal_tree = |sig: Signal| {
+                    if let Some(pg) = recorded_group {
+                        if killpg(NixPid::from_raw(pg), sig).is_err() {
+                            let _ = kill(nix_pid, sig);
+                        }
+                    } else {
+                        let _ = kill(nix_pid, sig);
                     }
-                } else {
-                    let _ = kill(nix_pid, Signal::SIGTERM);
-                }
+                };
 
+                signal_tree(Signal::SIGTERM);
                 let deadline = Instant::now() + timeout;
                 while Instant::now() < deadline && is_alive_non_zombie(meta.pid) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 if is_alive_non_zombie(meta.pid) {
-                    if let Some(pg) = group_id(meta.pid) {
-                        if killpg(NixPid::from_raw(pg), Signal::SIGKILL).is_err() {
-                            let _ = kill(nix_pid, Signal::SIGKILL);
-                        }
-                    } else {
-                        let _ = kill(nix_pid, Signal::SIGKILL);
-                    }
+                    signal_tree(Signal::SIGKILL);
                     let kill_deadline = Instant::now() + Duration::from_secs(5);
                     while Instant::now() < kill_deadline && is_alive_non_zombie(meta.pid) {
                         std::thread::sleep(Duration::from_millis(50));
