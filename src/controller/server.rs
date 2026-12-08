@@ -52,8 +52,16 @@ struct SweepQuery {
     idle_minutes: Option<f64>,
 }
 
+#[derive(Deserialize)]
+struct ProbeNodesQuery {
+    node: Option<String>,
+}
+
 async fn healthz() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({ "status": "ok" })))
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "role": "coordinator" })),
+    )
 }
 
 async fn handle_reload(State(state): State<AppState>) -> impl IntoResponse {
@@ -77,6 +85,15 @@ async fn handle_reload(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn handle_state(State(state): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(state.controller.state().await))
+}
+
+async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = crate::status::build_controller_status(
+        &state.controller,
+        state.site_path.as_deref(),
+    )
+    .await;
+    (StatusCode::OK, Json(snap))
 }
 
 async fn handle_ensure(
@@ -164,7 +181,13 @@ async fn handle_node_join(
             }
         }
     };
-    let (code, payload) = crate::nodes::handle_join(site_path, &parsed, dial_back).await;
+    let (code, payload) = crate::nodes::handle_join_with_probe(
+        site_path,
+        &parsed,
+        dial_back,
+        crate::nodes::fetch_agent_fingerprint,
+    )
+    .await;
     if code == 200 {
         if let Ok(cfg) = build_config(Some(site_path), None) {
             state.controller.reload(cfg).await;
@@ -172,6 +195,33 @@ async fn handle_node_join(
     }
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(payload))
+}
+
+async fn handle_nodes_probe(
+    State(state): State<AppState>,
+    Query(q): Query<ProbeNodesQuery>,
+) -> impl IntoResponse {
+    let Some(site_path) = &state.site_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "controller started without --site" })),
+        );
+    };
+    match crate::nodes::probe_enrolled_nodes(site_path, q.node.as_deref()).await {
+        Ok(res) => {
+            if !res.updated_nodes.is_empty() {
+                if let Ok(cfg) = build_config(Some(site_path), None) {
+                    state.controller.reload(cfg).await;
+                }
+            }
+            let payload = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
+            (StatusCode::OK, Json(payload))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> Router {
@@ -184,11 +234,16 @@ pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> R
         .route("/healthz", get(healthz))
         .route("/reload", get(handle_reload).post(handle_reload))
         .route("/state", get(handle_state))
+        .route("/status", get(handle_status))
         .route("/ensure", get(handle_ensure).post(handle_ensure))
         .route("/unload", get(handle_unload).post(handle_unload))
         .route("/sweep", get(handle_sweep).post(handle_sweep))
         .route("/unload-all", get(handle_unload_all).post(handle_unload_all))
         .route("/node/join", get(handle_node_join).post(handle_node_join))
+        .route(
+            "/nodes/probe",
+            get(handle_nodes_probe).post(handle_nodes_probe),
+        )
         .with_state(state)
 }
 
@@ -218,6 +273,13 @@ pub async fn run_server(
             }
         }
     });
+
+    let cluster_name = site_path
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|t| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&t).ok())
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(ToString::to_string));
+    let _discovery = crate::discovery::start_coordinator_discovery(port, cluster_name).await;
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;

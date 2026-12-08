@@ -256,7 +256,9 @@ pub fn validate_site(site: &Site) -> Vec<String> {
             }
             match h_map.get(Value::from("backend")).and_then(|v| v.as_mapping()) {
                 None => errors.push(format!("hosts.{h_name}: 'backend' mapping is required")),
-                Some(backends) if backends.is_empty() => {
+                Some(backends)
+                    if backends.is_empty() && get_str(h_map, "agent_url").is_none() =>
+                {
                     errors.push(format!("hosts.{h_name}.backend: must have at least one backend"));
                 }
                 Some(backends) => {

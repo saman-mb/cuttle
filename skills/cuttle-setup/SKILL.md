@@ -19,16 +19,22 @@ cluster with the least destruction to what already exists.
   `cuttle up` validates and backs up before writing.
 - **Stop on a refusal.** A 409 (busy, memory ceiling, context too long) is the
   guard working. Report it; do not work around it.
-- One command twice must be safe. `cuttle up` adopts running children.
+- One command twice must be safe. `cuttle up` adopts running children, and
+  `cuttle harness install` is strictly idempotent.
 
-## Steps
+## Walkthrough
+
+Install → `cuttle up --init` → `cuttle join <code>` (optional extra machines)
+→ `cuttle harness install` → done.
 
 1. **Install** (skip what already works):
    ```bash
    cargo install cuttle-local-llm --root ~/.local
    uv tool install 'litellm[proxy]'
    ```
-   Before the package carries the fix you need, use the git source:
+   No Rust toolchain? Download the prebuilt release archive from GitHub
+   Releases (see `docs/install.md`) and update future releases with
+   `cuttle upgrade`. For unreleased commits from git:
    ```bash
    cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local
    ```
@@ -48,37 +54,44 @@ cluster with the least destruction to what already exists.
    cuttle up --init --cloud
    ```
 
-3. **First run.** One command creates the config, renders, starts the stack,
-   and installs the user service:
+3. **First run on the coordinator.** One command creates the config, renders,
+   starts the stack, and installs the user service:
    ```bash
    cuttle up --init
    ```
    The starter lands in `~/.cuttle/cluster.yaml`, or `./cluster.yaml` inside a
    git worktree so the config stays versioned. `--no-daemon` skips the service.
 
-4. **Verify, then report.** No paths, no curl:
-   ```bash
-   cuttle status
-   cuttle doctor
-   cuttle route --prompt "refactor this module"
-   ```
-   `doctor` checks the gateway, every backend, and each declared context
-   against what the engine actually runs.
-
-5. **Add machines.** On the coordinator:
+4. **Add machines (zero-IP enrollment).** On the coordinator:
    ```bash
    cuttle node add
    ```
-   Run the printed join command on the new machine, then keep the agent up:
+   This prints a short single-use pairing code (`XXXX-XXXX`, 10-minute TTL). On
+   the new machine, join without typing an IP and install the agent user
+   service so it restarts at login:
    ```bash
-   cuttle agent join http://<coordinator>:8099 --token <t> --name <node>
-   cuttle agent run --token <t>
+   cuttle join <CODE>
+   cuttle agent service install
    ```
-   The token is single-use and expires in 10 minutes. The coordinator dials the
-   agent back before writing anything. Start the node's engine before joining so
-   it is detected; unusual ports need a manual backend entry.
+   `cuttle join` resolves the coordinator automatically: Tailscale peers →
+   mDNS (`_cuttle._tcp`) → LAN UDP broadcast → interactive URL prompt (or
+   `--coordinator <url>` when discovery cannot cross networks). The single-use
+   token still authorizes, the coordinator dials the agent back, and running
+   engines (including non-default ports) are probed automatically.
 
-6. **Models and tiers.** No YAML: author with commands, then apply once.
+   If you start an engine on the worker after joining, `cuttle model list` or
+   `cuttle node probe` discovers and records it automatically. Check the full
+   fleet directly from the worker without SSH:
+   ```bash
+   cuttle status
+   ```
+   If machines cannot reach each other, diagnose with:
+   ```bash
+   cuttle netcheck
+   ```
+
+5. **Models and tiers (when customizing).** No YAML: author with commands, then
+   apply once.
    ```bash
    cuttle host add worker --url http://10.0.0.50:8080 --backend llama_swap --memory-gb 124
    cuttle model add qwen4-35b --host worker --backend llama_swap --model-id qwen4-35b --memory-gb 34 --context 262144 --model-file /models/qwen4-35b.gguf
@@ -90,19 +103,30 @@ cluster with the least destruction to what already exists.
    tiers and fallbacks too. Commands validate before writing and back up first;
    an invalid edit is refused and changes nothing.
 
-7. **Harness.** One command configures every detected harness — no URL, no
-   key:
+6. **Wire coding harnesses.** One command configures every detected harness —
+   Claude Code, Codex, OpenCode, and Pi — with no manual URL or key:
    ```bash
    cuttle harness install
    cuttle harness status
    ```
-   It merges the provider into OpenCode and Pi, backs up first, and verifies
-   the gateway. Restart the harness and select model `auto`; a cold `auto`
-   completion is the end-to-end check.
+   It detects installed harnesses, merges only the cuttle provider/keys, backs
+   up existing configs only when changed, verifies the gateway, and is strictly
+   idempotent. Pass a target (`claude`, `codex`, `opencode`, `pi`) to scope to
+   one harness, or `--dry-run` to preview. Restart the harness and select model
+   `auto` (or `cuttle/auto` in Pi).
+
+7. **Verify, then report.** No paths, no raw HTTP probes:
+   ```bash
+   cuttle status
+   cuttle doctor
+   cuttle route --prompt "refactor this module"
+   ```
+   `doctor` checks the gateway, every backend, and each declared context
+   against what the engine actually runs.
 
 ## Finish with
 
 An auditable report: what was detected, adopted, created, and changed — and
-the one real `model: "auto"` completion the harness served, with the
-`x-served-model` header read back. If something is missing (engine, key,
-decision), say so and stop. Do not invent.
+the one real `model: "auto"` completion the harness (or `cuttle gateway`)
+served, with the `x-served-model` header read back. If something is missing
+(engine, key, decision), say so and stop. Do not invent.

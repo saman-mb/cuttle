@@ -684,15 +684,33 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
             }
             let mut is_local = false;
             let mut address: Option<String> = None;
+            let mut host_backends = Map::new();
             if let Some(bmap) = hmap
                 .get(YamlValue::from("backend"))
                 .and_then(|v| v.as_mapping())
             {
-                for (_, bv) in bmap {
+                for (bk, bv) in bmap {
                     let Some(bm) = bv.as_mapping() else { continue };
-                    let url_str = opt_yaml_str(bm, "control_url")
-                        .or_else(|| opt_yaml_str(bm, "gateway_url"));
-                    if let Some(u) = url_str {
+                    let gateway_url = opt_yaml_str(bm, "gateway_url");
+                    let control_url = opt_yaml_str(bm, "control_url")
+                        .or_else(|| gateway_url.clone());
+                    if let Some(bname) = bk.as_str() {
+                        let mut bobj = Map::new();
+                        if let Some(gw) = &gateway_url {
+                            bobj.insert("gateway_url".into(), json!(gw));
+                        }
+                        if let Some(ctrl) = &control_url {
+                            bobj.insert("control_url".into(), json!(ctrl));
+                        }
+                        if opt_yaml_bool(bm, "manual") {
+                            bobj.insert("manual".into(), json!(true));
+                        }
+                        if let Some(kind) = opt_yaml_str(bm, "kind") {
+                            bobj.insert("kind".into(), json!(kind));
+                        }
+                        host_backends.insert(bname.to_string(), JsonValue::Object(bobj));
+                    }
+                    if let Some(u) = control_url {
                         if let Some(host_part) = extract_url_host(&u) {
                             if matches!(host_part.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
                                 is_local = true;
@@ -703,6 +721,21 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                     }
                 }
             }
+            if let Some(agent_url) = opt_yaml_str(hmap, "agent_url") {
+                hobj.insert("agent_url".into(), json!(agent_url));
+                if address.is_none() {
+                    if let Some(host_part) = extract_url_host(&agent_url) {
+                        if matches!(host_part.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
+                            is_local = true;
+                        } else {
+                            address = Some(host_part);
+                        }
+                    }
+                }
+            }
+            if !host_backends.is_empty() {
+                hobj.insert("backends".into(), JsonValue::Object(host_backends));
+            }
             hobj.insert("is_local".into(), json!(is_local));
             if let Some(addr) = address {
                 hobj.insert("address".into(), json!(addr));
@@ -711,16 +744,25 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
         }
     }
 
-    Ok(json!({
-        "idle_minutes": idle_minutes,
-        "headroom_gb": headroom_gb,
-        "sweep_seconds": sweep_seconds,
-        "preflight": preflight,
-        "wait_ms": wait_ms,
-        "tiers": tiers,
-        "hosts": JsonValue::Object(hosts_out),
-        "models": JsonValue::Object(models),
-    }))
+    let cluster_name = site
+        .raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let mut out = Map::new();
+    if let Some(cname) = cluster_name {
+        out.insert("cluster_name".into(), json!(cname));
+    }
+    out.insert("idle_minutes".into(), json!(idle_minutes));
+    out.insert("headroom_gb".into(), json!(headroom_gb));
+    out.insert("sweep_seconds".into(), json!(sweep_seconds));
+    out.insert("preflight".into(), preflight);
+    out.insert("wait_ms".into(), wait_ms);
+    out.insert("tiers".into(), tiers);
+    out.insert("hosts".into(), JsonValue::Object(hosts_out));
+    out.insert("models".into(), JsonValue::Object(models));
+    Ok(JsonValue::Object(out))
 }
 
 fn extract_url_host(url: &str) -> Option<String> {

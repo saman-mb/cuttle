@@ -986,20 +986,29 @@ async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "ok": true, "tiers": tiers })))
 }
 
-async fn forward_chat(
+async fn forward_upstream(
+    upstream_path: &str,
     req_headers: &HeaderMap,
     body: &Value,
     router: &RouterService,
     extra_headers: Option<&[(&str, &str)]>,
     tracker: Option<StreamTracker>,
 ) -> Response {
-    let url = format!("{}/v1/chat/completions", router.litellm_url);
+    let url = format!("{}{}", router.litellm_url, upstream_path);
     let mut req = router
         .proxy_client
         .post(&url)
         .header("Content-Type", "application/json");
-    if let Some(auth) = req_headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        req = req.header("Authorization", auth);
+    for h in [
+        "authorization",
+        "x-api-key",
+        "anthropic-version",
+        "anthropic-beta",
+        "accept",
+    ] {
+        if let Some(val) = req_headers.get(h).and_then(|v| v.to_str().ok()) {
+            req = req.header(h, val);
+        }
     }
     if let Some(extras) = extra_headers {
         for (k, v) in extras {
@@ -1086,10 +1095,46 @@ async fn stream_upstream_response(
     resp
 }
 
-async fn handle_chat_completions(
-    State(st): State<AppState>,
+pub fn extract_responses_prompt(body: &Value) -> String {
+    match body.get("input") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => {
+            for item in items.iter().rev() {
+                if let Some(s) = item.as_str() {
+                    return s.to_string();
+                }
+                if item.get("role").and_then(|v| v.as_str()) == Some("user") {
+                    match item.get("content") {
+                        Some(Value::String(s)) => return s.clone(),
+                        Some(Value::Array(arr)) => {
+                            let parts: Vec<&str> = arr
+                                .iter()
+                                .filter(|b| {
+                                    matches!(
+                                        b.get("type").and_then(|v| v.as_str()),
+                                        Some("text" | "input_text")
+                                    )
+                                })
+                                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                                .collect();
+                            return parts.join(" ");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+async fn handle_model_request(
+    st: AppState,
     headers: HeaderMap,
-    Json(mut body): Json<Value>,
+    mut body: Value,
+    upstream_path: &str,
+    prompt: String,
 ) -> Response {
     st.router.counters.lock().unwrap().requests_total += 1;
     let model = body
@@ -1098,12 +1143,6 @@ async fn handle_chat_completions(
         .unwrap_or("")
         .to_string();
 
-    let empty = Vec::new();
-    let msgs = body
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .unwrap_or(&empty);
-    let prompt = extract_last_user(msgs);
     let need_tokens = estimate_tokens(&prompt);
 
     if model != "auto" {
@@ -1176,7 +1215,7 @@ async fn handle_chat_completions(
         } else {
             Some(st.router.telemetry.begin_stream(model, node, None))
         };
-        return forward_chat(&headers, &body, &st.router, None, tracker).await;
+        return forward_upstream(upstream_path, &headers, &body, &st.router, None, tracker).await;
     }
 
     st.router.counters.lock().unwrap().auto_routed += 1;
@@ -1204,7 +1243,8 @@ async fn handle_chat_completions(
         .log_decision(&prompt, &tier, &resolved, "ensure", &[]);
     let node = st.router.config.read().await.node_for(&resolved);
     let tracker = Some(st.router.telemetry.begin_stream(resolved.clone(), node, Some(tier)));
-    forward_chat(
+    forward_upstream(
+        upstream_path,
         &headers,
         &body,
         &st.router,
@@ -1212,6 +1252,43 @@ async fn handle_chat_completions(
         tracker,
     )
     .await
+}
+
+async fn handle_chat_completions(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let empty = Vec::new();
+    let msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    let prompt = extract_last_user(msgs);
+    handle_model_request(st, headers, body, "/v1/chat/completions", prompt).await
+}
+
+async fn handle_messages(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let empty = Vec::new();
+    let msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    let prompt = extract_last_user(msgs);
+    handle_model_request(st, headers, body, "/v1/messages", prompt).await
+}
+
+async fn handle_responses(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let prompt = extract_responses_prompt(&body);
+    handle_model_request(st, headers, body, "/v1/responses", prompt).await
 }
 
 async fn handle_passthrough(
@@ -1229,7 +1306,14 @@ async fn handle_passthrough(
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
     let mut req = st.router.proxy_client.request(req_method, &url);
-    for h in ["authorization", "content-type", "accept"] {
+    for h in [
+        "authorization",
+        "x-api-key",
+        "anthropic-version",
+        "anthropic-beta",
+        "content-type",
+        "accept",
+    ] {
         if let Some(val) = headers.get(h) {
             req = req.header(h, val);
         }
@@ -1257,6 +1341,8 @@ pub fn create_app(
         .route("/telemetry", get(handle_telemetry))
         .route("/reload", post(handle_reload))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/messages", post(handle_messages))
+        .route("/v1/responses", post(handle_responses))
         .route("/{*tail}", any(handle_passthrough))
         .with_state(state);
     (app, router)

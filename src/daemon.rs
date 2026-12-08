@@ -223,7 +223,7 @@ pub fn default_children(
                 "--site".into(),
                 cluster_str.clone(),
                 "--host".into(),
-                "127.0.0.1".into(),
+                "0.0.0.0".into(),
                 "--port".into(),
                 controller_port.to_string(),
             ],

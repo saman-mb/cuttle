@@ -81,10 +81,16 @@ small token-gated service on `:8100` that fingerprints its host and executes
 locally. (The agent binds its LAN address by design: the coordinator must be
 able to dial it back.)
 
-Enrollment is one command and cannot half-happen: `cuttle node add` prints
-a single-use token; the new machine joins with it; the coordinator *dials
-the agent back* before writing anything into `cluster.yaml`. Machines that
-can't reach each other get a clear error, not a phantom node.
+Enrollment is zero-IP and cannot half-happen: `cuttle node add` prints a short
+single-use pairing code; `cuttle join <code>` on the worker discovers the
+coordinator via Tailscale peers, mDNS (`_cuttle._tcp`), or LAN UDP broadcast
+(falling back to a URL prompt only if needed); the single-use token authorizes
+and the coordinator *dials the agent back* before probing the node's engines
+(including non-default ports) and writing anything into `cluster.yaml`.
+Machines that can't reach each other get a clear error — and `cuttle netcheck`
+names the cause with one concrete fix. `cuttle agent service install` keeps the
+agent running across logouts, and enrolled workers can run `cuttle status`
+directly to see the full fleet without SSH.
 
 Placements stop caring about hostnames: a model can select
 `{gpu: vulkan, memory_gb: ">=96"}` and land on whichever machine matches.

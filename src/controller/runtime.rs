@@ -199,6 +199,36 @@ impl Controller {
             }
         }
 
+        // Also include host backends declared in cluster.yaml even if no model
+        // placement references them yet (e.g. a newly enrolled worker node).
+        for (host, hval) in &cfg.hosts {
+            let Some(bmap) = hval.get("backends").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            for (backend, bcfg) in bmap {
+                let key = format!("{host}/{backend}");
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let control_url = bcfg
+                    .get("control_url")
+                    .or_else(|| bcfg.get("gateway_url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut entry = Map::new();
+                entry.insert("host".into(), json!(host));
+                entry.insert("backend".into(), json!(backend));
+                entry.insert("control_url".into(), json!(control_url));
+                if let Some(kind) = bcfg.get("kind") {
+                    entry.insert("kind".into(), kind.clone());
+                }
+                if let Some(manual) = bcfg.get("manual") {
+                    entry.insert("manual".into(), manual.clone());
+                }
+                unique_backends.push((key, Value::Object(entry)));
+            }
+        }
+
         let futs = unique_backends.into_iter().map(|(key, p)| {
             let client = self.client.clone();
             let adapter = self.adapter_for(&p);
