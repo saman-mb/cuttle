@@ -885,7 +885,7 @@ async fn stub_continue_reuses_sticky_tier_and_first_set_is_logged() {
     });
     let second = service.classify_for(msgs_stub["messages"].as_array().unwrap()).await;
     assert_eq!(second.tier, "heavy", "stub must inherit sticky tier");
-    assert_eq!(second.reason, "sticky", "reason names sticky");
+    assert!(second.reason.starts_with("sticky, first set "), "reason names sticky with first-set time: {}", second.reason);
     std::env::remove_var("CUTTLE_DECISION_LOG");
     std::env::remove_var("CUTTLE_STATS_PATH");
 }
@@ -974,4 +974,41 @@ async fn floors_never_lower_a_sticky_tier() {
     ]);
     let second = service.classify_for(stub.as_array().unwrap()).await;
     assert_eq!(second.tier, "heavy", "sticky heavy survives the stub turn");
+}
+
+// --- issue #40: decision-log reasons ---------------------------------------
+
+#[tokio::test]
+async fn decision_log_names_the_routing_reason() {
+    let _guard = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("decisions.jsonl");
+    std::env::set_var("CUTTLE_DECISION_LOG", log_path.display().to_string());
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!([
+        {"role": "user", "content": "refactor the controller architecture"},
+    ]);
+    let hit = service.classify_for(msgs.as_array().unwrap()).await;
+    assert_eq!(hit.tier, "heavy");
+    assert_eq!(hit.reason, "classified");
+
+    service.log_decision_for(
+        &hit,
+        "refactor the controller architecture",
+        "big",
+        "ensure",
+        &[],
+    );
+    let line = std::fs::read_to_string(&log_path).unwrap();
+    let entry: serde_json::Value = line.lines().last().unwrap().parse().unwrap();
+    assert_eq!(entry["tier"], "heavy");
+    assert!(
+        entry["reason"].as_str().unwrap().contains("classified"),
+        "reason logged: {entry}"
+    );
+
+    std::env::remove_var("CUTTLE_DECISION_LOG");
+    std::env::remove_var("CUTTLE_STATS_PATH");
 }

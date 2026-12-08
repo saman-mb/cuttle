@@ -540,10 +540,10 @@ impl RouterService {
             .map(|m| message_text(m.get("content")))
             .unwrap_or_default();
         if is_stub_message(&last_user) {
-            if let Some((tier, _)) = self.sticky.get(&key) {
+            if let Some((tier, hhmm)) = self.sticky.get(&key) {
                 return ClassifyHit {
                     tier,
-                    reason: "sticky".to_string(),
+                    reason: format!("sticky, first set {hhmm}"),
                 };
             }
         }
@@ -874,6 +874,19 @@ impl RouterService {
         preflight: &str,
         fallbacks: &[String],
     ) {
+        self.log_decision_with_reason(prompt, tier, model, preflight, fallbacks, None)
+    }
+
+    /// Issue #40: every auto-route logs the reason it picked its tier.
+    pub fn log_decision_with_reason(
+        &self,
+        prompt: &str,
+        tier: &str,
+        model: &str,
+        preflight: &str,
+        fallbacks: &[String],
+        reason: Option<&str>,
+    ) {
         let mut hasher = Sha256::new();
         hasher.update(prompt.as_bytes());
         let hash_hex = hex::encode(hasher.finalize());
@@ -882,7 +895,7 @@ impl RouterService {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let entry = json!({
+        let mut entry = json!({
             "ts": ts,
             "prompt_hash": prompt_hash,
             "tier": tier,
@@ -890,6 +903,9 @@ impl RouterService {
             "preflight": preflight,
             "fallbacks": fallbacks,
         });
+        if let Some(r) = reason {
+            entry["reason"] = json!(r);
+        }
         if let Ok(mut fh) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -897,6 +913,25 @@ impl RouterService {
         {
             let _ = writeln!(fh, "{entry}");
         }
+    }
+
+    /// Test/CLI convenience: log with a ClassifyHit's tier+reason.
+    pub fn log_decision_for(
+        &self,
+        hit: &ClassifyHit,
+        prompt: &str,
+        model: &str,
+        preflight: &str,
+        fallbacks: &[String],
+    ) {
+        self.log_decision_with_reason(
+            prompt,
+            &hit.tier,
+            model,
+            preflight,
+            fallbacks,
+            Some(&hit.reason),
+        )
     }
 
     pub async fn route(&self, prompt: &str) -> Value {
@@ -1094,6 +1129,16 @@ fn apply_floors(
     (tier, None)
 }
 
+fn now_hhmm() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let local = secs + (chrono::Local::now().offset().local_minus_utc() as u64);
+    format!("{:02}:{:02}", (local / 3600) % 24, (local % 3600) / 60)
+}
+
 /// Lower index = lighter tier (tier_order is light→heavy).
 fn tier_rank(cfg: &RouterConfig, tier: &str) -> usize {
     cfg.tier_order.iter().position(|t| t == tier).unwrap_or(usize::MAX)
@@ -1141,7 +1186,8 @@ pub struct ClassifyHit {
 /// without limit. Never persisted: a router restart forgets all state.
 #[derive(Debug)]
 pub struct StickyTiers {
-    entries: std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+    entries:
+        std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant, String)>>,
     order: std::sync::Mutex<Vec<String>>,
     ttl: std::time::Duration,
     max: usize,
@@ -1157,28 +1203,34 @@ impl StickyTiers {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<(String, std::time::Instant)> {
+    pub fn get(&self, key: &str) -> Option<(String, String)> {
         let found = {
             let entries = self.entries.lock().unwrap();
             match entries.get(key) {
-                Some((tier, at)) if at.elapsed() < self.ttl => Some((tier.clone(), *at)),
+                Some((tier, at, hhmm)) if at.elapsed() < self.ttl => {
+                    Some((tier.clone(), hhmm.clone()))
+                }
                 _ => None,
             }
         };
-        let (tier, at) = found?;
+        let (tier, hhmm) = found?;
         // Touch: move to MRU end.
         let mut order = self.order.lock().unwrap();
         if let Some(pos) = order.iter().position(|k| k == key) {
             order.remove(pos);
         }
         order.push(key.to_string());
-        Some((tier, at))
+        Some((tier, hhmm))
     }
 
     pub fn set(&self, key: String, tier: String) {
+        let hhmm = now_hhmm();
         {
             let mut entries = self.entries.lock().unwrap();
-            entries.insert(key.clone(), (tier, std::time::Instant::now()));
+            entries.insert(
+                key.clone(),
+                (tier, std::time::Instant::now(), hhmm),
+            );
         }
         let mut order = self.order.lock().unwrap();
         if let Some(pos) = order.iter().position(|k| *k == key) {
@@ -1197,7 +1249,7 @@ impl StickyTiers {
     /// Remove an expired entry (called by the router after use).
     pub fn prune_expired(&self) {
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, (_, at)| at.elapsed() < self.ttl);
+        entries.retain(|_, (_, at, _)| at.elapsed() < self.ttl);
         let mut order = self.order.lock().unwrap();
         order.retain(|k| entries.contains_key(k));
     }
@@ -1567,8 +1619,14 @@ async fn handle_model_request(
     if let Some(obj) = body.as_object_mut() {
         obj.insert("model".into(), json!(forwarded));
     }
-    st.router
-        .log_decision(&prompt, &tier, &resolved, "ensure", &[]);
+    st.router.log_decision_with_reason(
+        &prompt,
+        &tier,
+        &resolved,
+        "ensure",
+        &[],
+        Some(&hit.reason),
+    );
     let node = st.router.config.read().await.node_for(&resolved);
     let tracker = Some(st.router.telemetry.begin_stream(resolved.clone(), node, Some(tier)));
     forward_upstream(
