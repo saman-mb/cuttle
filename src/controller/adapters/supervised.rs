@@ -1,8 +1,9 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use serde_json::Value;
 use std::time::Duration;
 
-use super::{ensure_v1, get_json, Adapter, BackendModel, Capabilities};
+use super::{ensure_v1, Adapter, BackendModel, Capabilities};
 
 pub struct SupervisedAdapter;
 
@@ -22,7 +23,19 @@ impl Adapter for SupervisedAdapter {
 
     async fn models(&self, client: &reqwest::Client, base: &str) -> Result<Vec<BackendModel>> {
         let url = format!("{}/models", ensure_v1(base));
-        let data = get_json(client, &url, Duration::from_secs(2)).await?;
+        // Close immediately after probing so pooled keep-alives don't make
+        // supervised ports look busy when unloading or swapping.
+        let resp = client
+            .get(&url)
+            .header("Connection", "close")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(anyhow!("HTTP {status} from {url}"));
+        }
+        let data: Value = resp.json().await?;
         Ok(data
             .get("data")
             .and_then(|v| v.as_array())

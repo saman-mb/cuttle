@@ -932,7 +932,12 @@ impl RouterService {
         }
     }
 
-    async fn preflight(&self, cfg: &RouterConfig, model: &str) -> (bool, String, Option<String>) {
+    async fn preflight(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        dry_run: bool,
+    ) -> (bool, String, Option<String>) {
         let in_tiers = cfg
             .tiers
             .values()
@@ -941,17 +946,30 @@ impl RouterService {
             return (true, "not_in_tiers".to_string(), None);
         }
         let wait = Self::wait_for_cfg(cfg, model);
-        if wait == 0 {
+        if wait == 0 && !dry_run {
             self.counters.lock().unwrap().preflight_skip += 1;
             return (true, "skip".to_string(), None);
         }
         let start = Instant::now();
         let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
         let url = format!("{}/ensure", cfg.controller_url);
-        let resp = self
-            .api_client
-            .post(&url)
-            .query(&[("model", model), ("wait_ms", &wait.to_string())])
+        let mut req = self.api_client.post(&url);
+        let wait_str = wait.to_string();
+        if dry_run {
+            req = req.query(&[
+                ("model", model),
+                ("wait_ms", &wait_str),
+                ("mode", "check"),
+                ("respect_host_cap", "true"),
+            ]);
+        } else {
+            req = req.query(&[
+                ("model", model),
+                ("wait_ms", &wait_str),
+                ("respect_host_cap", "true"),
+            ]);
+        }
+        let resp = req
             .timeout(Duration::from_secs_f64(timeout_s))
             .send()
             .await;
@@ -1085,9 +1103,19 @@ impl RouterService {
         tier: &str,
         need_tokens: u64,
     ) -> Option<(String, Option<String>)> {
+        self.pick_model_fit_with_host_mode(tier, need_tokens, false)
+            .await
+    }
+
+    pub async fn pick_model_fit_with_host_mode(
+        &self,
+        tier: &str,
+        need_tokens: u64,
+        dry_run: bool,
+    ) -> Option<(String, Option<String>)> {
         let cfg = self.config.read().await.clone();
         for model in tier_candidates(&cfg, tier, need_tokens) {
-            let (ok, _reason, host) = self.preflight(&cfg, &model).await;
+            let (ok, _reason, host) = self.preflight(&cfg, &model, dry_run).await;
             if ok {
                 return Some((model, host));
             }
@@ -1225,7 +1253,9 @@ impl RouterService {
         need_tokens: u64,
     ) -> Value {
         let cfg = self.config.read().await.clone();
-        let mut picked = self.pick_model_fit_with_host(&tier, need_tokens).await;
+        let mut picked = self
+            .pick_model_fit_with_host_mode(&tier, need_tokens, true)
+            .await;
         if picked.is_none() {
             if let Some(last_tier) = cfg.tier_order.last() {
                 if let Some(members) = cfg.tiers.get(last_tier) {

@@ -17,6 +17,10 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "unload the selected model (busy-guarded)",
     },
     CommandDef {
+        name: "force-unload",
+        description: "force unload selected model (bypasses live-connection guard) [U]",
+    },
+    CommandDef {
         name: "sweep",
         description: "run the idle sweep now",
     },

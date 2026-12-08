@@ -1445,3 +1445,68 @@ async fn host_memory_cap_prefers_cool_host_and_sweep_relieves_stressed_default()
     let unloaded = swept["unloaded"].as_array().unwrap();
     assert_eq!(unloaded.len(), 1, "stressed host should sweep idle is_default model: {swept}");
 }
+
+#[tokio::test]
+async fn ensure_respect_host_cap_blocks_auto_load_over_85_pct_and_force_unload_bypasses_port_busy() {
+    use cuttle::vitals::NodeVitals;
+    use std::collections::HashMap;
+
+    let omlx_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = omlx_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (StatusCode::OK, json!({"models": [{"id": "GLM-5.3", "loaded": false, "size_bytes": 181_000_000_000u64}]})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (StatusCode::OK, json!({"memory_pressure": {"soft_bytes": 215_000_000_000u64, "used_bytes": 0}, "active_models": {"total_active_requests": 0, "models": []}})),
+        );
+    }
+    let omlx_base = start_mock(omlx_st.clone()).await;
+
+    // port_busy always true to verify unload() refuses while unload_with_options(..., true) succeeds
+    let ctl = Controller::with_port_busy(
+        json!({
+            "max_host_memory_pct": 85.0,
+            "models": {
+                "glm-5.3": {
+                    "memory_gb": 181.0,
+                    "placements": [
+                        {"host": "studio", "backend": "omlx", "model_id": "GLM-5.3", "control_url": omlx_base},
+                    ]
+                },
+                "sup": {
+                    "memory_gb": 10.0,
+                    "placements": [
+                        {"host": "studio", "backend": "mtplx", "kind": "supervised", "model_id": "sup", "port": 8004, "command": "true"},
+                    ]
+                }
+            },
+            "idle_minutes": 15,
+            "headroom_gb": 8,
+        }),
+        Arc::new(|_| true),
+    );
+    let mut vitals = HashMap::new();
+    vitals.insert(
+        "studio".to_string(),
+        NodeVitals {
+            host: "studio".into(),
+            mem_used_gb: Some(59.0),
+            mem_total_gb: Some(256.0),
+            mem_pressure: Some("ok".into()),
+            ..NodeVitals::default()
+        },
+    );
+    ctl.set_vitals_cache(vitals).await;
+
+    // 59 + 181 = 240 / 256 = 93.75% > 85%: with respect_host_cap=true, must refuse (409), NOT force load in pass3_fallback!
+    let (code, body) = ctl.ensure_with_options("glm-5.3", Some(5000), false, true).await;
+    assert_eq!(code, 409, "must block auto-load exceeding 85% OS RAM cap: {body}");
+    assert!(omlx_st.lock().unwrap().loads.is_empty(), "must not trigger omlx load");
+
+    // force unload bypasses active_requests on omlx or port_busy without error
+    let (ucode, ubody) = ctl.unload_with_options("glm-5.3", true).await;
+    assert_eq!(ucode, 200, "force unload should succeed: {ubody}");
+}

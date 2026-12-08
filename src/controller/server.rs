@@ -40,11 +40,13 @@ struct EnsureQuery {
     model: Option<String>,
     wait_ms: Option<u64>,
     mode: Option<String>,
+    respect_host_cap: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct UnloadQuery {
     model: Option<String>,
+    force: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -107,9 +109,10 @@ async fn handle_ensure(
         );
     };
     let check_only = q.mode.as_deref() == Some("check");
+    let respect_host_cap = q.respect_host_cap.unwrap_or(false);
     let (code, payload) = state
         .controller
-        .ensure(&model, q.wait_ms, check_only)
+        .ensure_with_options(&model, q.wait_ms, check_only, respect_host_cap)
         .await;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(payload))
@@ -125,7 +128,8 @@ async fn handle_unload(
             Json(json!({ "error": "model required" })),
         );
     };
-    let (code, payload) = state.controller.unload(&model).await;
+    let force = q.force.unwrap_or(false);
+    let (code, payload) = state.controller.unload_with_options(&model, force).await;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(payload))
 }

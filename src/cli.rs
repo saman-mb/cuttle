@@ -342,9 +342,11 @@ pub enum ModelCmd {
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
-    /// Unload a model (refuses with 409 while requests are live)
+    /// Unload a model (refuses with 409 while requests are live unless --force)
     Unload {
         name: String,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -795,8 +797,12 @@ async fn dispatch(cmd: Commands) -> i32 {
                 wait_ms,
                 cluster,
             } => cmd_model_op(Op::Ensure, &name, wait_ms, cluster).await,
-            ModelCmd::Unload { name, cluster } => {
-                cmd_model_op(Op::Unload, &name, None, cluster).await
+            ModelCmd::Unload {
+                name,
+                force,
+                cluster,
+            } => {
+                cmd_model_op(if force { Op::ForceUnload } else { Op::Unload }, &name, None, cluster).await
             }
             ModelCmd::List { json, cluster } => cmd_model_list(json, cluster).await,
             ModelCmd::Add {
@@ -2163,6 +2169,7 @@ fn print_tps_priors(cluster: &Path, json_out: bool) {
 enum Op {
     Ensure,
     Unload,
+    ForceUnload,
 }
 
 async fn cmd_model_op(
@@ -2188,6 +2195,7 @@ async fn cmd_model_op(
             q
         }
         Op::Unload => format!("/unload?model={}", urlencoding::encode(name)),
+        Op::ForceUnload => format!("/unload?model={}&force=true", urlencoding::encode(name)),
     };
     let url = format!("http://127.0.0.1:{controller_port}{path}");
     let client = match reqwest::Client::builder().no_proxy().build() {

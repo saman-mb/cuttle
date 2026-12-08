@@ -100,6 +100,9 @@ pub fn parse_ts(value: Option<&Value>) -> Option<f64> {
 }
 
 fn default_port_busy(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
     let Ok(out) = Command::new("lsof")
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:ESTABLISHED"])
         .output()
@@ -641,6 +644,17 @@ impl Controller {
         wait_ms: Option<u64>,
         check_only: bool,
     ) -> (u16, Value) {
+        self.ensure_with_options(model, wait_ms, check_only, false)
+            .await
+    }
+
+    pub async fn ensure_with_options(
+        &self,
+        model: &str,
+        wait_ms: Option<u64>,
+        check_only: bool,
+        respect_host_cap: bool,
+    ) -> (u16, Value) {
         let lock = self.model_lock(model).await;
         let _guard = lock.lock().await;
 
@@ -762,6 +776,16 @@ impl Controller {
         }
 
         let Some((_, winner_p, winner_loaded_flag)) = winner else {
+            if respect_host_cap && !errors.is_empty() {
+                return (
+                    409,
+                    json!({
+                        "model": model,
+                        "status": "host_memory_cap",
+                        "errors": errors,
+                    }),
+                );
+            }
             // Pass 3: nothing fits anywhere — fall back to the first controllable
             // placement so its guard produces the refusal (with eviction semantics
             // preserved for the single-host case).
@@ -1375,6 +1399,10 @@ impl Controller {
     }
 
     pub async fn unload(&self, model: &str) -> (u16, Value) {
+        self.unload_with_options(model, false).await
+    }
+
+    pub async fn unload_with_options(&self, model: &str, force: bool) -> (u16, Value) {
         let lock = self.model_lock(model).await;
         let _guard = lock.lock().await;
 
@@ -1399,7 +1427,7 @@ impl Controller {
                     return (200, json!({ "model": model, "status": "not_loaded" }));
                 }
                 let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-                if (self.port_busy)(port) {
+                if !force && (self.port_busy)(port) {
                     return (
                         409,
                         json!({
@@ -1484,33 +1512,35 @@ impl Controller {
                     arr.iter()
                         .find(|am| am.get("id").and_then(|v| v.as_str()) == Some(model_id))
                 });
-            match per_model {
-                Some(am) => {
-                    let reqs = am
-                        .get("active_requests")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if reqs > 0 {
-                        return (
-                            409,
-                            json!({
-                                "model": model,
-                                "error": "busy: model has active requests; refusing to unload",
-                                "active_requests": reqs,
-                            }),
-                        );
+            if !force {
+                match per_model {
+                    Some(am) => {
+                        let reqs = am
+                            .get("active_requests")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if reqs > 0 {
+                            return (
+                                409,
+                                json!({
+                                    "model": model,
+                                    "error": "busy: model has active requests; refusing to unload",
+                                    "active_requests": reqs,
+                                }),
+                            );
+                        }
                     }
-                }
-                None => {
-                    if act.active_requests > 0 {
-                        return (
-                            409,
-                            json!({
-                                "model": model,
-                                "error": "busy: global active requests present; refusing to unload",
-                                "active_requests": act.active_requests,
-                            }),
-                        );
+                    None => {
+                        if act.active_requests > 0 {
+                            return (
+                                409,
+                                json!({
+                                    "model": model,
+                                    "error": "busy: global active requests present; refusing to unload",
+                                    "active_requests": act.active_requests,
+                                }),
+                            );
+                        }
                     }
                 }
             }

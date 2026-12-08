@@ -66,6 +66,7 @@ pub enum DrawerTab {
 pub enum AppAction {
     Load(String),
     Unload(String),
+    ForceUnload(String),
     Sweep,
     UnloadAll,
     Probe,
@@ -500,7 +501,8 @@ impl CuttleApp {
     fn execute_palette_cmd(&mut self, name: &str) -> Option<AppAction> {
         match name {
             "load" => self.request_load_selected(),
-            "unload" => self.request_unload_selected(),
+            "unload" => self.request_unload_selected(false),
+            "force-unload" => self.request_unload_selected(true),
             "sweep" => Some(AppAction::Sweep),
             "probe" => Some(AppAction::Probe),
             "unload-all" => {
@@ -584,7 +586,7 @@ impl CuttleApp {
         Some(AppAction::Load(m.name))
     }
 
-    fn request_unload_selected(&mut self) -> Option<AppAction> {
+    fn request_unload_selected(&mut self, force: bool) -> Option<AppAction> {
         let Some(m) = self.selected_model().cloned() else {
             self.set_toast(ToastLevel::Warn, "no model selected");
             return None;
@@ -593,7 +595,11 @@ impl CuttleApp {
             self.set_toast(ToastLevel::Warn, "cloud models cannot be unloaded locally");
             return None;
         }
-        Some(AppAction::Unload(m.name))
+        if force {
+            Some(AppAction::ForceUnload(m.name))
+        } else {
+            Some(AppAction::Unload(m.name))
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AppAction> {
@@ -938,7 +944,8 @@ impl CuttleApp {
                 None
             }
             KeyCode::Char('l') => self.request_load_selected(),
-            KeyCode::Char('u') => self.request_unload_selected(),
+            KeyCode::Char('u') => self.request_unload_selected(false),
+            KeyCode::Char('U') => self.request_unload_selected(true),
             KeyCode::Char('z') => {
                 let Some((model, ts)) = self.last_unloaded.take() else {
                     self.set_toast(ToastLevel::Warn, "nothing to undo");
@@ -2817,7 +2824,7 @@ impl CuttleApp {
                     Line::from("  Tab           Cycle focus (Models → Backends → Drawer)"),
                     Line::from("  1..5          Inspector / Decisions / Events / Live / Nodes"),
                     Line::from("  Enter / l     Load selected model"),
-                    Line::from("  u / z         Unload model / Undo within 5s"),
+                    Line::from("  u / U / z     Unload / Force unload / Undo within 5s"),
                     Line::from("  b / t         Bench selected model tok/s / Route test"),
                     Line::from("  s / p / r     Sweep idle / Probe backends / Reload config"),
                     Line::from("  O             Toggle local-only mode (disable/enable cloud)"),
@@ -3350,45 +3357,10 @@ async fn run_action(
             }
         }
         AppAction::Unload(model) => {
-            let url = format!("{base}/unload?model={}", urlencoding::encode(&model));
-            match client.post(&url).timeout(Duration::from_secs(60)).send().await {
-                Ok(r) => {
-                    let ok = r.status().is_success();
-                    let body: Value = r.json().await.unwrap_or_else(|_| json!({}));
-                    let st = body
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| body.get("error").and_then(|v| v.as_str()))
-                        .unwrap_or("done")
-                        .to_string();
-                    let unloaded_model = if st == "unloaded" {
-                        Some(model.clone())
-                    } else {
-                        None
-                    };
-                    let toast_msg = if unloaded_model.is_some() {
-                        format!("unloaded {model} (z to undo)")
-                    } else {
-                        format!("unload {model}: {st}")
-                    };
-                    AppEvent::ActionDone {
-                        work_id,
-                        level: if ok { ToastLevel::Ok } else { ToastLevel::Warn },
-                        log_msg: format!("unload {model}: {st}"),
-                        toast_msg,
-                        unloaded_model,
-                        trigger_refresh: true,
-                    }
-                }
-                Err(e) => AppEvent::ActionDone {
-                    work_id,
-                    level: ToastLevel::Err,
-                    log_msg: format!("unload {model} failed: {e}"),
-                    toast_msg: format!("unload {model} failed"),
-                    unloaded_model: None,
-                    trigger_refresh: false,
-                },
-            }
+            send_unload_request(client, &base, &model, false, work_id).await
+        }
+        AppAction::ForceUnload(model) => {
+            send_unload_request(client, &base, &model, true, work_id).await
         }
         AppAction::Sweep => {
             let url = format!("{base}/sweep");
@@ -3734,10 +3706,65 @@ async fn run_action(
     let _ = tx.send(ev).await;
 }
 
+async fn send_unload_request(
+    client: &reqwest::Client,
+    base: &str,
+    model: &str,
+    force: bool,
+    work_id: u64,
+) -> AppEvent {
+    let qs = if force { "&force=true" } else { "" };
+    let url = format!("{base}/unload?model={}{qs}", urlencoding::encode(model));
+    let verb = if force { "force unload" } else { "unload" };
+    match client.post(&url).timeout(Duration::from_secs(60)).send().await {
+        Ok(r) => {
+            let ok = r.status().is_success();
+            let body: Value = r.json().await.unwrap_or_else(|_| json!({}));
+            let st = body
+                .get("status")
+                .and_then(|v| v.as_str())
+                .or_else(|| body.get("error").and_then(|v| v.as_str()))
+                .unwrap_or("done")
+                .to_string();
+            let unloaded_model = if st == "unloaded" {
+                Some(model.to_string())
+            } else {
+                None
+            };
+            let toast_msg = if unloaded_model.is_some() {
+                if force {
+                    format!("force unloaded {model}")
+                } else {
+                    format!("unloaded {model} (z to undo)")
+                }
+            } else {
+                format!("{verb} {model}: {st}")
+            };
+            AppEvent::ActionDone {
+                work_id,
+                level: if ok { ToastLevel::Ok } else { ToastLevel::Warn },
+                log_msg: format!("{verb} {model}: {st}"),
+                toast_msg,
+                unloaded_model,
+                trigger_refresh: true,
+            }
+        }
+        Err(e) => AppEvent::ActionDone {
+            work_id,
+            level: ToastLevel::Err,
+            log_msg: format!("{verb} {model} failed: {e}"),
+            toast_msg: format!("{verb} {model} failed"),
+            unloaded_model: None,
+            trigger_refresh: false,
+        },
+    }
+}
+
 fn action_label(action: &AppAction) -> String {
     match action {
         AppAction::Load(m) => format!("loading {m}"),
         AppAction::Unload(m) => format!("unloading {m}"),
+        AppAction::ForceUnload(m) => format!("force unloading {m}"),
         AppAction::Sweep => "sweeping idle models".to_string(),
         AppAction::UnloadAll => "unloading all models".to_string(),
         AppAction::Probe => "probing backends".to_string(),
