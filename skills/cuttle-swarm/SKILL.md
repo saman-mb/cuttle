@@ -51,7 +51,8 @@ In harnesses without it, follow the same phases manually and say so.
    - **author-\<core\>** → the strongest local coder available.
    - **reviewer** → a model from a **different family than the authors**. This is the whole
      point: same-family self-review has blind spots. If no local cross-family model is
-     loaded, *offer* loading one (`cuttle <name>` then wait) or a cloud fallback; never
+     loaded, *offer* loading one via `cuttle model load` (then wait for readiness) or a
+     cloud fallback; never
      silently review with a same-family model.
 4. State the binding to the user in 2–3 lines before dispatching.
 
