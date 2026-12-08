@@ -2201,12 +2201,12 @@ async fn handle_model_request(
                 }
             }
         }
-        let pinned = {
+        let (pinned, actual_host) = {
             let cfg = st.router.config.read().await;
             match st.router.guard_explicit(&cfg, &model).await {
                 Ok(host) => {
                     let pinned = RouterService::pinned_name(&cfg, &model, host.as_deref());
-                    (pinned != model).then_some(pinned)
+                    ((pinned != model).then_some(pinned), host)
                 }
                 Err(refusal) => {
                     st.router.counters.lock().unwrap().guard_refusals += 1;
@@ -2220,7 +2220,10 @@ async fn handle_model_request(
             }
         }
         st.router.counters.lock().unwrap().passthrough += 1;
-        let node = st.router.config.read().await.node_for(&model);
+        let node = match actual_host {
+            Some(h) => h,
+            None => st.router.config.read().await.node_for(&model),
+        };
         let tracker = if model.is_empty() {
             None
         } else {
@@ -2290,7 +2293,10 @@ async fn handle_model_request(
         &[],
         Some(&hit.reason),
     );
-    let node = st.router.config.read().await.node_for(&resolved);
+    let node = match host {
+        Some(h) => h,
+        None => st.router.config.read().await.node_for(&resolved),
+    };
     let tracker = Some(st.router.telemetry.begin_stream(resolved.clone(), node, Some(tier)));
     forward_upstream(
         upstream_path,

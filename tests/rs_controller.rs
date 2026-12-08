@@ -180,7 +180,19 @@ async fn llama_swap_unload_sweep_and_generic_ensure() {
         assert_eq!(p["status"], "available");
     }
 
-    // sweep evicts swappable
+    // sweep skips recently-ensured llama_swap models (respects idle_minutes)
+    st.lock().unwrap().unloads.clear();
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/running".into()),
+        (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
+    );
+    let ctl_active = make("llama_swap", false);
+    let (c, _) = ctl_active.ensure("m", None, false).await;
+    assert_eq!(c, 200);
+    let sw_skip = ctl_active.sweep(None).await;
+    assert!(sw_skip["unloaded"].as_array().unwrap().is_empty(), "must not unload active llama_swap: {sw_skip}");
+
+    // sweep evicts untouched swappable
     st.lock().unwrap().unloads.clear();
     st.lock().unwrap().routes.insert(
         ("GET".into(), "/running".into()),

@@ -218,6 +218,7 @@ pub struct Controller {
     port_busy: PortBusyFn,
     model_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     vitals_cache: Mutex<Option<(Instant, HashMap<String, NodeVitals>)>>,
+    last_touched: Mutex<HashMap<(String, String, String), Instant>>,
 }
 
 impl Controller {
@@ -232,6 +233,7 @@ impl Controller {
             port_busy: Arc::new(default_port_busy),
             model_locks: Mutex::new(HashMap::new()),
             vitals_cache: Mutex::new(None),
+            last_touched: Mutex::new(HashMap::new()),
         }
     }
 
@@ -795,6 +797,16 @@ impl Controller {
         let backend = winner_p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
         let model_id = winner_p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
         let host = winner_p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+        let control_url = winner_p
+            .get("control_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !control_url.is_empty() {
+            self.last_touched.lock().await.insert(
+                (backend.to_string(), control_url.to_string(), model_id.to_string()),
+                Instant::now(),
+            );
+        }
 
         if backend == "omlx" {
             // Status strings and JSON shape preserved (no reason field); it
@@ -1595,9 +1607,22 @@ impl Controller {
                 if backend == "llama_swap" {
                     match adapter.models(&self.client, base).await {
                         Ok(ms) => {
+                            let idle_secs = (idle.max(0.0)) * 60.0;
+                            let touched = self.last_touched.lock().await.clone();
                             for m in ms {
                                 if !m.loaded {
                                     continue;
+                                }
+                                if idle_secs > 0.0 {
+                                    if let Some(last) = touched.get(&(
+                                        backend.to_string(),
+                                        base.to_string(),
+                                        m.id.clone(),
+                                    )) {
+                                        if last.elapsed().as_secs_f64() < idle_secs {
+                                            continue;
+                                        }
+                                    }
                                 }
                                 match adapter.unload(&self.client, base, &m.id).await {
                                     Ok(()) => {
