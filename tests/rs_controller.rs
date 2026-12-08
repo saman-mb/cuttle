@@ -1321,3 +1321,127 @@ async fn idle_host_beats_busy_host_with_more_free_ram() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["host"], "idle-host", "{body}");
 }
+
+#[tokio::test]
+async fn host_memory_cap_prefers_cool_host_and_sweep_relieves_stressed_default() {
+    use cuttle::vitals::NodeVitals;
+    use std::collections::HashMap;
+
+    let busy_ram_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy_ram_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let stressed_base = start_mock(busy_ram_st.clone()).await;
+
+    let cool_ram_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = cool_ram_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let cool_base = start_mock(cool_ram_st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "max_host_memory_pct": 85.0,
+        "models": {
+            "m": {
+                "memory_gb": 34.0,
+                "placements": [
+                    {"host": "studio", "backend": "lmstudio", "model_id": "m", "control_url": stressed_base},
+                    {"host": "framework", "backend": "llama_swap", "model_id": "m", "control_url": cool_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 500},
+    }));
+
+    let mut vitals = HashMap::new();
+    vitals.insert(
+        "studio".to_string(),
+        NodeVitals {
+            host: "studio".into(),
+            mem_used_gb: Some(230.0),
+            mem_total_gb: Some(256.0),
+            mem_pressure: Some("ok".into()),
+            ..NodeVitals::default()
+        },
+    );
+    vitals.insert(
+        "framework".to_string(),
+        NodeVitals {
+            host: "framework".into(),
+            mem_used_gb: Some(8.0),
+            mem_total_gb: Some(124.6),
+            mem_pressure: Some("ok".into()),
+            ..NodeVitals::default()
+        },
+    );
+    ctl.set_vitals_cache(vitals.clone()).await;
+
+    // Studio at 89.8% OS RAM (> 85% cap) MUST be skipped in favor of cool Framework (6.4% OS RAM)
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "framework", "{body}");
+
+    // Now test idle sweep relieving an idle is_default model when studio is stressed >= 85% OS RAM
+    let omlx_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = omlx_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "memory_pressure": {"soft_bytes": 200_000_000_000u64, "used_bytes": 180_000_000_000u64},
+                    "active_models": {"total_active_requests": 0, "models": []}
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [{
+                        "id": "GLM-5.3",
+                        "loaded": true,
+                        "pinned": false,
+                        "is_default": true,
+                        "last_access": 100.0,
+                        "size_bytes": 180_000_000_000u64
+                    }]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("POST".into(), "/admin/api/models/unload".into()),
+            (StatusCode::OK, json!({"ok": true})),
+        );
+    }
+    let omlx_base = start_mock(omlx_st.clone()).await;
+    let ctl2 = Controller::new(json!({
+        "max_host_memory_pct": 85.0,
+        "models": {
+            "glm-5.3": {
+                "memory_gb": 180.0,
+                "placements": [
+                    {"host": "studio", "backend": "omlx", "model_id": "GLM-5.3", "control_url": omlx_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+    }));
+    ctl2.set_vitals_cache(vitals).await;
+    let swept = ctl2.sweep(None).await;
+    let unloaded = swept["unloaded"].as_array().unwrap();
+    assert_eq!(unloaded.len(), 1, "stressed host should sweep idle is_default model: {swept}");
+}

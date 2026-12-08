@@ -678,6 +678,12 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
         .and_then(|p| p.get(YamlValue::from("headroom_gb")))
         .and_then(|v| v.as_f64())
         .unwrap_or(8.0);
+    let max_host_memory_pct = policy
+        .and_then(|p| p.get(YamlValue::from("max_host_memory_pct")))
+        .and_then(|v| v.as_f64())
+        .map(|v| if v <= 1.0 { v * 100.0 } else { v })
+        .unwrap_or(85.0)
+        .clamp(50.0, 98.0);
     let sweep_seconds = policy
         .and_then(|p| p.get(YamlValue::from("sweep_seconds")))
         .and_then(|v| v.as_f64())
@@ -794,6 +800,7 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
     }
     out.insert("idle_minutes".into(), json!(idle_minutes));
     out.insert("headroom_gb".into(), json!(headroom_gb));
+    out.insert("max_host_memory_pct".into(), json!(max_host_memory_pct));
     out.insert("sweep_seconds".into(), json!(sweep_seconds));
     out.insert("preflight".into(), preflight);
     out.insert("wait_ms".into(), wait_ms);

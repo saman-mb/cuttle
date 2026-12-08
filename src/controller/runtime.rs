@@ -22,6 +22,7 @@ pub struct ControllerConfig {
     pub hosts: Map<String, Value>,
     pub idle_minutes: f64,
     pub headroom_gb: f64,
+    pub max_host_memory_pct: f64,
     pub sweep_seconds: f64,
     pub wait_ms_default: u64,
 }
@@ -46,6 +47,12 @@ impl ControllerConfig {
             .get("headroom_gb")
             .and_then(|v| v.as_f64())
             .unwrap_or(8.0);
+        let max_host_memory_pct = raw
+            .get("max_host_memory_pct")
+            .and_then(|v| v.as_f64())
+            .map(|v| if v <= 1.0 { v * 100.0 } else { v })
+            .unwrap_or(85.0)
+            .clamp(50.0, 98.0);
         let sweep_seconds = raw
             .get("sweep_seconds")
             .and_then(|v| v.as_f64())
@@ -61,6 +68,7 @@ impl ControllerConfig {
             hosts,
             idle_minutes,
             headroom_gb,
+            max_host_memory_pct,
             sweep_seconds,
             wait_ms_default,
         }
@@ -118,8 +126,56 @@ const IDLE_UNOBSERVABLE_SCORE: f64 = 2_000_000_000_000.0; // 2 TB
 const BUSY_REQUEST_PENALTY: f64 = 10_000_000_000_000.0; // 10 TB
 /// Additional penalty when `active_requests >= max_parallel`.
 const SATURATED_PENALTY: f64 = 20_000_000_000_000.0; // 20 TB
+/// Penalty when host OS RAM utilization reaches or would exceed `max_host_memory_pct`.
+const HOST_STRESS_PENALTY: f64 = 50_000_000_000_000.0; // 50 TB
 /// Modest tie-breaker bonus for an already-loaded, idle placement.
 const LOADED_IDLE_BONUS: f64 = 1_000_000_000.0; // 1 GB
+
+fn host_memory_assessment(
+    host: &str,
+    model_mem_gb: f64,
+    is_loaded: Option<bool>,
+    node_vitals: &HashMap<String, NodeVitals>,
+    max_host_memory_pct: f64,
+) -> (bool, f64, Option<String>) {
+    let Some(nv) = node_vitals.get(host) else {
+        return (true, 0.0, None);
+    };
+    let (Some(mem_total_gb), Some(mem_used_gb)) = (nv.mem_total_gb, nv.mem_used_gb) else {
+        return (true, 0.0, None);
+    };
+    if mem_total_gb <= 0.0 || mem_used_gb <= 0.0 {
+        return (true, 0.0, None);
+    }
+    let cur_pct = (mem_used_gb / mem_total_gb) * 100.0;
+    let cap_gb = (max_host_memory_pct / 100.0) * mem_total_gb;
+    let host_free_gb = (cap_gb - mem_used_gb).max(0.0);
+    let pressure_stressed = nv
+        .mem_pressure
+        .as_deref()
+        .is_some_and(|p| p != "ok");
+    let stressed = cur_pct >= max_host_memory_pct || pressure_stressed;
+
+    if is_loaded != Some(true) {
+        let proj_pct = ((mem_used_gb + model_mem_gb) / mem_total_gb) * 100.0;
+        if stressed || proj_pct > max_host_memory_pct {
+            return (
+                false,
+                HOST_STRESS_PENALTY,
+                Some(format!(
+                    "host '{host}' at {cur_pct:.1}% OS RAM (loading +{model_mem_gb:.1}G -> {proj_pct:.1}% exceeds {max_host_memory_pct:.0}% cap)"
+                )),
+            );
+        }
+    } else if stressed {
+        return (true, HOST_STRESS_PENALTY / 2.0, None);
+    }
+
+    // Small positive bonus proportional to real host headroom breaks ties in
+    // favor of the machine with more free OS RAM.
+    let headroom_bonus = -(host_free_gb * 1_000_000_000.0);
+    (true, headroom_bonus, None)
+}
 
 fn placement_load_penalty(active_requests: u64, placement: &Value) -> f64 {
     if active_requests == 0 {
@@ -207,6 +263,11 @@ impl Controller {
             .and_then(|v| v.as_str())
             .unwrap_or("generic");
         adapter_for(backend)
+    }
+
+    /// Test helper / external vitals injection so unit tests can simulate stressed hosts.
+    pub async fn set_vitals_cache(&self, vitals: HashMap<String, NodeVitals>) {
+        *self.vitals_cache.lock().await = Some((Instant::now(), vitals));
     }
 
     pub async fn state(&self) -> Value {
@@ -483,6 +544,7 @@ impl Controller {
             "ts": now_ts(),
             "idle_minutes": cfg.idle_minutes,
             "headroom_gb": cfg.headroom_gb,
+            "max_host_memory_pct": cfg.max_host_memory_pct,
             "backends": Value::Object(backends_map),
             "models": Value::Object(models_out),
             "nodes": Value::Object(nodes_out),
@@ -610,8 +672,25 @@ impl Controller {
         // entirely — their models() reports loaded:true for anything, which
         // would pin them to score 0; their start-up path is unchanged via the
         // Pass 3 fallback → ensure_supervised.
+        let model_mem_gb = model_obj
+            .get("memory_gb")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let node_vitals = if cfg.hosts.is_empty() {
+            let guard = self.vitals_cache.lock().await;
+            guard.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+        } else {
+            self.collect_all_vitals(&cfg).await
+        };
+
         let (ranked, errors) = self
-            .score_placements(&controllable, cfg.headroom_gb)
+            .score_placements(
+                &controllable,
+                cfg.headroom_gb,
+                model_mem_gb,
+                &node_vitals,
+                cfg.max_host_memory_pct,
+            )
             .await;
 
         // Winner = highest score; ties break by configured order (the first
@@ -730,6 +809,9 @@ impl Controller {
         &self,
         controllable: &[&'a Value],
         headroom_gb: f64,
+        model_mem_gb: f64,
+        node_vitals: &HashMap<String, NodeVitals>,
+        max_host_memory_pct: f64,
     ) -> (Vec<(f64, &'a Value, Option<bool>)>, Vec<String>) {
         let mut ranked = Vec::new();
         let mut errors = Vec::new();
@@ -737,6 +819,7 @@ impl Controller {
             if is_supervised(p) {
                 continue;
             }
+            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
             let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
@@ -752,6 +835,19 @@ impl Controller {
                 let Some(target) = models.iter().find(|m| m.id == model_id) else {
                     continue;
                 };
+                let (fits_host, host_penalty, host_err) = host_memory_assessment(
+                    host,
+                    model_mem_gb,
+                    Some(target.loaded),
+                    node_vitals,
+                    max_host_memory_pct,
+                );
+                if !fits_host {
+                    if let Some(msg) = host_err {
+                        errors.push(msg);
+                    }
+                    continue;
+                }
                 let act = match omlx.activity(&self.client, base).await {
                     Ok(a) => a,
                     Err(e) => {
@@ -778,8 +874,10 @@ impl Controller {
                 } else {
                     0.0
                 };
-                let score =
-                    base_score + warm_bonus - placement_load_penalty(act.active_requests, p);
+                let score = base_score
+                    + warm_bonus
+                    - host_penalty
+                    - placement_load_penalty(act.active_requests, p);
                 ranked.push((score, p, Some(target.loaded)));
                 continue;
             }
@@ -794,15 +892,35 @@ impl Controller {
             if !avail.iter().any(|id| id == model_id) {
                 continue;
             }
+            let is_loaded = adapter
+                .models(&self.client, base)
+                .await
+                .ok()
+                .map(|ms| ms.iter().any(|m| m.id == model_id && m.loaded));
+            let (fits_host, host_penalty, host_err) = host_memory_assessment(
+                host,
+                model_mem_gb,
+                is_loaded,
+                node_vitals,
+                max_host_memory_pct,
+            );
+            if !fits_host {
+                if let Some(msg) = host_err {
+                    errors.push(msg);
+                }
+                continue;
+            }
             let active_reqs = adapter
                 .activity(&self.client, base)
                 .await
                 .map(|a| a.active_requests)
                 .unwrap_or(0);
-            // Idle placements spread-first; busy placements penalized uniformly
-            // across all engines so idle capacity always wins.
-            let score = IDLE_UNOBSERVABLE_SCORE - placement_load_penalty(active_reqs, p);
-            ranked.push((score, p, None));
+            // Idle placements spread-first; busy & stressed hosts penalized uniformly
+            // across all engines so cool, idle capacity always wins.
+            let score = IDLE_UNOBSERVABLE_SCORE
+                - host_penalty
+                - placement_load_penalty(active_reqs, p);
+            ranked.push((score, p, is_loaded));
         }
         (ranked, errors)
     }
@@ -1419,6 +1537,12 @@ impl Controller {
         let mut unloaded: Vec<Value> = Vec::new();
         let now = now_ts();
         let id_map = build_id_map(&cfg.models);
+        let node_vitals = if cfg.hosts.is_empty() {
+            let guard = self.vitals_cache.lock().await;
+            guard.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+        } else {
+            self.collect_all_vitals(&cfg).await
+        };
 
         for model in cfg.models.values() {
             let Some(placements) = model.get("placements").and_then(|v| v.as_array()) else {
@@ -1470,6 +1594,20 @@ impl Controller {
                 if backend != "omlx" {
                     continue;
                 }
+                let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                let host_stressed = node_vitals.get(host).is_some_and(|nv| {
+                    let pct_high = match (nv.mem_used_gb, nv.mem_total_gb) {
+                        (Some(used), Some(total)) if total > 0.0 => {
+                            (used / total) * 100.0 >= cfg.max_host_memory_pct
+                        }
+                        _ => false,
+                    };
+                    let pressure_high = nv
+                        .mem_pressure
+                        .as_deref()
+                        .is_some_and(|p| p != "ok");
+                    pct_high || pressure_high
+                });
 
                 let act = match adapter.activity(&self.client, base).await {
                     Ok(a) => a,
@@ -1485,7 +1623,7 @@ impl Controller {
                 match adapter.models(&self.client, base).await {
                     Ok(ms) => {
                         for m in ms {
-                            if !m.loaded || m.pinned || m.is_default {
+                            if !m.loaded || m.pinned || (m.is_default && !host_stressed) {
                                 continue;
                             }
                             if busy_ids.iter().any(|b| b == &m.id) {
