@@ -1012,3 +1012,67 @@ async fn decision_log_names_the_routing_reason() {
     std::env::remove_var("CUTTLE_DECISION_LOG");
     std::env::remove_var("CUTTLE_STATS_PATH");
 }
+
+/// Issue #40: the floors/header knobs live under `routing.*` in cluster.yaml,
+/// so `routing_config()` must carry them into the router's own config. Without
+/// this the renderer silently drops them and only the hardcoded defaults apply.
+#[test]
+fn routing_knobs_in_cluster_yaml_reach_router_config() {
+    use cuttle::router::routing_config;
+    use cuttle::router::server::RouterConfig;
+    use cuttle::schema::Site;
+
+    let yaml = r#"
+version: 2
+name: knobs-test
+hosts:
+  box:
+    os: linux
+    memory_gb: 64
+    backend:
+      llama_swap: {gateway_url: "http://127.0.0.1:8080/v1"}
+models:
+  m1:
+    placements: [{host: box}]
+    context: 32768
+routing:
+  agentic_floor: heavy
+  context_floor_tokens: 12000
+  tier_header: x-my-tier
+  tiers:
+    trivial: [m1]
+    normal: [m1]
+    heavy: [m1]
+"#;
+    let site =
+        Site::from_value("site.yaml", serde_yaml_ng::from_str(yaml).unwrap()).unwrap();
+    let rendered = routing_config(&site);
+    let cfg = RouterConfig::from_value(&rendered);
+
+    assert_eq!(cfg.agentic_floor.as_deref(), Some("heavy"));
+    assert_eq!(cfg.context_floor_tokens, 12000);
+    assert_eq!(cfg.tier_header, "x-my-tier");
+}
+
+#[tokio::test]
+async fn body_tools_triggers_floor_and_persists_across_stub_continuation() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let turn1 = json!([{"role": "user", "content": "say hi"}]);
+    let hit1 = service
+        .classify_for_request(turn1.as_array().unwrap(), true, None)
+        .await;
+    assert_eq!(hit1.tier, "normal", "top-level tools array floors turn 1");
+    assert!(hit1.reason.contains("tools floor"), "reason: {}", hit1.reason);
+
+    let turn2 = json!([
+        {"role": "user", "content": "say hi"},
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "continue"},
+    ]);
+    let hit2 = service
+        .classify_for_request(turn2.as_array().unwrap(), true, None)
+        .await;
+    assert_eq!(hit2.tier, "normal", "stub continuation preserves floored tier");
+    assert!(hit2.reason.starts_with("sticky"), "reason: {}", hit2.reason);
+}

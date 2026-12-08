@@ -512,8 +512,20 @@ impl RouterService {
         messages: &[Value],
         header_tier: Option<&str>,
     ) -> ClassifyHit {
+        self.classify_for_request(messages, false, header_tier).await
+    }
+
+    /// Issue #40: classify a whole conversation, honoring an explicit tier
+    /// header, sticky-tier continuation stubs, monotonic upward sticky
+    /// upgrades, and agentic/context floors (including top-level `tools`).
+    pub async fn classify_for_request(
+        &self,
+        messages: &[Value],
+        has_body_tools: bool,
+        header_tier: Option<&str>,
+    ) -> ClassifyHit {
+        let cfg = self.config.read().await.clone();
         if let Some(h) = header_tier {
-            let cfg = self.config.read().await.clone();
             if cfg.tier_order.iter().any(|t| t == h) {
                 return ClassifyHit {
                     tier: h.to_string(),
@@ -521,7 +533,7 @@ impl RouterService {
                 };
             }
         }
-        self.classify_for(messages).await
+        self.classify_with_cfg(&cfg, messages, has_body_tools).await
     }
 
     /// Issue #40: classify a whole conversation. A stub last message ("continue")
@@ -530,9 +542,38 @@ impl RouterService {
     /// stored tier is raised but never lowered.
     pub async fn classify_for(&self, messages: &[Value]) -> ClassifyHit {
         let cfg = self.config.read().await.clone();
-        let key = sticky_key(messages);
+        self.classify_with_cfg(&cfg, messages, false).await
+    }
 
-        // Stub continuation: reuse the sticky tier when present.
+    async fn classify_with_cfg(
+        &self,
+        cfg: &RouterConfig,
+        messages: &[Value],
+        has_body_tools: bool,
+    ) -> ClassifyHit {
+        let key = sticky_key(messages);
+        let need_tokens = estimate_tokens(
+            &messages
+                .iter()
+                .map(|m| message_text(m.get("content")))
+                .collect::<Vec<String>>()
+                .join("\n"),
+        ) as usize;
+        let has_tools = has_body_tools
+            || messages.iter().any(|m| {
+                m.get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty())
+                    || m.get("content")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|parts| {
+                            parts.iter().any(|p| {
+                                p.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                            })
+                        })
+            });
+
+        // Stub continuation: reuse the sticky tier when present (floors still apply).
         let last_user = messages
             .iter()
             .rev()
@@ -540,7 +581,15 @@ impl RouterService {
             .map(|m| message_text(m.get("content")))
             .unwrap_or_default();
         if is_stub_message(&last_user) {
-            if let Some((tier, hhmm)) = self.sticky.get(&key) {
+            if let Some((stored, hhmm)) = self.sticky.get(&key) {
+                let (tier, floor_reason) = apply_floors(cfg, need_tokens, has_tools, stored);
+                if let Some(r) = floor_reason {
+                    self.sticky.set(key, tier.clone());
+                    return ClassifyHit {
+                        tier,
+                        reason: format!("sticky, first set {hhmm} ({r})"),
+                    };
+                }
                 return ClassifyHit {
                     tier,
                     reason: format!("sticky, first set {hhmm}"),
@@ -552,26 +601,16 @@ impl RouterService {
         let (tier, _conf) = self.classify(&transcript).await;
 
         // Monotonic upgrade within TTL: keep the higher of stored and fresh.
-        let final_tier = match self.sticky.get(&key) {
-            Some((stored, _)) if tier_rank(&cfg, &tier) < tier_rank(&cfg, &stored) => stored,
-            _ => tier.clone(),
+        let base_tier = match self.sticky.get(&key) {
+            Some((stored, _)) if tier_rank(cfg, &tier) < tier_rank(cfg, &stored) => stored,
+            _ => tier,
         };
-        self.sticky.set(key, final_tier.clone());
 
-        // Floors only raise, never lower (issue #40).
-        let need_tokens = estimate_tokens(
-            &messages
-                .iter()
-                .map(|m| message_text(m.get("content")))
-                .collect::<Vec<String>>()
-                .join("\n"),
-        ) as usize;
-        let has_tools = messages.iter().any(|m| {
-            m.get("tool_calls").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
-        });
-        let (tier, reason) = apply_floors(&cfg, need_tokens, has_tools, final_tier);
+        // Floors only raise, never lower; persist post-floor tier in sticky.
+        let (final_tier, reason) = apply_floors(cfg, need_tokens, has_tools, base_tier);
+        self.sticky.set(key, final_tier.clone());
         ClassifyHit {
-            tier,
+            tier: final_tier,
             reason: match reason {
                 Some(r) => format!("classified ({r})"),
                 None => "classified".to_string(),
@@ -1111,6 +1150,9 @@ fn apply_floors(
     has_tools: bool,
     tier: String,
 ) -> (String, Option<&'static str>) {
+    if matches!(cfg.agentic_floor.as_deref(), Some("off" | "none")) {
+        return (tier, None);
+    }
     let floor_tier = cfg
         .agentic_floor
         .as_deref()
@@ -1583,6 +1625,10 @@ async fn handle_model_request(
         .get(&tier_header)
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
+    let has_body_tools = body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
     let hit = if body_msgs.is_empty() {
         match header_tier {
             Some(h) => st.router.classify_for_with_header(&[], Some(&h)).await,
@@ -1596,7 +1642,7 @@ async fn handle_model_request(
         }
     } else {
         st.router
-            .classify_for_with_header(body_msgs, header_tier.as_deref())
+            .classify_for_request(body_msgs, has_body_tools, header_tier.as_deref())
             .await
     };
     let tier = hit.tier;
