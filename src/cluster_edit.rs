@@ -505,10 +505,11 @@ pub fn set_local_only(path: &Path, enabled: bool) -> Result<Change> {
         .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
     let gateway = map_entry(root, "gateway")?;
     gateway.insert(Value::from("local_only"), Value::Bool(enabled));
-    commit(
+    commit_with_preflight(
         path,
         raw,
         format!("local-only {}", if enabled { "on" } else { "off" }),
+        false,
     )
 }
 
