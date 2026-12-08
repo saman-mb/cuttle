@@ -727,3 +727,74 @@ async fn omlx_ensure_loaded_anywhere_is_a_fast_no_op() {
     assert!(st1.lock().unwrap().loads.is_empty(), "already loaded");
     assert!(st2.lock().unwrap().loads.is_empty(), "no churn elsewhere");
 }
+
+#[tokio::test]
+async fn ensure_prefers_idle_placement_over_loaded_busy_omlx() {
+    // Mock omlx: model loaded, 90% used (soft 95, max 100) → busy.
+    // Mock llama_swap: model available, not loaded → idle.
+    // ensure("m", None, false) must return the llama_swap host, not omlx.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": true, "actual_size": gib(100)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 100,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+}
