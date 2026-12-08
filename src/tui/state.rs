@@ -140,6 +140,7 @@ pub struct ViewState {
     pub cluster_vitals: ClusterVitals,
     pub idle_minutes: f64,
     pub headroom_gb: f64,
+    pub local_only: bool,
     pub error: Option<String>,
 }
 
@@ -193,6 +194,10 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
         .get("headroom_gb")
         .and_then(|v| v.as_f64())
         .unwrap_or(8.0);
+    let local_only = router_health
+        .get("local_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let mut backends = Vec::new();
     let mut backend_lookup: HashMap<String, BackendRow> = HashMap::new();
@@ -320,7 +325,11 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
                     host: "cloud".to_string(),
                     placement_kind: "cloud".to_string(),
                     is_loaded: false,
-                    backend_state: "cloud".to_string(),
+                    backend_state: if local_only {
+                        "disabled".to_string()
+                    } else {
+                        "cloud".to_string()
+                    },
                     model_id: name.clone(),
                     manual: false,
                     telemetry: ModelTelemetry::default(),
@@ -479,6 +488,7 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
         cluster_vitals,
         idle_minutes,
         headroom_gb: configured_headroom,
+        local_only,
         error,
     }
 }

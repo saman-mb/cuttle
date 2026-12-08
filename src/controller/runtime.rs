@@ -113,6 +113,29 @@ fn now_ts() -> f64 {
 /// headroom), so an idle, unobservable placement always beats a healthy,
 /// busy omlx placement regardless of the omlx headroom formula.
 const IDLE_UNOBSERVABLE_SCORE: f64 = 2_000_000_000_000.0; // 2 TB
+/// Per-request penalty applied to any placement with active/in-flight requests
+/// so idle healthy placements always outrank busy ones, regardless of engine.
+const BUSY_REQUEST_PENALTY: f64 = 10_000_000_000_000.0; // 10 TB
+/// Additional penalty when `active_requests >= max_parallel`.
+const SATURATED_PENALTY: f64 = 20_000_000_000_000.0; // 20 TB
+/// Modest tie-breaker bonus for an already-loaded, idle placement.
+const LOADED_IDLE_BONUS: f64 = 1_000_000_000.0; // 1 GB
+
+fn placement_load_penalty(active_requests: u64, placement: &Value) -> f64 {
+    if active_requests == 0 {
+        return 0.0;
+    }
+    let max_parallel = placement
+        .get("max_parallel")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .max(1);
+    let mut penalty = (active_requests as f64) * BUSY_REQUEST_PENALTY;
+    if active_requests >= max_parallel {
+        penalty += SATURATED_PENALTY;
+    }
+    penalty
+}
 
 fn is_supervised(placement: &Value) -> bool {
     placement.get("kind").and_then(|v| v.as_str()) == Some("supervised")
@@ -741,15 +764,22 @@ impl Controller {
                 } else {
                     act.max_bytes
                 };
-                if ceiling == 0 {
-                    ranked.push((0.0, p, Some(target.loaded)));
-                    continue;
-                }
-                let needed = target.size_bytes + (headroom_gb * 1024_f64.powi(3)) as u64;
-                if act.used_bytes.saturating_add(needed) > ceiling {
-                    continue; // eviction risk — leave this host serving
-                }
-                let score = ceiling.saturating_sub(act.used_bytes) as f64;
+                let base_score = if ceiling == 0 {
+                    0.0
+                } else {
+                    let needed = target.size_bytes + (headroom_gb * 1024_f64.powi(3)) as u64;
+                    if act.used_bytes.saturating_add(needed) > ceiling {
+                        continue; // eviction risk — leave this host serving
+                    }
+                    ceiling.saturating_sub(act.used_bytes) as f64
+                };
+                let warm_bonus = if target.loaded && act.active_requests == 0 {
+                    LOADED_IDLE_BONUS
+                } else {
+                    0.0
+                };
+                let score =
+                    base_score + warm_bonus - placement_load_penalty(act.active_requests, p);
                 ranked.push((score, p, Some(target.loaded)));
                 continue;
             }
@@ -764,9 +794,15 @@ impl Controller {
             if !avail.iter().any(|id| id == model_id) {
                 continue;
             }
-            // Unobservable backend — idle placements spread-first; score
-            // deliberately exceeds any realistic omlx headroom.
-            ranked.push((IDLE_UNOBSERVABLE_SCORE, p, None));
+            let active_reqs = adapter
+                .activity(&self.client, base)
+                .await
+                .map(|a| a.active_requests)
+                .unwrap_or(0);
+            // Idle placements spread-first; busy placements penalized uniformly
+            // across all engines so idle capacity always wins.
+            let score = IDLE_UNOBSERVABLE_SCORE - placement_load_penalty(active_reqs, p);
+            ranked.push((score, p, None));
         }
         (ranked, errors)
     }

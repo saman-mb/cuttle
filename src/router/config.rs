@@ -232,6 +232,7 @@ pub fn routing_config(site: &Site) -> Value {
     let mut model_hosts = Map::new();
     let mut contexts = Map::new();
     let mut cloud_models: Vec<Value> = Vec::new();
+    let mut free_models: Vec<Value> = Vec::new();
     let local_only = site
         .gateway_map()
         .and_then(|g| g.get("local_only"))
@@ -248,6 +249,13 @@ pub fn routing_config(site: &Site) -> Value {
                 .unwrap_or(false);
             if cloud {
                 cloud_models.push(Value::String(model_name.to_string()));
+            }
+            let free = mv
+                .get(YamlValue::from("free"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if free {
+                free_models.push(Value::String(model_name.to_string()));
             }
             let host = mv
                 .get(YamlValue::from("placements"))
@@ -315,6 +323,7 @@ pub fn routing_config(site: &Site) -> Value {
         "contexts": Value::Object(contexts),
         "local_only": Value::Bool(local_only),
         "cloud_models": Value::Array(cloud_models),
+        "free_models": Value::Array(free_models),
         "routing": Value::Object(tuning),
     })
 }

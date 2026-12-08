@@ -56,6 +56,7 @@ pub struct RouterConfig {
     /// Local-only mode: cloud deployments are not rendered and never routed.
     pub local_only: bool,
     pub cloud_models: std::collections::HashSet<String>,
+    pub free_models: std::collections::HashSet<String>,
     /// Placement hosts per model, in declaration order. The first host is the
     /// plain deployment name; later hosts are `model@host` aliases.
     pub model_hosts: HashMap<String, Vec<String>>,
@@ -217,6 +218,15 @@ impl RouterConfig {
                 .unwrap_or(false),
             cloud_models: v
                 .get("cloud_models")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            free_models: v
+                .get("free_models")
                 .and_then(|x| x.as_array())
                 .map(|arr| {
                     arr.iter()
@@ -406,17 +416,8 @@ impl RouterService {
     }
 
     async fn classify_structured(&self, cfg: &RouterConfig, prompt: &str) -> Option<(String, f64)> {
-        let mut lines: Vec<String> = cfg
-            .criteria
-            .iter()
-            .map(|(tier, desc)| format!("- {tier}: {desc}"))
-            .collect();
-        lines.sort();
-        let criteria_text = lines.join("\n");
+        let instruction = build_classifier_instruction(cfg);
         let snippet: String = prompt.chars().take(1600).collect();
-        let instruction = format!(
-            "Classify the user request into exactly one tier. Pick the smallest tier that can handle it fully.\nCriteria:\n{criteria_text}\nRespond with JSON only: {{\"tier\": \"<tier name>\", \"confidence\": <number 0..1>}}"
-        );
         let url = format!("{}/chat/completions", cfg.decisioning_url);
         let key = self.decisioning_key().await;
 
@@ -1049,6 +1050,7 @@ impl RouterService {
             "classifier": classifier,
             "decisioning": dec,
             "decisioning_state": dec,
+            "local_only": cfg.local_only,
             "tiers": cfg.tier_order,
         })
     }
@@ -1058,6 +1060,55 @@ impl RouterService {
 /// heavier tiers. Under local-only, cloud members are never candidates and the
 /// walk continues *down* the tier order so a cloud-only tier degrades to the
 /// best local model instead of failing.
+/// Build the `auto` decisioning prompt with criteria + live active tier->model inventory.
+pub fn build_classifier_instruction(cfg: &RouterConfig) -> String {
+    let mut lines: Vec<String> = cfg
+        .criteria
+        .iter()
+        .map(|(tier, desc)| format!("- {tier}: {desc}"))
+        .collect();
+    lines.sort();
+    let criteria_text = lines.join("\n");
+
+    let mut inv_lines: Vec<String> = Vec::new();
+    for tier in &cfg.tier_order {
+        let Some(members) = cfg.tiers.get(tier) else {
+            continue;
+        };
+        let active: Vec<String> = members
+            .iter()
+            .filter(|m| !(cfg.local_only && cfg.cloud_models.contains(*m)))
+            .map(|m| {
+                let is_cloud = cfg.cloud_models.contains(m);
+                let is_free = cfg.free_models.contains(m);
+                match (is_cloud, is_free) {
+                    (true, true) => format!("{m} [cloud,free]"),
+                    (true, false) => format!("{m} [cloud]"),
+                    (false, true) => format!("{m} [free]"),
+                    (false, false) => m.clone(),
+                }
+            })
+            .collect();
+        if !active.is_empty() {
+            inv_lines.push(format!("- {tier}: {}", active.join(", ")));
+        }
+    }
+    let mode_line = if cfg.local_only {
+        "Mode: local-only (cloud disabled)"
+    } else {
+        "Mode: hybrid (local + cloud)"
+    };
+    let inventory_block = if inv_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{mode_line}\nActive cluster tiers:\n{}", inv_lines.join("\n"))
+    };
+
+    format!(
+        "Classify the user request into exactly one tier. Pick the smallest tier that can handle it fully.\nCriteria:\n{criteria_text}{inventory_block}\nRespond with JSON only: {{\"tier\": \"<tier name>\", \"confidence\": <number 0..1>}}"
+    )
+}
+
 pub fn tier_candidates(cfg: &RouterConfig, tier: &str, need_tokens: u64) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let idx = cfg.tier_order.iter().position(|t| t == tier).unwrap_or(0);
@@ -1069,15 +1120,26 @@ pub fn tier_candidates(cfg: &RouterConfig, tier: &str, need_tokens: u64) -> Vec<
         need_tokens: u64,
     ) {
         if let Some(members) = cfg.tiers.get(tier) {
-            for model in members {
-                if cfg.local_only && cfg.cloud_models.contains(model) {
-                    continue;
-                }
-                if !model_fits(&cfg.contexts, model, need_tokens) {
-                    continue;
-                }
-                if !out.contains(model) {
-                    out.push(model.clone());
+            // Two passes preserve declaration order while preferring local / free
+            // candidates ahead of paid cloud models to conserve tokens/quota.
+            let eligible: Vec<&String> = members
+                .iter()
+                .filter(|model| {
+                    !(cfg.local_only && cfg.cloud_models.contains(*model))
+                        && model_fits(&cfg.contexts, model, need_tokens)
+                })
+                .collect();
+            for model in eligible
+                .iter()
+                .filter(|m| !cfg.cloud_models.contains(**m) || cfg.free_models.contains(**m))
+                .chain(
+                    eligible
+                        .iter()
+                        .filter(|m| cfg.cloud_models.contains(**m) && !cfg.free_models.contains(**m)),
+                )
+            {
+                if !out.contains(*model) {
+                    out.push((*model).clone());
                 }
             }
         }

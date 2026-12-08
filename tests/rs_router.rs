@@ -1076,3 +1076,44 @@ async fn body_tools_triggers_floor_and_persists_across_stub_continuation() {
     assert_eq!(hit2.tier, "normal", "stub continuation preserves floored tier");
     assert!(hit2.reason.starts_with("sticky"), "reason: {}", hit2.reason);
 }
+
+#[test]
+fn classifier_instruction_includes_live_inventory_and_prefers_free_cloud() {
+    use cuttle::router::server::{
+        build_classifier_instruction, tier_candidates, RouterConfig,
+    };
+    let mut cfg = RouterConfig::from_value(&json!({
+        "tier_order": ["trivial", "normal", "extreme"],
+        "tiers": {
+            "trivial": ["nori-0.6b"],
+            "normal": ["bonsai-27b"],
+            "extreme": ["cloud-grok-paid", "cloud-deepseek-free"]
+        },
+        "criteria": {
+            "trivial": "tiny tasks",
+            "normal": "coding",
+            "extreme": "frontier"
+        },
+        "default_tier": "normal",
+        "local_only": false,
+        "cloud_models": ["cloud-grok-paid", "cloud-deepseek-free"],
+        "free_models": ["cloud-deepseek-free"],
+        "contexts": {}
+    }));
+    let instr = build_classifier_instruction(&cfg);
+    assert!(instr.contains("nori-0.6b"), "{instr}");
+    assert!(instr.contains("bonsai-27b"), "{instr}");
+    assert!(instr.contains("cloud-deepseek-free [cloud,free]"), "{instr}");
+    assert!(instr.contains("Mode: hybrid"), "{instr}");
+
+    // Free cloud model beats paid cloud model within the same tier
+    let cands = tier_candidates(&cfg, "extreme", 100);
+    assert_eq!(cands, vec!["cloud-deepseek-free", "cloud-grok-paid"]);
+
+    // In local_only mode, cloud models vanish from both inventory and candidates
+    cfg.local_only = true;
+    let local_instr = build_classifier_instruction(&cfg);
+    assert!(local_instr.contains("Mode: local-only (cloud disabled)"), "{local_instr}");
+    assert!(!local_instr.contains("cloud-grok-paid"), "{local_instr}");
+    assert!(!local_instr.contains("cloud-deepseek-free"), "{local_instr}");
+}

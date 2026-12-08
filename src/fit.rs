@@ -2355,6 +2355,121 @@ pub struct PreflightReport {
     pub ok: bool,
 }
 
+/// Estimate KV-cache GB directly from a HuggingFace/MLX `config.json`,
+/// handling MLA (`kv_lora_rank`) and hybrid architectures (`layer_types` with
+/// `linear_attention` / SSM layers that do not allocate per-token KV).
+pub fn estimate_kv_cache_gb_from_config(config_path: &Path, ctx: u32) -> Option<f64> {
+    if ctx == 0 {
+        return Some(0.0);
+    }
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let cfg = root.get("text_config").unwrap_or(&root);
+
+    let layer_types = cfg.get("layer_types").and_then(|v| v.as_array());
+    let total_layers = cfg
+        .get("num_hidden_layers")
+        .and_then(|v| v.as_u64())
+        .or_else(|| layer_types.map(|arr| arr.len() as u64))?;
+
+    let kv_layers = if let Some(lt) = layer_types.filter(|a| !a.is_empty()) {
+        lt.iter()
+            .filter(|entry| {
+                let Some(s) = entry.as_str() else {
+                    return true;
+                };
+                let lower = s.to_ascii_lowercase();
+                !matches!(
+                    lower.as_str(),
+                    "linear_attention" | "mamba" | "mamba2" | "ssm" | "conv" | "gated_deltanet" | "rwkv"
+                )
+            })
+            .count() as u64
+    } else {
+        total_layers
+    };
+
+    if kv_layers == 0 {
+        return Some(0.0);
+    }
+
+    let bytes_per_token: f64 = if let Some(kv_lora_rank) = cfg
+        .get("kv_lora_rank")
+        .and_then(|v| v.as_u64())
+        .filter(|&r| r > 0)
+    {
+        let rope_dim = cfg
+            .get("qk_rope_head_dim")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        // MLA caches compressed latent KV + decoupled RoPE key in fp16/bf16 (2 bytes).
+        (kv_layers as f64) * ((kv_lora_rank + rope_dim) as f64) * 2.0
+    } else {
+        let kv_heads = cfg.get("num_key_value_heads").and_then(|v| v.as_u64())?;
+        let head_dim = cfg
+            .get("head_dim")
+            .and_then(|v| v.as_u64())
+            .filter(|&d| d > 0)
+            .or_else(|| {
+                let hidden = cfg.get("hidden_size").and_then(|v| v.as_u64())?;
+                let heads = cfg.get("num_attention_heads").and_then(|v| v.as_u64())?;
+                hidden.checked_div(heads).filter(|&d| d > 0)
+            })?;
+        2.0 * (kv_layers as f64) * (kv_heads as f64) * (head_dim as f64) * 2.0
+    };
+
+    Some((bytes_per_token * f64::from(ctx)) / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn find_placement_config_json(
+    site: &Site,
+    placement: &serde_yaml_ng::Mapping,
+    backend: &str,
+    model_id: &str,
+) -> Option<PathBuf> {
+    if let Some(mf) = placement
+        .get(YamlValue::from("model_file"))
+        .and_then(|v| v.as_str())
+    {
+        if let Some(parent) = Path::new(mf).parent() {
+            let candidate = parent.join("config.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let host_name = placement
+        .get(YamlValue::from("host"))
+        .and_then(|v| v.as_str());
+    if let Some(hname) = host_name {
+        if let Some(models_dir) = site
+            .hosts_map()
+            .and_then(|hm| hm.get(YamlValue::from(hname)))
+            .and_then(|h| h.get(YamlValue::from("backends")))
+            .and_then(|b| b.get(YamlValue::from(backend)))
+            .and_then(|bc| bc.get(YamlValue::from("models_dir")))
+            .and_then(|v| v.as_str())
+        {
+            let candidate = Path::new(models_dir).join(model_id).join("config.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        for rel in [".omlx/models", ".lmstudio/models"] {
+            let candidate = home_path.join(rel).join(model_id).join("config.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Estimate KV-cache GB for a model at `ctx` tokens using `llmfit-core` when
 /// the model resolves in the catalog, or a conservative GQA fallback when absent.
 pub fn estimate_kv_cache_gb_for(
@@ -2539,21 +2654,34 @@ pub fn preflight_check_site_with_catalog(
                 let kv_gb = if explicit_ctx.is_some() {
                     // Additional KV cache beyond the baseline 8k window included in
                     // `memory_gb` when context is explicitly declared.
-                    let at_ctx = estimate_kv_cache_gb_for(model_id, declared_mem, ctx, catalog)
-                        .max(estimate_kv_cache_gb_for(mname, declared_mem, ctx, catalog));
-                    let at_base = estimate_kv_cache_gb_for(
-                        model_id,
-                        declared_mem,
-                        DEFAULT_PLACEMENT_CONTEXT,
-                        catalog,
-                    )
-                    .max(estimate_kv_cache_gb_for(
-                        mname,
-                        declared_mem,
-                        DEFAULT_PLACEMENT_CONTEXT,
-                        catalog,
-                    ));
-                    (at_ctx - at_base).max(0.0)
+                    if let Some((at_ctx, at_base)) =
+                        find_placement_config_json(site, p, backend, model_id).and_then(|cfg_path| {
+                            let c1 = estimate_kv_cache_gb_from_config(&cfg_path, ctx)?;
+                            let c0 = estimate_kv_cache_gb_from_config(
+                                &cfg_path,
+                                DEFAULT_PLACEMENT_CONTEXT,
+                            )?;
+                            Some((c1, c0))
+                        })
+                    {
+                        (at_ctx - at_base).max(0.0)
+                    } else {
+                        let at_ctx = estimate_kv_cache_gb_for(model_id, declared_mem, ctx, catalog)
+                            .max(estimate_kv_cache_gb_for(mname, declared_mem, ctx, catalog));
+                        let at_base = estimate_kv_cache_gb_for(
+                            model_id,
+                            declared_mem,
+                            DEFAULT_PLACEMENT_CONTEXT,
+                            catalog,
+                        )
+                        .max(estimate_kv_cache_gb_for(
+                            mname,
+                            declared_mem,
+                            DEFAULT_PLACEMENT_CONTEXT,
+                            catalog,
+                        ));
+                        (at_ctx - at_base).max(0.0)
+                    }
                 } else {
                     0.0
                 };
@@ -4167,5 +4295,36 @@ routing:
             "{studio_meas:?}"
         );
         assert!(studio_meas.summary.contains("measured, n=4"));
+    }
+
+    #[test]
+    fn config_json_mla_hybrid_kv_estimate_avoids_gqa_overestimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let cfg = serde_json::json!({
+            "text_config": {
+                "num_hidden_layers": 45,
+                "kv_lora_rank": 512,
+                "qk_rope_head_dim": 0,
+                "layer_types": [
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention",
+                    "linear_attention"
+                ]
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+        // 11 DSA layers * 512 * 2 bytes = 11264 B/tok -> at 262144 ctx = 2.75 GB
+        let kv_256k = estimate_kv_cache_gb_from_config(&cfg_path, 262_144).unwrap();
+        assert!(kv_256k > 2.5 && kv_256k < 3.0, "got {kv_256k}");
     }
 }

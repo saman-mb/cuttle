@@ -89,6 +89,18 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "open gateway OpenAPI /docs in your browser",
     },
     CommandDef {
+        name: "local-toggle",
+        description: "toggle local-only mode (disable/enable cloud) [O]",
+    },
+    CommandDef {
+        name: "local-on",
+        description: "enable local-only mode (disable cloud models)",
+    },
+    CommandDef {
+        name: "local-off",
+        description: "disable local-only mode (enable cloud models)",
+    },
+    CommandDef {
         name: "help",
         description: "show keyboard & mouse shortcuts",
     },

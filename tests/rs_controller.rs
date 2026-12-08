@@ -1259,3 +1259,65 @@ async fn pass3_reaches_supervised_when_first_controllable_is_omlx() {
         "the unreachable omlx must never be touched"
     );
 }
+
+#[tokio::test]
+async fn idle_host_beats_busy_host_with_more_free_ram() {
+    let busy_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (StatusCode::OK, json!({"models": [{"id": "m", "loaded": true, "size_bytes": 1000}]})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "memory_pressure": {"soft_bytes": 250_000_000_000u64, "used_bytes": 50_000_000_000u64},
+                    "active_models": {"total_active_requests": 1, "models": [{"id": "m", "active_requests": 1}]}
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy_st.clone()).await;
+
+    let idle_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (StatusCode::OK, json!({"models": [{"id": "m", "loaded": true, "size_bytes": 1000}]})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "memory_pressure": {"soft_bytes": 120_000_000_000u64, "used_bytes": 70_000_000_000u64},
+                    "active_models": {"total_active_requests": 0, "models": []}
+                }),
+            ),
+        );
+    }
+    let idle_base = start_mock(idle_st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [
+                    {"host": "busy-host", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle-host", "backend": "omlx", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 500},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle-host", "{body}");
+}
