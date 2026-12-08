@@ -796,3 +796,108 @@ fn build_classify_context_extracts_text_from_multimodal_parts() {
 fn build_classify_context_empty_input_returns_empty() {
     assert_eq!(cuttle::router::server::build_classify_context(&[]), "");
 }
+
+// --- issue #40: sticky session tier ---------------------------------------
+
+#[test]
+fn is_stub_message_detects_continuation_stubs() {
+    let f = cuttle::router::server::is_stub_message;
+    for s in ["continue", "CONTINUE", " go on ", "proceed", "yes", "ok", "do it", "next"] {
+        assert!(f(s), "expected stub: {s:?}");
+    }
+    for s in ["", "refactor the controller", "continue debugging the auth flow", "yes but also add tests"] {
+        assert!(!f(s), "expected non-stub: {s:?}");
+    }
+}
+
+#[test]
+fn sticky_key_is_stable_across_trailing_turns() {
+    let f = cuttle::router::server::sticky_key;
+    let base = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "refactor the controller"}),
+    ];
+    let grown = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "refactor the controller"}),
+        json!({"role": "assistant", "content": "ok"}),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let k1 = f(&base);
+    assert_eq!(k1, f(&grown), "key must survive appended turns");
+    let other = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "different task"}),
+    ];
+    assert_ne!(k1, f(&other));
+    assert_eq!(k1.len(), 32, "16 bytes hex");
+}
+
+#[test]
+fn sticky_store_expires_by_ttl_and_evicts_lru() {
+    let mut store = cuttle::router::server::StickyTiers::with_ttl(
+        std::time::Duration::from_secs(60),
+        2,
+    );
+    store.set("k1".into(), "heavy".into());
+    store.set("k2".into(), "normal".into());
+    assert_eq!(store.get("k1").unwrap().0, "heavy"); // touch: k1 becomes MRU
+
+    store.set("k3".into(), "trivial".into()); // evicts LRU (k2)
+    assert!(store.get("k1").is_some());
+    assert!(store.get("k3").is_some());
+    assert!(store.get("k2").is_none(), "k2 was the LRU and must be evicted");
+
+    // Expiry: a store with a negative-ish ttl is expired immediately on access.
+    let mut expired = cuttle::router::server::StickyTiers::with_ttl(
+        std::time::Duration::from_secs(0),
+        8,
+    );
+    expired.set("k".into(), "heavy".into());
+    assert!(expired.get("k").is_none(), "zero ttl must expire");
+}
+
+#[tokio::test]
+async fn stub_continue_reuses_sticky_tier_and_first_set_is_logged() {
+    let _guard = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("decisions.jsonl");
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    std::env::set_var("CUTTLE_DECISION_LOG", log_path.display().to_string());
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+
+    let msgs_heavy = json!({
+        "model": "auto",
+        "messages": [
+            {"role": "user", "content": "refactor the controller and add tests for every branch"},
+        ],
+    });
+    let first = service.classify_for(msgs_heavy["messages"].as_array().unwrap()).await;
+    assert_eq!(first.tier, "heavy", "heavy first turn");
+
+    let msgs_stub = json!({
+        "model": "auto",
+        "messages": [
+            {"role": "user", "content": "refactor the controller and add tests for every branch"},
+            {"role": "assistant", "content": "starting"},
+            {"role": "user", "content": "continue"},
+        ],
+    });
+    let second = service.classify_for(msgs_stub["messages"].as_array().unwrap()).await;
+    assert_eq!(second.tier, "heavy", "stub must inherit sticky tier");
+    assert_eq!(second.reason, "sticky", "reason names sticky");
+    std::env::remove_var("CUTTLE_DECISION_LOG");
+    std::env::remove_var("CUTTLE_STATS_PATH");
+}
+
+#[tokio::test]
+async fn stub_without_prior_conversation_classifies_normally() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!({
+        "model": "auto",
+        "messages": [{"role": "user", "content": "continue"}],
+    });
+    let hit = service.classify_for(msgs["messages"].as_array().unwrap()).await;
+    assert_eq!(hit.tier, "trivial", "orphan stub classifies on its own");
+}

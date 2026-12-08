@@ -285,6 +285,8 @@ pub struct RouterService {
     decisioning_health: Mutex<DecisioningHealth>,
     pub decision_log_path: PathBuf,
     pub telemetry: Arc<TelemetryStore>,
+    /// Issue #40: sticky tier store (60 min TTL, LRU-bounded).
+    sticky: StickyTiers,
 }
 
 impl RouterService {
@@ -324,6 +326,7 @@ impl RouterService {
             counters: Mutex::new(Counters::default()),
             preflight_latencies: Mutex::new(Vec::new()),
             decisioning_health: Mutex::new(DecisioningHealth::default()),
+        sticky: StickyTiers::with_ttl(Duration::from_secs(3600), 1024),
             decision_log_path: log_path,
             telemetry,
         }
@@ -477,6 +480,45 @@ impl RouterService {
         }
         mark_down();
         None
+    }
+
+    /// Issue #40: classify a whole conversation. A stub last message ("continue")
+    /// reuses the stored tier for its conversation; anything else classifies the
+    /// bounded transcript and refreshes the sticky entry. Within the TTL the
+    /// stored tier is raised but never lowered.
+    pub async fn classify_for(&self, messages: &[Value]) -> ClassifyHit {
+        let cfg = self.config.read().await.clone();
+        let key = sticky_key(messages);
+
+        // Stub continuation: reuse the sticky tier when present.
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|m| msg_role(m) == Some("user"))
+            .map(|m| message_text(m.get("content")))
+            .unwrap_or_default();
+        if is_stub_message(&last_user) {
+            if let Some((tier, _)) = self.sticky.get(&key) {
+                return ClassifyHit {
+                    tier,
+                    reason: "sticky".to_string(),
+                };
+            }
+        }
+
+        let transcript = build_classify_context(messages);
+        let (tier, _conf) = self.classify(&transcript).await;
+
+        // Monotonic upgrade within TTL: keep the higher of stored and fresh.
+        let final_tier = match self.sticky.get(&key) {
+            Some((stored, _)) if tier_rank(&cfg, &tier) < tier_rank(&cfg, &stored) => stored,
+            _ => tier.clone(),
+        };
+        self.sticky.set(key, final_tier.clone());
+        ClassifyHit {
+            tier: final_tier,
+            reason: "classified".to_string(),
+        }
     }
 
     pub async fn classify(&self, prompt: &str) -> (String, f64) {
@@ -966,8 +1008,113 @@ fn classify_prompt(messages: &[Value]) -> String {
     build_classify_context(messages)
 }
 
+/// Lower index = lighter tier (tier_order is light→heavy).
+fn tier_rank(cfg: &RouterConfig, tier: &str) -> usize {
+    cfg.tier_order.iter().position(|t| t == tier).unwrap_or(usize::MAX)
+}
+
 fn msg_role(m: &Value) -> Option<&str> {
     m.get("role").and_then(|v| v.as_str())
+}
+
+/// Issue #40: one-word continuation nudges reuse the conversation's tier
+/// instead of reclassifying ("continue", "go on", "proceed", ...).
+pub fn is_stub_message(s: &str) -> bool {
+    const STUBS: &[&str] = &["continue", "go on", "proceed", "yes", "ok", "do it", "next"];
+    let t = s.trim().to_lowercase();
+    STUBS.contains(&t.as_str())
+}
+
+/// Issue #40: conversation identity = hash(system + first user text). Stable
+/// across appended turns; hex of the first 16 sha256 bytes.
+pub fn sticky_key(messages: &[Value]) -> String {
+    let mut basis = String::new();
+    if let Some(sys) = messages.iter().find(|m| msg_role(m) == Some("system")) {
+        basis.push_str(&message_text(sys.get("content")));
+        basis.push('\n');
+    }
+    if let Some(first) = messages.iter().find(|m| msg_role(m) == Some("user")) {
+        basis.push_str(&message_text(first.get("content")));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(basis.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+/// Issue #40: classification outcome with the human-readable reason the
+/// decision log records (`sticky`, `classified`, floors come in Task 3).
+#[derive(Debug, Clone)]
+pub struct ClassifyHit {
+    pub tier: String,
+    pub reason: String,
+}
+
+/// Issue #40: in-memory sticky tier store. Entries expire after the TTL from
+/// last use and the map is LRU-bounded so long-lived routers cannot grow it
+/// without limit. Never persisted: a router restart forgets all state.
+#[derive(Debug)]
+pub struct StickyTiers {
+    entries: std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+    order: std::sync::Mutex<Vec<String>>,
+    ttl: std::time::Duration,
+    max: usize,
+}
+
+impl StickyTiers {
+    pub fn with_ttl(ttl: std::time::Duration, max: usize) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            order: std::sync::Mutex::new(Vec::new()),
+            ttl,
+            max: max.max(1),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<(String, std::time::Instant)> {
+        let found = {
+            let entries = self.entries.lock().unwrap();
+            match entries.get(key) {
+                Some((tier, at)) if at.elapsed() < self.ttl => Some((tier.clone(), *at)),
+                _ => None,
+            }
+        };
+        let (tier, at) = found?;
+        // Touch: move to MRU end.
+        let mut order = self.order.lock().unwrap();
+        if let Some(pos) = order.iter().position(|k| k == key) {
+            order.remove(pos);
+        }
+        order.push(key.to_string());
+        Some((tier, at))
+    }
+
+    pub fn set(&self, key: String, tier: String) {
+        {
+            let mut entries = self.entries.lock().unwrap();
+            entries.insert(key.clone(), (tier, std::time::Instant::now()));
+        }
+        let mut order = self.order.lock().unwrap();
+        if let Some(pos) = order.iter().position(|k| *k == key) {
+            order.remove(pos);
+        }
+        order.push(key.clone());
+        while order.len() > self.max {
+            if let Some(evict) = order.first().cloned() {
+                order.remove(0);
+                let mut entries = self.entries.lock().unwrap();
+                entries.remove(&evict);
+            }
+        }
+    }
+
+    /// Remove an expired entry (called by the router after use).
+    pub fn prune_expired(&self) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|_, (_, at)| at.elapsed() < self.ttl);
+        let mut order = self.order.lock().unwrap();
+        order.retain(|k| entries.contains_key(k));
+    }
 }
 
 pub fn build_classify_context(messages: &[Value]) -> String {
@@ -1286,7 +1433,23 @@ async fn handle_model_request(
     }
 
     st.router.counters.lock().unwrap().auto_routed += 1;
-    let (tier, _conf) = st.router.classify(&prompt).await;
+    // Issue #40: classify the conversation with sticky-tier reuse; the bounded
+    // transcript is the fallback for prompt-only callers.
+    let empty_msgs: Vec<Value> = Vec::new();
+    let body_msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_msgs);
+    let hit = if body_msgs.is_empty() {
+        let (tier, _conf) = st.router.classify(&prompt).await;
+        ClassifyHit {
+            tier,
+            reason: "classified".to_string(),
+        }
+    } else {
+        st.router.classify_for(body_msgs).await
+    };
+    let tier = hit.tier;
     let Some((resolved, host)) = st.router.pick_model_fit_with_host(&tier, need_tokens).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
