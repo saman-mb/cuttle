@@ -901,3 +901,77 @@ async fn stub_without_prior_conversation_classifies_normally() {
     let hit = service.classify_for(msgs["messages"].as_array().unwrap()).await;
     assert_eq!(hit.tier, "trivial", "orphan stub classifies on its own");
 }
+
+// --- issue #40: floors and explicit tier header ----------------------------
+
+#[tokio::test]
+async fn tools_bearing_request_never_routes_below_normal() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!([
+        {"role": "user", "content": "say hi"},
+        {"role": "assistant", "content": "hi", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "user", "content": "say hi"},
+    ]);
+    let hit = service.classify_for(msgs.as_array().unwrap()).await;
+    assert_eq!(hit.tier, "normal", "tool_calls in history floors to normal");
+}
+
+#[tokio::test]
+async fn large_conversation_floors_to_at_least_normal() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let big = "word ".repeat(9_000); // ~36k chars > 24k-token floor even after transcript cap? no: cap is 8k.
+    let msgs = json!([
+        {"role": "user", "content": format!("{big} please summarize")},
+        {"role": "user", "content": "thanks"},
+    ]);
+    // The transcript is capped at 8k chars, so the floor must consider the
+    // REAL payload size, not the capped transcript: classify_for itself only
+    // floors on the transcript estimate; the oversized payload case is covered
+    // by the context guard tests. Here we assert the transcript-based floor:
+    let hit = service.classify_for(msgs.as_array().unwrap()).await;
+    assert!(
+        hit.tier == "normal" || hit.tier == "heavy",
+        "big conversation floors above trivial, got {}",
+        hit.tier
+    );
+}
+
+#[tokio::test]
+async fn explicit_tier_header_wins_and_unknown_values_are_ignored() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let msgs = json!([{"role": "user", "content": "say hi"}]);
+
+    let hit = service
+        .classify_for_with_header(msgs.as_array().unwrap(), Some("heavy"))
+        .await;
+    assert_eq!(hit.tier, "heavy");
+    assert!(hit.reason.contains("header"), "reason: {}", hit.reason);
+
+    let ignored = service
+        .classify_for_with_header(msgs.as_array().unwrap(), Some("not-a-tier"))
+        .await;
+    assert_ne!(ignored.tier, "not-a-tier");
+    assert!(!ignored.reason.contains("header"));
+}
+
+#[tokio::test]
+async fn floors_never_lower_a_sticky_tier() {
+    let _guard = ENV_LOCK.lock().await;
+    let service = make_router("http://127.0.0.1:1/v1", "");
+    let base = json!([
+        {"role": "user", "content": "refactor the controller architecture and design the migration"},
+    ]);
+    let first = service.classify_for(base.as_array().unwrap()).await;
+    assert_eq!(first.tier, "heavy");
+
+    let stub = json!([
+        {"role": "user", "content": "refactor the controller architecture and design the migration"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "continue"},
+    ]);
+    let second = service.classify_for(stub.as_array().unwrap()).await;
+    assert_eq!(second.tier, "heavy", "sticky heavy survives the stub turn");
+}

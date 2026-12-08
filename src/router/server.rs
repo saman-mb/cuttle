@@ -59,6 +59,12 @@ pub struct RouterConfig {
     /// Placement hosts per model, in declaration order. The first host is the
     /// plain deployment name; later hosts are `model@host` aliases.
     pub model_hosts: HashMap<String, Vec<String>>,
+    /// Issue #40: tools-bearing / large-conversation floor tier (default "normal").
+    pub agentic_floor: Option<String>,
+    /// Issue #40: token estimate above which the agentic floor applies.
+    pub context_floor_tokens: u64,
+    /// Issue #40: request header that can pin a tier explicitly.
+    pub tier_header: String,
 }
 
 impl RouterConfig {
@@ -187,6 +193,22 @@ impl RouterConfig {
                 .get("fail_open")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(true),
+            agentic_floor: v
+                .get("routing")
+                .and_then(|r| r.get("agentic_floor"))
+                .and_then(|x| x.as_str())
+                .map(ToString::to_string),
+            context_floor_tokens: v
+                .get("routing")
+                .and_then(|r| r.get("context_floor_tokens"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(24_000),
+            tier_header: v
+                .get("routing")
+                .and_then(|r| r.get("tier_header"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("x-cuttle-tier")
+                .to_string(),
             model_nodes,
             contexts,
             local_only: v
@@ -482,6 +504,26 @@ impl RouterService {
         None
     }
 
+    /// Issue #40: classify with an explicit `x-cuttle-tier` header override.
+    /// The header wins when it names a configured tier; unknown values are
+    /// ignored and the request classifies normally.
+    pub async fn classify_for_with_header(
+        &self,
+        messages: &[Value],
+        header_tier: Option<&str>,
+    ) -> ClassifyHit {
+        if let Some(h) = header_tier {
+            let cfg = self.config.read().await.clone();
+            if cfg.tier_order.iter().any(|t| t == h) {
+                return ClassifyHit {
+                    tier: h.to_string(),
+                    reason: "header".to_string(),
+                };
+            }
+        }
+        self.classify_for(messages).await
+    }
+
     /// Issue #40: classify a whole conversation. A stub last message ("continue")
     /// reuses the stored tier for its conversation; anything else classifies the
     /// bounded transcript and refreshes the sticky entry. Within the TTL the
@@ -515,9 +557,25 @@ impl RouterService {
             _ => tier.clone(),
         };
         self.sticky.set(key, final_tier.clone());
+
+        // Floors only raise, never lower (issue #40).
+        let need_tokens = estimate_tokens(
+            &messages
+                .iter()
+                .map(|m| message_text(m.get("content")))
+                .collect::<Vec<String>>()
+                .join("\n"),
+        ) as usize;
+        let has_tools = messages.iter().any(|m| {
+            m.get("tool_calls").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
+        });
+        let (tier, reason) = apply_floors(&cfg, need_tokens, has_tools, final_tier);
         ClassifyHit {
-            tier: final_tier,
-            reason: "classified".to_string(),
+            tier,
+            reason: match reason {
+                Some(r) => format!("classified ({r})"),
+                None => "classified".to_string(),
+            },
         }
     }
 
@@ -1008,6 +1066,34 @@ fn classify_prompt(messages: &[Value]) -> String {
     build_classify_context(messages)
 }
 
+/// Issue #40: floors that only ever raise a tier. Agentic floor: a
+/// tools-bearing request never runs below `agentic_floor` (default "normal").
+/// Context floor: payloads above `context_floor_tokens` (default 24k tokens)
+/// get at least the agentic floor tier.
+fn apply_floors(
+    cfg: &RouterConfig,
+    need_tokens: usize,
+    has_tools: bool,
+    tier: String,
+) -> (String, Option<&'static str>) {
+    let floor_tier = cfg
+        .agentic_floor
+        .as_deref()
+        .filter(|t| cfg.tier_order.iter().any(|x| x == t))
+        .unwrap_or("normal")
+        .to_string();
+    let floor_rank = tier_rank(cfg, &floor_tier);
+    let current_rank = tier_rank(cfg, &tier);
+
+    if has_tools && current_rank < floor_rank {
+        return (floor_tier, Some("tools floor"));
+    }
+    if need_tokens > cfg.context_floor_tokens as usize && current_rank < floor_rank {
+        return (floor_tier, Some("context floor"));
+    }
+    (tier, None)
+}
+
 /// Lower index = lighter tier (tier_order is light→heavy).
 fn tier_rank(cfg: &RouterConfig, tier: &str) -> usize {
     cfg.tier_order.iter().position(|t| t == tier).unwrap_or(usize::MAX)
@@ -1440,14 +1526,26 @@ async fn handle_model_request(
         .get("messages")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty_msgs);
+    let tier_header = st.router.config.read().await.tier_header.clone();
+    let header_tier = headers
+        .get(&tier_header)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
     let hit = if body_msgs.is_empty() {
-        let (tier, _conf) = st.router.classify(&prompt).await;
-        ClassifyHit {
-            tier,
-            reason: "classified".to_string(),
+        match header_tier {
+            Some(h) => st.router.classify_for_with_header(&[], Some(&h)).await,
+            None => {
+                let (tier, _conf) = st.router.classify(&prompt).await;
+                ClassifyHit {
+                    tier,
+                    reason: "classified".to_string(),
+                }
+            }
         }
     } else {
-        st.router.classify_for(body_msgs).await
+        st.router
+            .classify_for_with_header(body_msgs, header_tier.as_deref())
+            .await
     };
     let tier = hit.tier;
     let Some((resolved, host)) = st.router.pick_model_fit_with_host(&tier, need_tokens).await else {
