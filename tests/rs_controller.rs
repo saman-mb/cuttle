@@ -870,3 +870,199 @@ async fn ensure_prefers_idle_placement_over_healthy_busy_omlx() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["host"], "idle", "{body}");
 }
+
+#[tokio::test]
+async fn ensure_excludes_omlx_placement_that_would_evict() {
+    // Busy omlx (loaded, 90 used / 95 soft, model 100 GiB + 8 GiB headroom =
+    // 198 > 95) cannot fit: it must be skipped entirely, not merely outscored.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": true, "actual_size": gib(100)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 100,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+    assert_eq!(body["status"], "available", "{body}");
+    assert!(
+        busy.lock().unwrap().loads.is_empty(),
+        "eviction-risk placement must never be loaded, loads={:?}",
+        busy.lock().unwrap().loads
+    );
+}
+
+#[tokio::test]
+async fn ensure_check_only_returns_same_winner() {
+    // Same fixture shape as the eviction-exclusion test: busy omlx + idle
+    // llama_swap. check_only must return the same winner without loading.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": true, "actual_size": gib(100)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 100,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+    assert_eq!(body["status"], "available", "{body}");
+    assert!(
+        busy.lock().unwrap().loads.is_empty(),
+        "check_only must never attempt a load, loads={:?}",
+        busy.lock().unwrap().loads
+    );
+}
+
+#[tokio::test]
+async fn ensure_single_placement_unavailable_still_409() {
+    // One llama_swap placement whose available() misses the model: Pass 3
+    // fallback must still produce the 409 refusal (documents untouched Pass 3).
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "some-other-model"}]})),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": base,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["model"], "m", "{body}");
+    assert_eq!(body["backend"], "llama_swap", "{body}");
+    assert_eq!(body["status"], "unavailable", "{body}");
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(err.contains("does not list model m"), "{err}");
+}
