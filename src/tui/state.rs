@@ -137,6 +137,7 @@ pub struct ViewState {
     pub summary: FleetSummary,
     pub telemetry: TelemetrySummary,
     pub nodes: Vec<NodeVitals>,
+    pub coordinator: Option<String>,
     pub cluster_vitals: ClusterVitals,
     pub idle_minutes: f64,
     pub headroom_gb: f64,
@@ -465,6 +466,13 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
     }
     nodes.sort_by(|a, b| a.host.cmp(&b.host));
 
+    // The coordinator is the node the controller collects vitals from in-process;
+    // every other node was reached over ssh or by an enrolled agent.
+    let coordinator = nodes
+        .iter()
+        .find(|n| n.source == "local")
+        .map(|n| n.host.clone());
+
     let cluster_vitals = controller_state
         .get("cluster_vitals")
         .filter(|v| !v.is_null())
@@ -485,6 +493,7 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
         },
         telemetry: TelemetrySummary::default(),
         nodes,
+        coordinator,
         cluster_vitals,
         idle_minutes,
         headroom_gb: configured_headroom,

@@ -1522,3 +1522,59 @@ async fn ensure_respect_host_cap_blocks_auto_load_over_85_pct_and_force_unload_b
     let (ucode, ubody) = ctl.unload_with_options("glm-5.3", true).await;
     assert_eq!(ucode, 200, "force unload should succeed: {ubody}");
 }
+
+#[tokio::test]
+async fn unload_reaches_later_placement_when_first_is_not_loaded() {
+    // Regression: a model with two placements (studio/omlx first, framework/llama_swap
+    // second) reported `not_loaded` and left the second engine running whenever the
+    // first placement happened to be empty. Unload must walk every placement.
+    let omlx_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = omlx_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [{"id": "Qwen4-35B-A3B-oQ4e-mtp", "loaded": false, "size_bytes": 34_000_000_000u64}]}),
+            ),
+        );
+    }
+    let omlx_base = start_mock(omlx_st.clone()).await;
+
+    let ls_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = ls_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": [{"model": "qwen4-35b", "state": "ready"}]})),
+        );
+    }
+    let ls_base = start_mock(ls_st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "max_host_memory_pct": 85.0,
+        "models": {
+            "qwen4-35b": {
+                "memory_gb": 34.0,
+                "placements": [
+                    {"host": "studio", "backend": "omlx", "model_id": "Qwen4-35B-A3B-oQ4e-mtp", "control_url": omlx_base},
+                    {"host": "framework", "backend": "llama_swap", "model_id": "qwen4-35b", "control_url": ls_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+    }));
+
+    let (code, body) = ctl.unload_with_options("qwen4-35b", false).await;
+    assert_eq!(code, 200, "unload should succeed: {body}");
+    assert_eq!(
+        body.get("status").and_then(|v| v.as_str()),
+        Some("unloaded"),
+        "must report unloaded when any placement was running: {body}"
+    );
+    assert!(
+        ls_st.lock().unwrap().unloads.contains(&"qwen4-35b".to_string()),
+        "llama_swap placement must actually be unloaded: {body}"
+    );
+}

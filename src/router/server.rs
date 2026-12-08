@@ -1572,7 +1572,7 @@ pub fn is_stub_message(s: &str) -> bool {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | ',' | '?'))
+        .trim_end_matches(['.', '!', ',', '?'])
         .trim()
         .to_lowercase();
     STUBS.contains(&norm.as_str())
@@ -1824,7 +1824,7 @@ pub fn build_session_classify_context(messages: &[Value]) -> String {
             t.to_string()
         } else {
             let mut clipped: String = t.chars().take(max_chars).collect();
-            clipped.push_str("…");
+            clipped.push('…');
             clipped
         }
     };

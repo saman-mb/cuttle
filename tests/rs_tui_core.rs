@@ -153,3 +153,38 @@ fn palette_fuzzy_ranks_commands_with_nucleo() {
     assert!(unl.iter().any(|c| c.name == "unload"));
     assert!(fuzzy("zzzzz").is_empty());
 }
+
+#[test]
+fn state_summarizer_identifies_the_coordinator_node() {
+    // The coordinator is the node the controller probes in-process (`source: "local"`).
+    // Workers are reached over ssh or by an enrolled agent and must not be labelled so.
+    let ctl = json!({
+        "backends": {},
+        "models": {},
+        "nodes": {
+            "studio": {"host": "studio", "os": "macos", "online": true, "source": "local"},
+            "framework": {"host": "framework", "os": "linux", "online": true, "source": "ssh"},
+            "mini": {"host": "mini", "os": "macos", "online": true, "source": "agent"},
+        }
+    });
+
+    let view = summarize(&ctl, &json!({}));
+    assert_eq!(
+        view.coordinator.as_deref(),
+        Some("studio"),
+        "coordinator must be the locally probed node"
+    );
+
+    // No local node (e.g. status from an enrolled worker): never guess a coordinator.
+    let worker_view = summarize(
+        &json!({
+            "backends": {},
+            "models": {},
+            "nodes": {
+                "framework": {"host": "framework", "os": "linux", "online": true, "source": "agent"},
+            }
+        }),
+        &json!({}),
+    );
+    assert_eq!(worker_view.coordinator, None);
+}

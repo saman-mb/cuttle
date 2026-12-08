@@ -1502,8 +1502,14 @@ impl CuttleApp {
                     Cell::from(m.name.clone()).style(Style::default().fg(color_or_reset(Token::Text, d))),
                 ];
                 if show_node {
+                    let is_coordinator = self.view.coordinator.as_deref() == Some(m.host.as_str());
+                    let node_text = if is_coordinator {
+                        format!("{} ◆", m.host)
+                    } else {
+                        m.host.clone()
+                    };
                     cells.push(
-                        Cell::from(m.host.clone()).style(Style::default().fg(color_or_reset(
+                        Cell::from(node_text).style(Style::default().fg(color_or_reset(
                             if is_active { Token::Text } else { Token::Muted },
                             d,
                         ))),
@@ -2469,6 +2475,12 @@ impl CuttleApp {
             .as_deref()
             .or(nv.gpu_name.as_deref())
             .unwrap_or(&nv.os);
+        let is_coordinator = self.view.coordinator.as_deref() == Some(nv.host.as_str());
+        let role_txt = if is_coordinator {
+            "coordinator".to_string()
+        } else {
+            state_txt.to_string()
+        };
         lines.push(Line::from(vec![
             Span::styled(format!(" {glyph} "), Style::default().fg(color_or_reset(col, d))),
             Span::styled(
@@ -2478,8 +2490,11 @@ impl CuttleApp {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{chip_s} ({state_txt})"),
-                Style::default().fg(color_or_reset(Token::Biolume, d)),
+                format!("{chip_s} ({role_txt})"),
+                Style::default().fg(color_or_reset(
+                    if is_coordinator { Token::Gold } else { Token::Biolume },
+                    d,
+                )),
             ),
         ]));
         if !nv.online {
@@ -2697,6 +2712,13 @@ impl CuttleApp {
                     d,
                 )),
             ),
+            Span::styled(
+                match &self.view.coordinator {
+                    Some(c) => format!(" · coordinator {c}"),
+                    None => " · no coordinator".to_string(),
+                },
+                Style::default().fg(color_or_reset(Token::Gold, d)),
+            ),
         ]));
 
         if cv.mem_total_gb > 0.0 {
@@ -2823,6 +2845,7 @@ impl CuttleApp {
                     Line::from("  ↑/↓ or j/k    Move selection in focused pane"),
                     Line::from("  Tab           Cycle focus (Models → Backends → Drawer)"),
                     Line::from("  1..5          Inspector / Decisions / Events / Live / Nodes"),
+                    Line::from("  ◆             Coordinator node (runs cuttled) · others are workers"),
                     Line::from("  Enter / l     Load selected model"),
                     Line::from("  u / U / z     Unload / Force unload / Undo within 5s"),
                     Line::from("  b / t         Bench selected model tok/s / Route test"),

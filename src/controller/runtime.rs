@@ -1428,16 +1428,26 @@ impl Controller {
             .cloned()
             .unwrap_or_default();
 
+        // A model can be placed on several hosts. Unload must visit every placement:
+        // an empty first placement (or a stale one) must never mask a loaded one.
+        let mut unloaded: Vec<Value> = Vec::new();
+        let mut skipped: Vec<Value> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        let mut controllable = false;
+
         for p in &placements {
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
             let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
 
             if is_supervised(p) {
                 let name = supervised_name(p);
                 if !proc::running(&name) {
-                    return (200, json!({ "model": model, "status": "not_loaded" }));
+                    skipped.push(json!({ "host": host, "backend": backend, "reason": "not_loaded" }));
+                    continue;
                 }
+                controllable = true;
                 let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
                 if !force && (self.port_busy)(port) {
                     return (
@@ -1449,71 +1459,69 @@ impl Controller {
                     );
                 }
                 proc::stop(&name, Duration::from_secs(10));
-                return (
-                    200,
-                    json!({ "model": model, "status": "unloaded", "backend": backend }),
-                );
+                unloaded.push(json!({ "host": host, "backend": backend }));
+                continue;
             }
 
             let adapter = adapter_for(backend);
             if !adapter.capabilities().supports_unload {
+                skipped.push(json!({ "host": host, "backend": backend, "reason": "unsupported" }));
                 continue;
             }
+            controllable = true;
 
             if backend != "omlx" {
                 let models = match adapter.models(&self.client, base).await {
                     Ok(ms) => ms,
                     Err(e) => {
-                        return (
-                            503,
-                            json!({
-                                "model": model,
-                                "error": format!("cannot verify model state; refusing to unload ({e})"),
-                            }),
-                        )
+                        errors.push(json!({
+                            "host": host,
+                            "backend": backend,
+                            "error": format!("cannot verify model state ({e})"),
+                        }));
+                        continue;
                     }
                 };
                 if !models.iter().any(|m| m.loaded && m.id == model_id) {
-                    return (200, json!({ "model": model, "status": "not_loaded" }));
+                    skipped.push(json!({ "host": host, "backend": backend, "reason": "not_loaded" }));
+                    continue;
                 }
-                return match adapter.unload(&self.client, base, model_id).await {
-                    Ok(()) => (
-                        200,
-                        json!({ "model": model, "status": "unloaded", "backend": backend }),
-                    ),
-                    Err(e) => (500, json!({ "model": model, "error": e.to_string() })),
-                };
+                match adapter.unload(&self.client, base, model_id).await {
+                    Ok(()) => unloaded.push(json!({ "host": host, "backend": backend })),
+                    Err(e) => errors.push(json!({
+                        "host": host,
+                        "backend": backend,
+                        "error": e.to_string(),
+                    })),
+                }
+                continue;
             }
 
             // oMLX fail-closed busy check
             let models = match adapter.models(&self.client, base).await {
                 Ok(ms) => ms,
                 Err(e) => {
-                    return (
-                        503,
-                        json!({
-                            "model": model,
-                            "error": format!("cannot verify model is idle; refusing to unload ({e})"),
-                        }),
-                    )
+                    errors.push(json!({
+                        "host": host,
+                        "backend": backend,
+                        "error": format!("cannot verify model state ({e})"),
+                    }));
+                    continue;
                 }
             };
             if !models.iter().any(|m| m.loaded && m.id == model_id) {
-                return (
-                    200,
-                    json!({ "model": model, "status": "not_loaded", "backend": "omlx" }),
-                );
+                skipped.push(json!({ "host": host, "backend": backend, "reason": "not_loaded" }));
+                continue;
             }
             let act = match adapter.activity(&self.client, base).await {
                 Ok(a) => a,
                 Err(e) => {
-                    return (
-                        503,
-                        json!({
-                            "model": model,
-                            "error": format!("cannot verify model is idle; refusing to unload ({e})"),
-                        }),
-                    )
+                    errors.push(json!({
+                        "host": host,
+                        "backend": backend,
+                        "error": format!("cannot verify model is idle ({e})"),
+                    }));
+                    continue;
                 }
             };
             let per_model = act
@@ -1557,18 +1565,52 @@ impl Controller {
                 }
             }
 
-            return match adapter.unload(&self.client, base, model_id).await {
-                Ok(()) => (200, json!({ "model": model, "status": "unloaded" })),
-                Err(e) => (500, json!({ "model": model, "error": e.to_string() })),
-            };
+            match adapter.unload(&self.client, base, model_id).await {
+                Ok(()) => unloaded.push(json!({ "host": host, "backend": "omlx" })),
+                Err(e) => errors.push(json!({
+                    "host": host,
+                    "backend": "omlx",
+                    "error": e.to_string(),
+                })),
+            }
         }
 
+        if !unloaded.is_empty() {
+            return (
+                200,
+                json!({
+                    "model": model,
+                    "status": "unloaded",
+                    "placements": unloaded,
+                    "skipped": skipped,
+                    "errors": errors,
+                }),
+            );
+        }
+        if !errors.is_empty() {
+            return (
+                503,
+                json!({
+                    "model": model,
+                    "error": "cannot verify or unload every placement",
+                    "errors": errors,
+                    "skipped": skipped,
+                }),
+            );
+        }
+        if !controllable {
+            return (
+                409,
+                json!({
+                    "model": model,
+                    "error": "no controllable placement: backend cannot unload models",
+                    "skipped": skipped,
+                }),
+            );
+        }
         (
-            409,
-            json!({
-                "model": model,
-                "error": "no controllable placement: backend cannot unload models",
-            }),
+            200,
+            json!({ "model": model, "status": "not_loaded", "skipped": skipped }),
         )
     }
 
