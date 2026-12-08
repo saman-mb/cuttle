@@ -12,8 +12,9 @@ use cuttle::discovery::{
     parse_tailscale_status_json, resolve_coordinator_with, spawn_mdns_responder_on,
     spawn_udp_responder, udp_discover_target, validate_join_secret, CoordinatorProber,
     DiscoveredCoordinator, DiscoveryConfig, DiscoveryMethod, HttpCoordinatorProber, IoUrlPrompter,
-    MdnsBrowser, TailscalePeerSource, UdpBroadcaster, UdpDiscoveryRequest, UdpDiscoveryResponse,
-    UrlPrompter, MDNS_SERVICE_FQDN,
+    MdnsBrowser, SystemMdnsBrowser, SystemTailscalePeerSource, SystemUdpBroadcaster,
+    TailscalePeerSource, UdpBroadcaster, UdpDiscoveryRequest, UdpDiscoveryResponse, UrlPrompter,
+    MDNS_SERVICE_FQDN,
 };
 use cuttle::nodes::{handle_join, issue_join_code, verify_join_token};
 use cuttle::schema::load_and_validate;
@@ -817,10 +818,8 @@ async fn cli_join_zero_ip_end_to_end_via_udp_discovery() {
     let agent_port = free_port();
 
     // Run `cuttle join <CODE>` with NO coordinator IP/URL at all!
-    // Put a fake PATH with no `tailscale`/`dns-sd`/`avahi-browse` so Tailscale & mDNS
-    // return empty immediately and Stage 3 (UDP) discovers our coordinator deterministically.
-    let empty_bin = dir.path().join("empty-bin");
-    std::fs::create_dir_all(&empty_bin).unwrap();
+    // Isolate discovery to loopback so Stage 1 (Tailscale), Stage 2 (mDNS multicast/OS),
+    // and Stage 3 LAN broadcast cannot discover a real coordinator on the host's LAN.
     let home_path = dir.path().to_path_buf();
 
     let status_out = tokio::task::spawn_blocking(move || {
@@ -837,7 +836,7 @@ async fn cli_join_zero_ip_end_to_end_via_udp_discovery() {
                 "--no-prompt",
             ])
             .env("HOME", &home_path)
-            .env("PATH", &empty_bin)
+            .env("CUTTLE_DISCOVERY_LOOPBACK_ONLY", "1")
             .env("CUTTLE_DISCOVERY_PORT", udp_port.to_string())
             .output()
             .unwrap()
@@ -870,4 +869,48 @@ async fn cli_join_zero_ip_end_to_end_via_udp_discovery() {
             "unexpected join failure:\nstdout: {stdout}\nstderr: {stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn loopback_only_discovery_skips_lan_probes_and_uses_loopback_udp() {
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    let _g = ENV_LOCK.lock().await;
+    let _guard = EnvVarGuard {
+        key: "CUTTLE_DISCOVERY_LOOPBACK_ONLY",
+        prev: std::env::var_os("CUTTLE_DISCOVERY_LOOPBACK_ONLY"),
+    };
+    std::env::set_var("CUTTLE_DISCOVERY_LOOPBACK_ONLY", "1");
+
+    assert!(SystemTailscalePeerSource
+        .peer_candidates(8099)
+        .await
+        .is_empty());
+    assert!(SystemMdnsBrowser
+        .browse(Duration::from_millis(200))
+        .await
+        .is_empty());
+
+    let udp = spawn_udp_responder("127.0.0.1:0", 8299, Some("loopback-cluster".into()))
+        .await
+        .unwrap();
+    let broadcaster = SystemUdpBroadcaster {
+        port: udp.local_addr.port(),
+    };
+    let found = broadcaster.discover(Duration::from_millis(400)).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].url, "http://127.0.0.1:8299");
+    assert_eq!(found[0].method, DiscoveryMethod::Udp);
+    assert_eq!(found[0].name.as_deref(), Some("loopback-cluster"));
 }

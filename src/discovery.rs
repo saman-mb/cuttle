@@ -59,6 +59,16 @@ pub struct DiscoveredCoordinator {
     pub name: Option<String>,
 }
 
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn loopback_only_discovery() -> bool {
+    env_truthy("CUTTLE_DISCOVERY_LOOPBACK_ONLY")
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
     pub controller_port: u16,
@@ -333,6 +343,9 @@ pub struct SystemTailscalePeerSource;
 #[async_trait]
 impl TailscalePeerSource for SystemTailscalePeerSource {
     async fn peer_candidates(&self, controller_port: u16) -> Vec<DiscoveredCoordinator> {
+        if loopback_only_discovery() {
+            return Vec::new();
+        }
         let fut = tokio::process::Command::new("tailscale")
             .args(["status", "--json"])
             .stdout(Stdio::piped())
@@ -942,6 +955,9 @@ pub struct SystemMdnsBrowser;
 #[async_trait]
 impl MdnsBrowser for SystemMdnsBrowser {
     async fn browse(&self, timeout: Duration) -> Vec<DiscoveredCoordinator> {
+        if loopback_only_discovery() {
+            return Vec::new();
+        }
         let mut results = Vec::new();
         let mut seen = HashSet::new();
 
@@ -1141,22 +1157,28 @@ impl UdpBroadcaster for SystemUdpBroadcaster {
     async fn discover(&self, timeout: Duration) -> Vec<DiscoveredCoordinator> {
         let mut results = Vec::new();
         let mut seen = HashSet::new();
+        let loopback_only = loopback_only_discovery();
 
-        // Broadcast across LAN (255.255.255.255:<port>)
-        let bcast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, self.port));
-        if let Ok(found) = udp_discover_target(bcast, true, timeout).await {
-            for c in found {
-                if seen.insert(c.url.clone()) {
-                    results.push(c);
+        if !loopback_only {
+            // Broadcast across LAN (255.255.255.255:<port>)
+            let bcast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, self.port));
+            if let Ok(found) = udp_discover_target(bcast, true, timeout).await {
+                for c in found {
+                    if seen.insert(c.url.clone()) {
+                        results.push(c);
+                    }
                 }
             }
         }
         // Also check loopback when running local/same-host discovery
         if results.is_empty() {
             let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port));
-            if let Ok(found) =
-                udp_discover_target(loopback, false, Duration::from_millis(250)).await
-            {
+            let lo_timeout = if loopback_only {
+                timeout
+            } else {
+                Duration::from_millis(250)
+            };
+            if let Ok(found) = udp_discover_target(loopback, false, lo_timeout).await {
                 for c in found {
                     if seen.insert(c.url.clone()) {
                         results.push(c);
@@ -1413,10 +1435,7 @@ pub async fn start_coordinator_discovery(
     controller_port: u16,
     cluster_name: Option<String>,
 ) -> CoordinatorDiscoveryHandle {
-    if std::env::var("CUTTLE_NO_DISCOVERY")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
+    if env_truthy("CUTTLE_NO_DISCOVERY") {
         return CoordinatorDiscoveryHandle {
             _udp: None,
             _mdns_os: None,
