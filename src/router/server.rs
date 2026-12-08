@@ -8,6 +8,7 @@ use axum::{
     Json, Router as AxumRouter,
 };
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -323,7 +324,13 @@ pub struct RouterService {
 
 impl RouterService {
     pub fn new(config: Value, litellm_url: impl Into<String>, port: u16) -> Self {
-        Self::with_telemetry(config, litellm_url, port, Arc::new(TelemetryStore::new_default()))
+        Self::with_options(
+            config,
+            litellm_url,
+            port,
+            Arc::new(TelemetryStore::new_default()),
+            None,
+        )
     }
 
     pub fn with_telemetry(
@@ -331,6 +338,31 @@ impl RouterService {
         litellm_url: impl Into<String>,
         port: u16,
         telemetry: Arc<TelemetryStore>,
+    ) -> Self {
+        Self::with_options(config, litellm_url, port, telemetry, None)
+    }
+
+    pub fn with_sticky_path(
+        config: Value,
+        litellm_url: impl Into<String>,
+        port: u16,
+        sticky_path: Option<PathBuf>,
+    ) -> Self {
+        Self::with_options(
+            config,
+            litellm_url,
+            port,
+            Arc::new(TelemetryStore::new_default()),
+            sticky_path,
+        )
+    }
+
+    pub fn with_options(
+        config: Value,
+        litellm_url: impl Into<String>,
+        port: u16,
+        telemetry: Arc<TelemetryStore>,
+        sticky_path: Option<PathBuf>,
     ) -> Self {
         let api_client = reqwest::Client::builder()
             .no_proxy()
@@ -358,7 +390,11 @@ impl RouterService {
             counters: Mutex::new(Counters::default()),
             preflight_latencies: Mutex::new(Vec::new()),
             decisioning_health: Mutex::new(DecisioningHealth::default()),
-        sticky: StickyTiers::with_ttl(Duration::from_secs(3600), 1024),
+            sticky: StickyTiers::with_persistence(
+                Duration::from_secs(86_400),
+                2048,
+                sticky_path,
+            ),
             decision_log_path: log_path,
             telemetry,
         }
@@ -417,7 +453,7 @@ impl RouterService {
 
     async fn classify_structured(&self, cfg: &RouterConfig, prompt: &str) -> Option<(String, f64)> {
         let instruction = build_classifier_instruction(cfg);
-        let snippet: String = prompt.chars().take(1600).collect();
+        let snippet: String = prompt.chars().take(6000).collect();
         let url = format!("{}/chat/completions", cfg.decisioning_url);
         let key = self.decisioning_key().await;
 
@@ -553,6 +589,7 @@ impl RouterService {
         has_body_tools: bool,
     ) -> ClassifyHit {
         let key = sticky_key(messages);
+        let prompt_key = session_prompt_key(messages);
         let need_tokens = estimate_tokens(
             &messages
                 .iter()
@@ -581,11 +618,18 @@ impl RouterService {
             .find(|m| msg_role(m) == Some("user"))
             .map(|m| message_text(m.get("content")))
             .unwrap_or_default();
+        let cached_sticky = self
+            .sticky
+            .get(&key)
+            .or_else(|| prompt_key.as_deref().and_then(|pk| self.sticky.get(pk)));
         if is_stub_message(&last_user) {
-            if let Some((stored, hhmm)) = self.sticky.get(&key) {
+            if let Some((stored, hhmm)) = cached_sticky.clone() {
                 let (tier, floor_reason) = apply_floors(cfg, need_tokens, has_tools, stored);
                 if let Some(r) = floor_reason {
-                    self.sticky.set(key, tier.clone());
+                    self.sticky.set(key.clone(), tier.clone());
+                    if let Some(pk) = prompt_key.clone() {
+                        self.sticky.set(pk, tier.clone());
+                    }
                     return ClassifyHit {
                         tier,
                         reason: format!("sticky, first set {hhmm} ({r})"),
@@ -598,22 +642,52 @@ impl RouterService {
             }
         }
 
-        let transcript = build_classify_context(messages);
+        let transcript = build_session_classify_context(messages);
         let (tier, _conf) = self.classify(&transcript).await;
 
+        // If a continuation nudge ("ok", "go ahead", ...) missed sticky cache
+        // (e.g. cold cache across machines) in a substantial existing session,
+        // avoid downgrading below default_tier based on the short last turn.
+        let user_turns = messages
+            .iter()
+            .filter(|m| msg_role(m) == Some("user"))
+            .count();
+        let has_prior_asst = messages
+            .iter()
+            .any(|m| msg_role(m) == Some("assistant"));
+        let prior_chars: usize = messages
+            .iter()
+            .filter(|m| msg_role(m) != Some("system"))
+            .map(|m| message_text(m.get("content")).chars().count())
+            .sum();
+        let mut evaluated_tier = tier;
+        let mut stub_floor_applied = false;
+        if is_stub_message(&last_user)
+            && (has_prior_asst || user_turns > 1)
+            && (prior_chars > 200 || user_turns > 2)
+            && tier_rank(cfg, &evaluated_tier) < tier_rank(cfg, &cfg.default_tier)
+        {
+            evaluated_tier = cfg.default_tier.clone();
+            stub_floor_applied = true;
+        }
+
         // Monotonic upgrade within TTL: keep the higher of stored and fresh.
-        let base_tier = match self.sticky.get(&key) {
-            Some((stored, _)) if tier_rank(cfg, &tier) < tier_rank(cfg, &stored) => stored,
-            _ => tier,
+        let base_tier = match cached_sticky {
+            Some((stored, _)) if tier_rank(cfg, &evaluated_tier) < tier_rank(cfg, &stored) => stored,
+            _ => evaluated_tier,
         };
 
         // Floors only raise, never lower; persist post-floor tier in sticky.
         let (final_tier, reason) = apply_floors(cfg, need_tokens, has_tools, base_tier);
         self.sticky.set(key, final_tier.clone());
+        if let Some(pk) = prompt_key {
+            self.sticky.set(pk, final_tier.clone());
+        }
         ClassifyHit {
             tier: final_tier,
             reason: match reason {
                 Some(r) => format!("classified ({r})"),
+                None if stub_floor_applied => "classified (continuation session floor)".to_string(),
                 None => "classified".to_string(),
             },
         }
@@ -1105,7 +1179,7 @@ pub fn build_classifier_instruction(cfg: &RouterConfig) -> String {
     };
 
     format!(
-        "Classify the user request into exactly one tier. Pick the smallest tier that can handle it fully.\nCriteria:\n{criteria_text}{inventory_block}\nRespond with JSON only: {{\"tier\": \"<tier name>\", \"confidence\": <number 0..1>}}"
+        "Classify the user request into exactly one tier. Pick the smallest tier that can handle it fully.\nEvaluate the FULL conversation context across all turns (not just a short confirmation like 'ok' or 'go ahead'). If the session involves coding, debugging, architecture, or multi-step reasoning, maintain that higher tier.\nCriteria:\n{criteria_text}{inventory_block}\nRespond with JSON only: {{\"tier\": \"<tier name>\", \"confidence\": <number 0..1>}}"
     )
 }
 
@@ -1253,12 +1327,51 @@ fn msg_role(m: &Value) -> Option<&str> {
     m.get("role").and_then(|v| v.as_str())
 }
 
-/// Issue #40: one-word continuation nudges reuse the conversation's tier
-/// instead of reclassifying ("continue", "go on", "proceed", ...).
+/// Issue #40: continuation/confirmation nudges reuse the conversation's tier
+/// instead of reclassifying ("continue", "ok", "okay", "go ahead", "lgtm", ...).
 pub fn is_stub_message(s: &str) -> bool {
-    const STUBS: &[&str] = &["continue", "go on", "proceed", "yes", "ok", "do it", "next"];
-    let t = s.trim().to_lowercase();
-    STUBS.contains(&t.as_str())
+    const STUBS: &[&str] = &[
+        "continue",
+        "go on",
+        "go ahead",
+        "go",
+        "proceed",
+        "yes",
+        "yes please",
+        "yep",
+        "yeah",
+        "yup",
+        "ok",
+        "okay",
+        "k",
+        "ok do it",
+        "ok go ahead",
+        "okay go ahead",
+        "sure",
+        "do it",
+        "do that",
+        "next",
+        "sounds good",
+        "looks good",
+        "lgtm",
+        "ship it",
+        "apply it",
+        "make it so",
+        "keep going",
+        "try again",
+        "carry on",
+        "approved",
+        "confirmed",
+        "please continue",
+    ];
+    let norm = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | ',' | '?'))
+        .trim()
+        .to_lowercase();
+    STUBS.contains(&norm.as_str())
 }
 
 /// Issue #40: conversation identity = hash(system + first user text). Stable
@@ -1279,32 +1392,125 @@ pub fn sticky_key(messages: &[Value]) -> String {
 }
 
 /// Issue #40: classification outcome with the human-readable reason the
-/// decision log records (`sticky`, `classified`, floors come in Task 3).
+/// decision log records (`sticky`, `classified`, floors).
 #[derive(Debug, Clone)]
 pub struct ClassifyHit {
     pub tier: String,
     pub reason: String,
 }
 
-/// Issue #40: in-memory sticky tier store. Entries expire after the TTL from
-/// last use and the map is LRU-bounded so long-lived routers cannot grow it
-/// without limit. Never persisted: a router restart forgets all state.
+/// Secondary sticky key anchored purely on the first substantive user prompt
+/// (>= 24 chars), so sessions resumed after dynamic system-prompt mutations
+/// (timestamps, git status, reminders) still recover their tier.
+pub fn session_prompt_key(messages: &[Value]) -> Option<String> {
+    let first_user = messages
+        .iter()
+        .find(|m| msg_role(m) == Some("user"))
+        .map(|m| message_text(m.get("content")))?;
+    let trimmed = first_user.trim();
+    if trimmed.chars().count() < 24 || is_stub_message(trimmed) {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"first-user:");
+    hasher.update(trimmed.as_bytes());
+    let digest = hasher.finalize();
+    Some(hex::encode(&digest[..16]))
+}
+
+pub fn resolve_sticky_path() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("CUTTLE_STICKY_PATH") {
+        let trimmed = v.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    dirs::home_dir().map(|h| h.join(".cuttle").join("sticky_tiers.json"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedStickyEntry {
+    tier: String,
+    hhmm: String,
+    updated_epoch_s: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StickyEntry {
+    tier: String,
+    at: Instant,
+    hhmm: String,
+    updated_epoch_s: u64,
+}
+
+fn now_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Issue #40 / #55: sticky tier store with optional disk persistence across restarts.
+/// Entries expire after `ttl` from last use and are LRU-bounded.
 #[derive(Debug)]
 pub struct StickyTiers {
-    entries:
-        std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant, String)>>,
+    entries: std::sync::Mutex<HashMap<String, StickyEntry>>,
     order: std::sync::Mutex<Vec<String>>,
-    ttl: std::time::Duration,
+    ttl: Duration,
     max: usize,
+    persist_path: Option<PathBuf>,
 }
 
 impl StickyTiers {
-    pub fn with_ttl(ttl: std::time::Duration, max: usize) -> Self {
+    pub fn with_ttl(ttl: Duration, max: usize) -> Self {
+        Self::with_persistence(ttl, max, None)
+    }
+
+    pub fn with_persistence(ttl: Duration, max: usize, persist_path: Option<PathBuf>) -> Self {
+        let mut loaded_entries: HashMap<String, StickyEntry> = HashMap::new();
+        let mut loaded_order: Vec<String> = Vec::new();
+        let now_ep = now_epoch_s();
+        if let Some(ref p) = persist_path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(map) =
+                    serde_json::from_str::<HashMap<String, PersistedStickyEntry>>(&raw)
+                {
+                    let mut pairs: Vec<(String, PersistedStickyEntry)> = map
+                        .into_iter()
+                        .filter(|(_, e)| now_ep.saturating_sub(e.updated_epoch_s) < ttl.as_secs())
+                        .collect();
+                    pairs.sort_by_key(|(_, e)| e.updated_epoch_s);
+                    let max_cap = max.max(1);
+                    if pairs.len() > max_cap {
+                        pairs = pairs.split_off(pairs.len() - max_cap);
+                    }
+                    let now_inst = Instant::now();
+                    for (k, e) in pairs {
+                        let age_s = now_ep.saturating_sub(e.updated_epoch_s);
+                        let at = now_inst
+                            .checked_sub(Duration::from_secs(age_s))
+                            .unwrap_or(now_inst);
+                        loaded_order.push(k.clone());
+                        loaded_entries.insert(
+                            k,
+                            StickyEntry {
+                                tier: e.tier,
+                                at,
+                                hhmm: e.hhmm,
+                                updated_epoch_s: e.updated_epoch_s,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         Self {
-            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
-            order: std::sync::Mutex::new(Vec::new()),
+            entries: Mutex::new(loaded_entries),
+            order: Mutex::new(loaded_order),
             ttl,
             max: max.max(1),
+            persist_path,
         }
     }
 
@@ -1312,14 +1518,13 @@ impl StickyTiers {
         let found = {
             let entries = self.entries.lock().unwrap();
             match entries.get(key) {
-                Some((tier, at, hhmm)) if at.elapsed() < self.ttl => {
-                    Some((tier.clone(), hhmm.clone()))
+                Some(entry) if entry.at.elapsed() < self.ttl => {
+                    Some((entry.tier.clone(), entry.hhmm.clone()))
                 }
                 _ => None,
             }
         };
         let (tier, hhmm) = found?;
-        // Touch: move to MRU end.
         let mut order = self.order.lock().unwrap();
         if let Some(pos) = order.iter().position(|k| k == key) {
             order.remove(pos);
@@ -1330,33 +1535,168 @@ impl StickyTiers {
 
     pub fn set(&self, key: String, tier: String) {
         let hhmm = now_hhmm();
+        let updated_epoch_s = now_epoch_s();
         {
             let mut entries = self.entries.lock().unwrap();
             entries.insert(
                 key.clone(),
-                (tier, std::time::Instant::now(), hhmm),
+                StickyEntry {
+                    tier,
+                    at: Instant::now(),
+                    hhmm,
+                    updated_epoch_s,
+                },
             );
         }
-        let mut order = self.order.lock().unwrap();
-        if let Some(pos) = order.iter().position(|k| *k == key) {
-            order.remove(pos);
+        {
+            let mut order = self.order.lock().unwrap();
+            if let Some(pos) = order.iter().position(|k| *k == key) {
+                order.remove(pos);
+            }
+            order.push(key);
+            while order.len() > self.max {
+                if let Some(evict) = order.first().cloned() {
+                    order.remove(0);
+                    let mut entries = self.entries.lock().unwrap();
+                    entries.remove(&evict);
+                }
+            }
         }
-        order.push(key.clone());
-        while order.len() > self.max {
-            if let Some(evict) = order.first().cloned() {
-                order.remove(0);
-                let mut entries = self.entries.lock().unwrap();
-                entries.remove(&evict);
+        self.flush_to_disk();
+    }
+
+    pub fn prune_expired(&self) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|_, e| e.at.elapsed() < self.ttl);
+        let mut order = self.order.lock().unwrap();
+        order.retain(|k| entries.contains_key(k));
+    }
+
+    fn flush_to_disk(&self) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        let snapshot: HashMap<String, PersistedStickyEntry> = {
+            let entries = self.entries.lock().unwrap();
+            entries
+                .iter()
+                .filter(|(_, e)| e.at.elapsed() < self.ttl)
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        PersistedStickyEntry {
+                            tier: e.tier.clone(),
+                            hhmm: e.hhmm.clone(),
+                            updated_epoch_s: e.updated_epoch_s,
+                        },
+                    )
+                })
+                .collect()
+        };
+        if let Ok(json_bytes) = serde_json::to_vec(&snapshot) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json_bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+}
+
+/// Build full multi-turn session context for live classification:
+/// system head (capped so system prompts cannot crowd out user turns) +
+/// first user + recent substantive user turns + last assistant + last user.
+pub fn build_session_classify_context(messages: &[Value]) -> String {
+    const SYS_CAP: usize = 900;
+    const TURN_CAP: usize = 1_100;
+    const TOTAL_CAP: usize = 6_000;
+
+    let mut sections: Vec<String> = Vec::new();
+    let clip = |s: &str, max_chars: usize| -> String {
+        let t = s.trim();
+        if t.chars().count() <= max_chars {
+            t.to_string()
+        } else {
+            let mut clipped: String = t.chars().take(max_chars).collect();
+            clipped.push_str("…");
+            clipped
+        }
+    };
+
+    if let Some(sys) = messages.iter().find(|m| msg_role(m) == Some("system")) {
+        let text = message_text(sys.get("content"));
+        if !text.trim().is_empty() {
+            sections.push(format!("[system]: {}", clip(&text, SYS_CAP)));
+        }
+    }
+
+    // Collect non-system turns with indices so we keep chronological order without duplicates.
+    let user_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| msg_role(m) == Some("user"))
+        .map(|(i, _)| i)
+        .collect();
+    let first_user_idx = user_indices.first().copied();
+    let last_user_idx = user_indices.last().copied();
+    let last_asst_idx = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| msg_role(m) == Some("assistant"))
+        .map(|(i, _)| i);
+
+    let mut chosen: Vec<(usize, &'static str, String)> = Vec::new();
+    if let Some(idx) = first_user_idx {
+        let txt = message_text(messages[idx].get("content"));
+        if !txt.trim().is_empty() {
+            chosen.push((idx, "first user", clip(&txt, TURN_CAP)));
+        }
+    }
+
+    // Include up to 3 most recent substantive intermediate user turns so mid-session
+    // complex requests aren't hidden when last user is a short follow-up like "ok".
+    let mid_users: Vec<usize> = user_indices
+        .iter()
+        .copied()
+        .filter(|&i| Some(i) != first_user_idx && Some(i) != last_user_idx)
+        .filter(|&i| !is_stub_message(&message_text(messages[i].get("content"))))
+        .collect();
+    for idx in mid_users.into_iter().rev().take(3).rev() {
+        let txt = message_text(messages[idx].get("content"));
+        if !txt.trim().is_empty() {
+            chosen.push((idx, "earlier user", clip(&txt, TURN_CAP)));
+        }
+    }
+
+    if let Some(idx) = last_asst_idx {
+        let txt = message_text(messages[idx].get("content"));
+        if !txt.trim().is_empty() {
+            chosen.push((idx, "last assistant", clip(&txt, TURN_CAP)));
+        }
+    }
+
+    if let Some(idx) = last_user_idx {
+        if Some(idx) != first_user_idx {
+            let txt = message_text(messages[idx].get("content"));
+            if !txt.trim().is_empty() {
+                chosen.push((idx, "last user", clip(&txt, TURN_CAP)));
             }
         }
     }
 
-    /// Remove an expired entry (called by the router after use).
-    pub fn prune_expired(&self) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, (_, at, _)| at.elapsed() < self.ttl);
-        let mut order = self.order.lock().unwrap();
-        order.retain(|k| entries.contains_key(k));
+    chosen.sort_by_key(|(idx, _, _)| *idx);
+    for (_, label, txt) in chosen {
+        sections.push(format!("[{label}]: {txt}"));
+    }
+
+    let joined = sections.join("\n");
+    if joined.chars().count() <= TOTAL_CAP {
+        joined
+    } else {
+        joined.chars().take(TOTAL_CAP).collect()
     }
 }
 
@@ -1825,7 +2165,12 @@ pub fn create_app(
     port: u16,
     site_path: Option<PathBuf>,
 ) -> (AxumRouter, Arc<RouterService>) {
-    let router = Arc::new(RouterService::new(config, litellm_url, port));
+    let router = Arc::new(RouterService::with_sticky_path(
+        config,
+        litellm_url,
+        port,
+        resolve_sticky_path(),
+    ));
     let state = AppState {
         router: router.clone(),
         site_path,

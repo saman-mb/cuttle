@@ -1117,3 +1117,63 @@ fn classifier_instruction_includes_live_inventory_and_prefers_free_cloud() {
     assert!(!local_instr.contains("cloud-grok-paid"), "{local_instr}");
     assert!(!local_instr.contains("cloud-deepseek-free"), "{local_instr}");
 }
+
+#[tokio::test]
+async fn sticky_tier_persists_across_restart_and_dynamic_system_prompt_on_ok() {
+    let _guard = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sticky_file = dir.path().join("sticky_tiers.json");
+    let cfg = router_config_fixture("http://127.0.0.1:1/v1", "");
+
+    // Turn 1 on router instance #1: substantive architecture prompt classifies as heavy.
+    let msgs_turn1 = json!([
+        {"role": "system", "content": format!("System instructions at 10:00. {}", "X".repeat(2000))},
+        {"role": "user", "content": "Design and architect a cross-repo migration strategy for our cluster controller."},
+    ]);
+    let svc1 = cuttle::router::server::RouterService::with_sticky_path(
+        cfg.clone(),
+        "http://127.0.0.1:4001",
+        4000,
+        Some(sticky_file.clone()),
+    );
+    let hit1 = svc1.classify_for(msgs_turn1.as_array().unwrap()).await;
+    assert_eq!(hit1.tier, "heavy", "initial prompt should be heavy: {}", hit1.reason);
+    drop(svc1);
+
+    // Turn 2 on a restarted router instance #2 with a mutated system prompt and "ok":
+    // sticky tier MUST survive restart and still pick heavy, NOT glm-4.7-flash/trivial.
+    let msgs_turn2 = json!([
+        {"role": "system", "content": format!("System instructions at 14:30. {}", "X".repeat(2000))},
+        {"role": "user", "content": "Design and architect a cross-repo migration strategy for our cluster controller."},
+        {"role": "assistant", "content": "Here is the multi-phase migration architecture plan..."},
+        {"role": "user", "content": "ok"},
+    ]);
+    let svc2 = cuttle::router::server::RouterService::with_sticky_path(
+        cfg,
+        "http://127.0.0.1:4001",
+        4000,
+        Some(sticky_file),
+    );
+    let hit2 = svc2.classify_for(msgs_turn2.as_array().unwrap()).await;
+    assert_eq!(hit2.tier, "heavy", "restarted session 'ok' must keep heavy: {}", hit2.reason);
+}
+
+#[test]
+fn session_context_includes_middle_user_turns_despite_long_system_prompt() {
+    let long_sys = "SYS ".repeat(800);
+    let messages = vec![
+        json!({"role": "system", "content": long_sys}),
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": "hello!"}),
+        json!({"role": "user", "content": "architect a lock-free multi-producer ring buffer in Rust"}),
+        json!({"role": "assistant", "content": "Sure, here is the design."}),
+        json!({"role": "user", "content": "sounds good!"}),
+    ];
+    let ctx = cuttle::router::server::build_session_classify_context(&messages);
+    assert!(ctx.contains("architect a lock-free multi-producer ring buffer in Rust"), "{ctx}");
+    assert!(ctx.contains("sounds good!"), "{ctx}");
+    assert!(ctx.len() < 6_000, "context bounded cleanly: {}", ctx.len());
+    assert!(cuttle::router::server::is_stub_message("sounds good!"));
+    assert!(cuttle::router::server::is_stub_message("ok."));
+    assert!(cuttle::router::server::is_stub_message("go ahead"));
+}
