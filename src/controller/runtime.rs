@@ -108,6 +108,12 @@ fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Spread-first coarse score for an unobservable placement that lists the model.
+/// Deliberately larger than any realistic host headroom (no host has > 2 TB of
+/// headroom), so an idle, unobservable placement always beats a healthy,
+/// busy omlx placement regardless of the omlx headroom formula.
+const IDLE_UNOBSERVABLE_SCORE: f64 = 2_000_000_000_000.0; // 2 TB
+
 fn is_supervised(placement: &Value) -> bool {
     placement.get("kind").and_then(|v| v.as_str()) == Some("supervised")
 }
@@ -735,9 +741,9 @@ impl Controller {
             if !avail.iter().any(|id| id == model_id) {
                 continue;
             }
-            // Unobservable backend — honest coarse signal, deliberately at
-            // spread scale rather than a fabricated headroom.
-            ranked.push((1_000_000_000.0, p, None));
+            // Unobservable backend — idle placements spread-first; score
+            // deliberately exceeds any realistic omlx headroom.
+            ranked.push((IDLE_UNOBSERVABLE_SCORE, p, None));
         }
         (ranked, errors)
     }

@@ -798,3 +798,75 @@ async fn ensure_prefers_idle_placement_over_loaded_busy_omlx() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["host"], "idle", "{body}");
 }
+
+#[tokio::test]
+async fn ensure_prefers_idle_placement_over_healthy_busy_omlx() {
+    // The loaded-busy-omlx fixture above exercises the eviction-exclusion path;
+    // this one exercises the score comparison: a healthy-ish omlx host with real
+    // headroom (80 used, 95 soft ceiling, model 10 GiB fits → score 15 GiB,
+    // NOT eviction-excluded) must still lose to an idle llama_swap placement.
+    let busy = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = busy.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "models": [
+                        {"id": "m", "loaded": false, "actual_size": gib(10)},
+                    ]
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(80),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let busy_base = start_mock(busy.clone()).await;
+
+    let idle = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = idle.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let idle_base = start_mock(idle.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 10,
+                "placements": [
+                    {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": busy_base},
+                    {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 5,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+}
