@@ -605,6 +605,29 @@ impl Controller {
 
         if check_only {
             let Some((_, winner_p, winner_loaded_flag)) = winner else {
+                // No scored winner — but if the controllable set holds a
+                // supervised placement, probe it (never start the process):
+                // available() lists the model means it's loaded, so answer 200.
+                if let Some(p) = controllable.iter().find(|p| is_supervised(p)) {
+                    let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+                    let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                    let sup = adapter_for("supervised");
+                    if let Ok(avail) = sup.available(&self.client, base).await {
+                        if avail.iter().any(|id| id == model_id) {
+                            return (
+                                200,
+                                json!({
+                                    "model": model,
+                                    "backend": "supervised",
+                                    "host": host,
+                                    "status": "loaded",
+                                    "reason": "loaded_best_fit",
+                                }),
+                            );
+                        }
+                    }
+                }
                 let mut detail = Map::new();
                 detail.insert("model".into(), json!(model));
                 detail.insert("status".into(), json!("unavailable"));
@@ -778,10 +801,13 @@ impl Controller {
         wait: u64,
         cfg: &ControllerConfig,
     ) -> (u16, Value) {
+        // Supervised placements are excluded from the scored loop, so the
+        // first controllable placement is almost never one — find the first
+        // supervised placement anywhere in the set before falling back.
+        if let Some(p) = controllable.iter().find(|p| is_supervised(p)) {
+            return self.ensure_supervised(p, wait).await;
+        }
         if let Some(p) = controllable.first() {
-            if is_supervised(p) {
-                return self.ensure_supervised(p, wait).await;
-            }
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
             let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
