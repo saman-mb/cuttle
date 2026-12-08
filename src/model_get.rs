@@ -59,7 +59,7 @@ const PREFERRED_QUANT_ORDER: &[&str] = &[
 pub type ProgressSender = mpsc::UnboundedSender<DownloadProgress>;
 
 /// Configuration for Hugging Face, Ollama, local storage, and offline cache paths.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HubConfig {
     pub hf_api_base: String,
     pub hf_cdn_base: String,
@@ -296,6 +296,8 @@ pub struct HfModelSummary {
     pub parameter_count: Option<String>,
     pub parameters_raw: Option<u64>,
     pub is_moe: bool,
+    #[serde(default)]
+    pub active_parameters: Option<u64>,
     pub context_length: Option<u64>,
     pub quant_variants: Vec<GgufQuantVariant>,
     pub total_bytes: Option<u64>,
@@ -740,6 +742,18 @@ fn parse_param_info(text: &str) -> (Option<String>, Option<u64>, bool) {
     (None, None, is_moe)
 }
 
+fn parse_active_param_raw(text: &str) -> Option<u64> {
+    let caps = moe_active_regex().captures(text)?;
+    let num: f64 = caps.get(1)?.as_str().parse().ok()?;
+    let matched = caps.get(0)?.as_str().to_ascii_lowercase();
+    let mult = if matched.contains('m') && !matched.contains('b') {
+        1e6
+    } else {
+        1e9
+    };
+    Some((num * mult) as u64)
+}
+
 fn quant_bytes_per_param(quant: Option<&str>) -> f64 {
     let q = quant.unwrap_or("Q4_K_M").to_ascii_uppercase();
     if q.contains("BF16") || q.contains("F16") || q.contains("FP16") || q.contains("16BIT") {
@@ -1102,6 +1116,7 @@ fn parse_hf_model_summary(val: &Value, tree_files: Option<Vec<RepoFile>>) -> Opt
         ModelFormat::Ollama => None,
     };
 
+    let active_parameters = parse_active_param_raw(&id);
     let release_date = val
         .get("createdAt")
         .or_else(|| val.get("lastModified"))
@@ -1120,6 +1135,7 @@ fn parse_hf_model_summary(val: &Value, tree_files: Option<Vec<RepoFile>>) -> Opt
         parameter_count: param_label,
         parameters_raw: params_raw,
         is_moe,
+        active_parameters,
         context_length,
         quant_variants,
         total_bytes,
@@ -1129,16 +1145,24 @@ fn parse_hf_model_summary(val: &Value, tree_files: Option<Vec<RepoFile>>) -> Opt
     })
 }
 
-/// Parse an `llmfit` `hf_models_cache.json` catalog file into `HfModelSummary` records.
-pub fn load_llmfit_cache(path: &Path) -> Result<Vec<HfModelSummary>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading llmfit cache {}", path.display()))?;
+pub fn parse_hf_model_list(val: &Value) -> Vec<HfModelSummary> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| parse_hf_model_summary(item, None))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse an `llmfit` `hf_models_cache.json` catalog payload into `HfModelSummary` records.
+pub fn parse_llmfit_cache_str(text: &str, label: &str) -> Result<Vec<HfModelSummary>> {
     let doc: Value =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        serde_json::from_str(text).with_context(|| format!("parsing {label}"))?;
     let models = doc
         .get("models")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("invalid llmfit cache {}: missing models array", path.display()))?;
+        .ok_or_else(|| anyhow!("invalid llmfit cache {label}: missing models array"))?;
 
     let mut out = Vec::with_capacity(models.len());
     for m in models {
@@ -1227,6 +1251,10 @@ pub fn load_llmfit_cache(path: &Path) -> Result<Vec<HfModelSummary>> {
                 .map(ToString::to_string),
             parameters_raw: params_raw,
             is_moe: m.get("is_moe").and_then(|v| v.as_bool()).unwrap_or(false),
+            active_parameters: m
+                .get("active_parameters")
+                .and_then(|v| v.as_u64())
+                .or_else(|| parse_active_param_raw(name)),
             context_length: m.get("context_length").and_then(|v| v.as_u64()),
             quant_variants,
             total_bytes: approx_bytes,
@@ -1239,6 +1267,13 @@ pub fn load_llmfit_cache(path: &Path) -> Result<Vec<HfModelSummary>> {
         });
     }
     Ok(out)
+}
+
+/// Parse an `llmfit` `hf_models_cache.json` catalog file into `HfModelSummary` records.
+pub fn load_llmfit_cache(path: &Path) -> Result<Vec<HfModelSummary>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading llmfit cache {}", path.display()))?;
+    parse_llmfit_cache_str(&text, &path.display().to_string())
 }
 
 fn cache_catalog_path(cfg: &HubConfig) -> PathBuf {
@@ -2010,7 +2045,7 @@ fn choose_engine_for_plan(
     (eng, eng.backend_name().to_string())
 }
 
-fn format_engine_compatible(format: ModelFormat, engine: TargetEngine) -> Result<()> {
+pub fn format_engine_compatible(format: ModelFormat, engine: TargetEngine) -> Result<()> {
     match (format, engine) {
         (ModelFormat::Gguf, TargetEngine::LlamaCpp | TargetEngine::LlamaSwap | TargetEngine::LmStudio) => Ok(()),
         (ModelFormat::Mlx, TargetEngine::Omlx | TargetEngine::LmStudio) => Ok(()),

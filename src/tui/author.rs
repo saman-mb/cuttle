@@ -17,7 +17,7 @@ use std::time::Duration;
 use crate::cluster_edit::{apply_yaml_value, validate_yaml_value};
 use crate::controller::adapters::{adapter_for, BackendModel};
 use crate::probe::DEFAULT_BACKENDS;
-use crate::schema::load_site;
+use crate::schema::{load_site, Site};
 use crate::tui::state::{llmfit_data_dir, yaml_from_view, ViewState};
 use crate::tui::theme::{color_or_reset, ColorDepth, Token};
 
@@ -276,7 +276,15 @@ impl AuthorState {
             .clone()
             .unwrap_or_else(|| PathBuf::from("cluster.yaml"));
         match validate_yaml_value(&path, &self.draft_value) {
-            Ok(()) => self.validation_errors.clear(),
+            Ok(()) => {
+                self.validation_errors.clear();
+                if let Ok(site) = Site::from_value(path, self.draft_value.clone()) {
+                    let report = crate::fit::preflight_check_site(&site, None);
+                    if !report.ok {
+                        self.validation_errors = report.errors;
+                    }
+                }
+            }
             Err(e) => {
                 self.validation_errors = e
                     .to_string()

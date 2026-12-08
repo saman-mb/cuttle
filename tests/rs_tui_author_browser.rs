@@ -1,9 +1,11 @@
 use axum::{
     extract::Query,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
+use cuttle::model_get::{hub_http_client, search_models, HubConfig};
 use cuttle::schema::load_and_validate;
 use cuttle::tui::app::{AppAction, CuttleApp, Modal};
 use cuttle::tui::author::{
@@ -647,7 +649,7 @@ async fn browser_executes_download_autoplace_reload_and_verify() {
 
     let mock = Router::new()
         .route(
-            "/weights.gguf",
+            "/test/Tiny-4B/resolve/main/weights.gguf",
             get(move || {
                 let b = dl_bytes.clone();
                 async move { (StatusCode::OK, b) }
@@ -684,8 +686,13 @@ async fn browser_executes_download_autoplace_reload_and_verify() {
 
     let tmp = TempDir::new().unwrap();
     let cpath = tmp.path().join("cluster.yaml");
-    std::fs::write(&cpath, SAMPLE_CLUSTER_YAML).unwrap();
-    let dest = tmp.path().join("models").join("weights.gguf");
+    let cluster_with_mock = SAMPLE_CLUSTER_YAML.replace(
+        "http://127.0.0.1:8080",
+        &format!("http://127.0.0.1:{port}"),
+    );
+    std::fs::write(&cpath, cluster_with_mock).unwrap();
+    let cfg = HubConfig::with_base_url(format!("http://127.0.0.1:{port}"), tmp.path());
+    let dest = cfg.models_dir.join("test/Tiny-4B/weights.gguf");
 
     let mut state = BrowserState::with_hosts_and_catalog(
         sample_hosts(),
@@ -714,20 +721,23 @@ async fn browser_executes_download_autoplace_reload_and_verify() {
     );
     state.controller_port = port;
     state.router_port = port;
+    state.hub_config = Some(cfg);
     state.cycle_host(1); // fallback-node (has llama_swap)
     state.cycle_engine_override(2); // llama_swap
     state.cycle_quant_override(1); // Q4_K_M
 
-    let mut plan = state.build_plan_for_selected().unwrap();
-    plan.dest_path = Some(dest.clone());
-    plan.missing_engine = false;
+    let plan = state.build_plan_for_selected().unwrap();
+    let alias = plan.model_alias.clone();
 
     let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let outcome = execute_install_plan(plan, &client, ptx).await.unwrap();
     assert!(outcome.ok);
     assert!(outcome.verified);
-    assert_eq!(outcome.sample_reply.as_deref(), Some("ok"));
+    assert!(outcome
+        .sample_reply
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("ok")));
     assert!(outcome.backup_path.is_some());
     assert_eq!(std::fs::read(&dest).unwrap().len(), payload_bytes.len());
 
@@ -738,10 +748,10 @@ async fn browser_executes_download_autoplace_reload_and_verify() {
     assert!(saw_phases.contains(&0));
     assert!(saw_phases.contains(&1));
     assert!(saw_phases.contains(&2));
-    assert_eq!(ensures.lock().unwrap().as_slice(), &["tiny-4b"]);
+    assert_eq!(ensures.lock().unwrap().as_slice(), std::slice::from_ref(&alias));
 
     let site = load_and_validate(&cpath).unwrap();
-    assert!(site.models_map().unwrap().contains_key("tiny-4b"));
+    assert!(site.models_map().unwrap().contains_key(&alias));
 
     // Verify BrowserCommand flow on Escape in Done stage
     state.finish_install(outcome);
@@ -822,29 +832,52 @@ routing:
 
 #[tokio::test]
 async fn download_with_resume_uses_http_range_for_part_file() {
-    use axum::http::HeaderMap;
-    use axum::response::IntoResponse;
-    use cuttle::tui::browser::download_with_resume;
+    use sha2::{Digest, Sha256};
 
     let full = b"HELLO-CUTTLE-RESUME-WORLD".to_vec();
+    let full_sha = hex::encode(Sha256::digest(&full));
+    let full_len = full.len() as u64;
     let full_for_route = full.clone();
-    let mock = Router::new().route(
-        "/model.gguf",
-        get(move |headers: HeaderMap| {
-            let data = full_for_route.clone();
-            async move {
-                if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) {
-                    if let Some(start_str) = range.strip_prefix("bytes=").and_then(|r| r.strip_suffix('-')) {
-                        if let Ok(start) = start_str.parse::<usize>() {
-                            return (StatusCode::PARTIAL_CONTENT, data[start..].to_vec())
-                                .into_response();
+    let range_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let range_clone = range_seen.clone();
+    let mock = Router::new()
+        .route(
+            "/api/models/test/Resume-4B-GGUF",
+            get(move || async move {
+                Json(json!({
+                    "id": "test/Resume-4B-GGUF",
+                    "author": "test",
+                    "tags": ["gguf", "text-generation"],
+                    "pipeline_tag": "text-generation",
+                    "siblings": [{
+                        "rfilename": "resume-q4_k_m.gguf",
+                        "size": full_len,
+                        "lfs": { "sha256": full_sha, "size": full_len }
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/test/Resume-4B-GGUF/resolve/main/resume-q4_k_m.gguf",
+            get(move |headers: HeaderMap| {
+                let data = full_for_route.clone();
+                let seen = range_clone.clone();
+                async move {
+                    if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) {
+                        seen.lock().unwrap().push(range.to_string());
+                        if let Some(start_str) =
+                            range.strip_prefix("bytes=").and_then(|r| r.strip_suffix('-'))
+                        {
+                            if let Ok(start) = start_str.parse::<usize>() {
+                                return (StatusCode::PARTIAL_CONTENT, data[start..].to_vec())
+                                    .into_response();
+                            }
                         }
                     }
+                    (StatusCode::OK, data).into_response()
                 }
-                (StatusCode::OK, data).into_response()
-            }
-        }),
-    );
+            }),
+        );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -853,24 +886,56 @@ async fn download_with_resume_uses_http_range_for_part_file() {
     });
 
     let tmp = TempDir::new().unwrap();
-    let dest = tmp.path().join("model.gguf");
-    let part = dest.with_extension("part");
+    let cpath = tmp.path().join("cluster.yaml");
+    std::fs::write(&cpath, SAMPLE_CLUSTER_YAML).unwrap();
+    let cfg = HubConfig::with_base_url(format!("http://127.0.0.1:{port}"), tmp.path());
+    let dest = cfg
+        .models_dir
+        .join("test/Resume-4B-GGUF/resume-q4_k_m.gguf");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let part = dest.with_extension("gguf.part");
     std::fs::write(&part, b"HELLO-CUTTLE-").unwrap();
+
+    let mut state = BrowserState::with_hosts_and_catalog(
+        sample_hosts(),
+        vec![CatalogModel {
+            id: "test/Resume-4B-GGUF".into(),
+            provider: "test".into(),
+            params_label: "4B".into(),
+            params_b: 4.0,
+            is_moe: false,
+            active_params_b: None,
+            context_length: 32768,
+            release_date: None,
+            downloads: None,
+            min_vram_gb: Some(3.0),
+            default_quant: "Q4_K_M".into(),
+            default_format: "gguf".into(),
+            quants: vec![QuantOption {
+                quant: "Q4_K_M".into(),
+                format: "gguf".into(),
+                filename: Some("resume-q4_k_m.gguf".into()),
+                size_bytes: full_len,
+                download_url: None,
+            }],
+        }],
+        Some(cpath),
+    );
+    state.hub_config = Some(cfg);
+    state.cycle_host(1);
+    state.cycle_engine_override(2); // llama_swap
+    state.cycle_quant_override(1); // Q4_K_M
+    let mut plan = state.build_plan_for_selected().unwrap();
+    plan.controller_port = 0;
+    plan.router_port = 0;
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
-    download_with_resume(
-        &client,
-        &format!("http://127.0.0.1:{port}/model.gguf"),
-        &dest,
-        full.len() as u64,
-        &ptx,
-    )
-    .await
-    .unwrap();
-
+    let outcome = execute_install_plan(plan, &client, ptx).await.unwrap();
+    assert!(outcome.ok);
     assert_eq!(std::fs::read(&dest).unwrap(), full);
     assert!(!part.exists());
+    assert!(range_seen.lock().unwrap().iter().any(|h| h == "bytes=13-"));
 }
 
 #[test]
@@ -1039,4 +1104,377 @@ fn browser_renders_search_error_instead_of_claiming_no_results() {
     let txt = buffer_text(&term);
     assert!(txt.contains("Search failed"), "{txt}");
     assert!(txt.contains("unreachable"), "{txt}");
+}
+
+#[test]
+fn fit_engine_format_compat_never_picks_omlx_for_gguf_and_respects_llama_cpp_and_embedded_profiles() {
+    let tmp = TempDir::new().unwrap();
+    let cpath = tmp.path().join("cluster.yaml");
+    std::fs::write(
+        &cpath,
+        r#"version: 2
+name: studio-only-omlx
+hosts:
+  studio:
+    os: macos
+    chip: Apple M5 Ultra
+    memory_gb: 256
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+        control_url: http://127.0.0.1:8000
+models:
+  seeded:
+    memory_gb: 8
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: Seeded-4bit
+routing:
+  tiers:
+    fast: [seeded]
+    mid: []
+    heavy: []
+"#,
+    )
+    .unwrap();
+
+    let site = load_and_validate(&cpath).unwrap();
+    let view = cuttle::tui::state::summarize(&json!({}), &json!({}));
+    let profiles = load_llmfit_hardware_profiles(None);
+    let hosts = build_host_profiles(Some(&site), &view, &profiles);
+    let studio = hosts.iter().find(|h| h.host == "studio").unwrap();
+    assert!(!studio.bandwidth_is_fallback, "expected embedded M5 Ultra profile, got {studio:?}");
+    assert!(studio.bandwidth_gbps.unwrap_or(0.0) > 800.0);
+
+    let catalog = vec![
+        CatalogModel {
+            id: "unsloth/Qwen3.5-35B-A3B-GGUF".into(),
+            provider: "unsloth".into(),
+            params_label: "35B".into(),
+            params_b: 35.0,
+            is_moe: true,
+            active_params_b: Some(3.0),
+            context_length: 131_072,
+            release_date: None,
+            downloads: Some(120_000),
+            min_vram_gb: Some(21.0),
+            default_quant: "Q4_K_M".into(),
+            default_format: "gguf".into(),
+            quants: vec![QuantOption {
+                quant: "Q4_K_M".into(),
+                format: "gguf".into(),
+                filename: Some("Qwen3.5-35B-A3B-Q4_K_M.gguf".into()),
+                size_bytes: 20_000_000_000,
+                download_url: None,
+            }],
+        },
+        CatalogModel {
+            id: "mlx-community/Qwen3.5-35B-A3B-4bit".into(),
+            provider: "mlx-community".into(),
+            params_label: "35B".into(),
+            params_b: 35.0,
+            is_moe: true,
+            active_params_b: Some(3.0),
+            context_length: 131_072,
+            release_date: None,
+            downloads: Some(80_000),
+            min_vram_gb: Some(19.5),
+            default_quant: "4bit".into(),
+            default_format: "mlx".into(),
+            quants: vec![QuantOption {
+                quant: "4bit".into(),
+                format: "mlx".into(),
+                filename: Some("model.safetensors".into()),
+                size_bytes: 19_000_000_000,
+                download_url: None,
+            }],
+        },
+    ];
+
+    let mut state = BrowserState::with_hosts_and_catalog(hosts, catalog, Some(cpath));
+    let gguf_cand = state
+        .candidates
+        .iter()
+        .find(|c| c.catalog.id == "unsloth/Qwen3.5-35B-A3B-GGUF")
+        .unwrap();
+    assert_ne!(gguf_cand.effective_engine.as_deref(), Some("omlx"));
+    assert_eq!(gguf_cand.effective_engine.as_deref(), Some("llama_cpp"));
+    assert!(gguf_cand.estimated_tps.unwrap_or(0.0) > 100.0);
+
+    let mlx_cand = state
+        .candidates
+        .iter()
+        .find(|c| c.catalog.id == "mlx-community/Qwen3.5-35B-A3B-4bit")
+        .unwrap();
+    assert_eq!(mlx_cand.effective_engine.as_deref(), Some("omlx"));
+    assert!(mlx_cand.estimated_tps.unwrap_or(0.0) > 250.0);
+
+    // Manually overriding omlx onto GGUF must refuse format incompatibility.
+    let gguf_idx = state
+        .candidates
+        .iter()
+        .position(|c| c.catalog.id == "unsloth/Qwen3.5-35B-A3B-GGUF")
+        .unwrap();
+    state.candidate_selected = gguf_idx;
+    state.cycle_engine_override(1); // omlx
+    let err = state.build_plan_for_selected().unwrap_err();
+    assert!(err.contains("not compatible") || err.contains("omlx"), "{err}");
+
+    // Switching override to llama_cpp (index 3) succeeds cleanly.
+    state.cycle_engine_override(2); // 1 -> llama_swap (2) -> llama_cpp (3)
+    assert_eq!(state.current_engine_override(), Some("llama_cpp"));
+    let plan = state.build_plan_for_selected().unwrap();
+    assert_eq!(plan.engine, "llama_cpp");
+}
+
+#[test]
+fn author_validate_draft_catches_kv_cache_and_headroom_oom_before_save() {
+    let tmp = TempDir::new().unwrap();
+    let cpath = tmp.path().join("cluster.yaml");
+    std::fs::write(
+        &cpath,
+        r#"version: 2
+name: preflight-oom
+hosts:
+  studio:
+    os: macos
+    chip: Apple M5 Ultra
+    memory_gb: 64
+    ceiling_gb: 56
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+        control_url: http://127.0.0.1:8000
+models:
+  small:
+    memory_gb: 8
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: Small-4bit
+routing:
+  tiers:
+    fast: [small]
+    mid: []
+    heavy: []
+  policy:
+    headroom_gb: 16
+"#,
+    )
+    .unwrap();
+
+    let view = cuttle::tui::state::summarize(&json!({}), &json!({}));
+    let mut state = cuttle::tui::author::AuthorState::open(
+        Some(cpath),
+        &view,
+        None,
+        AuthorFocus::Discovered,
+    );
+    state.set_discovered(vec![DiscoveredModel {
+        host: "studio".into(),
+        backend: "omlx".into(),
+        model_id: "Huge-Model-120B".into(),
+        suggested_alias: "huge-120b".into(),
+        memory_gb: 52.0,
+        memory_estimated: false,
+        context: Some(65536),
+        model_file: None,
+        loaded: false,
+        staged: false,
+    }]);
+    state.handle_key(key(KeyCode::Enter)); // stage model into draft_value
+    state.validate_draft();
+    assert!(
+        !state.validation_errors.is_empty(),
+        "expected fit::preflight_check_site to catch ceiling/headroom OOM"
+    );
+
+    // Pressing 'p' opens diff preview, and confirming ('y') stays blocked when validation_errors exist.
+    state.handle_key(key(KeyCode::Char('p')));
+    assert!(matches!(state.stage, AuthorStage::DiffPreview));
+    let cmd = state.handle_key(key(KeyCode::Char('y')));
+    assert!(cmd.is_none());
+    assert!(matches!(state.stage, AuthorStage::DiffPreview));
+    assert!(!state.validation_errors.is_empty());
+}
+
+#[tokio::test]
+async fn browser_search_uses_hub_api_filters_non_generative_and_installs_via_model_get() {
+    use sha2::{Digest, Sha256};
+
+    let gguf_bytes = vec![0x5Au8; 16384];
+    let gguf_sha = hex::encode(Sha256::digest(&gguf_bytes));
+    let gguf_len = gguf_bytes.len() as u64;
+    let dl_bytes = gguf_bytes.clone();
+    let sha_detail = gguf_sha.clone();
+
+    let mock = Router::new()
+        .route(
+            "/api/models",
+            get(move || {
+                let s = gguf_sha.clone();
+                async move {
+                    Json(json!([
+                        {
+                            "id": "BAAI/bge-large-en-v1.5",
+                            "author": "BAAI",
+                            "downloads": 900000,
+                            "tags": ["feature-extraction", "sentence-transformers"],
+                            "pipeline_tag": "feature-extraction",
+                            "safetensors": { "total": 1340000000u64 }
+                        },
+                        {
+                            "id": "unsloth/Qwen3.5-35B-A3B-GGUF",
+                            "author": "unsloth",
+                            "downloads": 350000,
+                            "tags": ["gguf", "moe", "text-generation"],
+                            "pipeline_tag": "text-generation",
+                            "gguf": { "context_length": 131072 },
+                            "siblings": [{
+                                "rfilename": "qwen3.5-35b-a3b-q4_k_m.gguf",
+                                "size": gguf_len,
+                                "lfs": { "sha256": s, "size": gguf_len }
+                            }]
+                        }
+                    ]))
+                }
+            }),
+        )
+        .route(
+            "/api/models/unsloth/Qwen3.5-35B-A3B-GGUF",
+            get(move || {
+                let s = sha_detail.clone();
+                async move {
+                    Json(json!({
+                        "id": "unsloth/Qwen3.5-35B-A3B-GGUF",
+                        "author": "unsloth",
+                        "tags": ["gguf", "moe", "text-generation"],
+                        "pipeline_tag": "text-generation",
+                        "gguf": { "context_length": 131072 },
+                        "siblings": [{
+                            "rfilename": "qwen3.5-35b-a3b-q4_k_m.gguf",
+                            "size": gguf_len,
+                            "lfs": { "sha256": s, "size": gguf_len }
+                        }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/qwen3.5-35b-a3b-q4_k_m.gguf",
+            get(move || {
+                let b = dl_bytes.clone();
+                async move { (StatusCode::OK, b) }
+            }),
+        )
+        .route("/reload", post(|| async { (StatusCode::OK, Json(json!({"ok": true}))) }))
+        .route("/ensure", post(|| async { (StatusCode::OK, Json(json!({"status": "loaded"}))) }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{"message": {"content": "OK"}}],
+                    "usage": {"completion_tokens": 2}
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let cpath = tmp.path().join("cluster.yaml");
+    std::fs::write(
+        &cpath,
+        format!(
+            r#"version: 2
+name: hub-test
+hosts:
+  studio:
+    os: macos
+    chip: Apple M5 Ultra
+    memory_gb: 256
+    memory_bandwidth_gbps: 992
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:{port}/v1
+        control_url: http://127.0.0.1:{port}
+models:
+  seeded:
+    memory_gb: 8
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: Seeded-4bit
+routing:
+  tiers:
+    fast: [seeded]
+    mid: []
+    heavy: []
+"#
+        ),
+    )
+    .unwrap();
+
+    let cfg = HubConfig::with_base_url(format!("http://127.0.0.1:{port}"), tmp.path());
+    let bin = cfg.engines_dir.join("llama-cpp/llama-server");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let client = hub_http_client(&cfg).unwrap();
+    let summaries = search_models(&client, &cfg, "qwen", 20).await.unwrap();
+    assert_eq!(summaries.len(), 2);
+
+    let view = cuttle::tui::state::summarize(&json!({}), &json!({}));
+    let profiles = load_llmfit_hardware_profiles(None);
+    let site = load_and_validate(&cpath).unwrap();
+    let hosts = build_host_profiles(Some(&site), &view, &profiles);
+
+    let mut state = BrowserState::with_hosts_and_catalog(hosts, vec![], Some(cpath.clone()));
+    state.hub_config = Some(cfg.clone());
+    state.controller_port = port;
+    state.router_port = port;
+    state.set_hf_catalog(summaries);
+
+    assert_eq!(state.candidates.len(), 1);
+    assert_eq!(state.candidates[0].catalog.id, "unsloth/Qwen3.5-35B-A3B-GGUF");
+    assert_eq!(state.candidates[0].effective_engine.as_deref(), Some("llama_cpp"));
+
+    let plan = state.build_plan_for_selected().unwrap();
+    let alias = plan.model_alias.clone();
+    let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
+    let outcome = execute_install_plan(plan, &client, ptx).await.unwrap();
+    assert!(outcome.ok);
+
+    let updated = load_and_validate(&cpath).unwrap();
+    assert!(updated.models_map().unwrap().contains_key(&alias));
+    assert!(updated.host_backend("studio", "omlx").is_some());
+    assert!(updated.host_backend("studio", "llama_cpp").is_some());
+}
+
+#[test]
+fn browser_refusal_banner_wraps_cleanly_without_clipping_at_140_cols() {
+    let mut state = BrowserState::with_hosts_and_catalog(sample_hosts(), sample_catalog(), None);
+    state.cycle_host(1); // fallback-node
+    state.error_banner = Some(
+        "Auto-pick refused for 'fallback-node' because memory bandwidth fell back to 153.6 GB/s; set manual Engine [e] and Quant [q] or switch Host [h] ENDCHECK."
+            .into(),
+    );
+
+    let mut app = CuttleApp::new("test-cluster", true);
+    app.modal = Some(Modal::Browser(Box::new(state)));
+
+    let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    term.draw(|f| app.render(f, Duration::from_millis(33)))
+        .unwrap();
+    let txt = buffer_text(&term);
+    assert!(txt.contains("ENDCHECK."), "wrapped refusal clipped at 140 cols:\n{txt}");
+    assert!(
+        txt.contains("[Enter] Plan & Confirm"),
+        "help footer clipped or overwritten by error banner:\n{txt}"
+    );
 }

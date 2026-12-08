@@ -1131,6 +1131,7 @@ fn gguf_summary(id: &str, quant: &str, total_bytes: u64) -> HfModelSummary {
         parameter_count: Some("14B".to_string()),
         parameters_raw: Some(14_000_000_000),
         is_moe: false,
+        active_parameters: None,
         context_length: Some(32768),
         quant_variants: vec![GgufQuantVariant {
             quant: quant.to_string(),

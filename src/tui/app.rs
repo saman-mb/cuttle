@@ -30,8 +30,8 @@ use crate::tui::author::{
     AuthorApplyOutcome, AuthorCommand, AuthorFocus, AuthorStage, AuthorState, DiscoveredModel,
 };
 use crate::tui::browser::{
-    self, execute_install_plan, BrowserCommand, BrowserOutcome, BrowserState, CatalogModel,
-    DownloadProgress, HybridHfCatalogProvider, InstallPlan, ModelCatalogProvider,
+    self, execute_install_plan, BrowserCommand, BrowserOutcome, BrowserState, DownloadProgress,
+    InstallPlan,
 };
 use crate::tui::chromatophore::ChromatophoreRibbon;
 use crate::tui::decisions::{default_log_path, read_recent_decisions, DecisionEntry};
@@ -179,7 +179,7 @@ pub enum AppEvent {
     BrowserSearchDone {
         work_id: u64,
         query: String,
-        result: Result<Vec<CatalogModel>, String>,
+        result: Result<Vec<crate::model_get::HfModelSummary>, String>,
     },
     BrowserProgress {
         work_id: u64,
@@ -3607,11 +3607,15 @@ async fn run_action(
             }
         }
         AppAction::BrowserSearch(query) => {
-            let provider = HybridHfCatalogProvider;
-            let res = provider
-                .search(&query, client)
-                .await
-                .map_err(|e| e.to_string());
+            let cfg = crate::model_get::HubConfig::default();
+            let res = match crate::model_get::hub_http_client(&cfg) {
+                Ok(hub_client) => {
+                    crate::model_get::search_models(&hub_client, &cfg, &query, 40)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            };
             AppEvent::BrowserSearchDone {
                 work_id,
                 query,
@@ -3986,9 +3990,9 @@ pub async fn run_top_with_options(start_metrics: bool) -> Result<i32> {
                         if let Some(Modal::Browser(state)) = &mut app.modal {
                             if state.query == query {
                                 match result {
-                                    Ok(catalog) => {
+                                    Ok(summaries) => {
                                         state.search_error = None;
-                                        state.set_catalog(catalog);
+                                        state.set_hf_catalog(summaries);
                                     }
                                     Err(err) => {
                                         state.searching = false;

@@ -1,6 +1,5 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -9,44 +8,33 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
-use serde_json::{json, Value as JsonValue};
-use serde_yaml_ng::{Mapping, Value as YamlValue};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use serde_json::Value as JsonValue;
+use serde_yaml_ng::Value as YamlValue;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::str::FromStr;
 use tokio::sync::mpsc;
 
-use crate::cluster_edit::apply_yaml_value;
-use crate::engines::{engines_dir, install_llama_cpp};
-use crate::proc;
 use crate::schema::{load_site, Site};
-use crate::tui::author::{reload_cluster_services, sanitize_alias};
+use crate::tui::author::reload_cluster_services;
 use crate::tui::state::{
-    build_host_profiles, llmfit_data_dir, load_llmfit_hardware_profiles, yaml_from_view,
-    HostProfile, ViewState,
+    build_host_profiles, llmfit_data_dir, load_llmfit_hardware_profiles, HostProfile, ViewState,
 };
 use crate::tui::theme::{color_or_reset, ColorDepth, Token};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FitVerdict {
-    Perfect,
-    Good,
-    Marginal,
-    TooTight,
+pub type FitVerdict = crate::fit::FitVerdict;
+
+trait FitVerdictUiExt {
+    fn label(self) -> &'static str;
+    fn token(self) -> Token;
 }
 
-impl FitVerdict {
-    pub fn label(self) -> &'static str {
-        match self {
-            FitVerdict::Perfect => "Perfect",
-            FitVerdict::Good => "Good",
-            FitVerdict::Marginal => "Marginal",
-            FitVerdict::TooTight => "TooTight",
-        }
+impl FitVerdictUiExt for FitVerdict {
+    fn label(self) -> &'static str {
+        self.as_str()
     }
 
-    pub fn token(self) -> Token {
+    fn token(self) -> Token {
         match self {
             FitVerdict::Perfect => Token::Chroma,
             FitVerdict::Good => Token::Biolume,
@@ -80,6 +68,229 @@ pub struct CatalogModel {
     pub default_quant: String,
     pub default_format: String,
     pub quants: Vec<QuantOption>,
+}
+
+impl CatalogModel {
+    pub fn from_hf_summary(s: &crate::model_get::HfModelSummary) -> Option<Self> {
+        if !is_generative_catalog_entry(&s.id, s.pipeline_tag.as_deref(), &s.tags) {
+            return None;
+        }
+        let mut params_b = s
+            .parameters_raw
+            .map(|r| (r as f64 / 1e8).round() / 10.0)
+            .or_else(|| {
+                s.parameter_count
+                    .as_deref()
+                    .and_then(parse_params_b_fallback)
+            })
+            .or_else(|| parse_params_b_fallback(&s.id))
+            .unwrap_or(0.0);
+        let active_params_b = s
+            .active_parameters
+            .map(|r| (r as f64 / 1e8).round() / 10.0)
+            .filter(|&a| a > 0.0);
+        let fmt_str = s.format.to_string();
+        let mut quants: Vec<QuantOption> = s
+            .quant_variants
+            .iter()
+            .map(|qv| QuantOption {
+                quant: qv.quant.clone(),
+                format: "gguf".to_string(),
+                filename: qv.files.first().map(|f| f.path.clone()),
+                size_bytes: qv.total_bytes,
+                download_url: None,
+            })
+            .collect();
+
+        let default_quant = if let Some(first) = quants.first() {
+            first.quant.clone()
+        } else {
+            let id_lower = s.id.to_ascii_lowercase();
+            let q = match s.format {
+                crate::model_get::ModelFormat::Mlx => {
+                    if id_lower.contains("8bit") {
+                        "8bit".to_string()
+                    } else {
+                        "4bit".to_string()
+                    }
+                }
+                crate::model_get::ModelFormat::Safetensors => "BF16".to_string(),
+                _ => "Q4_K_M".to_string(),
+            };
+            let fname = s.files.first().map(|f| f.path.clone());
+            quants.push(QuantOption {
+                quant: q.clone(),
+                format: fmt_str.clone(),
+                filename: fname,
+                size_bytes: s.total_bytes.unwrap_or(0),
+                download_url: None,
+            });
+            q
+        };
+
+        let first_bytes = quants
+            .first()
+            .map(|q| q.size_bytes)
+            .filter(|&b| b > 0)
+            .or(s.total_bytes);
+        let min_vram_gb = first_bytes
+            .filter(|&b| b > 0)
+            .map(|b| ((b as f64 / 1024_f64.powi(3)) * 1.15 * 10.0).round() / 10.0);
+        if params_b <= 0.0 {
+            if let Some(vram) = min_vram_gb {
+                params_b = ((vram / 0.65) * 10.0).round() / 10.0;
+            }
+        }
+        let params_label = s.parameter_count.clone().unwrap_or_else(|| {
+            if params_b > 0.0 {
+                format!("{params_b:.1}B")
+            } else {
+                "?".into()
+            }
+        });
+
+        Some(Self {
+            id: s.id.clone(),
+            provider: s.author.clone().unwrap_or_else(|| {
+                s.id.split('/').next().unwrap_or("hf").to_string()
+            }),
+            params_label,
+            params_b,
+            is_moe: s.is_moe,
+            active_params_b,
+            context_length: s.context_length.unwrap_or(32_768),
+            release_date: s.release_date.clone(),
+            downloads: (s.downloads > 0).then_some(s.downloads),
+            min_vram_gb,
+            default_quant,
+            default_format: fmt_str,
+            quants,
+        })
+    }
+
+    pub fn to_hf_summary_for(&self, quant: &str, format: &str) -> crate::model_get::HfModelSummary {
+        let fmt = crate::model_get::ModelFormat::from_str(format)
+            .unwrap_or(crate::model_get::ModelFormat::Gguf);
+        let params_raw = (self.params_b > 0.0).then_some((self.params_b * 1e9) as u64);
+        let active_parameters = self.active_params_b.map(|a| (a * 1e9) as u64);
+        let matching_quants: Vec<crate::model_get::GgufQuantVariant> = if fmt == crate::model_get::ModelFormat::Gguf {
+            let mut vars: Vec<crate::model_get::GgufQuantVariant> = self
+                .quants
+                .iter()
+                .filter(|q| q.format.eq_ignore_ascii_case("gguf"))
+                .map(|q| {
+                    let fname = q.filename.clone().unwrap_or_else(|| {
+                        let tail = self.id.rsplit('/').next().unwrap_or(&self.id);
+                        format!("{tail}-{}.gguf", q.quant)
+                    });
+                    crate::model_get::GgufQuantVariant {
+                        quant: q.quant.clone(),
+                        files: vec![crate::model_get::RepoFile {
+                            path: fname,
+                            size_bytes: q.size_bytes,
+                            sha256: None,
+                        }],
+                        total_bytes: q.size_bytes,
+                        is_split: false,
+                    }
+                })
+                .collect();
+            if vars.is_empty() {
+                let tail = self.id.rsplit('/').next().unwrap_or(&self.id);
+                let sz = self
+                    .quants
+                    .first()
+                    .map(|q| q.size_bytes)
+                    .unwrap_or(0);
+                vars.push(crate::model_get::GgufQuantVariant {
+                    quant: quant.to_string(),
+                    files: vec![crate::model_get::RepoFile {
+                        path: format!("{tail}-{quant}.gguf"),
+                        size_bytes: sz,
+                        sha256: None,
+                    }],
+                    total_bytes: sz,
+                    is_split: false,
+                });
+            }
+            vars
+        } else {
+            Vec::new()
+        };
+
+        let files: Vec<crate::model_get::RepoFile> = if fmt == crate::model_get::ModelFormat::Gguf {
+            matching_quants
+                .iter()
+                .flat_map(|v| v.files.iter().cloned())
+                .collect()
+        } else {
+            let matched = self
+                .quants
+                .iter()
+                .find(|q| q.quant.eq_ignore_ascii_case(quant))
+                .or_else(|| self.quants.first());
+            matched
+                .map(|q| {
+                    vec![crate::model_get::RepoFile {
+                        path: q
+                            .filename
+                            .clone()
+                            .unwrap_or_else(|| "model.safetensors".to_string()),
+                        size_bytes: q.size_bytes,
+                        sha256: None,
+                    }]
+                })
+                .unwrap_or_default()
+        };
+        let total_bytes = files
+            .iter()
+            .map(|f| f.size_bytes)
+            .sum::<u64>()
+            .checked_sub(0)
+            .filter(|&b| b > 0)
+            .or_else(|| {
+                self.min_vram_gb
+                    .map(|g| ((g / 1.15) * 1024_f64.powi(3)) as u64)
+            });
+
+        crate::model_get::HfModelSummary {
+            id: self.id.clone(),
+            author: Some(self.provider.clone()),
+            downloads: self.downloads.unwrap_or(0),
+            likes: 0,
+            tags: vec![fmt.to_string()],
+            library_name: (fmt == crate::model_get::ModelFormat::Mlx).then_some("mlx".to_string()),
+            pipeline_tag: Some("text-generation".to_string()),
+            format: fmt,
+            parameter_count: Some(self.params_label.clone()),
+            parameters_raw: params_raw,
+            is_moe: self.is_moe,
+            active_parameters,
+            context_length: Some(self.context_length),
+            quant_variants: matching_quants,
+            total_bytes,
+            files,
+            release_date: self.release_date.clone(),
+            from_cache: true,
+        }
+    }
+}
+
+fn parse_params_b_fallback(text: &str) -> Option<f64> {
+    let lower = text.to_ascii_lowercase();
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        if tok.starts_with('a') && tok.len() > 2 {
+            continue;
+        }
+        if let Some(num_str) = tok.strip_suffix('b') {
+            if let Ok(v) = num_str.parse::<f64>() {
+                if v > 0.1 && v < 5000.0 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,7 +332,6 @@ pub struct InstallPlan {
     pub engine: String,
     pub quant: String,
     pub format: String,
-    pub download_url: Option<String>,
     pub dest_path: Option<PathBuf>,
     pub download_bytes: u64,
     pub disk_free_bytes: Option<u64>,
@@ -134,6 +344,8 @@ pub struct InstallPlan {
     pub controller_port: u16,
     pub router_port: u16,
     pub gateway_key: Option<String>,
+    pub hub_plan: crate::model_get::InstallPlan,
+    pub hub_config: Option<crate::model_get::HubConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,7 +409,138 @@ pub trait ModelCatalogProvider: Send + Sync {
     async fn search(&self, query: &str, client: &reqwest::Client) -> Result<Vec<CatalogModel>>;
 }
 
+pub fn compatible_engines_for_format(
+    format: &str,
+    model_id: &str,
+    host: &HostProfile,
+    engine_override: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let fmt = crate::model_get::ModelFormat::from_str(format)
+        .unwrap_or(crate::model_get::ModelFormat::Gguf);
+    if let Some(ovr) = engine_override {
+        let target = crate::model_get::TargetEngine::from_str(ovr).map_err(|e| e.to_string())?;
+        crate::model_get::format_engine_compatible(fmt, target).map_err(|e| e.to_string())?;
+        return Ok(vec![ovr.to_string()]);
+    }
+
+    let lower_id = model_id.to_ascii_lowercase();
+    let mtp_hint = lower_id.contains("mtplx") || lower_id.contains("-mtp");
+    let allowed: &[&str] = match fmt {
+        crate::model_get::ModelFormat::Gguf => &["llama_cpp", "llama_swap", "lmstudio"],
+        crate::model_get::ModelFormat::Mlx => {
+            if mtp_hint {
+                &["omlx", "mtplx", "lmstudio"]
+            } else {
+                &["omlx", "lmstudio"]
+            }
+        }
+        crate::model_get::ModelFormat::Safetensors => &["omlx", "vllm"],
+        crate::model_get::ModelFormat::Ollama => &["ollama"],
+    };
+
+    let mut configured: Vec<String> = allowed
+        .iter()
+        .filter(|&&cand| {
+            host.backends
+                .iter()
+                .any(|b| b.name.eq_ignore_ascii_case(cand))
+        })
+        .map(|s| (*s).to_string())
+        .collect();
+
+    if configured.is_empty() {
+        match fmt {
+            crate::model_get::ModelFormat::Gguf => configured.push("llama_cpp".to_string()),
+            crate::model_get::ModelFormat::Mlx if host.os.eq_ignore_ascii_case("macos") => {
+                configured.push("omlx".to_string());
+            }
+            crate::model_get::ModelFormat::Safetensors => {
+                if host.os.eq_ignore_ascii_case("macos") {
+                    configured.push("omlx".to_string());
+                } else {
+                    configured.push("vllm".to_string());
+                }
+            }
+            crate::model_get::ModelFormat::Ollama => configured.push("ollama".to_string()),
+            _ => {}
+        }
+    }
+    if configured.is_empty() {
+        return Err(format!(
+            "No '{}' engine available for format '{}' on host '{}'",
+            allowed.join("/"),
+            format,
+            host.host
+        ));
+    }
+    Ok(configured)
+}
+
+fn infer_format_for_quant(quant: &str, default_fmt: &str) -> String {
+    let ql = quant.to_ascii_lowercase();
+    if ql.contains("4bit") || ql.contains("8bit") || ql.contains("mlx") {
+        "mlx".into()
+    } else if ql.starts_with('q') || ql.starts_with("iq") || ql.contains("gguf") {
+        "gguf".into()
+    } else {
+        default_fmt.into()
+    }
+}
+
+fn fit_rank(v: FitVerdict) -> u8 {
+    match v {
+        FitVerdict::Perfect => 0,
+        FitVerdict::Good => 1,
+        FitVerdict::Marginal => 2,
+        FitVerdict::TooTight => 3,
+    }
+}
+
 pub struct DefaultLlmfitScorer;
+
+impl DefaultLlmfitScorer {
+    fn eval_option(
+        model: &CatalogModel,
+        host_spec: &crate::fit::HostHardwareSpec,
+        opt: &QuantOption,
+        available_engines: Vec<String>,
+        engine_override: Option<&str>,
+    ) -> Result<(crate::fit::EngineCandidate, crate::fit::EngineRanking), String> {
+        let fit_quant = match opt.quant.to_ascii_lowercase().as_str() {
+            "4bit" => "mlx-4bit".to_string(),
+            "8bit" => "mlx-8bit".to_string(),
+            _ => opt.quant.clone(),
+        };
+        let ctx = model
+            .context_length
+            .min(crate::fit::DEFAULT_PLACEMENT_CONTEXT as u64) as u32;
+        let spec_override = crate::fit::ModelSpecOverride {
+            name: model.id.clone(),
+            params_b: model.params_b.max(0.5),
+            is_moe: model.is_moe,
+            active_params_b: model.active_params_b,
+            quant: Some(fit_quant.clone()),
+            context_length: Some(ctx),
+            format: Some(opt.format.clone()),
+        };
+        let req = crate::fit::EngineSelectionRequest {
+            model_query: model.id.clone(),
+            explicit_model: Some(spec_override.to_llm_model()),
+            gguf_path: None,
+            model_override: None,
+            available_engines,
+            engine_override: engine_override.map(ToString::to_string),
+            context: Some(ctx),
+            quant_override: Some(fit_quant),
+            measured_samples: Vec::new(),
+            min_measured_samples: None,
+        };
+        let cat = crate::fit::hardware_profile_catalog();
+        crate::fit::rank_engines_with_catalog(host_spec, &req, &[], &cat.profiles)
+            .map(|r| (r.chosen.clone(), r))
+            .map_err(|refusal| refusal.reason)
+    }
+}
 
 impl FitScorer for DefaultLlmfitScorer {
     fn score_candidate(
@@ -207,45 +550,182 @@ impl FitScorer for DefaultLlmfitScorer {
         engine_override: Option<&str>,
         quant_override: Option<&str>,
     ) -> BrowserCandidate {
+        let host_spec = host.to_fit_spec();
+        let bw = crate::fit::resolve_host_bandwidth(&host_spec);
+        let bw_gate = crate::fit::check_bandwidth_gate(&bw);
+        let is_fallback_host = host.bandwidth_is_fallback || bw_gate.is_err();
         let host_budget_gb = host.ceiling_gb.unwrap_or(host.memory_gb);
-        let available_engines = effective_host_engines(host);
 
-        let chosen_quant_opt = if let Some(q_ovr) = quant_override {
-            model
+        let fallback_reason = if let Err(refusal) = &bw_gate {
+            let bw_tag = host
+                .bandwidth_gbps
+                .map(|g| format!(" ({g:.1} GB/s gate)"))
+                .unwrap_or_default();
+            format!("{}{bw_tag}", refusal.reason)
+        } else {
+            format!(
+                "Refused auto-pick: host '{}' bandwidth {} is fallback (153.6 GB/s gate)",
+                host.host,
+                host.bandwidth_gbps
+                    .map(|b| format!("{b:.1} GB/s"))
+                    .unwrap_or_else(|| "unknown".into())
+            )
+        };
+
+        let mut scoring_spec = host_spec.clone();
+        if is_fallback_host {
+            scoring_spec.memory_bandwidth_gbps = Some(host.bandwidth_gbps.unwrap_or(153.6));
+        }
+
+        let eval_quants: Vec<QuantOption> = if let Some(q_ovr) = quant_override {
+            let opt = model
                 .quants
                 .iter()
                 .find(|q| q.quant.eq_ignore_ascii_case(q_ovr))
                 .cloned()
                 .unwrap_or_else(|| QuantOption {
                     quant: q_ovr.to_string(),
-                    format: format_for_quant(q_ovr, &model.default_format),
+                    format: infer_format_for_quant(q_ovr, &model.default_format),
                     filename: None,
-                    size_bytes: estimate_bytes_for_quant(model.params_b, q_ovr),
+                    size_bytes: 0,
                     download_url: None,
+                });
+            vec![opt]
+        } else if !model.quants.is_empty() {
+            let mut filtered: Vec<QuantOption> = if let Some(eng) = engine_override {
+                model
+                    .quants
+                    .iter()
+                    .filter(|q| {
+                        compatible_engines_for_format(&q.format, &model.id, host, Some(eng))
+                            .is_ok()
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                model.quants.clone()
+            };
+            if filtered.is_empty() {
+                filtered = model.quants.clone();
+            }
+            filtered
+        } else {
+            vec![QuantOption {
+                quant: model.default_quant.clone(),
+                format: model.default_format.clone(),
+                filename: None,
+                size_bytes: 0,
+                download_url: None,
+            }]
+        };
+
+        struct ScoredOption {
+            opt: QuantOption,
+            chosen: Option<crate::fit::EngineCandidate>,
+            incompat_err: Option<String>,
+        }
+
+        let mut scored: Vec<ScoredOption> = Vec::new();
+        for opt in &eval_quants {
+            match compatible_engines_for_format(&opt.format, &model.id, host, engine_override) {
+                Ok(engines) => {
+                    match Self::eval_option(model, &scoring_spec, opt, engines, engine_override) {
+                        Ok((chosen, _ranking)) => scored.push(ScoredOption {
+                            opt: opt.clone(),
+                            chosen: Some(chosen),
+                            incompat_err: None,
+                        }),
+                        Err(e) => scored.push(ScoredOption {
+                            opt: opt.clone(),
+                            chosen: None,
+                            incompat_err: Some(e),
+                        }),
+                    }
+                }
+                Err(e) => scored.push(ScoredOption {
+                    opt: opt.clone(),
+                    chosen: None,
+                    incompat_err: Some(e),
+                }),
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            let a_rank = a
+                .chosen
+                .as_ref()
+                .map(|c| fit_rank(c.fit_level))
+                .unwrap_or(9);
+            let b_rank = b
+                .chosen
+                .as_ref()
+                .map(|c| fit_rank(c.fit_level))
+                .unwrap_or(9);
+            a_rank
+                .cmp(&b_rank)
+                .then_with(|| {
+                    let b_tps = b.chosen.as_ref().and_then(|c| c.effective_tps).unwrap_or(0.0);
+                    let a_tps = a.chosen.as_ref().and_then(|c| c.effective_tps).unwrap_or(0.0);
+                    b_tps
+                        .partial_cmp(&a_tps)
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 })
-        } else {
-            pick_best_quant(model, host_budget_gb)
+                .then_with(|| {
+                    let a_mem = a.chosen.as_ref().map(|c| c.memory_required_gb).unwrap_or(f64::MAX);
+                    let b_mem = b.chosen.as_ref().map(|c| c.memory_required_gb).unwrap_or(f64::MAX);
+                    a_mem.partial_cmp(&b_mem).unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let best = scored.into_iter().next().unwrap_or_else(|| ScoredOption {
+            opt: eval_quants[0].clone(),
+            chosen: None,
+            incompat_err: Some("No compatible engine/quant found".into()),
+        });
+
+        let (fit_verdict, memory_gb, cand_engine, cand_tps, cand_source, compat_err) = match best.chosen {
+            Some(c) => {
+                let src = match &c.source {
+                    crate::fit::TpsSource::Measured { samples, .. } => {
+                        format!("measured ({samples}x)")
+                    }
+                    crate::fit::TpsSource::LlmfitEstimate { .. } => "llmfit estimate".to_string(),
+                    crate::fit::TpsSource::ManualOverride { .. } => "manual override".to_string(),
+                };
+                (
+                    c.fit_level,
+                    (c.memory_required_gb * 100.0).round() / 100.0,
+                    Some(c.engine),
+                    c.effective_tps,
+                    src,
+                    best.incompat_err,
+                )
+            }
+            None => {
+                let fallback_mem = model.min_vram_gb.unwrap_or_else(|| (model.params_b * 0.65).max(1.0));
+                let fv = if fallback_mem > host_budget_gb {
+                    FitVerdict::TooTight
+                } else {
+                    FitVerdict::Good
+                };
+                (
+                    fv,
+                    (fallback_mem * 100.0).round() / 100.0,
+                    engine_override.map(ToString::to_string),
+                    None,
+                    "fit estimate".to_string(),
+                    best.incompat_err,
+                )
+            }
         };
 
-        let memory_gb = estimate_memory_gb(model, &chosen_quant_opt.quant);
-        let download_bytes = if chosen_quant_opt.size_bytes > 0 {
-            chosen_quant_opt.size_bytes
+        let download_gb = if best.opt.size_bytes > 0 {
+            ((best.opt.size_bytes as f64 / 1024_f64.powi(3)) * 100.0).round() / 100.0
         } else {
-            estimate_bytes_for_quant(model.params_b, &chosen_quant_opt.quant)
+            (((memory_gb * 0.85) * 100.0).round() / 100.0).max(0.1)
         };
-        let download_gb = ((download_bytes as f64 / 1024_f64.powi(3)) * 100.0).round() / 100.0;
-        let fit_verdict = classify_fit(memory_gb, host_budget_gb);
 
-        let fastest_engine = pick_fastest_engine(host, &chosen_quant_opt.format, &available_engines);
-
-        if host.bandwidth_is_fallback {
-            let reason = format!(
-                "Refused auto-pick: host '{}' bandwidth {} is fallback (153.6 GB/s gate)",
-                host.host,
-                host.bandwidth_gbps
-                    .map(|b| format!("{b:.1} GB/s"))
-                    .unwrap_or_else(|| "unknown".into())
-            );
+        if is_fallback_host && (engine_override.is_none() || quant_override.is_none()) {
             return BrowserCandidate {
                 catalog: model.clone(),
                 fit_verdict,
@@ -253,32 +733,21 @@ impl FitScorer for DefaultLlmfitScorer {
                 download_gb,
                 effective_quant: quant_override
                     .map(ToString::to_string)
-                    .unwrap_or_else(|| chosen_quant_opt.quant.clone()),
-                effective_format: chosen_quant_opt.format.clone(),
+                    .unwrap_or_else(|| best.opt.quant.clone()),
+                effective_format: best.opt.format.clone(),
                 effective_engine: engine_override.map(ToString::to_string),
                 estimated_tps: None,
                 tps_source: "refused (fallback BW)".to_string(),
-                auto_pick: AutoPickDecision::RefusedFallbackBandwidth { reason },
+                auto_pick: AutoPickDecision::RefusedFallbackBandwidth {
+                    reason: fallback_reason,
+                },
             };
         }
 
-        let effective_engine = engine_override
-            .map(ToString::to_string)
-            .or_else(|| fastest_engine.clone());
-
-        let bw = host.bandwidth_gbps.unwrap_or(153.6);
-        let active_b = if model.is_moe {
-            model
-                .active_params_b
-                .unwrap_or_else(|| (model.params_b * 0.14).max(1.0))
-        } else {
-            model.params_b.max(0.5)
-        };
-        let bpp = quant_bpp(&chosen_quant_opt.quant);
-        let eff = engine_efficiency(effective_engine.as_deref().unwrap_or("llama_swap"));
-        let est_tps = (((bw * eff) / (active_b * bpp).max(0.4)) * 10.0).round() / 10.0;
-
-        let auto_pick = if fit_verdict == FitVerdict::TooTight {
+        let effective_engine = engine_override.map(ToString::to_string).or(cand_engine);
+        let auto_pick = if let Some(err) = compat_err {
+            AutoPickDecision::NoViableFit { reason: err }
+        } else if fit_verdict == FitVerdict::TooTight {
             AutoPickDecision::NoViableFit {
                 reason: format!(
                     "Needs {:.1} GB > host '{}' budget {:.1} GB",
@@ -287,11 +756,15 @@ impl FitScorer for DefaultLlmfitScorer {
             }
         } else if let Some(ref eng) = effective_engine {
             AutoPickDecision::Selected {
-                quant: chosen_quant_opt.quant.clone(),
-                format: chosen_quant_opt.format.clone(),
+                quant: best.opt.quant.clone(),
+                format: best.opt.format.clone(),
                 engine: eng.clone(),
-                estimated_tps: est_tps,
-                source: "llmfit estimate".to_string(),
+                estimated_tps: cand_tps.unwrap_or(0.0),
+                source: if is_fallback_host {
+                    "manual override (fallback BW)".to_string()
+                } else {
+                    cand_source.clone()
+                },
             }
         } else {
             AutoPickDecision::NoViableFit {
@@ -304,11 +777,15 @@ impl FitScorer for DefaultLlmfitScorer {
             fit_verdict,
             memory_gb,
             download_gb,
-            effective_quant: chosen_quant_opt.quant,
-            effective_format: chosen_quant_opt.format,
+            effective_quant: best.opt.quant,
+            effective_format: best.opt.format,
             effective_engine,
-            estimated_tps: Some(est_tps),
-            tps_source: "llmfit estimate".to_string(),
+            estimated_tps: cand_tps,
+            tps_source: if is_fallback_host {
+                "manual override (fallback BW)".to_string()
+            } else {
+                cand_source
+            },
             auto_pick,
         }
     }
@@ -319,27 +796,13 @@ pub struct HybridHfCatalogProvider;
 #[async_trait]
 impl ModelCatalogProvider for HybridHfCatalogProvider {
     async fn search(&self, query: &str, client: &reqwest::Client) -> Result<Vec<CatalogModel>> {
-        let mut results = search_local_llmfit_cache(query);
-        match fetch_hf_hub_models(query, client).await {
-            Ok(remote) => {
-                let mut seen: HashSet<String> =
-                    results.iter().map(|m| m.id.to_lowercase()).collect();
-                for item in remote {
-                    if seen.insert(item.id.to_lowercase()) {
-                        results.push(item);
-                    }
-                }
-            }
-            Err(err) if results.is_empty() => {
-                // An empty list would read as "no such model"; say what actually
-                // happened instead of hiding an unreachable Hugging Face.
-                return Err(anyhow!(
-                    "Hugging Face unreachable ({err}); check the network or use a local llmfit cache"
-                ));
-            }
-            Err(_) => {}
-        }
-        Ok(results)
+        let cfg = crate::model_get::HubConfig::default();
+        let hub_client = crate::model_get::hub_http_client(&cfg).unwrap_or_else(|_| client.clone());
+        let summaries = crate::model_get::search_models(&hub_client, &cfg, query, 40).await?;
+        Ok(summaries
+            .iter()
+            .filter_map(CatalogModel::from_hf_summary)
+            .collect())
     }
 }
 
@@ -356,6 +819,7 @@ pub struct BrowserState {
     pub quant_override_idx: usize,  // 0 = auto
     pub tier_checks: Vec<(String, bool)>,
     pub catalog: Vec<CatalogModel>,
+    pub summaries_by_id: HashMap<String, crate::model_get::HfModelSummary>,
     pub candidates: Vec<BrowserCandidate>,
     pub candidate_selected: usize,
     pub cluster_path: Option<PathBuf>,
@@ -364,12 +828,14 @@ pub struct BrowserState {
     pub gateway_key: Option<String>,
     pub error_banner: Option<String>,
     pub disk_free_override: Option<u64>,
+    pub hub_config: Option<crate::model_get::HubConfig>,
 }
 
-const ENGINE_OPTIONS: &[&str] = &[
+pub const ENGINE_OPTIONS: &[&str] = &[
     "auto",
     "omlx",
     "llama_swap",
+    "llama_cpp",
     "ollama",
     "lmstudio",
     "mtplx",
@@ -388,7 +854,21 @@ impl BrowserState {
         let hw_profiles = load_llmfit_hardware_profiles(None);
         let hosts = build_host_profiles(site.as_ref(), view, &hw_profiles);
         let tier_checks = tier_checks_from_site(site.as_ref());
-        let initial_catalog = search_local_llmfit_cache("");
+
+        let mut summaries_by_id = HashMap::new();
+        let mut initial_catalog = Vec::new();
+        let llmfit_cache = llmfit_data_dir().join("hf_models_cache.json");
+        if llmfit_cache.exists() {
+            if let Ok(list) = crate::model_get::load_llmfit_cache(&llmfit_cache) {
+                for s in list.into_iter().take(40) {
+                    if let Some(cm) = CatalogModel::from_hf_summary(&s) {
+                        summaries_by_id.insert(s.id.clone(), s);
+                        initial_catalog.push(cm);
+                    }
+                }
+            }
+        }
+
         let mut state = Self {
             query: String::new(),
             focus: BrowserFocus::SearchInput,
@@ -401,6 +881,7 @@ impl BrowserState {
             quant_override_idx: 0,
             tier_checks,
             catalog: initial_catalog,
+            summaries_by_id,
             candidates: Vec::new(),
             candidate_selected: 0,
             cluster_path,
@@ -409,6 +890,7 @@ impl BrowserState {
             gateway_key,
             error_banner: None,
             disk_free_override: None,
+            hub_config: None,
         };
         state.recompute_candidates(&DefaultLlmfitScorer);
         state
@@ -435,6 +917,7 @@ impl BrowserState {
                 ("heavy".into(), false),
             ],
             catalog,
+            summaries_by_id: HashMap::new(),
             candidates: Vec::new(),
             candidate_selected: 0,
             cluster_path,
@@ -443,6 +926,7 @@ impl BrowserState {
             gateway_key: None,
             error_banner: None,
             disk_free_override: None,
+            hub_config: None,
         };
         state.recompute_candidates(&DefaultLlmfitScorer);
         state
@@ -499,7 +983,30 @@ impl BrowserState {
         self.recompute_candidates(&DefaultLlmfitScorer);
     }
 
+    pub fn set_hf_catalog(&mut self, summaries: Vec<crate::model_get::HfModelSummary>) {
+        let mut catalog = Vec::new();
+        for s in summaries {
+            let has_size = s.total_bytes.is_some_and(|b| b > 0)
+                || s.quant_variants.iter().any(|v| v.total_bytes > 0);
+            let has_params = s.parameters_raw.is_some() || s.parameter_count.is_some();
+            if !has_size && !has_params {
+                continue;
+            }
+            if let Some(cm) = CatalogModel::from_hf_summary(&s) {
+                self.summaries_by_id.insert(s.id.clone(), s);
+                catalog.push(cm);
+            }
+        }
+        self.catalog = catalog;
+        self.searching = false;
+        self.recompute_candidates(&DefaultLlmfitScorer);
+    }
+
     pub fn recompute_candidates(&mut self, scorer: &dyn FitScorer) {
+        let selected_id = self
+            .candidates
+            .get(self.candidate_selected)
+            .map(|c| c.catalog.id.clone());
         let host = self.current_host();
         let eng_ovr = self.current_engine_override().map(ToString::to_string);
         let q_ovr = self.current_quant_override();
@@ -537,6 +1044,12 @@ impl BrowserState {
         self.candidates = scored;
         if self.candidates.is_empty() {
             self.candidate_selected = 0;
+        } else if let Some(prev_id) = selected_id {
+            self.candidate_selected = self
+                .candidates
+                .iter()
+                .position(|c| c.catalog.id == prev_id)
+                .unwrap_or_else(|| self.candidate_selected.min(self.candidates.len() - 1));
         } else {
             self.candidate_selected = self.candidate_selected.min(self.candidates.len() - 1);
         }
@@ -592,8 +1105,14 @@ impl BrowserState {
             .clone()
             .ok_or_else(|| format!("No engine selected or available for host '{}'", host.host))?;
 
+        let target_engine =
+            crate::model_get::TargetEngine::from_str(&engine).map_err(|e| e.to_string())?;
+        let fmt = crate::model_get::ModelFormat::from_str(&cand.effective_format)
+            .map_err(|e| e.to_string())?;
+        crate::model_get::format_engine_compatible(fmt, target_engine)
+            .map_err(|e| e.to_string())?;
+
         // Refuse before any download when the placement provably cannot apply.
-        // Mirrors `model_get::build_install_plan` so the TUI and CLI agree.
         let budget_gb = host.ceiling_gb.unwrap_or(host.memory_gb);
         if cand.memory_gb > budget_gb {
             return Err(format!(
@@ -601,81 +1120,136 @@ impl BrowserState {
                 cand.memory_gb, host.host, budget_gb
             ));
         }
-        if let Some(ref cpath) = self.cluster_path {
+
+        let site = if let Some(ref cpath) = self.cluster_path {
             if cpath.exists() {
-                let site = crate::schema::load_and_validate(cpath)
+                let s = crate::schema::load_and_validate(cpath)
                     .map_err(|e| format!("cluster.yaml invalid: {e}"))?;
-                if site.host_backend(&host.host, &engine).is_none() {
+                if s.host_backend(&host.host, &engine).is_none() && engine != "llama_cpp" {
                     return Err(format!(
                         "Host '{}' has no '{}' backend in cluster.yaml; add the backend or pick another host [h]/engine [e].",
                         host.host, engine
                     ));
                 }
-            }
-        }
-
-        let matched_quant = cand
-            .catalog
-            .quants
-            .iter()
-            .find(|q| q.quant.eq_ignore_ascii_case(&cand.effective_quant));
-        let download_bytes = matched_quant
-            .map(|q| q.size_bytes)
-            .filter(|&s| s > 0)
-            .unwrap_or_else(|| estimate_bytes_for_quant(cand.catalog.params_b, &cand.effective_quant));
-
-        let alias = sanitize_alias(&cand.catalog.id);
-        let models_dir = proc::home_dir().join(".cuttle").join("models").join(&alias);
-        let filename = matched_quant
-            .and_then(|q| q.filename.clone())
-            .unwrap_or_else(|| format!("{alias}-{}.gguf", cand.effective_quant));
-        let dest_path = if matches!(engine.as_str(), "llama_swap" | "supervised") {
-            Some(models_dir.join(&filename))
-        } else {
-            None
-        };
-        let download_url = matched_quant.and_then(|q| q.download_url.clone()).or_else(|| {
-            if matches!(engine.as_str(), "llama_swap" | "supervised") {
-                Some(format!(
-                    "https://huggingface.co/{}/resolve/main/{}",
-                    cand.catalog.id, filename
-                ))
+                Some(s)
             } else {
                 None
             }
-        });
+        } else {
+            None
+        };
 
-        let disk_free_bytes = self
-            .disk_free_override
-            .or_else(|| available_disk_bytes(&models_dir));
-        let missing_engine = is_engine_missing_locally(&engine, &host);
-        let tiers = self
+        let mut summary = self
+            .summaries_by_id
+            .get(&cand.catalog.id)
+            .filter(|s| s.format == fmt)
+            .cloned()
+            .unwrap_or_else(|| cand.catalog.to_hf_summary_for(&cand.effective_quant, &cand.effective_format));
+
+        // If a GGUF repo summary from live HF search lacks `quant_variants`, seed a placeholder
+        // for plan preview (`execute_install_plan` fetches exact files from `/api/models/{repo}`).
+        if summary.format == crate::model_get::ModelFormat::Gguf && summary.quant_variants.is_empty() {
+            let fallback_bytes = (cand.download_gb * 1024_f64.powi(3)) as u64;
+            let tail = summary.id.rsplit('/').next().unwrap_or(&summary.id);
+            let fname = format!("{tail}-{}.gguf", cand.effective_quant);
+            let rf = crate::model_get::RepoFile {
+                path: fname,
+                size_bytes: 0,
+                sha256: None,
+            };
+            summary.quant_variants.push(crate::model_get::GgufQuantVariant {
+                quant: cand.effective_quant.clone(),
+                files: vec![rf.clone()],
+                total_bytes: fallback_bytes,
+                is_split: false,
+            });
+            summary.files.push(rf);
+        }
+
+        let cfg = self.hub_config.clone().unwrap_or_default();
+        let tiers: Vec<String> = self
             .tier_checks
             .iter()
             .filter(|(_, c)| *c)
             .map(|(k, _)| k.clone())
             .collect();
+        let resolved = crate::model_get::resolved_from_summary(
+            &cand.catalog.id,
+            &summary,
+            Some(&cand.effective_quant),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let ctx_req = cand
+            .catalog
+            .context_length
+            .clamp(4096, 131_072);
+        let hub_plan = crate::model_get::build_install_plan(
+            &cfg,
+            &resolved,
+            site.as_ref(),
+            &crate::model_get::PlanOptions {
+                target_host: Some(host.host.clone()),
+                engine: Some(target_engine),
+                model_name: None,
+                context: Some(ctx_req),
+                tier: tiers.first().cloned(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        if !hub_plan.target_host_is_local
+            && site
+                .as_ref()
+                .is_some_and(|s| s.host_backend(&host.host, &engine).is_none())
+        {
+            return Err(format!(
+                "Host '{}' is remote and has no '{}' backend in cluster.yaml; configure it first.",
+                host.host, engine
+            ));
+        }
+
+        if let Some(ref missing) = hub_plan.missing_engine {
+            if !missing.auto_installable
+                && site
+                    .as_ref()
+                    .is_none_or(|s| s.host_backend(&host.host, &engine).is_none())
+            {
+                return Err(missing.guidance.clone());
+            }
+        }
+
+        let download_bytes = if hub_plan.download_bytes > 0 {
+            hub_plan.download_bytes
+        } else {
+            (cand.download_gb * 1024_f64.powi(3)) as u64
+        };
+        let disk_free_bytes = self.disk_free_override.or(hub_plan.available_disk_bytes);
 
         Ok(InstallPlan {
-            model_alias: alias,
-            model_id: cand.catalog.id.clone(),
-            target_host: host.host,
-            engine,
-            quant: cand.effective_quant.clone(),
-            format: cand.effective_format.clone(),
-            download_url,
-            dest_path,
+            model_alias: hub_plan.model_name.clone(),
+            model_id: hub_plan.model_id.clone(),
+            target_host: hub_plan.target_host.clone(),
+            engine: hub_plan.backend_key.clone(),
+            quant: hub_plan
+                .quant
+                .clone()
+                .unwrap_or_else(|| cand.effective_quant.clone()),
+            format: hub_plan.format.to_string(),
+            dest_path: Some(hub_plan.dest_path.clone()),
             download_bytes,
             disk_free_bytes,
-            estimated_memory_gb: cand.memory_gb,
-            context: cand.catalog.context_length.clamp(4096, 131_072),
+            estimated_memory_gb: cand.memory_gb.max(hub_plan.estimated_memory_gb),
+            context: hub_plan.context,
             tiers,
-            missing_engine,
+            missing_engine: hub_plan.missing_engine.is_some(),
             bandwidth_refused: host.bandwidth_is_fallback,
             cluster_path: self.cluster_path.clone(),
             controller_port: self.controller_port,
             router_port: self.router_port,
             gateway_key: self.gateway_key.clone(),
+            hub_plan,
+            hub_config: self.hub_config.clone(),
         })
     }
 
@@ -905,204 +1479,10 @@ fn tier_checks_from_site(site: Option<&Site>) -> Vec<(String, bool)> {
     }
 }
 
-fn fit_rank(v: FitVerdict) -> u8 {
-    match v {
-        FitVerdict::Perfect => 0,
-        FitVerdict::Good => 1,
-        FitVerdict::Marginal => 2,
-        FitVerdict::TooTight => 3,
-    }
-}
 
-fn quant_bpp(quant: &str) -> f64 {
-    let q = quant.to_uppercase();
-    if q.contains("IQ2") || q.contains("Q2") || q.contains("2BIT") {
-        0.35
-    } else if q.contains("IQ3") || q.contains("Q3") || q.contains("3BIT") {
-        0.46
-    } else if q.contains("Q4")
-        || q.contains("IQ4")
-        || q.contains("4BIT")
-        || q.contains("MXFP4")
-        || q.contains("NVFP4")
-    {
-        0.58
-    } else if q.contains("Q5") || q.contains("5BIT") {
-        0.70
-    } else if q.contains("Q6") || q.contains("6BIT") {
-        0.82
-    } else if q.contains("Q8") || q.contains("8BIT") {
-        1.06
-    } else if q.contains("BF16") || q.contains("FP16") || q.contains("F16") {
-        2.02
-    } else {
-        0.58
-    }
-}
-
-fn format_for_quant(quant: &str, default_fmt: &str) -> String {
-    let q = quant.to_lowercase();
-    if q.contains("bit") || q.contains("mxfp") || q.contains("nvfp") {
-        "mlx".to_string()
-    } else if q.starts_with('q') || q.starts_with("iq") {
-        "gguf".to_string()
-    } else {
-        default_fmt.to_string()
-    }
-}
-
-fn estimate_bytes_for_quant(params_b: f64, quant: &str) -> u64 {
-    let gb = (params_b.max(0.5) * quant_bpp(quant)).max(0.4);
-    (gb * 1024_f64.powi(3)) as u64
-}
-
-fn estimate_memory_gb(model: &CatalogModel, quant: &str) -> f64 {
-    let bpp = quant_bpp(quant);
-    let raw = if let Some(min_vram) = model.min_vram_gb.filter(|&v| v > 0.0) {
-        let base_bpp = quant_bpp(&model.default_quant).max(0.35);
-        min_vram * (bpp / base_bpp)
-    } else {
-        model.params_b.max(0.5) * bpp * 1.18 + 0.8
-    };
-    ((raw * 10.0).round() / 10.0).max(0.5)
-}
-
-fn classify_fit(memory_gb: f64, host_budget_gb: f64) -> FitVerdict {
-    if host_budget_gb <= 0.0 || memory_gb > host_budget_gb {
-        FitVerdict::TooTight
-    } else if memory_gb > host_budget_gb * 0.85 {
-        FitVerdict::Marginal
-    } else if memory_gb > host_budget_gb * 0.60 {
-        FitVerdict::Good
-    } else {
-        FitVerdict::Perfect
-    }
-}
-
-fn effective_host_engines(host: &HostProfile) -> Vec<String> {
-    if !host.backends.is_empty() {
-        return host.backends.iter().map(|b| b.name.clone()).collect();
-    }
-    if host.os.eq_ignore_ascii_case("macos") {
-        vec![
-            "omlx".into(),
-            "lmstudio".into(),
-            "llama_swap".into(),
-            "ollama".into(),
-        ]
-    } else {
-        vec!["llama_swap".into(), "vllm".into(), "ollama".into()]
-    }
-}
-
-fn engine_efficiency(engine: &str) -> f64 {
-    match engine {
-        "omlx" | "mtplx" => 0.32,
-        "lmstudio" => 0.29,
-        "llama_swap" | "vllm" | "supervised" => 0.26,
-        "ollama" => 0.24,
-        _ => 0.22,
-    }
-}
-
-fn pick_fastest_engine(host: &HostProfile, format: &str, available: &[String]) -> Option<String> {
-    let is_mac = host.os.eq_ignore_ascii_case("macos");
-    let is_mlx = format.eq_ignore_ascii_case("mlx");
-    let order: &[&str] = if is_mac && is_mlx {
-        &["omlx", "mtplx", "lmstudio", "llama_swap", "ollama", "vllm"]
-    } else if is_mac {
-        &["omlx", "lmstudio", "llama_swap", "mtplx", "ollama", "vllm"]
-    } else {
-        &["llama_swap", "vllm", "ollama", "lmstudio", "omlx"]
-    };
-    for candidate in order {
-        if available.iter().any(|a| a == candidate) {
-            return Some((*candidate).to_string());
-        }
-    }
-    available.first().cloned()
-}
-
-fn pick_best_quant(model: &CatalogModel, host_budget_gb: f64) -> QuantOption {
-    if !model.quants.is_empty() {
-        let mut best: Option<&QuantOption> = None;
-        for q in &model.quants {
-            let mem = estimate_memory_gb(model, &q.quant);
-            let verdict = classify_fit(mem, host_budget_gb);
-            if matches!(verdict, FitVerdict::Perfect | FitVerdict::Good) {
-                if let Some(cur) = best {
-                    if quant_bpp(&q.quant) > quant_bpp(&cur.quant) && mem <= host_budget_gb * 0.75 {
-                        best = Some(q);
-                    }
-                } else {
-                    best = Some(q);
-                }
-            }
-        }
-        if let Some(chosen) = best {
-            return chosen.clone();
-        }
-        return model.quants[0].clone();
-    }
-    QuantOption {
-        quant: model.default_quant.clone(),
-        format: model.default_format.clone(),
-        filename: None,
-        size_bytes: estimate_bytes_for_quant(model.params_b, &model.default_quant),
-        download_url: None,
-    }
-}
-
-fn is_engine_missing_locally(engine: &str, host: &HostProfile) -> bool {
-    if host.backends.iter().any(|b| b.name == engine && !b.control_url.is_empty()) {
-        return false;
-    }
-    match engine {
-        "llama_swap" | "supervised" => {
-            which::which("llama-server").is_err()
-                && !engines_dir().join("llama-cpp").join("llama-server").exists()
-        }
-        "ollama" => which::which("ollama").is_err(),
-        _ => false,
-    }
-}
-
-#[cfg(unix)]
-pub fn available_disk_bytes(path: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let probe = if path.exists() {
-        path.to_path_buf()
-    } else {
-        path.ancestors().find(|p| p.exists())?.to_path_buf()
-    };
-    let cstr = CString::new(probe.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
-    if rc == 0 {
-        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-pub fn available_disk_bytes(_path: &Path) -> Option<u64> {
-    None
-}
-
-pub fn search_local_llmfit_cache(query: &str) -> Vec<CatalogModel> {
-    let cache_path = llmfit_data_dir().join("hf_models_cache.json");
-    let Ok(text) = std::fs::read_to_string(&cache_path) else {
-        return Vec::new();
-    };
-    parse_llmfit_cache_json(&text, query, 40)
-}
-
-/// Conservative filter for the model browser: only standalone generative
-/// models are installable picks. Embedding, reranker, speech, vision-encoder
-/// and adapter repos would otherwise show up as "Perfect" fits because they
-/// are small.
+/// Reject non-generative / embedding / vision-encoder / LoRA entries so the
+/// browser focuses on runnable chat LLMs rather than tiny helper repos whose
+/// parameters happen to fit in RAM.
 pub fn is_generative_catalog_entry(
     id: &str,
     pipeline_tag: Option<&str>,
@@ -1160,301 +1540,53 @@ pub fn is_generative_catalog_entry(
 }
 
 pub fn parse_llmfit_cache_json(text: &str, query: &str, limit: usize) -> Vec<CatalogModel> {
-    let Ok(val) = serde_json::from_str::<JsonValue>(text) else {
+    let Ok(summaries) = crate::model_get::parse_llmfit_cache_str(text, "llmfit-cache") else {
         return Vec::new();
     };
-    let Some(arr) = val.get("models").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let q_lower = query.trim().to_lowercase();
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut out = Vec::new();
-    for m in arr {
-        let Some(id) = m.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let provider = m
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| id.split('/').next().unwrap_or("hf"))
-            .to_string();
-        let params_label = m
-            .get("parameter_count")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-            .to_string();
-        let is_moe = m.get("is_moe").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !is_generative_catalog_entry(id, None, &[]) {
+    for s in summaries {
+        let has_size = s.total_bytes.is_some_and(|b| b > 0)
+            || s.parameters_raw.is_some()
+            || s.parameter_count.is_some();
+        if !has_size {
             continue;
         }
-        if !q_lower.is_empty() {
-            let matches = q_lower.split_whitespace().all(|tok| {
-                id.to_lowercase().contains(tok)
-                    || provider.to_lowercase().contains(tok)
-                    || params_label.to_lowercase().contains(tok)
-                    || (tok == "moe" && is_moe)
-            });
-            if !matches {
+        if !tokens.is_empty() {
+            let hay = format!(
+                "{} {} {}",
+                s.id.to_ascii_lowercase(),
+                s.author.as_deref().unwrap_or("").to_ascii_lowercase(),
+                s.parameter_count.as_deref().unwrap_or("").to_ascii_lowercase()
+            );
+            let matches_all = tokens.iter().all(|t| hay.contains(t) || (t == "moe" && s.is_moe));
+            if !matches_all {
                 continue;
             }
         }
-        let params_raw = m.get("parameters_raw").and_then(|v| v.as_u64()).unwrap_or(0);
-        let min_vram_gb = m.get("min_vram_gb").and_then(|v| v.as_f64());
-        let params_b = if params_raw > 0 {
-            params_raw as f64 / 1_000_000_000.0
-        } else if let Some(p) = parse_params_b(&params_label) {
-            p
-        } else if let Some(vram) = min_vram_gb {
-            // Q4 weights need a little over their parameter count in GB.
-            (vram / 0.75).max(0.5)
-        } else {
-            // Unknown size cannot be fitted or planned honestly; skip it.
-            continue;
-        };
-        let active_params_b = m
-            .get("active_parameters")
-            .and_then(|v| v.as_u64())
-            .filter(|&a| a > 0)
-            .map(|a| a as f64 / 1_000_000_000.0);
-        let default_quant = m
-            .get("quantization")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Q4_K_M")
-            .to_string();
-        let default_format = m
-            .get("format")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| {
-                if id.to_lowercase().contains("mlx") {
-                    "mlx"
-                } else {
-                    "gguf"
-                }
-            })
-            .to_string();
-        let context_length = m
-            .get("context_length")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(32768);
-        let release_date = m
-            .get("release_date")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-
-        let quants = vec![QuantOption {
-            quant: default_quant.clone(),
-            format: default_format.clone(),
-            filename: None,
-            size_bytes: estimate_bytes_for_quant(params_b, &default_quant),
-            download_url: None,
-        }];
-
-        out.push(CatalogModel {
-            id: id.to_string(),
-            provider,
-            params_label,
-            params_b,
-            is_moe,
-            active_params_b,
-            context_length,
-            release_date,
-            downloads: None,
-            min_vram_gb,
-            default_quant,
-            default_format,
-            quants,
-        });
-        if out.len() >= limit {
-            break;
+        if let Some(cm) = CatalogModel::from_hf_summary(&s) {
+            out.push(cm);
+            if out.len() >= limit {
+                break;
+            }
         }
     }
     out
-}
-
-pub async fn fetch_hf_hub_models(
-    query: &str,
-    client: &reqwest::Client,
-) -> Result<Vec<CatalogModel>> {
-    let q = query.trim();
-    let url = if q.is_empty() {
-        "https://huggingface.co/api/models?sort=downloads&direction=-1&limit=20&full=true"
-            .to_string()
-    } else {
-        format!(
-            "https://huggingface.co/api/models?search={}&sort=downloads&direction=-1&limit=20&full=true",
-            urlencoding::encode(q)
-        )
-    };
-    let resp = client
-        .get(&url)
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await?
-        .error_for_status()?;
-    let json: JsonValue = resp.json().await?;
-    Ok(parse_hf_hub_response(&json))
 }
 
 pub fn parse_hf_hub_response(json: &JsonValue) -> Vec<CatalogModel> {
-    let Some(arr) = json.as_array() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let provider = id.split('/').next().unwrap_or("hf").to_string();
-        let downloads = item.get("downloads").and_then(|v| v.as_u64());
-        let tags: Vec<String> = item
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let is_mlx = id.to_lowercase().contains("mlx") || tags.iter().any(|t| t == "mlx");
-        let pipeline_tag = item.get("pipeline_tag").and_then(|v| v.as_str());
-        if !is_generative_catalog_entry(id, pipeline_tag, &tags) {
-            continue;
-        }
-        let is_moe = id.to_lowercase().contains("moe")
-            || id.to_lowercase().contains("-a3b")
-            || id.to_lowercase().contains("-a17b")
-            || id.to_lowercase().contains("-a22b")
-            || tags.iter().any(|t| t.contains("moe"));
-
-        let sf_total = item
-            .get("safetensors")
-            .and_then(|s| s.get("total"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let params_b = if sf_total > 0 {
-            sf_total as f64 / 1_000_000_000.0
-        } else if let Some(p) = parse_params_b(id) {
-            p
-        } else {
-            // Unknown size cannot be fitted or planned honestly; skip it.
-            continue;
-        };
-        let params_label = format!("{params_b:.1}B");
-        let active_params_b = parse_active_params_b(id);
-
-        let mut quants = Vec::new();
-        if let Some(siblings) = item.get("siblings").and_then(|v| v.as_array()) {
-            for sib in siblings {
-                let Some(fname) = sib.get("rfilename").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if fname.to_lowercase().ends_with(".gguf") {
-                    let q = extract_gguf_quant(fname).unwrap_or_else(|| "Q4_K_M".into());
-                    let size = sib
-                        .get("size")
-                        .and_then(|v| v.as_u64())
-                        .or_else(|| sib.get("lfs").and_then(|l| l.get("size")).and_then(|v| v.as_u64()))
-                        .unwrap_or_else(|| estimate_bytes_for_quant(params_b, &q));
-                    quants.push(QuantOption {
-                        quant: q,
-                        format: "gguf".into(),
-                        filename: Some(fname.to_string()),
-                        size_bytes: size,
-                        download_url: Some(format!(
-                            "https://huggingface.co/{id}/resolve/main/{fname}"
-                        )),
-                    });
-                }
-            }
-        }
-
-        let default_format = if is_mlx || quants.is_empty() && id.to_lowercase().contains("4bit") {
-            "mlx".to_string()
-        } else {
-            "gguf".to_string()
-        };
-        let default_quant = quants
-            .first()
-            .map(|q| q.quant.clone())
-            .unwrap_or_else(|| {
-                if is_mlx {
-                    "4bit".to_string()
-                } else {
-                    "Q4_K_M".to_string()
-                }
-            });
-        if quants.is_empty() {
-            quants.push(QuantOption {
-                quant: default_quant.clone(),
-                format: default_format.clone(),
-                filename: None,
-                size_bytes: estimate_bytes_for_quant(params_b, &default_quant),
-                download_url: None,
-            });
-        }
-
-        out.push(CatalogModel {
-            id: id.to_string(),
-            provider,
-            params_label,
-            params_b,
-            is_moe,
-            active_params_b,
-            context_length: 32768,
-            release_date: None,
-            downloads,
-            min_vram_gb: None,
-            default_quant,
-            default_format,
-            quants,
-        });
-    }
-    out
-}
-
-fn parse_params_b(text: &str) -> Option<f64> {
-    let lower = text.to_lowercase();
-    let mut best: Option<f64> = None;
-    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
-        if let Some(num) = tok.strip_suffix('b') {
-            if !num.starts_with('a') {
-                if let Ok(v) = num.parse::<f64>() {
-                    if (0.5..=1000.0).contains(&v) {
-                        best = Some(best.map_or(v, |prev| prev.max(v)));
-                    }
-                }
-            }
-        }
-    }
-    best
-}
-
-fn parse_active_params_b(text: &str) -> Option<f64> {
-    let lower = text.to_lowercase();
-    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
-        if let Some(rest) = tok.strip_prefix('a') {
-            if let Some(num) = rest.strip_suffix('b') {
-                if let Ok(v) = num.parse::<f64>() {
-                    if (0.5..=200.0).contains(&v) {
-                        return Some(v);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_gguf_quant(fname: &str) -> Option<String> {
-    let upper = fname.to_uppercase();
-    for q in [
-        "IQ4_XS", "Q4_K_M", "Q4_K_S", "Q4_0", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "Q3_K_M",
-        "Q2_K", "BF16", "F16",
-    ] {
-        if upper.contains(q) {
-            return Some(q.to_string());
-        }
-    }
-    None
+    crate::model_get::parse_hf_model_list(json)
+        .into_iter()
+        .filter(|s| {
+            s.total_bytes.is_some_and(|b| b > 0)
+                || s.quant_variants.iter().any(|v| v.total_bytes > 0)
+        })
+        .filter_map(|s| CatalogModel::from_hf_summary(&s))
+        .collect()
 }
 
 pub async fn execute_install_plan(
@@ -1462,324 +1594,182 @@ pub async fn execute_install_plan(
     client: &reqwest::Client,
     progress_tx: mpsc::UnboundedSender<DownloadProgress>,
 ) -> Result<BrowserOutcome> {
-    // 1. Ensure engine exists without clobbering existing binaries
-    if plan.missing_engine && matches!(plan.engine.as_str(), "llama_swap" | "supervised") {
-        let _ = progress_tx.send(DownloadProgress {
-            downloaded_bytes: 0,
-            total_bytes: plan.download_bytes,
-            bytes_per_sec: 0.0,
-            status: "Installing llama-server (missing locally)...".into(),
-            phase_step: 0,
-        });
-        let target = engines_dir().join("llama-cpp").join("llama-server");
-        if !target.exists() && which::which("llama-server").is_err() {
-            install_llama_cpp(None)
-                .await
-                .map_err(|e| anyhow!("engine install failed: {e}"))?;
-        }
-    }
-
-    // 2. Resumable download when targeting local file (GGUF)
-    if let (Some(url), Some(dest)) = (&plan.download_url, &plan.dest_path) {
-        download_with_resume(client, url, dest, plan.download_bytes, &progress_tx).await?;
+    let cfg = plan.hub_config.clone().unwrap_or_default();
+    let hub_client = if plan.hub_config.is_some() {
+        crate::model_get::hub_http_client(&cfg).unwrap_or_else(|_| client.clone())
     } else {
-        let _ = progress_tx.send(DownloadProgress {
-            downloaded_bytes: plan.download_bytes,
-            total_bytes: plan.download_bytes,
-            bytes_per_sec: 0.0,
-            status: format!("Engine {} manages weights directly", plan.engine),
-            phase_step: 0,
-        });
-    }
+        client.clone()
+    };
+    let cluster_path = plan
+        .cluster_path
+        .clone()
+        .ok_or_else(|| anyhow!("No cluster.yaml path available to save model placement"))?;
+    let site = load_site(&cluster_path).ok();
 
-    // 3. Auto-place in cluster.yaml via cluster_edit -> validate -> backup -> write
-    let _ = progress_tx.send(DownloadProgress {
-        downloaded_bytes: plan.download_bytes,
-        total_bytes: plan.download_bytes,
-        bytes_per_sec: 0.0,
-        status: "Auto-placing in cluster.yaml & applying...".into(),
-        phase_step: 1,
-    });
-
-    let mut backup_path = None;
-    if let Some(ref cpath) = plan.cluster_path {
-        if cpath.exists() {
-            let text = std::fs::read_to_string(cpath)?;
-            let mut raw: YamlValue = serde_yaml_ng::from_str(&text)
-                .unwrap_or_else(|_| yaml_from_view(&ViewState {
-                    backends: vec![],
-                    models: vec![],
-                    summary: crate::tui::state::FleetSummary {
-                        total_backends: 0,
-                        serving: 0,
-                        on_demand: 0,
-                        idle: 0,
-                        down: 0,
-                        total_loaded_gb: 0.0,
-                        decisioning: "heuristic".into(),
-                    },
-                    telemetry: Default::default(),
-                    nodes: vec![],
-                    cluster_vitals: Default::default(),
-                    idle_minutes: 15.0,
-                    headroom_gb: 8.0,
-                    error: None,
-                }));
-            insert_model_into_yaml(&mut raw, &plan)?;
-            let change = apply_yaml_value(
-                cpath,
-                raw,
-                format!("get {} -> {}/{}", plan.model_alias, plan.target_host, plan.engine),
-            )?;
-            backup_path = change.backup;
-        }
-    }
-
-    let (ctl_ok, _rtr_ok) =
-        reload_cluster_services(client, plan.controller_port, plan.router_port).await;
-
-    // 4. Load & verify completion
-    let _ = progress_tx.send(DownloadProgress {
-        downloaded_bytes: plan.download_bytes,
-        total_bytes: plan.download_bytes,
-        bytes_per_sec: 0.0,
-        status: "Loading model & verifying completion...".into(),
-        phase_step: 2,
-    });
-
-    let mut verified = false;
-    let mut sample_reply = None;
-    let mut measured_tps = None;
-
-    if ctl_ok {
-        let ensure_url = format!(
-            "http://127.0.0.1:{}/ensure?model={}&wait_ms=60000",
-            plan.controller_port,
-            urlencoding::encode(&plan.model_alias)
-        );
-        let ensure_ok = client
-            .post(&ensure_url)
-            .timeout(Duration::from_secs(65))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
-        if ensure_ok {
-            let chat_url = format!("http://127.0.0.1:{}/v1/chat/completions", plan.router_port);
-            let mut req = client
-                .post(&chat_url)
-                .timeout(Duration::from_secs(30))
-                .json(&json!({
-                    "model": plan.model_alias,
-                    "messages": [{"role": "user", "content": "Say ok."}],
-                    "max_tokens": 8,
-                    "temperature": 0.0
-                }));
-            if let Some(ref k) = plan.gateway_key {
-                req = req.header("Authorization", format!("Bearer {k}"));
-            }
-            let t0 = Instant::now();
-            if let Ok(resp) = req.send().await {
-                if resp.status().is_success() {
-                    if let Ok(body) = resp.json::<JsonValue>().await {
-                        let dt = t0.elapsed().as_secs_f64().max(0.01);
-                        let content = body
-                            .get("choices")
-                            .and_then(|c| c.get(0))
-                            .and_then(|c| c.get("message"))
-                            .and_then(|m| m.get("content"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string());
-                        let tokens = body
-                            .get("usage")
-                            .and_then(|u| u.get("completion_tokens"))
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(1);
-                        measured_tps = Some(((tokens as f64 / dt) * 10.0).round() / 10.0);
-                        sample_reply = content;
-                        verified = true;
-                    }
+    let mut inner = plan.hub_plan.clone();
+    if !matches!(inner.source, crate::model_get::ModelSource::Ollama { .. })
+        && (inner.files.is_empty() || inner.files.iter().any(|f| f.size_bytes == 0))
+        && !cfg.offline
+    {
+        if let Ok(details) =
+            crate::model_get::fetch_model_details(&hub_client, &cfg, &inner.model_id).await
+        {
+            if let Ok(resolved) = crate::model_get::resolved_from_summary(
+                &inner.model_id,
+                &details,
+                inner.quant.as_deref(),
+            ) {
+                let opts = crate::model_get::PlanOptions {
+                    target_host: Some(inner.target_host.clone()),
+                    engine: Some(inner.engine),
+                    model_name: Some(inner.model_name.clone()),
+                    context: Some(inner.context),
+                    tier: inner.tier.clone(),
+                };
+                if let Ok(rebuilt) =
+                    crate::model_get::build_install_plan(&cfg, &resolved, site.as_ref(), &opts)
+                {
+                    inner = rebuilt;
                 }
             }
         }
     }
 
-    Ok(BrowserOutcome {
-        ok: true,
-        model_alias: plan.model_alias.clone(),
-        target_host: plan.target_host.clone(),
-        engine: plan.engine.clone(),
-        message: if verified {
-            format!("Placed, loaded, and verified {}", plan.model_alias)
-        } else if ctl_ok {
-            format!("Placed & reloaded {} (verification skipped/offline)", plan.model_alias)
-        } else {
-            format!("Downloaded & placed {} in cluster.yaml", plan.model_alias)
-        },
-        verified,
-        sample_reply,
-        measured_tps,
-        backup_path,
-    })
-}
-
-pub async fn download_with_resume(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    fallback_total: u64,
-    progress_tx: &mpsc::UnboundedSender<DownloadProgress>,
-) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if dest.exists() {
-        let size = std::fs::metadata(dest)?.len();
-        if size > 0 {
-            let _ = progress_tx.send(DownloadProgress {
-                downloaded_bytes: size,
-                total_bytes: size,
-                bytes_per_sec: 0.0,
-                status: format!("Already downloaded {}", dest.display()),
-                phase_step: 0,
-            });
-            return Ok(());
-        }
-    }
-
-    let part_path = dest.with_extension("part");
-    let existing = if part_path.exists() {
-        std::fs::metadata(&part_path)?.len()
-    } else {
-        0
-    };
-
-    let mut req = client.get(url).timeout(Duration::from_secs(3600));
-    if existing > 0 {
-        req = req.header("Range", format!("bytes={existing}-"));
-    }
-    let resp = req.send().await?.error_for_status()?;
-    let resuming = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
-    let content_len = resp.content_length().unwrap_or(0);
-    let total_bytes = if resuming {
-        existing + content_len
-    } else if content_len > 0 {
-        content_len
-    } else {
-        fallback_total
-    };
-
-    let mut file = if resuming {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&part_path)
-            .await?
-    } else {
-        tokio::fs::File::create(&part_path).await?
-    };
-
-    let mut downloaded = if resuming { existing } else { 0 };
-    let started = Instant::now();
-    let mut last_emit = Instant::now();
-    let mut stream = resp.bytes_stream();
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes).await?;
-        downloaded += bytes.len() as u64;
-        if last_emit.elapsed() >= Duration::from_millis(80) {
-            let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let session_bytes = downloaded.saturating_sub(if resuming { existing } else { 0 });
-            let _ = progress_tx.send(DownloadProgress {
-                downloaded_bytes: downloaded,
-                total_bytes: total_bytes.max(downloaded),
-                bytes_per_sec: session_bytes as f64 / elapsed,
-                status: "Downloading weights...".into(),
-                phase_step: 0,
-            });
-            last_emit = Instant::now();
-        }
-    }
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(&part_path, dest).await?;
     let _ = progress_tx.send(DownloadProgress {
-        downloaded_bytes: downloaded,
-        total_bytes: total_bytes.max(downloaded),
+        downloaded_bytes: 0,
+        total_bytes: inner.download_bytes,
         bytes_per_sec: 0.0,
-        status: "Download complete".into(),
+        status: format!("Checking engine {}...", inner.engine),
         phase_step: 0,
     });
-    Ok(())
-}
 
-fn insert_model_into_yaml(raw: &mut YamlValue, plan: &InstallPlan) -> Result<()> {
-    let root = raw
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
-    let models_val = root
-        .entry(YamlValue::from("models"))
-        .or_insert_with(|| YamlValue::Mapping(Mapping::new()));
-    let models = models_val
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow!("models must be a mapping"))?;
-
-    let mut model_map = Mapping::new();
-    model_map.insert(
-        YamlValue::from("memory_gb"),
-        YamlValue::from(plan.estimated_memory_gb),
-    );
-    let mut placement = Mapping::new();
-    placement.insert(
-        YamlValue::from("host"),
-        YamlValue::from(plan.target_host.as_str()),
-    );
-    placement.insert(
-        YamlValue::from("backend"),
-        YamlValue::from(plan.engine.as_str()),
-    );
-    placement.insert(
-        YamlValue::from("model_id"),
-        YamlValue::from(plan.model_id.as_str()),
-    );
-    placement.insert(YamlValue::from("context"), YamlValue::from(plan.context));
-    if let Some(ref dest) = plan.dest_path {
-        placement.insert(
-            YamlValue::from("model_file"),
-            YamlValue::from(dest.display().to_string()),
-        );
-    }
-    model_map.insert(
-        YamlValue::from("placements"),
-        YamlValue::Sequence(vec![YamlValue::Mapping(placement)]),
-    );
-    models.insert(
-        YamlValue::from(plan.model_alias.as_str()),
-        YamlValue::Mapping(model_map),
-    );
-
-    if !plan.tiers.is_empty() {
-        let routing = root
-            .entry(YamlValue::from("routing"))
-            .or_insert_with(|| YamlValue::Mapping(Mapping::new()))
-            .as_mapping_mut()
-            .ok_or_else(|| anyhow!("routing must be a mapping"))?;
-        let tiers = routing
-            .entry(YamlValue::from("tiers"))
-            .or_insert_with(|| YamlValue::Mapping(Mapping::new()))
-            .as_mapping_mut()
-            .ok_or_else(|| anyhow!("routing.tiers must be a mapping"))?;
-        for t in &plan.tiers {
-            let arr = tiers
-                .entry(YamlValue::from(t.as_str()))
-                .or_insert_with(|| YamlValue::Sequence(Vec::new()))
-                .as_sequence_mut()
-                .ok_or_else(|| anyhow!("tier {t} must be a sequence"))?;
-            if !arr.iter().any(|v| v.as_str() == Some(plan.model_alias.as_str())) {
-                arr.push(YamlValue::from(plan.model_alias.as_str()));
-            }
+    let engine_outcome = crate::model_get::ensure_engine_installed(
+        &hub_client,
+        &cfg,
+        &inner,
+        site.as_ref(),
+    )
+    .await?;
+    let engine_binary = match &engine_outcome {
+        crate::model_get::EngineEnsureOutcome::Installed { path, .. } => Some(path.clone()),
+        crate::model_get::EngineEnsureOutcome::AlreadyPresent { path, .. } => path.clone(),
+        crate::model_get::EngineEnsureOutcome::GuidanceRequired { info } => {
+            return Err(anyhow!("{}", info.guidance));
         }
+    };
+
+    let (mg_tx, mut mg_rx) = mpsc::unbounded_channel::<crate::model_get::DownloadProgress>();
+    let fwd_tx = progress_tx.clone();
+    let fwd = tokio::spawn(async move {
+        while let Some(p) = mg_rx.recv().await {
+            let _ = fwd_tx.send(DownloadProgress {
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes,
+                bytes_per_sec: p.bytes_per_sec,
+                status: format!(
+                    "{} ({}/{}) · {}",
+                    p.file, p.file_index, p.total_files, p.status
+                ),
+                phase_step: 0,
+            });
+        }
+    });
+
+    let dl =
+        crate::model_get::download_plan_weights(&hub_client, &cfg, &inner, Some(mg_tx)).await?;
+    let _ = fwd.await;
+
+    inner.estimated_memory_gb = dl.actual_memory_gb;
+    inner.context = dl.actual_context;
+
+    let _ = progress_tx.send(DownloadProgress {
+        downloaded_bytes: dl.total_bytes,
+        total_bytes: dl.total_bytes,
+        bytes_per_sec: 0.0,
+        status: "Auto-placing model & applying cluster.yaml...".into(),
+        phase_step: 1,
+    });
+
+    let ctrl_url = (plan.controller_port > 0 && crate::daemon::port_in_use(plan.controller_port))
+        .then(|| format!("http://127.0.0.1:{}", plan.controller_port));
+    let rtr_url = (plan.router_port > 0 && crate::daemon::port_in_use(plan.router_port))
+        .then(|| format!("http://127.0.0.1:{}", plan.router_port));
+
+    let apply_opts = crate::model_get::ApplyOptions {
+        render: true,
+        rendered_dir: None,
+        controller_url: ctrl_url.clone(),
+        router_url: rtr_url.clone(),
+        supervised_port: None,
+        engine_binary,
+        start_supervised_if_no_controller: false,
+        load_wait_ms: 15_000,
+    };
+
+    let placement =
+        crate::model_get::place_and_apply(&cfg, &inner, &dl, &cluster_path, &apply_opts).await?;
+
+    let mut extra_tier_added = false;
+    for extra_tier in plan.tiers.iter().skip(1) {
+        crate::cluster_edit::set_tier(&cluster_path, extra_tier, &inner.model_name, true)?;
+        extra_tier_added = true;
     }
-    Ok(())
+    if extra_tier_added && (ctrl_url.is_some() || rtr_url.is_some()) {
+        let _ = reload_cluster_services(&hub_client, plan.controller_port, plan.router_port).await;
+    }
+
+    let _ = progress_tx.send(DownloadProgress {
+        downloaded_bytes: dl.total_bytes,
+        total_bytes: dl.total_bytes,
+        bytes_per_sec: 0.0,
+        status: "Loading model & running completion verify...".into(),
+        phase_step: 2,
+    });
+
+    let updated_site = crate::schema::load_and_validate(&cluster_path)?;
+    let verify = match crate::model_get::load_and_verify(
+        &hub_client,
+        &inner,
+        &placement,
+        &updated_site,
+        &apply_opts,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => crate::model_get::VerifyOutcome {
+            loaded: false,
+            completion_ok: false,
+            endpoint: rtr_url.unwrap_or_default(),
+            latency_ms: 0,
+            response_preview: None,
+            error: Some(e.to_string()),
+        },
+    };
+
+    let reloaded = placement.controller_reloaded || placement.router_reloaded;
+    let message = if verify.completion_ok {
+        format!("Placed, loaded, and verified {}", inner.model_name)
+    } else if reloaded {
+        format!(
+            "Placed & reloaded {} (verification skipped/offline)",
+            inner.model_name
+        )
+    } else {
+        format!("Downloaded & placed {} in cluster.yaml", inner.model_name)
+    };
+
+    Ok(BrowserOutcome {
+        ok: true,
+        model_alias: inner.model_name,
+        target_host: inner.target_host,
+        engine: inner.backend_key,
+        message,
+        verified: verify.completion_ok,
+        sample_reply: verify.response_preview,
+        measured_tps: None,
+        backup_path: placement.change.backup,
+    })
 }
 
 pub fn render_browser_modal(state: &BrowserState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
@@ -1828,38 +1818,52 @@ pub fn render_browser_modal(state: &BrowserState, frame: &mut Frame, area: Rect,
 }
 
 fn render_search_stage(state: &BrowserState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
+    let err_msg = state.error_banner.as_ref().or(state.search_error.as_ref());
+    let err_rows: u16 = if let Some(msg) = err_msg {
+        let usable = area.width.saturating_sub(4).max(16) as usize;
+        let chars = format!(" ✕ {msg}").chars().count();
+        chars.div_ceil(usable).clamp(1, 3) as u16
+    } else {
+        0
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // Search bar + target host/bandwidth banner
-            Constraint::Length(2), // Override controls + tier checkboxes
-            Constraint::Min(5),    // Candidates + detail
-            Constraint::Length(2), // Error / help footer
+            Constraint::Length(2),        // Search bar + target host/bandwidth banner
+            Constraint::Length(2),        // Override controls + tier checkboxes
+            Constraint::Min(5),           // Candidates + detail
+            Constraint::Length(err_rows), // Wrapped error / refusal banner
+            Constraint::Length(1),        // Help footer
         ])
         .split(area);
 
     let host = state.current_host();
+    let max_badge = area.width.saturating_sub(14).max(24) as usize;
     let bw_badge = if host.bandwidth_is_fallback {
-        let src = if host.bandwidth_source.to_lowercase().contains("fallback") {
-            host.bandwidth_source.clone()
-        } else {
-            format!("fallback BW {}", host.bandwidth_source)
-        };
+        let bw_hint = host
+            .bandwidth_gbps
+            .map(|b| format!("{b:.1} GB/s"))
+            .unwrap_or_else(|| truncate_str(&host.bandwidth_source, max_badge.saturating_sub(24)));
+        let badge_txt = truncate_str(&format!(" ! REFUSED AUTO-PICK ({bw_hint}) "), max_badge);
         Span::styled(
-            format!(" ! REFUSED AUTO-PICK ({src}) "),
+            badge_txt,
             Style::default()
                 .fg(color_or_reset(Token::Ink, depth))
                 .bg(color_or_reset(Token::Magma, depth))
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(
-            format!(
+        let badge_txt = truncate_str(
+            &format!(
                 " ✓ {} {:.0} GB/s ({}) ",
                 host.host,
                 host.bandwidth_gbps.unwrap_or(0.0),
                 host.bandwidth_source
             ),
+            max_badge,
+        );
+        Span::styled(
+            badge_txt,
             Style::default()
                 .fg(color_or_reset(Token::Chroma, depth))
                 .add_modifier(Modifier::BOLD),
@@ -2142,30 +2146,29 @@ fn render_search_stage(state: &BrowserState, frame: &mut Frame, area: Rect, dept
         frame.render_widget(Paragraph::new(dlines).wrap(Wrap { trim: false }), det_inner);
     }
 
-    let err_line = if let Some(err) = state.error_banner.as_ref().or(state.search_error.as_ref()) {
-        Line::from(Span::styled(
-            format!(" ✕ {err}"),
-            Style::default()
-                .fg(color_or_reset(Token::Magma, depth))
-                .add_modifier(Modifier::BOLD),
-        ))
-    } else {
-        Line::from("")
-    };
+    if let Some(err) = err_msg {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" ✕ {err}"),
+                Style::default()
+                    .fg(color_or_reset(Token::Magma, depth))
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .wrap(Wrap { trim: false }),
+            chunks[3],
+        );
+    }
     let help_line = if area.width >= 90 {
         " [↑/↓] Select  [Tab] Toggle Search/Overrides  [Enter] Plan & Confirm  [Esc] Close"
     } else {
         " [↑/↓] Pick  [Tab] Overrides  [Enter] Plan  [Esc] Close"
     };
     frame.render_widget(
-        Paragraph::new(vec![
-            err_line,
-            Line::from(Span::styled(
-                help_line,
-                Style::default().fg(color_or_reset(Token::Muted, depth)),
-            )),
-        ]),
-        chunks[3],
+        Paragraph::new(Line::from(Span::styled(
+            help_line,
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        ))),
+        chunks[4],
     );
 }
 

@@ -1,5 +1,4 @@
 use chrono::{DateTime, Local};
-use serde::Deserialize;
 use serde_json::Value;
 use serde_yaml_ng::{Mapping, Value as YamlValue};
 use std::collections::HashMap;
@@ -775,8 +774,6 @@ fn backends_len_from(map: &HashMap<String, BackendRow>) -> usize {
     map.len()
 }
 
-pub const FALLBACK_BANDWIDTH_GBPS: f64 = 153.6;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostBackendEndpoint {
     pub name: String,
@@ -797,33 +794,29 @@ pub struct HostProfile {
     pub backends: Vec<HostBackendEndpoint>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct LlmfitHardwareSpec {
-    #[serde(default)]
-    pub total_ram_gb: Option<f64>,
-    #[serde(default)]
-    pub unified_memory: Option<bool>,
-    #[serde(default)]
-    pub gpu_memory_bandwidth_gbps: Option<f64>,
-    #[serde(default)]
-    pub ddr_bandwidth_gbps: Option<f64>,
+impl HostProfile {
+    pub fn to_fit_spec(&self) -> crate::fit::HostHardwareSpec {
+        crate::fit::HostHardwareSpec {
+            name: self.host.clone(),
+            os: self.os.clone(),
+            chip: self.chip.clone(),
+            gpu: None,
+            memory_gb: self.memory_gb,
+            ceiling_gb: self.ceiling_gb,
+            memory_bandwidth_gbps: if self.bandwidth_is_fallback {
+                None
+            } else {
+                self.bandwidth_gbps
+            },
+            hardware_profile: None,
+            backends: self.backends.iter().map(|b| b.name.clone()).collect(),
+            unified_memory: (self.os.eq_ignore_ascii_case("macos")).then_some(true),
+            gpu_backend: None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct LlmfitHardwareMatch {
-    #[serde(default)]
-    pub gpu_name_contains: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct LlmfitHardwareFile {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, rename = "match")]
-    pub rule: LlmfitHardwareMatch,
-    #[serde(default)]
-    pub hardware: LlmfitHardwareSpec,
-}
+pub type LlmfitHardwareFile = crate::fit::LoadedProfile;
 
 pub fn llmfit_data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("LLMFIT_DATA_DIR") {
@@ -847,11 +840,33 @@ pub fn llmfit_data_dir() -> PathBuf {
     proc::home_dir().join(".local").join("share").join("llmfit")
 }
 
-pub fn load_llmfit_hardware_profiles(dir: Option<&Path>) -> Vec<LlmfitHardwareFile> {
-    let hw_dir = dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| llmfit_data_dir().join("hardware"));
-    let Ok(entries) = std::fs::read_dir(&hw_dir) else {
+fn parse_hardware_profile_compat(text: &str) -> Option<crate::fit::HardwareProfile> {
+    if let Ok(p) = crate::fit::HardwareProfile::parse(text) {
+        if p.validate().is_ok() {
+            return Some(p);
+        }
+    }
+    let mut doc: Value = serde_json::from_str(text).ok()?;
+    let obj = doc.as_object_mut()?;
+    obj.entry("schema_version".to_string())
+        .or_insert_with(|| Value::from(1));
+    let unified_guess = obj
+        .get("match")
+        .and_then(|m| m.get("gpu_name_contains"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("apple"));
+    if let Some(hw) = obj.get_mut("hardware").and_then(|v| v.as_object_mut()) {
+        hw.entry("unified_memory".to_string())
+            .or_insert_with(|| Value::from(unified_guess));
+    }
+    let normalized = serde_json::to_string(&doc).ok()?;
+    let p = crate::fit::HardwareProfile::parse(&normalized).ok()?;
+    p.validate().ok()?;
+    Some(p)
+}
+
+fn load_profiles_from_dir(hw_dir: &Path) -> Vec<crate::fit::LoadedProfile> {
+    let Ok(entries) = std::fs::read_dir(hw_dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -861,38 +876,32 @@ pub fn load_llmfit_hardware_profiles(dir: Option<&Path>) -> Vec<LlmfitHardwareFi
             continue;
         }
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<LlmfitHardwareFile>(&text) {
-                out.push(parsed);
+            if let Some(profile) = parse_hardware_profile_compat(&text) {
+                out.push(crate::fit::LoadedProfile {
+                    profile,
+                    origin: llmfit_core::hwprofile::ProfileOrigin::File(path),
+                });
             }
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.sort_by(|a, b| a.profile.name.cmp(&b.profile.name));
     out
 }
 
-pub fn is_fallback_bandwidth(bw: Option<f64>, explicit_fallback: bool) -> bool {
-    if explicit_fallback {
-        return true;
+pub fn load_llmfit_hardware_profiles(dir: Option<&Path>) -> Vec<LlmfitHardwareFile> {
+    if let Some(hw_dir) = dir {
+        return load_profiles_from_dir(hw_dir);
     }
-    match bw {
-        None => true,
-        Some(v) => !v.is_finite() || v <= 0.0 || (v - FALLBACK_BANDWIDTH_GBPS).abs() < 0.2,
+    let mut out = Vec::new();
+    if let Ok(explicit) = std::env::var("LLMFIT_DATA_DIR") {
+        if !explicit.trim().is_empty() {
+            out.extend(load_profiles_from_dir(
+                &PathBuf::from(explicit.trim()).join("hardware"),
+            ));
+        }
     }
-}
-
-fn match_hw_profile<'a>(
-    chip_hint: Option<&str>,
-    profiles: &'a [LlmfitHardwareFile],
-) -> Option<&'a LlmfitHardwareFile> {
-    let chip = chip_hint?.to_lowercase();
-    let chip_norm = chip.replace('-', " ");
-    profiles.iter().find(|p| {
-        p.rule.gpu_name_contains.as_deref().is_some_and(|needle| {
-            let nl = needle.to_lowercase();
-            let nl_norm = nl.replace('-', " ");
-            chip.contains(&nl) || chip_norm.contains(&nl_norm)
-        })
-    })
+    out.extend(crate::fit::hardware_profile_catalog().profiles);
+    out
 }
 
 pub fn build_host_profiles(
@@ -911,78 +920,40 @@ pub fn build_host_profiles(
                     continue;
                 };
                 let node = view.nodes.iter().find(|n| n.host == host_name);
-                let os = hmap
-                    .get(YamlValue::from("os"))
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string)
-                    .or_else(|| node.map(|n| n.os.clone()))
-                    .unwrap_or_else(|| std::env::consts::OS.to_string());
-                let chip = hmap
-                    .get(YamlValue::from("chip"))
-                    .or_else(|| hmap.get(YamlValue::from("gpu")))
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string)
-                    .or_else(|| {
-                        hmap.get(YamlValue::from("labels"))
-                            .and_then(|l| l.as_mapping())
-                            .and_then(|lm| lm.get(YamlValue::from("gpu")))
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                    })
-                    .or_else(|| node.and_then(|n| n.chip.clone().or_else(|| n.gpu_name.clone())));
-                let memory_gb = hmap
-                    .get(YamlValue::from("memory_gb"))
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| node.and_then(|n| n.mem_total_gb))
-                    .unwrap_or(32.0);
-                let ceiling_gb = hmap
-                    .get(YamlValue::from("ceiling_gb"))
-                    .and_then(|v| v.as_f64());
-
-                let explicit_bw = hmap
-                    .get(YamlValue::from("memory_bandwidth_gbps"))
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| {
-                        hmap.get(YamlValue::from("hardware_profile"))
-                            .and_then(|p| p.as_mapping())
-                            .and_then(|pm| {
-                                pm.get(YamlValue::from("gpu_memory_bandwidth_gbps"))
-                                    .or_else(|| pm.get(YamlValue::from("bandwidth_gbps")))
-                            })
-                            .and_then(|v| v.as_f64())
+                let mut spec = crate::fit::host_spec_from_site(site, host_name)
+                    .unwrap_or_else(|| crate::fit::HostHardwareSpec {
+                        name: host_name.to_string(),
+                        os: std::env::consts::OS.to_string(),
+                        chip: None,
+                        gpu: None,
+                        memory_gb: 32.0,
+                        ceiling_gb: None,
+                        memory_bandwidth_gbps: None,
+                        hardware_profile: None,
+                        backends: Vec::new(),
+                        unified_memory: None,
+                        gpu_backend: None,
                     });
+                if spec.chip.is_none() {
+                    spec.chip = node.and_then(|n| n.chip.clone().or_else(|| n.gpu_name.clone()));
+                }
+                if spec.memory_gb <= 0.0 {
+                    spec.memory_gb = node.and_then(|n| n.mem_total_gb).unwrap_or(32.0);
+                }
+
                 let explicit_fb = hmap
                     .get(YamlValue::from("bandwidth_is_fallback"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                let (bandwidth_gbps, bandwidth_is_fallback, bandwidth_source) =
-                    if let Some(bw) = explicit_bw {
-                        let fb = is_fallback_bandwidth(Some(bw), explicit_fb);
-                        let src = if fb {
-                            format!("fallback {bw:.1} GB/s")
-                        } else {
-                            "cluster.yaml".to_string()
-                        };
-                        (Some(bw), fb, src)
-                    } else if let Some(prof) = match_hw_profile(chip.as_deref(), hw_profiles) {
-                        let bw = prof
-                            .hardware
-                            .gpu_memory_bandwidth_gbps
-                            .or(prof.hardware.ddr_bandwidth_gbps);
-                        let fb = is_fallback_bandwidth(bw, explicit_fb);
-                        let src = if fb {
-                            "llmfit profile (fallback)".to_string()
-                        } else {
-                            format!("llmfit profile ({})", prof.name)
-                        };
-                        (bw, fb, src)
-                    } else {
-                        (None, true, "unknown (fallback 153.6 GB/s)".to_string())
-                    };
+                let bw = crate::fit::resolve_host_bandwidth_with_profiles(&spec, hw_profiles);
+                let bandwidth_is_fallback =
+                    explicit_fb || crate::fit::check_bandwidth_gate(&bw).is_err();
+                let bandwidth_source = bw.summary();
 
                 let mut backends = Vec::new();
-                if let Some(bmap) = hmap.get(YamlValue::from("backend")).and_then(|v| v.as_mapping()) {
+                if let Some(bmap) = hmap.get(YamlValue::from("backend")).and_then(|v| v.as_mapping())
+                {
                     for (bk, bv) in bmap {
                         let Some(bname) = bk.as_str() else { continue };
                         let Some(bmap_inner) = bv.as_mapping() else {
@@ -1008,11 +979,11 @@ pub fn build_host_profiles(
 
                 out.push(HostProfile {
                     host: host_name.to_string(),
-                    os,
-                    chip,
-                    memory_gb,
-                    ceiling_gb,
-                    bandwidth_gbps,
+                    os: spec.os,
+                    chip: spec.chip,
+                    memory_gb: spec.memory_gb,
+                    ceiling_gb: spec.ceiling_gb,
+                    bandwidth_gbps: bw.gbps,
                     bandwidth_is_fallback,
                     bandwidth_source,
                     backends,
@@ -1024,11 +995,14 @@ pub fn build_host_profiles(
     if out.is_empty() {
         let mut by_host: HashMap<String, Vec<HostBackendEndpoint>> = HashMap::new();
         for b in &view.backends {
-            by_host.entry(b.host.clone()).or_default().push(HostBackendEndpoint {
-                name: b.backend.clone(),
-                control_url: String::new(),
-                gateway_url: String::new(),
-            });
+            by_host
+                .entry(b.host.clone())
+                .or_default()
+                .push(HostBackendEndpoint {
+                    name: b.backend.clone(),
+                    control_url: String::new(),
+                    gateway_url: String::new(),
+                });
         }
         let mut names: Vec<String> = view.nodes.iter().map(|n| n.host.clone()).collect();
         for k in by_host.keys() {
@@ -1042,34 +1016,40 @@ pub fn build_host_profiles(
         for host_name in names {
             let node = view.nodes.iter().find(|n| n.host == host_name);
             let chip = node.and_then(|n| n.chip.clone().or_else(|| n.gpu_name.clone()));
+            let os = node
+                .map(|n| n.os.clone())
+                .unwrap_or_else(|| std::env::consts::OS.to_string());
             let mem = node
                 .and_then(|n| n.mem_total_gb)
                 .filter(|&m| m > 0.0)
                 .unwrap_or(64.0);
-            let prof = match_hw_profile(chip.as_deref(), hw_profiles);
-            let bw = prof.and_then(|p| {
-                p.hardware
-                    .gpu_memory_bandwidth_gbps
-                    .or(p.hardware.ddr_bandwidth_gbps)
-            });
-            let fb = is_fallback_bandwidth(bw, false);
-            let src = if let Some(p) = prof.filter(|_| !fb) {
-                format!("llmfit profile ({})", p.name)
-            } else {
-                "unknown (fallback 153.6 GB/s)".to_string()
+            let backends = by_host.remove(&host_name).unwrap_or_default();
+            let spec = crate::fit::HostHardwareSpec {
+                name: host_name.clone(),
+                os: os.clone(),
+                chip: chip.clone(),
+                gpu: None,
+                memory_gb: mem,
+                ceiling_gb: None,
+                memory_bandwidth_gbps: None,
+                hardware_profile: None,
+                backends: backends.iter().map(|b| b.name.clone()).collect(),
+                unified_memory: (os.eq_ignore_ascii_case("macos")).then_some(true),
+                gpu_backend: None,
             };
+            let bw = crate::fit::resolve_host_bandwidth_with_profiles(&spec, hw_profiles);
+            let bandwidth_is_fallback = crate::fit::check_bandwidth_gate(&bw).is_err();
+            let bandwidth_source = bw.summary();
             out.push(HostProfile {
                 host: host_name.clone(),
-                os: node
-                    .map(|n| n.os.clone())
-                    .unwrap_or_else(|| std::env::consts::OS.to_string()),
+                os,
                 chip,
                 memory_gb: mem,
                 ceiling_gb: None,
-                bandwidth_gbps: bw,
-                bandwidth_is_fallback: fb,
-                bandwidth_source: src,
-                backends: by_host.remove(&host_name).unwrap_or_default(),
+                bandwidth_gbps: bw.gbps,
+                bandwidth_is_fallback,
+                bandwidth_source,
+                backends,
             });
         }
     }
