@@ -834,6 +834,10 @@ async fn cli_join_zero_ip_end_to_end_via_udp_discovery() {
                 "--host",
                 "127.0.0.1",
                 "--no-prompt",
+                // The service manager is out of scope here: this test proves
+                // discovery + pairing + dial-back in an isolated HOME, where
+                // launchd cannot start a GUI agent.
+                "--no-service",
             ])
             .env("HOME", &home_path)
             .env("CUTTLE_DISCOVERY_LOOPBACK_ONLY", "1")

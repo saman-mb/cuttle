@@ -20,6 +20,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets -- -D warnings
+      - run: sh -n scripts/install.sh
       - run: cargo build --release
       # Gates the publish path: metadata, included files, and a verification
       # build of the packaged crate. No registry token required.

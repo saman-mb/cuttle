@@ -162,6 +162,9 @@ pub enum Commands {
         /// Do not interactively prompt for a URL if discovery finds nothing
         #[arg(long)]
         no_prompt: bool,
+        /// Only enroll; skip installing and starting the agent service
+        #[arg(long)]
+        no_service: bool,
     },
     /// Add or update a machine and its engine URL
     Host {
@@ -1021,7 +1024,8 @@ async fn dispatch(cmd: Commands) -> i32 {
             coordinator,
             host,
             no_prompt,
-        } => cmd_join(&code, name, port, coordinator, &host, no_prompt).await,
+            no_service,
+        } => cmd_join(&code, name, port, coordinator, &host, no_prompt, no_service).await,
         Commands::Agent { cmd } => match cmd {
             AgentCmd::Join {
                 coordinator,
@@ -3097,6 +3101,7 @@ async fn cmd_join(
     coordinator: Option<String>,
     host: &str,
     no_prompt: bool,
+    no_service: bool,
 ) -> i32 {
     let secret = match validate_join_secret(raw_code) {
         Ok(s) => s,
@@ -3134,7 +3139,7 @@ async fn cmd_join(
         .filter(|t| !t.is_empty())
         .unwrap_or_else(generate_agent_token);
 
-    let _dialback_guard = match ensure_dialback_listener(host, port, &agent_token).await {
+    let dialback_guard = match ensure_dialback_listener(host, port, &agent_token).await {
         Ok(g) => g,
         Err(e) => {
             eprintln!(
@@ -3180,7 +3185,59 @@ async fn cmd_join(
                 );
                 println!("  state  ~/.cuttle/agent/node.json");
                 println!("  slice  ~/.cuttle/agent/slice.json");
-                println!("next: run the agent:  cuttle agent run --token {agent_token}");
+
+                // The dial-back listener owns the agent port during pairing;
+                // release it before the service starts.
+                drop(dialback_guard);
+
+                if no_service {
+                    println!("agent service skipped (--no-service).");
+                    println!("start it with:  cuttle agent service install");
+                    return 0;
+                }
+
+                if let Err(e) = install_agent_service(None, None, None) {
+                    eprintln!("enrollment saved, but the agent service failed: {e}");
+                    eprintln!("run:  cuttle agent service install");
+                    return 1;
+                }
+
+                let health_url = format!(
+                    "http://127.0.0.1:{}/healthz",
+                    enrollment.agent_port
+                );
+                let probe = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_millis(500))
+                    .build()
+                    .ok();
+                let mut live = false;
+                if let Some(client) = probe {
+                    for _ in 0..10 {
+                        if client
+                            .get(&health_url)
+                            .send()
+                            .await
+                            .map(|r| r.status().is_success())
+                            .unwrap_or(false)
+                        {
+                            live = true;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                if !live {
+                    eprintln!(
+                        "enrollment saved, but the agent is not answering on 127.0.0.1:{}",
+                        enrollment.agent_port
+                    );
+                    eprintln!("check:  cuttle agent service status   (logs: ~/.cuttle/logs/)");
+                    return 1;
+                }
+
+                println!("worker ready — agent service installed and running");
+                println!("see the fleet from this machine:  cuttle top");
                 return 0;
             }
             Ok((401, payload, _)) if candidates.len() > 1 => {
@@ -3313,12 +3370,19 @@ async fn cmd_node(cmd: NodeCmd) -> i32 {
                     println!();
                     println!("  cuttle join {}", cred.code);
                     println!();
+                    println!("no cuttle on that machine yet? one line:");
+                    println!(
+                        "  curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code {}",
+                        cred.code
+                    );
+                    println!();
                     println!(
                         "pairing code: {}  (single-use, expires in {} {})",
                         cred.code,
                         mins,
                         if mins == 1 { "minute" } else { "minutes" }
                     );
+                    println!("the agent service installs automatically; then `cuttle top` shows the fleet.");
                     println!("if discovery cannot reach this host, pass the coordinator URL:");
                     println!(
                         "  cuttle join {} --coordinator {coordinator_url}",

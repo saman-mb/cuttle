@@ -81,3 +81,10 @@ jobs:
           sha256sum cuttle-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Upload the bootstrap installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sh -n scripts/install.sh
+          gh release upload "$TAG" scripts/install.sh --repo "$GITHUB_REPOSITORY" --clobber

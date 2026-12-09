@@ -748,10 +748,12 @@ pub fn install_agent_service_with_ctl(
             .args(["bootstrap", &format!("gui/{uid}"), &pstr])
             .output()?;
         if !out.status.success() {
-            eprintln!(
-                "warning: launchctl bootstrap: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "launchctl bootstrap failed: {detail}\n\
+                 log in on the console for this user (a GUI session is required for the launchd agent), \
+                 then rerun `cuttle agent service install`, or run `cuttle agent run` in the foreground"
+            ));
         }
         let _ = Command::new("launchctl")
             .args(["kickstart", &format!("gui/{uid}/{AGENT_SERVICE_ID}")])
@@ -770,9 +772,17 @@ pub fn install_agent_service_with_ctl(
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .output();
-    let _ = Command::new("systemctl")
+    let out = Command::new("systemctl")
         .args(["--user", "enable", "--now", AGENT_SYSTEMD_UNIT])
-        .output();
+        .output()?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(anyhow!(
+            "systemctl --user enable --now {AGENT_SYSTEMD_UNIT} failed: {detail}\n\
+             if this is a headless session, run `loginctl enable-linger $USER` and retry, \
+             or run `cuttle agent run` in the foreground"
+        ));
+    }
     println!(
         "cuttle-agent installed as systemd user unit: {} ({})",
         path.display(),

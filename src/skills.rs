@@ -31,13 +31,21 @@ Change the cluster with the authoring commands (`cuttle host add`,
 cluster.yaml. Removing a model prunes its tiers and fallbacks.
 
 Steps:
-1. Ensure `cuttle` and `litellm` are on PATH.
+1. Install the bundled skills and read `cuttle-setup` before acting:
+   `cuttle skills install` (if the binary is already present). Then ensure
+   `cuttle` and `litellm` are on PATH — prefer the checksum-verified bootstrap
+   installer from https://github.com/saman-mb/cuttle/releases/latest/download/install.sh
+   (inspect it, then run `sh install.sh`; on a worker add `--code <CODE>`),
+   or `cargo install cuttle-local-llm --root ~/.local`.
 2. Run `cuttle up --init` on the coordinator and review what it created with
    the user.
 3. If adding another machine, run `cuttle node add` on the coordinator, then
-   `cuttle join <code>` and `cuttle agent service install` on the worker — no
-   IP typing needed (use `cuttle netcheck` if machines cannot reach each other).
-   Run `cuttle status` from any node to confirm the fleet.
+   `cuttle join <code>` on the worker — no IP typing needed. `join` installs
+   and starts the agent service automatically and waits until it is live; do
+   not run `cuttle agent service install` afterward, and never report success
+   unless `worker ready` appeared. Use `cuttle netcheck` if machines cannot
+   reach each other. Run `cuttle status` and `cuttle top` from a worker to
+   confirm the fleet is visible.
 4. Run `cuttle harness install` to wire detected coding harnesses (Claude Code,
    Codex, OpenCode, and Pi) idempotently with automatic backups and gateway
    verification.

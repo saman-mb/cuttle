@@ -10,9 +10,17 @@ cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`; ~/.local/
 uv tool install 'litellm[proxy]'                 # the only Python component; cuttled supervises it
 ```
 
-No Rust toolchain? Download the prebuilt release archive instead — see
-[install.md#prebuilt-binary-no-rust-toolchain](install.md#prebuilt-binary-no-rust-toolchain).
+No Rust toolchain? Use the checksum-verified bootstrap — it installs the
+binary (and litellm when `uv` is present) in one line:
+
+```bash
+curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh
+```
+
 From a local clone: `cargo install --path . --root ~/.local --force`.
+
+Prefer an agent? `cuttle skills install`, then `cuttle install-prompt` — the
+`cuttle-setup` skill drives install, first run, joining, and verification.
 
 ## 2. Start the coordinator
 
@@ -38,21 +46,27 @@ the worker machine (no IP needed):
 
 ```bash
 cuttle join <CODE>
-cuttle agent service install
 ```
 
 `cuttle join` discovers the coordinator automatically — Tailscale peers, then
 mDNS (`_cuttle._tcp`), then LAN UDP broadcast, falling back to a URL prompt
-(or `--coordinator <url>`) only when discovery cannot reach it. The single-use
-token still authorizes enrollment, the coordinator dials the agent back, and
-engines on the node (including non-default ports) are probed automatically.
-`cuttle agent service install` registers the agent as a launchd/systemd user
-service so it restarts at login.
+(or `--coordinator <url>`) only when discovery cannot reach it. It enrolls,
+installs and starts the agent user service, waits for the agent to answer, and
+prints `worker ready` — you do not run `cuttle agent service install`
+afterward. Engines on the node (including non-default ports) are probed
+automatically.
+
+No cuttle on the worker yet? One line installs and joins:
+
+```bash
+curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code <CODE>
+```
 
 From any enrolled worker, check the whole fleet without SSH:
 
 ```bash
 cuttle status
+cuttle top
 ```
 
 If two machines cannot reach each other, run `cuttle netcheck` for a

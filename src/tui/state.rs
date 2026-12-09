@@ -198,6 +198,7 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
     let local_only = router_health
         .get("local_only")
         .and_then(|v| v.as_bool())
+        .or_else(|| controller_state.get("local_only").and_then(|v| v.as_bool()))
         .unwrap_or(false);
 
     let mut backends = Vec::new();
@@ -444,6 +445,11 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
     let decisioning = router_health
         .get("decisioning")
         .and_then(|v| v.as_str())
+        .or_else(|| {
+            controller_state
+                .get("decisioning")
+                .and_then(|v| v.as_str())
+        })
         .unwrap_or("heuristic")
         .to_string();
 
@@ -1201,4 +1207,32 @@ pub fn yaml_from_view(view: &ViewState) -> YamlValue {
     root.insert(YamlValue::from("routing"), YamlValue::Mapping(routing));
 
     YamlValue::Mapping(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn summarize_prefers_controller_fleet_truth_without_router_health() {
+        let ctl = json!({
+            "local_only": true,
+            "decisioning": "up",
+            "backends": {},
+            "models": {}
+        });
+        let view = summarize(&ctl, &json!({}));
+        assert!(view.local_only);
+        assert_eq!(view.summary.decisioning, "up");
+    }
+
+    #[test]
+    fn summarize_keeps_router_health_when_present() {
+        let ctl = json!({"local_only": false, "decisioning": "heuristic"});
+        let health = json!({"local_only": true, "decisioning": "down"});
+        let view = summarize(&ctl, &health);
+        assert!(view.local_only);
+        assert_eq!(view.summary.decisioning, "down");
+    }
 }

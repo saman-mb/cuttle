@@ -80,9 +80,25 @@ cuttle up --init                                 # probe + auto-config + start
 cuttle harness install                           # wire Claude Code, Codex, OpenCode, and Pi
 ```
 
+Prefer to let an agent drive? Install the bundled skills and hand it the
+canonical prompt — the `cuttle-setup` skill covers install, first run, joining
+workers, and verification:
+
+```bash
+cuttle skills install
+cuttle install-prompt
+```
+
 Have a second machine? Run `cuttle node add` on the coordinator, then
-`cuttle join <CODE>` and `cuttle agent service install` on the worker — no IP
-typing required. Full walkthrough: [docs/quickstart.md](docs/quickstart.md) and
+`cuttle join <CODE>` on the worker — the agent service installs and starts
+automatically, and `cuttle top` shows the fleet from there. No cuttle on the
+worker yet? One line installs and joins:
+
+```bash
+curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code <CODE>
+```
+
+Full walkthrough: [docs/quickstart.md](docs/quickstart.md) and
 [docs/harnesses/](docs/harnesses/README.md).
 
 Pre-release / unreleased: `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
@@ -113,8 +129,10 @@ cuttle skills install --dest ~/.claude/skills   # or one explicit directory
 cuttle install-prompt                           # the canonical setup prompt
 ```
 
-The skills encode the ownership rules — adopt, never clobber; every config
-write validates and backs up first; a 409 is reported, never worked around.
+The setup skill is the supported way to let an agent install, join, and verify
+the cluster end to end — including the one-line worker bootstrap. The skills
+encode the ownership rules — adopt, never clobber; every config write
+validates and backs up first; a 409 is reported, never worked around.
 `cuttle install-prompt` prints the brief that points an agent at the skills
 and makes it verify the result with a real `model: "auto"` completion. Details:
 [docs/install.md#agent-skills-and-the-install-prompt](docs/install.md#agent-skills-and-the-install-prompt).

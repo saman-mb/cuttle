@@ -545,11 +545,38 @@ impl Controller {
             }
         }
 
+        let local_only = cfg
+            .raw
+            .get("gateway")
+            .and_then(|g| g.get("local_only"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let decisioning = {
+            let dec = cfg.raw.get("decisioning");
+            let model = dec
+                .and_then(|d| d.get("model"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let base_url = dec
+                .and_then(|d| d.get("base_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !model.is_empty() && !base_url.is_empty() {
+                "up"
+            } else {
+                "heuristic"
+            }
+        };
+
         json!({
             "ts": now_ts(),
             "idle_minutes": cfg.idle_minutes,
             "headroom_gb": cfg.headroom_gb,
             "max_host_memory_pct": cfg.max_host_memory_pct,
+            "local_only": local_only,
+            "decisioning": decisioning,
             "backends": Value::Object(backends_map),
             "models": Value::Object(models_out),
             "nodes": Value::Object(nodes_out),

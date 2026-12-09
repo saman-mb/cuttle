@@ -233,6 +233,8 @@ pub struct CuttleApp {
     pub controller_port: u16,
     pub router_port: u16,
     pub gateway_key: Option<String>,
+    pub worker: bool,
+    pub coordinator_label: Option<String>,
 }
 
 impl CuttleApp {
@@ -272,6 +274,8 @@ impl CuttleApp {
             controller_port: 8099,
             router_port: 4000,
             gateway_key: None,
+            worker: false,
+            coordinator_label: None,
         }
     }
 
@@ -499,6 +503,29 @@ impl CuttleApp {
     }
 
     fn execute_palette_cmd(&mut self, name: &str) -> Option<AppAction> {
+        if self.worker
+            && matches!(
+                name,
+                "reload"
+                    | "bench"
+                    | "route"
+                    | "discover"
+                    | "author"
+                    | "browse"
+                    | "get"
+                    | "dashboard"
+                    | "gateway"
+                    | "local-toggle"
+                    | "local-on"
+                    | "local-off"
+            )
+        {
+            self.set_toast(
+                ToastLevel::Warn,
+                "not available from a worker — run it on the coordinator",
+            );
+            return None;
+        }
         match name {
             "load" => self.request_load_selected(),
             "unload" => self.request_unload_selected(false),
@@ -829,6 +856,26 @@ impl CuttleApp {
                 | KeyCode::Char(':')
                 | KeyCode::Char('?') => {}
                 _ => return None,
+            }
+        }
+
+        if self.worker {
+            let blocked = match key.code {
+                KeyCode::Char('b') => Some("bench"),
+                KeyCode::Char('t') => Some("route test"),
+                KeyCode::Char('r') => Some("reload"),
+                KeyCode::Char('O') => Some("local-only mode"),
+                KeyCode::Char('D') => Some("discover"),
+                KeyCode::Char('a') => Some("authoring"),
+                KeyCode::Char('f') | KeyCode::Char('H') => Some("model downloads"),
+                _ => None,
+            };
+            if let Some(what) = blocked {
+                self.set_toast(
+                    ToastLevel::Warn,
+                    format!("{what} is not available from a worker — run it on the coordinator"),
+                );
+                return None;
             }
         }
 
@@ -2409,7 +2456,9 @@ impl CuttleApp {
     fn render_live_mini_pane(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
         let tel = &self.view.telemetry;
-        let title = if tel.active_count > 0 {
+        let title = if self.worker {
+            " Live Traffic · worker view ".to_string()
+        } else if tel.active_count > 0 {
             format!(
                 " Live Traffic · ⚡{} active · {:.1} t/s ",
                 tel.active_count, tel.cluster_live_tps
@@ -2449,6 +2498,18 @@ impl CuttleApp {
         let pulse_alt = !self.reduced_motion && ((self.pulse_phase as i32) % 2 == 1);
         let glyph = if pulse_alt { "✦" } else { "⚡" };
         let mut lines = Vec::new();
+        if self.worker {
+            lines.push(Line::from(Span::styled(
+                " Worker view — live traffic and routing run on the coordinator.",
+                Style::default().fg(color_or_reset(Token::Muted, d)),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Load, unload, sweep and probe work from here.",
+                Style::default().fg(color_or_reset(Token::Muted, d)),
+            )));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            return;
+        }
         if !tel.active_streams.is_empty() {
             self.append_active_stream_lines(&mut lines, glyph, d);
         }
@@ -2790,7 +2851,9 @@ impl CuttleApp {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
-        let text = if area.width >= 120 {
+        let text = if self.worker {
+            " ↑↓ sel · Tab focus · l/u load · s sweep · p probe · m metrics · : cmd · ? help · q"
+        } else if area.width >= 120 {
             " ↑↓ sel · Tab focus · l/u load · b bench · D discover · a author · f/H hf-get · t route · m metrics · p probe · : cmd · ? help · q"
         } else {
             " ↑↓ · l/u · b bench · D disc · a author · f/H hf-get · t route · m · p · : cmd · ? · q"
@@ -3032,6 +3095,7 @@ async fn fetch_state(
     host: &str,
     controller_port: u16,
     router_port: u16,
+    fetch_health: bool,
 ) -> (Value, Value) {
     let ctl = match client
         .get(format!("{}/state", api_base(host, controller_port)))
@@ -3044,6 +3108,10 @@ async fn fetch_state(
         }),
         Err(e) => json!({"backends": {}, "models": {}, "error": e.to_string()}),
     };
+
+    if !fetch_health {
+        return (ctl, json!({}));
+    }
 
     let health = match client
         .get(format!("{}/healthz", api_base(host, router_port)))
@@ -3067,18 +3135,140 @@ fn api_base(host: &str, port: u16) -> String {
 /// Extract the host from a coordinator URL, tolerating a missing scheme, a
 /// trailing path, or an IPv6 literal in brackets.
 pub fn parse_coordinator_host(url: &str) -> String {
+    parse_coordinator_endpoint(url).0
+}
+
+/// Extract the host and optional port from a coordinator URL. The port is
+/// authoritative when present; callers fall back to the cluster/default port
+/// only when the URL omits it.
+pub fn parse_coordinator_endpoint(url: &str) -> (String, Option<u16>) {
     let s = url.trim();
     let s = s.split("://").nth(1).unwrap_or(s);
     let s = s.split('/').next().unwrap_or(s);
-    let host = match s.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => s,
-    };
-    if host.is_empty() {
-        "127.0.0.1".to_string()
-    } else {
-        host.to_string()
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse().ok());
+            if !host.is_empty() {
+                return (format!("[{host}]"), port);
+            }
+        }
     }
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            match p.parse() {
+                Ok(port) => (h.to_string(), Some(port)),
+                Err(_) => (h.to_string(), None),
+            }
+        }
+        _ => {
+            if s.is_empty() {
+                ("127.0.0.1".to_string(), None)
+            } else {
+                (s.to_string(), None)
+            }
+        }
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// Where the console should read the fleet from and how it should label itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleTarget {
+    pub host: String,
+    pub controller_port: u16,
+    pub router_port: u16,
+    pub cluster_path: Option<PathBuf>,
+    pub cluster_name: String,
+    pub worker: bool,
+    pub coordinator_label: Option<String>,
+}
+
+fn cluster_dir_name(path: Option<&Path>) -> Option<String> {
+    path.and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+}
+
+/// Resolve the console target. Priority: an explicit coordinator URL, then an
+/// enrolled worker's `node.json`, then a local `cluster.yaml`. A machine that
+/// is none of those gets an actionable error instead of an empty dashboard.
+pub fn resolve_console_target(coordinator: Option<&str>) -> Result<ConsoleTarget, String> {
+    resolve_console_target_with(
+        coordinator,
+        resolve_cluster_path(),
+        crate::agent::load_enrollment_for_status(),
+    )
+}
+
+pub fn resolve_console_target_with(
+    coordinator: Option<&str>,
+    cluster: Option<PathBuf>,
+    enrollment: Option<crate::agent::NodeEnrollment>,
+) -> Result<ConsoleTarget, String> {
+    if let Some(raw) = coordinator {
+        let (host, port) = parse_coordinator_endpoint(raw);
+        if host.is_empty() {
+            return Err(format!("invalid coordinator URL: {raw}"));
+        }
+        let controller_port = port.unwrap_or(8099);
+        let router_port = 4000;
+        let name = cluster_dir_name(cluster.as_deref());
+        let cluster_name = match &name {
+            Some(n) => format!("{n} → {host}:{controller_port}"),
+            None => format!("worker → {host}:{controller_port}"),
+        };
+        return Ok(ConsoleTarget {
+            worker: !is_loopback(&host),
+            host,
+            controller_port,
+            router_port,
+            cluster_path: cluster,
+            cluster_name,
+            coordinator_label: Some(raw.trim().to_string()),
+        });
+    }
+
+    if let Some(enrollment) = enrollment {
+        let (host, port) = parse_coordinator_endpoint(&enrollment.coordinator_url);
+        let controller_port = port.unwrap_or(8099);
+        let node = if enrollment.node_name.trim().is_empty() {
+            "worker".to_string()
+        } else {
+            enrollment.node_name.trim().to_string()
+        };
+        return Ok(ConsoleTarget {
+            worker: true,
+            host: host.clone(),
+            controller_port,
+            router_port: 4000,
+            cluster_path: None,
+            cluster_name: format!("worker {node} → {host}:{controller_port}"),
+            coordinator_label: Some(enrollment.coordinator_url),
+        });
+    }
+
+    if let Some(path) = cluster {
+        if path.exists() {
+            let (router_port, controller_port, _) = cluster_ports(Some(&path));
+            let cluster_name =
+                cluster_dir_name(Some(&path)).unwrap_or_else(|| "cluster".to_string());
+            return Ok(ConsoleTarget {
+                worker: false,
+                host: "127.0.0.1".to_string(),
+                controller_port,
+                router_port,
+                cluster_path: Some(path),
+                cluster_name,
+                coordinator_label: None,
+            });
+        }
+    }
+
+    Err("this machine is not part of a cluster.\nrun `cuttle join <code>` with a code from `cuttle node add` on the coordinator,\nor `cuttle up --init` to start a cluster here.".to_string())
 }
 
 async fn fetch_telemetry(client: &reqwest::Client, host: &str, router_port: u16) -> Value {
@@ -3361,6 +3551,7 @@ struct ActionContext<'a> {
     api_key: Option<&'a str>,
     cluster_path: Option<&'a Path>,
     view: &'a ViewState,
+    worker: bool,
 }
 
 async fn run_action(
@@ -3377,6 +3568,33 @@ async fn run_action(
     let cluster_path = ctx.cluster_path;
     let view = ctx.view;
     let base = api_base(&host, controller_port);
+    if ctx.worker
+        && matches!(
+            &action,
+            AppAction::Bench(_)
+                | AppAction::RouteTest(_)
+                | AppAction::OpenGateway
+                | AppAction::OpenDashboard
+                | AppAction::ToggleLocalOnly(_)
+                | AppAction::Reload
+                | AppAction::DiscoverModels
+                | AppAction::AuthorSaveApply { .. }
+                | AppAction::BrowserSearch(_)
+                | AppAction::BrowserInstall(_)
+        )
+    {
+        let _ = tx
+            .send(AppEvent::ActionDone {
+                work_id,
+                level: ToastLevel::Warn,
+                log_msg: "not available from a worker (run it on the coordinator)".into(),
+                toast_msg: "not available from a worker".into(),
+                unloaded_model: None,
+                trigger_refresh: false,
+            })
+            .await;
+        return;
+    }
     let ev = match action {
         AppAction::Load(model) => {
             let url = format!(
@@ -3935,30 +4153,46 @@ pub async fn run_top() -> Result<i32> {
 }
 
 pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>) -> Result<i32> {
-    let cluster = resolve_cluster_path().unwrap_or_else(|| PathBuf::from("cluster.yaml"));
-    let host = coordinator
-        .map(parse_coordinator_host)
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
-    let api_key = resolve_gateway_key(Some(&cluster));
-    let cluster_name = cluster
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or("cluster")
-        .to_string();
-
+    let target = match resolve_console_target(coordinator) {
+        Ok(target) => target,
+        Err(err) => {
+            eprintln!("{err}");
+            return Ok(1);
+        }
+    };
+    let api_key = resolve_gateway_key(target.cluster_path.as_deref());
     let reduced = std::env::var("CUTTLE_NO_MOTION")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
-    let mut app = CuttleApp::new(cluster_name, reduced);
+    let mut app = CuttleApp::new(target.cluster_name.clone(), reduced);
     app.metrics_mode = start_metrics;
     app.set_cluster_context(
-        Some(cluster.clone()),
-        controller_port,
-        router_port,
+        target.cluster_path.clone(),
+        target.controller_port,
+        target.router_port,
         api_key.clone(),
     );
+    app.worker = target.worker;
+    app.coordinator_label = target.coordinator_label.clone();
+
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    if target.worker {
+        let (ctl, _) = fetch_state(
+            &client,
+            &target.host,
+            target.controller_port,
+            target.router_port,
+            false,
+        )
+        .await;
+        if let Some(err) = ctl.get("error").and_then(|v| v.as_str()) {
+            eprintln!(
+                "coordinator unreachable at {}:{} ({err})\nrun `cuttle netcheck` on this machine to diagnose",
+                target.host, target.controller_port
+            );
+            return Ok(1);
+        }
+    }
 
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -3972,7 +4206,10 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
     let backend = ratatui::backend::CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
 
-    let client = reqwest::Client::builder().no_proxy().build()?;
+    let host = target.host.clone();
+    let controller_port = target.controller_port;
+    let router_port = target.router_port;
+    let worker = target.worker;
     let log_path = default_log_path();
     let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
 
@@ -3982,7 +4219,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
     let lp_init = log_path.clone();
     let host_1 = host.clone();
     tokio::spawn(async move {
-        let (ctl, health) = fetch_state(&c_init, &host_1, controller_port, router_port).await;
+        let (ctl, health) = fetch_state(&c_init, &host_1, controller_port, router_port, !worker).await;
         let decisions = read_recent_decisions(&lp_init, 30);
         let _ = tx_init
             .send(AppEvent::PollResult {
@@ -3991,8 +4228,10 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                 decisions,
             })
             .await;
-        let tel = fetch_telemetry(&c_init, &host_1, router_port).await;
-        let _ = tx_init.send(AppEvent::TelemetryResult(tel)).await;
+        if !worker {
+            let tel = fetch_telemetry(&c_init, &host_1, router_port).await;
+            let _ = tx_init.send(AppEvent::TelemetryResult(tel)).await;
+        }
     });
 
     let mut events = EventStream::new();
@@ -4025,22 +4264,24 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
     let host_2 = host.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let (ctl, health) = fetch_state(&c_p, &host_2, controller_port, router_port).await;
+                        let (ctl, health) = fetch_state(&c_p, &host_2, controller_port, router_port, !worker).await;
                         let decisions = read_recent_decisions(&lp_p, 30);
                         let _ = tx_p.send(AppEvent::PollResult { ctl, health, decisions }).await;
                     });
                 }
             }
             _ = telemetry_tick.tick() => {
-                if let Ok(permit) = telemetry_sem.clone().try_acquire_owned() {
-                    let tx_t = tx.clone();
-                    let c_t = client.clone();
-    let host_3 = host.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let tel = fetch_telemetry(&c_t, &host_3, router_port).await;
-                        let _ = tx_t.send(AppEvent::TelemetryResult(tel)).await;
-                    });
+                if !worker {
+                    if let Ok(permit) = telemetry_sem.clone().try_acquire_owned() {
+                        let tx_t = tx.clone();
+                        let c_t = client.clone();
+                        let host_3 = host.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let tel = fetch_telemetry(&c_t, &host_3, router_port).await;
+                            let _ = tx_t.send(AppEvent::TelemetryResult(tel)).await;
+                        });
+                    }
                 }
             }
             Some(ev) = rx.recv() => {
@@ -4071,7 +4312,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                         tokio::spawn(async move {
                             let tel = fetch_telemetry(&c_r, &host_4, router_port).await;
                             let _ = tx_r.send(AppEvent::TelemetryResult(tel)).await;
-                            let (ctl, health) = fetch_state(&c_r, &host_4, controller_port, router_port).await;
+                            let (ctl, health) = fetch_state(&c_r, &host_4, controller_port, router_port, !worker).await;
                             let decisions = read_recent_decisions(&lp_r, 30);
                             let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                         });
@@ -4123,7 +4364,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                             let lp_r = log_path.clone();
     let host_5 = host.clone();
                             tokio::spawn(async move {
-                                let (ctl, health) = fetch_state(&c_r, &host_5, controller_port, router_port).await;
+                                let (ctl, health) = fetch_state(&c_r, &host_5, controller_port, router_port, !worker).await;
                                 let decisions = read_recent_decisions(&lp_r, 30);
                                 let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                             });
@@ -4153,7 +4394,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                                 let lp_r = log_path.clone();
     let host_6 = host.clone();
                                 tokio::spawn(async move {
-                                    let (ctl, health) = fetch_state(&c_r, &host_6, controller_port, router_port).await;
+                                    let (ctl, health) = fetch_state(&c_r, &host_6, controller_port, router_port, !worker).await;
                                     let decisions = read_recent_decisions(&lp_r, 30);
                                     let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                                 });
@@ -4206,7 +4447,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                                 let lp_r = log_path.clone();
     let host_7 = host.clone();
                                 tokio::spawn(async move {
-                                    let (ctl, health) = fetch_state(&c_r, &host_7, controller_port, router_port).await;
+                                    let (ctl, health) = fetch_state(&c_r, &host_7, controller_port, router_port, !worker).await;
                                     let decisions = read_recent_decisions(&lp_r, 30);
                                     let _ = tx_r.send(AppEvent::PollResult { ctl, health, decisions }).await;
                                 });
@@ -4254,6 +4495,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                         api_key: api_key.clone(),
                         cluster_path: app.cluster_path.clone(),
                         view: app.view.clone(),
+                        worker: app.worker,
                     };
                     tokio::spawn(run_action_task(owned_ctx, action, work_id, tx.clone()));
                 }
@@ -4273,6 +4515,7 @@ struct OwnedActionContext {
     api_key: Option<String>,
     cluster_path: Option<PathBuf>,
     view: ViewState,
+    worker: bool,
 }
 
 async fn run_action_task(
@@ -4289,23 +4532,43 @@ async fn run_action_task(
         api_key: owned.api_key.as_deref(),
         cluster_path: owned.cluster_path.as_deref(),
         view: &owned.view,
+        worker: owned.worker,
     };
     run_action(ctx, action, work_id, tx).await;
 }
 
 pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
-    let host = coordinator
-        .map(parse_coordinator_host)
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let Some(cluster) = resolve_cluster_path() else {
-        println!("error: no cluster.yaml here and none recorded");
-        return Ok(1);
+    let target = match resolve_console_target(coordinator) {
+        Ok(target) => target,
+        Err(err) => {
+            println!("{err}");
+            return Ok(1);
+        }
     };
-    let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
     let client = reqwest::Client::builder().no_proxy().build()?;
-    let (ctl, health) = fetch_state(&client, &host, controller_port, router_port).await;
+    let (ctl, health) = fetch_state(
+        &client,
+        &target.host,
+        target.controller_port,
+        target.router_port,
+        !target.worker,
+    )
+    .await;
+    if target.worker {
+        if let Some(err) = ctl.get("error").and_then(|v| v.as_str()) {
+            println!(
+                "coordinator unreachable at {}:{} ({err})",
+                target.host, target.controller_port
+            );
+            println!("run `cuttle netcheck` on this machine to diagnose");
+            return Ok(1);
+        }
+    }
     let view = summarize(&ctl, &health);
-    println!("cuttle · cluster {}", cluster.display());
+    match &target.cluster_path {
+        Some(path) => println!("cuttle · cluster {}", path.display()),
+        None => println!("cuttle · {}", target.cluster_name),
+    }
     println!("decisioning: {}", view.summary.decisioning);
     for row in &view.backends {
         let pid_str = row
@@ -4318,4 +4581,92 @@ pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
         );
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::*;
+    use crate::agent::NodeEnrollment;
+
+    fn enrollment(url: &str, node: &str) -> NodeEnrollment {
+        NodeEnrollment {
+            coordinator_url: url.to_string(),
+            node_name: node.to_string(),
+            agent_token: "test-token".to_string(),
+            agent_host: "0.0.0.0".to_string(),
+            agent_port: 8100,
+            advertise_url: None,
+            discovery_method: None,
+            joined_at: None,
+        }
+    }
+
+    #[test]
+    fn explicit_coordinator_honors_url_port() {
+        let target =
+            resolve_console_target_with(Some("http://10.0.0.30:9099"), None, None).unwrap();
+        assert_eq!(target.host, "10.0.0.30");
+        assert_eq!(target.controller_port, 9099);
+        assert_eq!(target.router_port, 4000);
+        assert!(target.worker);
+        assert!(target.cluster_name.contains("10.0.0.30:9099"));
+    }
+
+    #[test]
+    fn coordinator_without_port_uses_default() {
+        let target = resolve_console_target_with(Some("10.0.0.30"), None, None).unwrap();
+        assert_eq!(target.controller_port, 8099);
+        assert_eq!(target.host, "10.0.0.30");
+    }
+
+    #[test]
+    fn enrolled_worker_needs_no_cluster_file() {
+        let target = resolve_console_target_with(
+            None,
+            None,
+            Some(enrollment("http://10.0.0.30:8099", "framework")),
+        )
+        .unwrap();
+        assert_eq!(target.host, "10.0.0.30");
+        assert_eq!(target.controller_port, 8099);
+        assert!(target.worker);
+        assert_eq!(target.cluster_name, "worker framework → 10.0.0.30:8099");
+        assert!(target.cluster_path.is_none());
+    }
+
+    #[test]
+    fn local_cluster_is_preserved() {
+        let dir = std::env::temp_dir().join(format!("cuttle-console-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cluster = dir.join("cluster.yaml");
+        std::fs::write(&cluster, "version: 2\n").unwrap();
+        let target = resolve_console_target_with(None, Some(cluster.clone()), None).unwrap();
+        assert!(!target.worker);
+        assert_eq!(target.host, "127.0.0.1");
+        assert_eq!(target.cluster_path, Some(cluster));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_resolvable_is_an_actionable_error() {
+        let err = resolve_console_target_with(None, None, None).unwrap_err();
+        assert!(err.contains("cuttle join"));
+        assert!(err.contains("cuttle up --init"));
+    }
+
+    #[test]
+    fn parse_endpoint_handles_scheme_path_and_ipv6() {
+        assert_eq!(
+            parse_coordinator_endpoint("http://host:1234/foo"),
+            ("host".to_string(), Some(1234))
+        );
+        assert_eq!(
+            parse_coordinator_endpoint("[::1]:8099"),
+            ("[::1]".to_string(), Some(8099))
+        );
+        assert_eq!(
+            parse_coordinator_endpoint("host"),
+            ("host".to_string(), None)
+        );
+    }
 }

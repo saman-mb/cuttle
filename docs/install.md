@@ -5,6 +5,17 @@ natively under the `cuttled` daemon — no Docker required, no root.
 
 ## Paths
 
+- **One-line bootstrap (no Rust):**
+  ```bash
+  curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh
+  cuttle up --init                                 # probe + auto-config + start
+  cuttle harness install                           # wire Claude Code, Codex, OpenCode & Pi
+  ```
+  The installer picks the release asset for this OS/arch, verifies
+  `SHA256SUMS`, installs to `~/.local/bin` (`--dest DIR`), and installs
+  litellm when `uv` is present (`--no-litellm` to skip). On a worker, pass
+  `--code <CODE>` and it installs, joins, and starts the agent in one step.
+  See [Prebuilt binary](#prebuilt-binary-no-rust-toolchain) for flags.
 - **From crates.io (Rust):**
   ```bash
   cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
@@ -13,8 +24,6 @@ natively under the `cuttled` daemon — no Docker required, no root.
   cuttle harness install                           # wire Claude Code, Codex, OpenCode & Pi
   ```
 - **Unreleased (git):** `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
-- **Prebuilt binary (no Rust):** download the release archive for your
-  platform — see [Prebuilt binary](#prebuilt-binary-no-rust-toolchain).
 - **Local clone:** `cargo install --path . --root ~/.local --force` (`~/.local/bin` on `PATH`).
 - **Cloud-only, zero engines:** start from
   [`examples/cloud-only/cluster.yaml`](../examples/cloud-only/cluster.yaml) —
@@ -152,8 +161,7 @@ cuttle node add                 # prints a short pairing code (XXXX-XXXX, 10m si
 On the worker machine:
 
 ```bash
-cuttle join <CODE>              # discovers coordinator, completes dial-back, saves ~/.cuttle/agent/node.json
-cuttle agent service install    # installs launchd / systemd user unit so the agent restarts at login
+cuttle join <CODE>              # discovers, enrolls, installs+starts the agent service, waits for live
 ```
 
 `cuttle join` resolves the coordinator automatically in order:
@@ -162,6 +170,24 @@ cuttle agent service install    # installs launchd / systemd user unit so the ag
 2. mDNS (`_cuttle._tcp`)
 3. LAN UDP broadcast
 4. Interactive URL prompt (or pass `--coordinator <url>` directly; `--no-prompt` disables prompting)
+
+It then enrolls, installs the agent user service, and polls the local agent
+until it answers, printing `worker ready`. Do not run
+`cuttle agent service install` afterward — that command is for `--no-service`
+or recovery only. A failed service install keeps the enrollment, prints the
+remediation, and exits non-zero:
+
+- **Headless Linux:** `loginctl enable-linger $USER`, then rerun
+  `cuttle agent service install`.
+- **macOS:** log in on the console for that user (launchd agents need a GUI
+  session), then rerun `cuttle agent service install`.
+- **Anywhere:** `cuttle agent run` in the foreground works without a service.
+
+No cuttle on the worker yet? One line installs and joins:
+
+```bash
+curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code <CODE>
+```
 
 Discovery only finds addresses — the single-use pairing code still authorizes
 enrollment, and the coordinator still dials the agent back before writing
@@ -203,8 +229,24 @@ reference: [docs/harnesses/](harnesses/README.md).
 
 ## Prebuilt binary (no Rust toolchain)
 
-CI attaches a binary to every GitHub release. There is no hosted installer
-script; fetch the archive for your platform directly:
+CI attaches a binary and the bootstrap installer to every GitHub release. Use
+the one-liner:
+
+```bash
+curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh
+```
+
+Installer flags:
+
+| Flag | Effect |
+|---|---|
+| `--code CODE` | install, then `cuttle join CODE` (worker; agent service automatic) |
+| `--coordinator URL` | forward an explicit coordinator URL to `join` |
+| `--version TAG` | pin a release (default: latest) |
+| `--dest DIR` | install directory (default: `~/.local/bin`) |
+| `--no-litellm` | coordinator path: skip the `uv` litellm install |
+
+Manual download still works if you prefer to inspect the archive:
 
 | Platform | Archive |
 |---|---|
