@@ -376,3 +376,166 @@ fn multi_host_model_gets_a_pinnable_alias_per_host() {
         "{names:?}"
     );
 }
+
+/// Capability `select` must expand to every matching host that has the named
+/// backend — not just the first — and those hosts must agree across litellm,
+/// controller, and the router's pin map.
+#[test]
+fn select_expands_to_all_matching_hosts_with_context() {
+    use cuttle::router::routing_config;
+
+    let dir = TempDir::new().unwrap();
+    let cluster = r#"
+version: 2
+name: select-all-hosts
+hosts:
+  alpha:
+    os: linux
+    memory_gb: 128
+    labels: {gpu: vulkan, role: heavy}
+    backend:
+      omlx:
+        gateway_url: "http://10.0.0.1:8000/v1"
+        control_url: "http://10.0.0.1:8000"
+        max_parallel: 2
+  beta:
+    os: linux
+    memory_gb: 96
+    labels: {gpu: vulkan, role: heavy}
+    backend:
+      omlx:
+        gateway_url: "http://10.0.0.2:8000/v1"
+        control_url: "http://10.0.0.2:8000"
+        max_parallel: 2
+  light:
+    os: macos
+    memory_gb: 32
+    labels: {gpu: apple, role: light}
+    backend:
+      ollama: {gateway_url: "http://127.0.0.1:11434/v1"}
+models:
+  shared-model:
+    memory_gb: 40
+    context: 131072
+    placements:
+      - select: {gpu: vulkan}
+        backend: omlx
+        model_id: Shared-40B
+        context: 262144
+        max_parallel: 3
+routing:
+  tiers: {normal: [shared-model]}
+  fallbacks: {}
+  policy: {default_tier: normal}
+"#;
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster).unwrap();
+    let site = load_and_validate(&path).unwrap();
+
+    let litellm = render_litellm(&site).unwrap();
+    let names: Vec<&str> = litellm["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["model_name"].as_str())
+        .collect();
+    assert!(names.contains(&"shared-model"), "{names:?}");
+    assert!(
+        names.contains(&"shared-model@beta") || names.contains(&"shared-model@alpha"),
+        "second select host needs a model@host alias: {names:?}"
+    );
+    let shared: Vec<_> = names
+        .iter()
+        .filter(|n| **n == "shared-model" || n.starts_with("shared-model@"))
+        .collect();
+    assert_eq!(shared.len(), 2, "select must yield two litellm deployments: {names:?}");
+
+    let router = routing_config(&site);
+    let hosts = router["model_hosts"]["shared-model"]
+        .as_array()
+        .expect("model_hosts must list select-resolved hosts");
+    let host_names: Vec<&str> = hosts.iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(host_names.len(), 2, "pin map must include both select hosts: {host_names:?}");
+    assert!(host_names.contains(&"alpha"), "{host_names:?}");
+    assert!(host_names.contains(&"beta"), "{host_names:?}");
+
+    let ctl = render_controller(&site).unwrap();
+    let placements = ctl["models"]["shared-model"]["placements"]
+        .as_array()
+        .expect("controller placements");
+    assert_eq!(
+        placements.len(),
+        2,
+        "controller must materialize every select host: {placements:?}"
+    );
+    for p in placements {
+        assert_eq!(p["context"].as_u64(), Some(262144), "context must reach controller: {p}");
+        assert_eq!(
+            p["max_parallel"].as_u64(),
+            Some(3),
+            "max_parallel must reach controller: {p}"
+        );
+        assert_eq!(p["backend"].as_str(), Some("omlx"));
+    }
+}
+
+#[test]
+fn select_with_zero_matches_yields_empty_placements() {
+    use cuttle::router::routing_config;
+
+    let dir = TempDir::new().unwrap();
+    // Validation rejects unmatched select, so build the Site without validate.
+    let cluster = r#"
+version: 2
+name: select-none
+hosts:
+  only:
+    os: linux
+    memory_gb: 32
+    labels: {role: light}
+    backend:
+      ollama: {gateway_url: "http://127.0.0.1:11434/v1"}
+models:
+  nowhere:
+    memory_gb: 2
+    placements:
+      - select: {role: heavy}
+        backend: ollama
+        model_id: nowhere
+routing:
+  tiers: {normal: [nowhere]}
+  fallbacks: {}
+  policy: {default_tier: normal}
+"#;
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster).unwrap();
+    let site = load_site(&path).unwrap();
+
+    let litellm = render_litellm(&site).unwrap();
+    let names: Vec<&str> = litellm["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["model_name"].as_str())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n.starts_with("nowhere")),
+        "zero matches must not invent deployments: {names:?}"
+    );
+
+    let router = routing_config(&site);
+    assert!(
+        router["model_hosts"].get("nowhere").is_none(),
+        "pin map must omit models with no resolved hosts"
+    );
+
+    let ctl = render_controller(&site).unwrap();
+    let placements = ctl["models"]["nowhere"]["placements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        placements.is_empty(),
+        "controller placements stay empty on unmatched select: {placements:?}"
+    );
+}

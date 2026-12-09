@@ -1,6 +1,7 @@
 use serde_json::{json, Map, Value};
 use serde_yaml_ng::Value as YamlValue;
 
+use crate::render::resolve_placement_hosts;
 use crate::schema::Site;
 
 pub fn tier_description(tier: &str) -> &'static str {
@@ -257,11 +258,28 @@ pub fn routing_config(site: &Site) -> Value {
             if free {
                 free_models.push(Value::String(model_name.to_string()));
             }
-            let host = mv
-                .get(YamlValue::from("placements"))
-                .and_then(|v| v.as_sequence())
-                .and_then(|seq| seq.first())
-                .and_then(|p| p.get(YamlValue::from("host")))
+            // Same host resolution as render_litellm / render_controller:
+            // literal `host:` plus every `select:` match that has the backend.
+            // First resolved host is the plain model_nodes entry; the full
+            // ordered list drives model@host pins.
+            let hosts: Vec<Value> = site
+                .placements(model_name)
+                .iter()
+                .flat_map(|p| {
+                    let backend = p
+                        .get(YamlValue::from("backend"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    resolve_placement_hosts(site, p, backend)
+                })
+                .fold(Vec::new(), |mut acc, h| {
+                    if !acc.iter().any(|v: &Value| v.as_str() == Some(h.as_str())) {
+                        acc.push(Value::String(h));
+                    }
+                    acc
+                });
+            let host = hosts
+                .first()
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| {
@@ -272,19 +290,6 @@ pub fn routing_config(site: &Site) -> Value {
                     }
                 });
             model_nodes.insert(model_name.to_string(), Value::String(host));
-            // Every placement host, in declaration order. The renderer names
-            // the first deployment plainly and aliases the rest `model@host`;
-            // the router uses this order to pin a request to the approved host.
-            let hosts: Vec<Value> = site
-                .placements(model_name)
-                .iter()
-                .filter_map(|p| p.get(YamlValue::from("host")).and_then(|v| v.as_str()))
-                .fold(Vec::new(), |mut acc, h| {
-                    if !acc.iter().any(|v: &Value| v.as_str() == Some(h)) {
-                        acc.push(Value::String(h.to_string()));
-                    }
-                    acc
-                });
             if !hosts.is_empty() {
                 model_hosts.insert(model_name.to_string(), Value::Array(hosts));
             }

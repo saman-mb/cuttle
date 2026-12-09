@@ -24,7 +24,15 @@ fn opt_yaml_bool(map: &serde_yaml_ng::Mapping, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_placement_hosts(site: &Site, placement: &serde_yaml_ng::Mapping, backend: &str) -> Vec<String> {
+/// Resolve a placement to concrete host names. Literal `host:` is one entry;
+/// `select:` expands to every matching host that exposes the named backend
+/// (declaration / map order). Empty when nothing matches — callers must not
+/// invent a host.
+pub fn resolve_placement_hosts(
+    site: &Site,
+    placement: &serde_yaml_ng::Mapping,
+    backend: &str,
+) -> Vec<String> {
     if let Some(h) = opt_yaml_str(placement, "host") {
         return vec![h];
     }
@@ -35,7 +43,6 @@ fn resolve_placement_hosts(site: &Site, placement: &serde_yaml_ng::Mapping, back
         return match_hosts(site, select)
             .into_iter()
             .filter(|h| site.host_backend(h, backend).is_some())
-            .take(1)
             .collect();
     }
     Vec::new()
@@ -638,6 +645,31 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                     rendered.insert("control_url".into(), JsonValue::String(control_url));
                     rendered.insert("gateway_url".into(), JsonValue::String(gateway_url));
                     rendered.insert("manual".into(), JsonValue::Bool(manual));
+                    // Declared windows / concurrency must reach the ensure path
+                    // (oMLX set_context, load-aware max_parallel scoring). Prefer
+                    // placement overrides; fall back to model/backend defaults.
+                    if let Some(context) = p
+                        .get(YamlValue::from("context"))
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            model
+                                .get(YamlValue::from("context"))
+                                .and_then(|v| v.as_u64())
+                        })
+                    {
+                        rendered.insert("context".into(), json!(context));
+                    }
+                    if let Some(max_parallel) = p
+                        .get(YamlValue::from("max_parallel"))
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            backend
+                                .get(YamlValue::from("max_parallel"))
+                                .and_then(|v| v.as_u64())
+                        })
+                    {
+                        rendered.insert("max_parallel".into(), json!(max_parallel));
+                    }
                     if opt_yaml_str(backend, "kind").as_deref() == Some("supervised") {
                         rendered.insert("kind".into(), JsonValue::String("supervised".into()));
                         rendered.insert(
