@@ -240,6 +240,19 @@ impl TelemetryStore {
         }
     }
 
+    /// Live streams per host. Empty and unknown nodes are omitted.
+    pub fn active_by_node(&self) -> HashMap<String, u64> {
+        let guard = self.inner.lock().unwrap();
+        let mut counts = HashMap::new();
+        for st in &guard.active {
+            if st.node.is_empty() || st.node == "unknown" {
+                continue;
+            }
+            *counts.entry(st.node.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
     pub fn begin_stream(
         self: &Arc<Self>,
         model: impl Into<String>,

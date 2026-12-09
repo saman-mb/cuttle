@@ -884,6 +884,216 @@ async fn ensure_prefers_idle_placement_over_healthy_busy_omlx() {
 }
 
 #[tokio::test]
+async fn ensure_busy_unobservable_loses_to_idle_omlx_with_headroom() {
+    // llama_swap reports one in-flight request. Idle oMLX still has positive
+    // headroom (10 used, 95 soft, model 10 + 5 headroom fits → 85 GiB). The
+    // busy unobservable placement must lose.
+    let omlx = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = omlx.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [{"id": "m", "loaded": false, "actual_size": gib(10)}]}),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(10),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let omlx_base = start_mock(omlx).await;
+
+    let swap = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = swap.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (
+                StatusCode::OK,
+                json!({"running": [{"model": "m", "state": "ready", "active_requests": 1}]}),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let swap_base = start_mock(swap).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 10,
+                "placements": [
+                    {"host": "swap", "backend": "llama_swap", "model_id": "m", "control_url": swap_base},
+                    {"host": "omlx", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 5,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "omlx", "{body}");
+}
+
+#[tokio::test]
+async fn ensure_idle_unobservable_beats_request_busy_omlx() {
+    // Same headroom as above, but oMLX has an in-flight request and llama_swap
+    // is idle. Spread still prefers the idle unobservable placement.
+    let omlx = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = omlx.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [{"id": "m", "loaded": true, "actual_size": gib(10)}]}),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(10),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 1,
+                        "models": [{"id": "m", "active_requests": 1}]
+                    }
+                }),
+            ),
+        );
+    }
+    let omlx_base = start_mock(omlx).await;
+
+    let swap = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = swap.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let swap_base = start_mock(swap).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 10,
+                "placements": [
+                    {"host": "omlx", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+                    {"host": "swap", "backend": "llama_swap", "model_id": "m", "control_url": swap_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 5,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "swap", "{body}");
+}
+
+#[tokio::test]
+async fn ensure_router_inflight_makes_idle_looking_swap_lose_to_omlx() {
+    // Engine reports nothing in flight. The router still has a live stream on
+    // the llama_swap host, so that host must lose to idle oMLX headroom.
+    let omlx = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = omlx.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [{"id": "m", "loaded": false, "actual_size": gib(10)}]}),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(10),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let omlx_base = start_mock(omlx).await;
+
+    let swap = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = swap.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let swap_base = start_mock(swap).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 10,
+                "placements": [
+                    {"host": "swap", "backend": "llama_swap", "model_id": "m", "control_url": swap_base},
+                    {"host": "omlx", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 5,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl
+        .ensure_with_options(
+            "m",
+            None,
+            true,
+            false,
+            &HashMap::from([("swap".to_string(), 1)]),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "omlx", "{body}");
+}
+
+#[tokio::test]
 async fn ensure_excludes_omlx_placement_that_would_evict() {
     // Busy omlx (loaded, 90 used / 95 soft, model 100 GiB + 8 GiB headroom =
     // 198 > 95) cannot fit: it must be skipped entirely, not merely outscored.
@@ -1514,7 +1724,9 @@ async fn ensure_respect_host_cap_blocks_auto_load_over_85_pct_and_force_unload_b
     ctl.set_vitals_cache(vitals).await;
 
     // 59 + 181 = 240 / 256 = 93.75% > 85%: with respect_host_cap=true, must refuse (409), NOT force load in pass3_fallback!
-    let (code, body) = ctl.ensure_with_options("glm-5.3", Some(5000), false, true).await;
+    let (code, body) = ctl
+        .ensure_with_options("glm-5.3", Some(5000), false, true, &HashMap::new())
+        .await;
     assert_eq!(code, 409, "must block auto-load exceeding 85% OS RAM cap: {body}");
     assert!(omlx_st.lock().unwrap().loads.is_empty(), "must not trigger omlx load");
 

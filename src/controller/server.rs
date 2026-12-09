@@ -41,6 +41,8 @@ struct EnsureQuery {
     wait_ms: Option<u64>,
     mode: Option<String>,
     respect_host_cap: Option<bool>,
+    /// `host=count` pairs, comma-separated, from the router's live streams.
+    inflight: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,9 +112,20 @@ async fn handle_ensure(
     };
     let check_only = q.mode.as_deref() == Some("check");
     let respect_host_cap = q.respect_host_cap.unwrap_or(false);
+    let host_inflight = q
+        .inflight
+        .as_deref()
+        .map(crate::controller::runtime::parse_host_inflight)
+        .unwrap_or_default();
     let (code, payload) = state
         .controller
-        .ensure_with_options(&model, q.wait_ms, check_only, respect_host_cap)
+        .ensure_with_options(
+            &model,
+            q.wait_ms,
+            check_only,
+            respect_host_cap,
+            &host_inflight,
+        )
         .await;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(payload))

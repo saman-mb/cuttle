@@ -972,6 +972,20 @@ impl RouterService {
         }
     }
 
+    fn host_inflight_query(telemetry: &TelemetryStore) -> Option<String> {
+        let mut parts: Vec<String> = telemetry
+            .active_by_node()
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(host, n)| format!("{host}={n}"))
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        parts.sort();
+        Some(parts.join(","))
+    }
+
     async fn preflight(
         &self,
         cfg: &RouterConfig,
@@ -995,6 +1009,7 @@ impl RouterService {
         let url = format!("{}/ensure", cfg.controller_url);
         let mut req = self.api_client.post(&url);
         let wait_str = wait.to_string();
+        let inflight = Self::host_inflight_query(&self.telemetry);
         if dry_run {
             req = req.query(&[
                 ("model", model),
@@ -1008,6 +1023,9 @@ impl RouterService {
                 ("wait_ms", &wait_str),
                 ("respect_host_cap", "true"),
             ]);
+        }
+        if let Some(inflight) = inflight.as_deref() {
+            req = req.query(&[("inflight", inflight)]);
         }
         let resp = req
             .timeout(Duration::from_secs_f64(timeout_s))
@@ -1075,10 +1093,16 @@ impl RouterService {
         }
         let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
         let url = format!("{}/ensure", cfg.controller_url);
-        let resp = self
-            .api_client
-            .post(&url)
-            .query(&[("model", model), ("wait_ms", &wait.to_string())])
+        let wait_str = wait.to_string();
+        let inflight = Self::host_inflight_query(&self.telemetry);
+        let mut req = self.api_client.post(&url).query(&[
+            ("model", model),
+            ("wait_ms", &wait_str),
+        ]);
+        if let Some(inflight) = inflight.as_deref() {
+            req = req.query(&[("inflight", inflight)]);
+        }
+        let resp = req
             .timeout(Duration::from_secs_f64(timeout_s))
             .send()
             .await;

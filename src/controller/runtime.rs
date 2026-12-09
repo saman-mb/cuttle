@@ -119,10 +119,14 @@ fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Spread-first coarse score for an unobservable placement that lists the model.
-/// Deliberately larger than any realistic host headroom (no host has > 2 TB of
-/// headroom), so an idle, unobservable placement always beats a healthy,
-/// busy omlx placement regardless of the omlx headroom formula.
+/// Idle term for a placement that cannot report byte headroom.
+///
+/// `unobservable_score` is `IDLE_UNOBSERVABLE_SCORE - load_penalty - host_penalty`.
+/// 2 TB stays above any realistic oMLX headroom, so an *idle* unobservable
+/// placement still beats a busy oMLX. It is not a floor: `BUSY_REQUEST_PENALTY`
+/// (10 TB) is larger, so one in-flight request scores below any positive oMLX
+/// headroom. The idle term is not lowered to compete with idle oMLX headroom;
+/// that would undo spread onto an idle llama_swap/generic host.
 const IDLE_UNOBSERVABLE_SCORE: f64 = 2_000_000_000_000.0; // 2 TB
 /// Per-request penalty applied to any placement with active/in-flight requests
 /// so idle healthy placements always outrank busy ones, regardless of engine.
@@ -194,6 +198,58 @@ fn placement_load_penalty(active_requests: u64, placement: &Value) -> f64 {
         penalty += SATURATED_PENALTY;
     }
     penalty
+}
+
+/// Non-oMLX score. Load is subtracted from the idle term; the 2 TB value does
+/// not sit under a busy placement.
+fn unobservable_score(active_requests: u64, placement: &Value, host_penalty: f64) -> f64 {
+    let load = placement_load_penalty(active_requests, placement);
+    IDLE_UNOBSERVABLE_SCORE - load - host_penalty
+}
+
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+}
+
+/// In-flight count carried on a model object (`active_requests`, or `inflight`).
+fn json_active_requests(v: &Value) -> u64 {
+    for key in ["active_requests", "inflight", "in_flight"] {
+        if let Some(n) = v.get(key).and_then(json_u64) {
+            return n;
+        }
+    }
+    0
+}
+
+fn reported_active_requests(models: &[BackendModel]) -> u64 {
+    models.iter().fold(0u64, |acc, model| {
+        acc.saturating_add(json_active_requests(&model.raw))
+    })
+}
+
+/// `host=count` pairs from the router's live streams, comma-separated.
+pub(crate) fn parse_host_inflight(raw: &str) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((host, n)) = part.split_once('=') else {
+            continue;
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            continue;
+        }
+        let Ok(n) = n.trim().parse::<u64>() else {
+            continue;
+        };
+        if n > 0 {
+            out.insert(host.to_string(), n);
+        }
+    }
+    out
 }
 
 fn is_supervised(placement: &Value) -> bool {
@@ -673,7 +729,7 @@ impl Controller {
         wait_ms: Option<u64>,
         check_only: bool,
     ) -> (u16, Value) {
-        self.ensure_with_options(model, wait_ms, check_only, false)
+        self.ensure_with_options(model, wait_ms, check_only, false, &HashMap::new())
             .await
     }
 
@@ -683,6 +739,7 @@ impl Controller {
         wait_ms: Option<u64>,
         check_only: bool,
         respect_host_cap: bool,
+        host_inflight: &HashMap<String, u64>,
     ) -> (u16, Value) {
         let lock = self.model_lock(model).await;
         let _guard = lock.lock().await;
@@ -733,6 +790,7 @@ impl Controller {
                 model_mem_gb,
                 &node_vitals,
                 cfg.max_host_memory_pct,
+                host_inflight,
             )
             .await;
 
@@ -875,6 +933,7 @@ impl Controller {
         model_mem_gb: f64,
         node_vitals: &HashMap<String, NodeVitals>,
         max_host_memory_pct: f64,
+        host_inflight: &HashMap<String, u64>,
     ) -> (Vec<(f64, &'a Value, Option<bool>)>, Vec<String>) {
         let mut ranked = Vec::new();
         let mut errors = Vec::new();
@@ -955,10 +1014,9 @@ impl Controller {
             if !avail.iter().any(|id| id == model_id) {
                 continue;
             }
-            let is_loaded = adapter
-                .models(&self.client, base)
-                .await
-                .ok()
+            let listed = adapter.models(&self.client, base).await.ok();
+            let is_loaded = listed
+                .as_ref()
                 .map(|ms| ms.iter().any(|m| m.id == model_id && m.loaded));
             let (fits_host, host_penalty, host_err) = host_memory_assessment(
                 host,
@@ -973,16 +1031,22 @@ impl Controller {
                 }
                 continue;
             }
-            let active_reqs = adapter
+            // Activity is real for oMLX and empty for most other adapters.
+            // Also read counters already on the model payload, and streams the
+            // router is forwarding to this host. The highest of the three is
+            // the in-flight load; penalties then apply before the idle term.
+            let from_activity = adapter
                 .activity(&self.client, base)
                 .await
                 .map(|a| a.active_requests)
                 .unwrap_or(0);
-            // Idle placements spread-first; busy & stressed hosts penalized uniformly
-            // across all engines so cool, idle capacity always wins.
-            let score = IDLE_UNOBSERVABLE_SCORE
-                - host_penalty
-                - placement_load_penalty(active_reqs, p);
+            let from_models = listed
+                .as_ref()
+                .map(|ms| reported_active_requests(ms))
+                .unwrap_or(0);
+            let from_router = host_inflight.get(host).copied().unwrap_or(0);
+            let active_reqs = from_activity.max(from_models).max(from_router);
+            let score = unobservable_score(active_reqs, p, host_penalty);
             ranked.push((score, p, is_loaded));
         }
         (ranked, errors)
