@@ -89,6 +89,7 @@ async fn apply_reports_litellm_changed_when_model_list_grows() {
     assert!(first.controller_reloaded);
     assert!(first.router_reloaded);
     assert!(!first.litellm_restarted);
+    assert!(!first.litellm_restart_failed);
 
     let second = apply_rendered_cluster(&path).await.unwrap();
     assert!(
@@ -97,6 +98,7 @@ async fn apply_reports_litellm_changed_when_model_list_grows() {
     );
     assert!(second.controller_reloaded);
     assert!(second.router_reloaded);
+    assert!(!second.litellm_restart_failed);
 
     add_model(
         &path,
@@ -119,6 +121,7 @@ async fn apply_reports_litellm_changed_when_model_list_grows() {
     assert!(third.controller_reloaded);
     assert!(third.router_reloaded);
     assert!(!third.litellm_restarted);
+    assert!(!third.litellm_restart_failed);
 
     let rendered = std::fs::read_to_string(dir.path().join("rendered/litellm.yaml")).unwrap();
     assert!(

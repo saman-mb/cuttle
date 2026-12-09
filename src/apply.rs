@@ -19,11 +19,22 @@ use crate::schema::load_and_validate;
 
 const LITELLM_CHILD: &str = "cuttle-litellm";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LitellmRestart {
+    /// No matching supervised child, or binary missing — never stopped anything.
+    Skipped,
+    Restarted,
+    /// Stopped the owned child and start failed; proxy may be down.
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyReport {
     pub controller_reloaded: bool,
     pub router_reloaded: bool,
     pub litellm_restarted: bool,
+    /// True when we stopped the owned LiteLLM child and it did not come back.
+    pub litellm_restart_failed: bool,
     pub litellm_changed: bool,
 }
 
@@ -42,20 +53,21 @@ pub async fn apply_rendered_cluster(cluster_path: &Path) -> Result<ApplyReport> 
     let controller_reloaded = post_reload(&client, controller_port).await;
     let router_reloaded = post_reload(&client, router_port).await;
 
-    let litellm_restarted = if litellm_changed {
+    let restart = if litellm_changed {
         let cluster = cluster_path.to_path_buf();
         let rendered_for_restart = rendered.clone();
         tokio::task::spawn_blocking(move || restart_owned_litellm(&cluster, &rendered_for_restart))
             .await
-            .unwrap_or_default()
+            .unwrap_or(LitellmRestart::Skipped)
     } else {
-        false
+        LitellmRestart::Skipped
     };
 
     Ok(ApplyReport {
         controller_reloaded,
         router_reloaded,
-        litellm_restarted,
+        litellm_restarted: matches!(restart, LitellmRestart::Restarted),
+        litellm_restart_failed: matches!(restart, LitellmRestart::Failed),
         litellm_changed,
     })
 }
@@ -81,9 +93,9 @@ async fn post_reload(client: &reqwest::Client, port: u16) -> bool {
 }
 
 /// Stop and start only the LiteLLM child, using the daemon's existing
-/// single-child stop/start. Returns false when cuttle does not own the
-/// process that is serving this rendered config.
-fn restart_owned_litellm(cluster_path: &Path, rendered_dir: &Path) -> bool {
+/// single-child stop/start. Distinguishes "never touched" from "stopped and
+/// failed to come back" so UIs do not use the same copy for both.
+fn restart_owned_litellm(cluster_path: &Path, rendered_dir: &Path) -> LitellmRestart {
     let (router_port, controller_port, litellm_port) = cluster_ports(Some(cluster_path));
     let children = default_children(
         cluster_path,
@@ -93,21 +105,25 @@ fn restart_owned_litellm(cluster_path: &Path, rendered_dir: &Path) -> bool {
         litellm_port,
     );
     let Some(child) = children.into_iter().find(|c| c.name == LITELLM_CHILD) else {
-        return false;
+        return LitellmRestart::Skipped;
     };
     if !owned_litellm_uses(&child) {
-        return false;
+        return LitellmRestart::Skipped;
     }
     let binary_ready = child
         .argv
         .first()
         .is_some_and(|bin| proc::check_binary_exists(bin));
     if !binary_ready {
-        return false;
+        return LitellmRestart::Skipped;
     }
     let daemon = Daemon::new(cluster_path, Some(vec![child]), rendered_dir);
     let _ = daemon.stop_children();
-    daemon.start_children(25.0).error.is_none()
+    if daemon.start_children(25.0).error.is_none() {
+        LitellmRestart::Restarted
+    } else {
+        LitellmRestart::Failed
+    }
 }
 
 fn owned_litellm_uses(child: &crate::daemon::Child) -> bool {

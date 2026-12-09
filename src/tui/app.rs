@@ -3933,6 +3933,7 @@ async fn run_action(
                             reloaded_router: report.router_reloaded,
                             litellm_changed: report.litellm_changed,
                             litellm_restarted: report.litellm_restarted,
+                            litellm_restart_failed: report.litellm_restart_failed,
                         }),
                         Err(e) => Err(format!(
                             "saved {}, but apply failed: {e}",
@@ -4388,8 +4389,9 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                         app.ribbon.remove(work_id);
                         match result {
                             Ok(outcome) => {
-                                let litellm_pending =
-                                    outcome.litellm_changed && !outcome.litellm_restarted;
+                                let litellm_pending = outcome.litellm_changed
+                                    && !outcome.litellm_restarted
+                                    && !outcome.litellm_restart_failed;
                                 let control_reloaded =
                                     outcome.reloaded_controller && outcome.reloaded_router;
                                 app.push_event(format!(
@@ -4397,7 +4399,16 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                                     outcome.path.display(),
                                     outcome.summary
                                 ));
-                                if litellm_pending {
+                                if outcome.litellm_restart_failed {
+                                    app.push_event(
+                                        "LiteLLM was stopped and failed to restart — proxy may be down"
+                                            .to_string(),
+                                    );
+                                    app.set_toast(
+                                        ToastLevel::Err,
+                                        "LiteLLM restart failed — run `cuttle apply`",
+                                    );
+                                } else if litellm_pending {
                                     app.push_event(
                                         "LiteLLM config changed and the supervised process was not restarted"
                                             .to_string(),
@@ -4471,7 +4482,9 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                         match result {
                             Ok(outcome) => {
                                 app.push_event(outcome.message.clone());
-                                let level = if outcome.litellm_pending {
+                                let level = if outcome.litellm_restart_failed {
+                                    ToastLevel::Err
+                                } else if outcome.litellm_pending {
                                     ToastLevel::Warn
                                 } else {
                                     ToastLevel::Ok
@@ -4504,6 +4517,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                                             .to_string(),
                                         message: err,
                                         litellm_pending: false,
+                                        litellm_restart_failed: false,
                                         verified: false,
                                         sample_reply: None,
                                         measured_tps: None,

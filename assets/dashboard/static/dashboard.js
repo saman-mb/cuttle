@@ -562,7 +562,10 @@ function configSaved(result) {
     .map(([k]) => k);
   const banner = $("#settings-banner");
   banner.classList.remove("hidden", "ok");
-  if (result.body?.restart_required) {
+  if (result.body?.litellm_restart_failed) {
+    banner.textContent = "Saved. LiteLLM was stopped and failed to restart — proxy may be down. Run `cuttle apply`.";
+    banner.classList.remove("ok");
+  } else if (result.body?.restart_required) {
     banner.textContent = "Saved. LiteLLM config changed but LiteLLM was not restarted. Run `cuttle apply`.";
     banner.classList.remove("ok");
   } else if (reloadFails.length) {

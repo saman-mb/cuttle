@@ -336,7 +336,10 @@ impl DashboardService {
         Ok(json!({
             "ok": true,
             "backup": backup.map(|p| p.to_string_lossy().into_owned()),
-            "restart_required": report.litellm_changed && !report.litellm_restarted,
+            "restart_required": report.litellm_changed
+                && !report.litellm_restarted
+                && !report.litellm_restart_failed,
+            "litellm_restart_failed": report.litellm_restart_failed,
             "reloads": {
                 "controller": Self::reload_status(report.controller_reloaded),
                 "router": Self::reload_status(report.router_reloaded),
@@ -345,6 +348,7 @@ impl DashboardService {
                 "controller_reloaded": report.controller_reloaded,
                 "router_reloaded": report.router_reloaded,
                 "litellm_restarted": report.litellm_restarted,
+                "litellm_restart_failed": report.litellm_restart_failed,
                 "litellm_changed": report.litellm_changed,
             },
         }))

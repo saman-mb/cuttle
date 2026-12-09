@@ -538,6 +538,7 @@ fn hf_browser_search_autopick_fallback_refusal_overrides_and_progress() {
             engine: "llama_swap".into(),
             message: "Placed, loaded, and verified qwen3-coder-30b-a3b-instruct".into(),
             litellm_pending: false,
+            litellm_restart_failed: false,
             verified: true,
             sample_reply: Some("ok".into()),
             measured_tps: Some(84.2),

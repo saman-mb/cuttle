@@ -94,6 +94,8 @@ pub struct AuthorApplyOutcome {
     pub reloaded_router: bool,
     pub litellm_changed: bool,
     pub litellm_restarted: bool,
+    /// Stopped the owned LiteLLM child and start failed; proxy may be down.
+    pub litellm_restart_failed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1730,6 +1732,11 @@ fn render_saved_outcome(state: &AuthorState, frame: &mut Frame, area: Rect, dept
             ("  LiteLLM:    unchanged".to_string(), Token::Muted)
         } else if out.litellm_restarted {
             ("  LiteLLM:    restarted".to_string(), Token::Chroma)
+        } else if out.litellm_restart_failed {
+            (
+                "  LiteLLM:    RESTART FAILED — proxy may be down; run `cuttle apply`".to_string(),
+                Token::Magma,
+            )
         } else {
             (
                 "  LiteLLM:    NOT restarted — run `cuttle apply`".to_string(),

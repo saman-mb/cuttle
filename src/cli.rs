@@ -4096,6 +4096,10 @@ async fn cmd_model_get(
     }
     if report.litellm_restarted {
         println!("restarted litellm");
+    } else if report.litellm_restart_failed {
+        eprintln!(
+            "error: litellm was stopped and failed to restart — proxy may be down; run `cuttle apply`"
+        );
     } else if report.litellm_changed && crate::proc::owned("cuttle-litellm") {
         println!("note: run `cuttle apply` so litellm picks up the new model route");
     } else if report.litellm_changed {

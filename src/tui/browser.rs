@@ -364,8 +364,11 @@ pub struct BrowserOutcome {
     pub engine: String,
     pub message: String,
     /// True when rendered `litellm.yaml` changed and the supervised LiteLLM
-    /// child was not restarted. The install is on disk; the proxy route is not.
+    /// child was not restarted (skipped — never stopped). Install is on disk;
+    /// the proxy route is not live yet.
     pub litellm_pending: bool,
+    /// True when LiteLLM was stopped and failed to come back; proxy may be down.
+    pub litellm_restart_failed: bool,
     pub verified: bool,
     pub sample_reply: Option<String>,
     pub measured_tps: Option<f64>,
@@ -1747,13 +1750,21 @@ pub async fn execute_install_plan(
         },
     };
 
-    let litellm_pending = report.litellm_changed && !report.litellm_restarted;
+    let litellm_restart_failed = report.litellm_restart_failed;
+    let litellm_pending = report.litellm_changed
+        && !report.litellm_restarted
+        && !report.litellm_restart_failed;
     let reloaded = placement.controller_reloaded
         || placement.router_reloaded
         || report.controller_reloaded
         || report.router_reloaded
         || report.litellm_restarted;
-    let message = if litellm_pending {
+    let message = if litellm_restart_failed {
+        format!(
+            "Placed {} but LiteLLM restart failed — proxy may be down; run `cuttle apply`",
+            inner.model_name
+        )
+    } else if litellm_pending {
         format!(
             "Placed {} but LiteLLM was not restarted — run `cuttle apply`",
             inner.model_name
@@ -1776,6 +1787,7 @@ pub async fn execute_install_plan(
         engine: inner.backend_key,
         message,
         litellm_pending,
+        litellm_restart_failed,
         verified: verify.completion_ok,
         sample_reply: verify.response_preview,
         measured_tps: None,
@@ -2356,14 +2368,14 @@ fn render_done_stage(
     area: Rect,
     depth: ColorDepth,
 ) {
-    let tok = if !outcome.ok {
+    let tok = if !outcome.ok || outcome.litellm_restart_failed {
         Token::Magma
     } else if outcome.litellm_pending {
         Token::Gold
     } else {
         Token::Chroma
     };
-    let glyph = if !outcome.ok {
+    let glyph = if !outcome.ok || outcome.litellm_restart_failed {
         "✕"
     } else if outcome.litellm_pending {
         "!"
