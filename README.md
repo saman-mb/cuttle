@@ -203,9 +203,14 @@ move between machines. Shipped examples: [`ollama-only`](examples/ollama-only/cl
 cuttle node add                 # on the coordinator: prints a short pairing code (XXXX-XXXX)
 # on the other machine (no IP needed):
 cuttle join <CODE>              # discovers via Tailscale -> mDNS -> UDP broadcast -> URL prompt
-cuttle agent service install    # launchd / systemd user unit so the agent survives logout
-cuttle status                   # view the full fleet from any enrolled worker (no SSH)
+cuttle top                      # the full fleet, from this worker, no flags
+cuttle status                   # same fleet as text (no SSH)
 ```
+
+`join` installs and starts the agent user service, waits until it answers, and
+prints `worker ready` — no separate service command. A failed service install
+exits non-zero with the fix (`loginctl enable-linger $USER` on headless Linux,
+a console login on macOS).
 
 Discovery only finds addresses — the single-use token still authorizes and the
 coordinator still dials the agent back before writing anything to

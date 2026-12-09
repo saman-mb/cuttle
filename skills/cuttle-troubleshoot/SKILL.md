@@ -63,8 +63,10 @@ never restart blindly.
   down, or DNS) with one concrete fix. The pairing code is single-use and
   expires in 10 minutes: issue a fresh one with `cuttle node add`, then run
   `cuttle join <CODE>` (pass `--coordinator <url>` only if discovery cannot
-  cross networks). After joining, ensure the agent survives logout with
-  `cuttle agent service install` and check it with `cuttle agent service status`.
+  cross networks). `join` installs and starts the agent service itself and
+  prints `worker ready`; check it with `cuttle agent service status`, and
+  rerun `cuttle agent service install` only if the service was skipped or
+  removed.
 - **Worker `cuttle status` cannot reach the coordinator.** Run `cuttle netcheck`
   on the worker (it reads the enrolled coordinator URL from
   `~/.cuttle/agent/node.json`) and check `cuttle agent service status`.
