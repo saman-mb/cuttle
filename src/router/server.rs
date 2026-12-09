@@ -48,6 +48,9 @@ pub struct RouterConfig {
     pub tier_order: Vec<String>,
     pub tiers: HashMap<String, Vec<String>>,
     pub criteria: HashMap<String, String>,
+    /// SHA-256 of `tier_order`, tier membership, and criteria. Sticky tiers
+    /// are cleared on reload when this changes.
+    pub routing_hash: String,
     pub default_tier: String,
     pub wait_ms: HashMap<String, u64>,
     pub fail_open: bool,
@@ -67,6 +70,34 @@ pub struct RouterConfig {
     pub context_floor_tokens: u64,
     /// Issue #40: request header that can pin a tier explicitly.
     pub tier_header: String,
+}
+
+/// Canonical hash of the routing generation sticky tiers are bound to.
+/// Map keys are sorted so a reload of the same membership does not clear.
+fn routing_fingerprint(
+    tier_order: &[String],
+    tiers: &HashMap<String, Vec<String>>,
+    criteria: &HashMap<String, String>,
+) -> String {
+    let mut tier_names: Vec<&String> = tiers.keys().collect();
+    tier_names.sort_unstable();
+    let mut tier_map = serde_json::Map::new();
+    for name in tier_names {
+        tier_map.insert(name.clone(), json!(tiers[name]));
+    }
+    let mut criteria_names: Vec<&String> = criteria.keys().collect();
+    criteria_names.sort_unstable();
+    let mut criteria_map = serde_json::Map::new();
+    for name in criteria_names {
+        criteria_map.insert(name.clone(), json!(criteria[name]));
+    }
+    let canonical = json!({
+        "criteria": Value::Object(criteria_map),
+        "tier_order": tier_order,
+        "tiers": Value::Object(tier_map),
+    });
+    let bytes = serde_json::to_vec(&canonical).expect("routing fingerprint");
+    hex::encode(Sha256::digest(bytes))
 }
 
 impl RouterConfig {
@@ -110,7 +141,7 @@ impl RouterConfig {
             }
         };
 
-        let tier_order = v
+        let tier_order: Vec<String> = v
             .get("tier_order")
             .and_then(|x| x.as_array())
             .map(|arr| {
@@ -186,6 +217,7 @@ impl RouterConfig {
             decisioning_model,
             decisioning_api_key: val_str("decisioning_api_key"),
             decisioning_api_key_env: val_str("decisioning_api_key_env"),
+            routing_hash: routing_fingerprint(&tier_order, &tiers, &criteria),
             tier_order,
             tiers,
             criteria,
@@ -318,8 +350,9 @@ pub struct RouterService {
     decisioning_health: Mutex<DecisioningHealth>,
     pub decision_log_path: PathBuf,
     pub telemetry: Arc<TelemetryStore>,
-    /// Issue #40: sticky tier store (60 min TTL, LRU-bounded).
-    sticky: StickyTiers,
+    /// Issue #40: sticky tier store (24h TTL, LRU-bounded). Cleared on reload
+    /// when the tier/criteria hash changes.
+    pub sticky: StickyTiers,
 }
 
 impl RouterService {
@@ -401,9 +434,16 @@ impl RouterService {
     }
 
     pub async fn apply_config(&self, config: Value) {
+        let next = RouterConfig::from_value(&config);
         let mut guard = self.config.write().await;
-        *guard = RouterConfig::from_value(&config);
+        let routing_changed = guard.routing_hash != next.routing_hash;
+        *guard = next;
         *self.decisioning_health.lock().unwrap() = DecisioningHealth::default();
+        // Clear before releasing the write lock so a request that observes the
+        // new config cannot still read the previous generation of sticky tiers.
+        if routing_changed {
+            self.sticky.clear();
+        }
     }
 
     pub async fn decisioning_key(&self) -> String {
@@ -1774,6 +1814,14 @@ impl StickyTiers {
         entries.retain(|_, e| e.at.elapsed() < self.ttl);
         let mut order = self.order.lock().unwrap();
         order.retain(|k| entries.contains_key(k));
+    }
+
+    /// Drop every sticky tier, including the on-disk copy, so a later process
+    /// start cannot restore a tier from a routing generation that is gone.
+    pub fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+        self.order.lock().unwrap().clear();
+        self.flush_to_disk();
     }
 
     fn flush_to_disk(&self) {

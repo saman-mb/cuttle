@@ -1158,6 +1158,93 @@ async fn sticky_tier_persists_across_restart_and_dynamic_system_prompt_on_ok() {
     assert_eq!(hit2.tier, "heavy", "restarted session 'ok' must keep heavy: {}", hit2.reason);
 }
 
+#[tokio::test]
+async fn apply_config_clears_sticky_only_when_routing_hash_changes() {
+    let dir = TempDir::new().unwrap();
+    let sticky_file = dir.path().join("sticky_tiers.json");
+    let base = router_config_fixture("http://127.0.0.1:1/v1", "");
+    let service = RouterService::with_sticky_path(
+        base.clone(),
+        "http://127.0.0.1:4001",
+        4000,
+        Some(sticky_file.clone()),
+    );
+    let key = "conv-1";
+    service.sticky.set(key.to_string(), "heavy".to_string());
+
+    // Same routing (only an unrelated knob) and a byte-identical reload keep sticky.
+    let mut same_routing = base.clone();
+    same_routing["wait_ms"]["default"] = json!(42);
+    service.apply_config(same_routing).await;
+    assert_eq!(
+        service.sticky.get(key).map(|hit| hit.0),
+        Some("heavy".to_string()),
+        "reload that leaves tiers and criteria alone must keep sticky"
+    );
+    service.apply_config(base.clone()).await;
+    assert_eq!(
+        service.sticky.get(key).map(|hit| hit.0),
+        Some("heavy".to_string()),
+        "identical config reload must keep sticky"
+    );
+
+    // Object key order is not a routing change.
+    let mut reordered = base.clone();
+    reordered["tiers"] = json!({
+        "heavy": ["cloud-x"],
+        "normal": ["mid", "big"],
+        "trivial": ["small"],
+    });
+    reordered["criteria"] = json!({
+        "heavy": "frontier judgment",
+        "trivial": "small fast answers",
+        "normal": "routine coding",
+    });
+    service.apply_config(reordered).await;
+    assert_eq!(
+        service.sticky.get(key).map(|hit| hit.0),
+        Some("heavy".to_string()),
+        "reordered tier and criteria keys must not clear sticky"
+    );
+
+    let mut membership = base.clone();
+    membership["tiers"]["heavy"] = json!(["other-model"]);
+    service.apply_config(membership.clone()).await;
+    assert!(
+        service.sticky.get(key).is_none(),
+        "tier membership change must drop the prior sticky key"
+    );
+
+    let restarted = RouterService::with_sticky_path(
+        membership.clone(),
+        "http://127.0.0.1:4001",
+        4000,
+        Some(sticky_file),
+    );
+    assert!(
+        restarted.sticky.get(key).is_none(),
+        "cleared sticky must not come back from disk"
+    );
+
+    service.sticky.set(key.to_string(), "heavy".to_string());
+    let mut criteria = membership.clone();
+    criteria["criteria"]["heavy"] = json!("a different bar");
+    service.apply_config(criteria.clone()).await;
+    assert!(
+        service.sticky.get(key).is_none(),
+        "criteria change must drop the prior sticky key"
+    );
+
+    service.sticky.set(key.to_string(), "normal".to_string());
+    let mut order = criteria;
+    order["tier_order"] = json!(["heavy", "normal", "trivial"]);
+    service.apply_config(order).await;
+    assert!(
+        service.sticky.get(key).is_none(),
+        "tier_order change must drop the prior sticky key"
+    );
+}
+
 #[test]
 fn session_context_includes_middle_user_turns_despite_long_system_prompt() {
     let long_sys = "SYS ".repeat(800);
