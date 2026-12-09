@@ -646,8 +646,9 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                     rendered.insert("gateway_url".into(), JsonValue::String(gateway_url));
                     rendered.insert("manual".into(), JsonValue::Bool(manual));
                     // Declared windows / concurrency must reach the ensure path
-                    // (oMLX set_context, load-aware max_parallel scoring). Prefer
-                    // placement overrides; fall back to model/backend defaults.
+                    // (oMLX set_context, load-aware max_parallel scoring).
+                    // Placement overrides the model; max_parallel then falls
+                    // back to the host backend. Omit either field when unset.
                     if let Some(context) = p
                         .get(YamlValue::from("context"))
                         .and_then(|v| v.as_u64())
@@ -662,6 +663,11 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                     if let Some(max_parallel) = p
                         .get(YamlValue::from("max_parallel"))
                         .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            model
+                                .get(YamlValue::from("max_parallel"))
+                                .and_then(|v| v.as_u64())
+                        })
                         .or_else(|| {
                             backend
                                 .get(YamlValue::from("max_parallel"))

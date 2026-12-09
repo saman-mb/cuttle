@@ -378,18 +378,20 @@ fn multi_host_model_gets_a_pinnable_alias_per_host() {
 }
 
 /// Capability `select` must expand to every matching host that has the named
-/// backend — not just the first — and those hosts must agree across litellm,
-/// controller, and the router's pin map.
+/// backend — not just the first — in declaration order, and those hosts must
+/// agree across litellm, controller, and the router's pin map.
 #[test]
 fn select_expands_to_all_matching_hosts_with_context() {
     use cuttle::router::routing_config;
 
     let dir = TempDir::new().unwrap();
+    // `zeta` before `alpha` so declaration order is not alphabetical. `mid`
+    // matches the select but has no omlx backend and must be skipped.
     let cluster = r#"
 version: 2
 name: select-all-hosts
 hosts:
-  alpha:
+  zeta:
     os: linux
     memory_gb: 128
     labels: {gpu: vulkan, role: heavy}
@@ -398,7 +400,16 @@ hosts:
         gateway_url: "http://10.0.0.1:8000/v1"
         control_url: "http://10.0.0.1:8000"
         max_parallel: 2
-  beta:
+  mid:
+    os: linux
+    memory_gb: 64
+    labels: {gpu: vulkan, role: heavy}
+    backend:
+      llama_swap:
+        gateway_url: "http://10.0.0.3:8080/v1"
+        control_url: "http://10.0.0.3:8080"
+        launcher: llama-server
+  alpha:
     os: linux
     memory_gb: 96
     labels: {gpu: vulkan, role: heavy}
@@ -407,22 +418,45 @@ hosts:
         gateway_url: "http://10.0.0.2:8000/v1"
         control_url: "http://10.0.0.2:8000"
         max_parallel: 2
-  light:
-    os: macos
-    memory_gb: 32
-    labels: {gpu: apple, role: light}
+  quiet:
+    os: linux
+    memory_gb: 64
+    labels: {gpu: none}
     backend:
-      ollama: {gateway_url: "http://127.0.0.1:11434/v1"}
+      omlx:
+        gateway_url: "http://10.0.0.9:8000/v1"
+        control_url: "http://10.0.0.9:8000"
 models:
   shared-model:
     memory_gb: 40
     context: 131072
+    max_parallel: 9
     placements:
       - select: {gpu: vulkan}
         backend: omlx
         model_id: Shared-40B
         context: 262144
         max_parallel: 3
+  from-model:
+    memory_gb: 8
+    context: 65536
+    max_parallel: 4
+    placements:
+      - host: zeta
+        backend: omlx
+        model_id: from-model
+  from-backend:
+    memory_gb: 8
+    placements:
+      - host: zeta
+        backend: omlx
+        model_id: from-backend
+  bare:
+    memory_gb: 1
+    placements:
+      - host: quiet
+        backend: omlx
+        model_id: bare
 routing:
   tiers: {normal: [shared-model]}
   fallbacks: {}
@@ -433,50 +467,105 @@ routing:
     let site = load_and_validate(&path).unwrap();
 
     let litellm = render_litellm(&site).unwrap();
-    let names: Vec<&str> = litellm["model_list"]
-        .as_array()
-        .unwrap()
+    let model_list = litellm["model_list"].as_array().unwrap();
+    let shared: Vec<&serde_json::Value> = model_list
+        .iter()
+        .filter(|e| {
+            e["model_name"]
+                .as_str()
+                .is_some_and(|n| n == "shared-model" || n.starts_with("shared-model@"))
+        })
+        .collect();
+    let shared_names: Vec<&str> = shared
         .iter()
         .filter_map(|e| e["model_name"].as_str())
         .collect();
-    assert!(names.contains(&"shared-model"), "{names:?}");
-    assert!(
-        names.contains(&"shared-model@beta") || names.contains(&"shared-model@alpha"),
-        "second select host needs a model@host alias: {names:?}"
+    // First resolved host keeps the plain name; later hosts are model@host,
+    // in the same order the pin map records.
+    assert_eq!(
+        shared_names,
+        vec!["shared-model", "shared-model@alpha"],
+        "select must yield one deployment per matching backend host, in map order: {shared_names:?}"
     );
-    let shared: Vec<_> = names
-        .iter()
-        .filter(|n| **n == "shared-model" || n.starts_with("shared-model@"))
-        .collect();
-    assert_eq!(shared.len(), 2, "select must yield two litellm deployments: {names:?}");
+    assert_eq!(
+        shared[0]["litellm_params"]["api_base"].as_str(),
+        Some("http://10.0.0.1:8000/v1")
+    );
+    assert_eq!(
+        shared[1]["litellm_params"]["api_base"].as_str(),
+        Some("http://10.0.0.2:8000/v1")
+    );
+    for entry in &shared {
+        assert_eq!(entry["model_info"]["context_window"].as_u64(), Some(262144));
+    }
 
     let router = routing_config(&site);
-    let hosts = router["model_hosts"]["shared-model"]
+    let host_names: Vec<&str> = router["model_hosts"]["shared-model"]
         .as_array()
-        .expect("model_hosts must list select-resolved hosts");
-    let host_names: Vec<&str> = hosts.iter().filter_map(|v| v.as_str()).collect();
-    assert_eq!(host_names.len(), 2, "pin map must include both select hosts: {host_names:?}");
-    assert!(host_names.contains(&"alpha"), "{host_names:?}");
-    assert!(host_names.contains(&"beta"), "{host_names:?}");
+        .expect("model_hosts must list select-resolved hosts")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        host_names,
+        vec!["zeta", "alpha"],
+        "pin map must follow select resolution order, not alphabetical or literal-host-only: {host_names:?}"
+    );
+    assert_eq!(
+        router["model_nodes"]["shared-model"].as_str(),
+        Some("zeta"),
+        "model_nodes is the first pin-map host"
+    );
 
     let ctl = render_controller(&site).unwrap();
     let placements = ctl["models"]["shared-model"]["placements"]
         .as_array()
         .expect("controller placements");
-    assert_eq!(
-        placements.len(),
-        2,
-        "controller must materialize every select host: {placements:?}"
-    );
+    let ctl_hosts: Vec<&str> = placements
+        .iter()
+        .filter_map(|p| p["host"].as_str())
+        .collect();
+    assert_eq!(ctl_hosts, vec!["zeta", "alpha"], "{placements:?}");
     for p in placements {
-        assert_eq!(p["context"].as_u64(), Some(262144), "context must reach controller: {p}");
+        assert_eq!(
+            p["context"].as_u64(),
+            Some(262144),
+            "placement context overrides the model: {p}"
+        );
         assert_eq!(
             p["max_parallel"].as_u64(),
             Some(3),
-            "max_parallel must reach controller: {p}"
+            "placement max_parallel overrides model and backend: {p}"
         );
         assert_eq!(p["backend"].as_str(), Some("omlx"));
     }
+
+    let from_model = &ctl["models"]["from-model"]["placements"][0];
+    assert_eq!(
+        from_model["context"].as_u64(),
+        Some(65536),
+        "model context must reach the controller when the placement omits it: {from_model}"
+    );
+    assert_eq!(
+        from_model["max_parallel"].as_u64(),
+        Some(4),
+        "model max_parallel must beat the backend default: {from_model}"
+    );
+
+    let from_backend = &ctl["models"]["from-backend"]["placements"][0];
+    assert!(from_backend.get("context").is_none(), "{from_backend}");
+    assert_eq!(
+        from_backend["max_parallel"].as_u64(),
+        Some(2),
+        "backend max_parallel is the last fallback: {from_backend}"
+    );
+
+    let bare = &ctl["models"]["bare"]["placements"][0];
+    assert!(bare.get("context").is_none(), "missing context stays omitted: {bare}");
+    assert!(
+        bare.get("max_parallel").is_none(),
+        "missing max_parallel stays omitted: {bare}"
+    );
 }
 
 #[test]
