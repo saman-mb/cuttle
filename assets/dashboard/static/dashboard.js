@@ -563,7 +563,7 @@ function configSaved(result) {
   const banner = $("#settings-banner");
   banner.classList.remove("hidden", "ok");
   if (result.body?.restart_required) {
-    banner.textContent = "Saved. Model, host, or placement changes need LiteLLM restarted: docker compose restart litellm";
+    banner.textContent = "Saved. LiteLLM config changed but LiteLLM was not restarted. Run `cuttle apply`.";
     banner.classList.remove("ok");
   } else if (reloadFails.length) {
     banner.textContent = `Saved, but these services did not reload: ${reloadFails.join(", ")}. Restart them to apply.`;

@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 
 use crate::daemon::{cluster_ports, load_env_file, resolve_cluster_path};
 use crate::tui::author::{
-    self, discover_untracked_models, execute_save_to_disk, reload_cluster_services,
-    AuthorApplyOutcome, AuthorCommand, AuthorFocus, AuthorStage, AuthorState, DiscoveredModel,
+    self, discover_untracked_models, execute_save_to_disk, AuthorApplyOutcome, AuthorCommand,
+    AuthorFocus, AuthorStage, AuthorState, DiscoveredModel,
 };
 use crate::tui::browser::{
     self, execute_install_plan, BrowserCommand, BrowserOutcome, BrowserState, DownloadProgress,
@@ -3924,15 +3924,21 @@ async fn run_action(
         } => {
             let res = match execute_save_to_disk(&cluster_path, draft_value, &summary) {
                 Ok((path, backup, summary)) => {
-                    let (reloaded_controller, reloaded_router) =
-                        reload_cluster_services(client, &host, controller_port, router_port).await;
-                    Ok(AuthorApplyOutcome {
-                        path,
-                        backup,
-                        summary,
-                        reloaded_controller,
-                        reloaded_router,
-                    })
+                    match crate::apply::apply_rendered_cluster(&cluster_path).await {
+                        Ok(report) => Ok(AuthorApplyOutcome {
+                            path,
+                            backup,
+                            summary,
+                            reloaded_controller: report.controller_reloaded,
+                            reloaded_router: report.router_reloaded,
+                            litellm_changed: report.litellm_changed,
+                            litellm_restarted: report.litellm_restarted,
+                        }),
+                        Err(e) => Err(format!(
+                            "saved {}, but apply failed: {e}",
+                            path.display()
+                        )),
+                    }
                 }
                 Err(e) => Err(e.to_string()),
             };
@@ -4382,8 +4388,35 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                         app.ribbon.remove(work_id);
                         match result {
                             Ok(outcome) => {
-                                app.push_event(format!("saved {}: {}", outcome.path.display(), outcome.summary));
-                                app.set_toast(ToastLevel::Ok, format!("saved & applied {}", outcome.summary));
+                                let litellm_pending =
+                                    outcome.litellm_changed && !outcome.litellm_restarted;
+                                let control_reloaded =
+                                    outcome.reloaded_controller && outcome.reloaded_router;
+                                app.push_event(format!(
+                                    "saved {}: {}",
+                                    outcome.path.display(),
+                                    outcome.summary
+                                ));
+                                if litellm_pending {
+                                    app.push_event(
+                                        "LiteLLM config changed and the supervised process was not restarted"
+                                            .to_string(),
+                                    );
+                                    app.set_toast(
+                                        ToastLevel::Warn,
+                                        "saved, but LiteLLM was not restarted",
+                                    );
+                                } else if !control_reloaded {
+                                    app.set_toast(
+                                        ToastLevel::Warn,
+                                        "saved on disk; control plane did not reload",
+                                    );
+                                } else {
+                                    app.set_toast(
+                                        ToastLevel::Ok,
+                                        format!("saved & applied {}", outcome.summary),
+                                    );
+                                }
                                 if let Some(Modal::Author(state)) = &mut app.modal {
                                     state.original_yaml = state.draft_yaml();
                                     state.apply_outcome = Some(outcome);
@@ -4438,7 +4471,12 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                         match result {
                             Ok(outcome) => {
                                 app.push_event(outcome.message.clone());
-                                app.set_toast(ToastLevel::Ok, outcome.message.clone());
+                                let level = if outcome.litellm_pending {
+                                    ToastLevel::Warn
+                                } else {
+                                    ToastLevel::Ok
+                                };
+                                app.set_toast(level, outcome.message.clone());
                                 if let Some(Modal::Browser(state)) = &mut app.modal {
                                     state.finish_install(outcome);
                                 }
@@ -4465,6 +4503,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                                             .unwrap_or("auto")
                                             .to_string(),
                                         message: err,
+                                        litellm_pending: false,
                                         verified: false,
                                         sample_reply: None,
                                         measured_tps: None,

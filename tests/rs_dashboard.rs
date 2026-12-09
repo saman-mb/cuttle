@@ -26,6 +26,7 @@ hosts:
       llama_swap:
         gateway_url: http://host.docker.internal:8080/v1
         control_url: http://host.docker.internal:8080
+        launcher: llama-server
 models:
   old:
     memory_gb: 1

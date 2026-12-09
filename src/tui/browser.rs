@@ -16,7 +16,6 @@ use std::str::FromStr;
 use tokio::sync::mpsc;
 
 use crate::schema::{load_site, Site};
-use crate::tui::author::reload_cluster_services;
 use crate::tui::state::{
     build_host_profiles, llmfit_data_dir, load_llmfit_hardware_profiles, HostProfile, ViewState,
 };
@@ -364,6 +363,9 @@ pub struct BrowserOutcome {
     pub target_host: String,
     pub engine: String,
     pub message: String,
+    /// True when rendered `litellm.yaml` changed and the supervised LiteLLM
+    /// child was not restarted. The install is on disk; the proxy route is not.
+    pub litellm_pending: bool,
     pub verified: bool,
     pub sample_reply: Option<String>,
     pub measured_tps: Option<f64>,
@@ -1696,7 +1698,9 @@ pub async fn execute_install_plan(
         .then(|| format!("http://127.0.0.1:{}", plan.router_port));
 
     let apply_opts = crate::model_get::ApplyOptions {
-        render: true,
+        // Render once, after every cluster.yaml write, so apply can see
+        // whether litellm.yaml actually changed.
+        render: false,
         rendered_dir: None,
         controller_url: ctrl_url.clone(),
         router_url: rtr_url.clone(),
@@ -1709,14 +1713,10 @@ pub async fn execute_install_plan(
     let placement =
         crate::model_get::place_and_apply(&cfg, &inner, &dl, &cluster_path, &apply_opts).await?;
 
-    let mut extra_tier_added = false;
     for extra_tier in plan.tiers.iter().skip(1) {
         crate::cluster_edit::set_tier(&cluster_path, extra_tier, &inner.model_name, true)?;
-        extra_tier_added = true;
     }
-    if extra_tier_added && (ctrl_url.is_some() || rtr_url.is_some()) {
-        let _ = reload_cluster_services(&hub_client, "127.0.0.1", plan.controller_port, plan.router_port).await;
-    }
+    let report = crate::apply::apply_rendered_cluster(&cluster_path).await?;
 
     let _ = progress_tx.send(DownloadProgress {
         downloaded_bytes: dl.total_bytes,
@@ -1747,12 +1747,22 @@ pub async fn execute_install_plan(
         },
     };
 
-    let reloaded = placement.controller_reloaded || placement.router_reloaded;
-    let message = if verify.completion_ok {
+    let litellm_pending = report.litellm_changed && !report.litellm_restarted;
+    let reloaded = placement.controller_reloaded
+        || placement.router_reloaded
+        || report.controller_reloaded
+        || report.router_reloaded
+        || report.litellm_restarted;
+    let message = if litellm_pending {
+        format!(
+            "Placed {} but LiteLLM was not restarted — run `cuttle apply`",
+            inner.model_name
+        )
+    } else if verify.completion_ok {
         format!("Placed, loaded, and verified {}", inner.model_name)
     } else if reloaded {
         format!(
-            "Placed & reloaded {} (verification skipped/offline)",
+            "Placed & applied {} (verification skipped/offline)",
             inner.model_name
         )
     } else {
@@ -1765,6 +1775,7 @@ pub async fn execute_install_plan(
         target_host: inner.target_host,
         engine: inner.backend_key,
         message,
+        litellm_pending,
         verified: verify.completion_ok,
         sample_reply: verify.response_preview,
         measured_tps: None,
@@ -2345,8 +2356,20 @@ fn render_done_stage(
     area: Rect,
     depth: ColorDepth,
 ) {
-    let tok = if outcome.ok { Token::Chroma } else { Token::Magma };
-    let glyph = if outcome.ok { "✓" } else { "✕" };
+    let tok = if !outcome.ok {
+        Token::Magma
+    } else if outcome.litellm_pending {
+        Token::Gold
+    } else {
+        Token::Chroma
+    };
+    let glyph = if !outcome.ok {
+        "✕"
+    } else if outcome.litellm_pending {
+        "!"
+    } else {
+        "✓"
+    };
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(

@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod apply;
 pub mod assets;
 pub mod cache_guard;
 pub mod cli;

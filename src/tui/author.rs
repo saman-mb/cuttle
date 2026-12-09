@@ -92,6 +92,8 @@ pub struct AuthorApplyOutcome {
     pub summary: String,
     pub reloaded_controller: bool,
     pub reloaded_router: bool,
+    pub litellm_changed: bool,
+    pub litellm_restarted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1710,11 +1712,33 @@ fn render_saved_outcome(state: &AuthorState, frame: &mut Frame, area: Rect, dept
         }
         lines.push(Line::from(Span::styled(
             format!(
-                "  Apply:      controller {} · router {}",
-                if out.reloaded_controller { "reloaded" } else { "offline (written on disk)" },
-                if out.reloaded_router { "reloaded" } else { "offline (written on disk)" }
+                "  Control:    controller {} · router {}",
+                if out.reloaded_controller {
+                    "reloaded"
+                } else {
+                    "offline (written on disk)"
+                },
+                if out.reloaded_router {
+                    "reloaded"
+                } else {
+                    "offline (written on disk)"
+                }
             ),
             Style::default().fg(color_or_reset(Token::Biolume, depth)),
+        )));
+        let (litellm_text, litellm_tok) = if !out.litellm_changed {
+            ("  LiteLLM:    unchanged".to_string(), Token::Muted)
+        } else if out.litellm_restarted {
+            ("  LiteLLM:    restarted".to_string(), Token::Chroma)
+        } else {
+            (
+                "  LiteLLM:    NOT restarted — run `cuttle apply`".to_string(),
+                Token::Magma,
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            litellm_text,
+            Style::default().fg(color_or_reset(litellm_tok, depth)),
         )));
         lines.push(Line::from(Span::styled(
             format!("  Summary:    {}", out.summary),

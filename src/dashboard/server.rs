@@ -21,7 +21,7 @@ use crate::assets::{DashboardStatic, DashboardTemplates};
 use crate::controller::adapters::adapter_for;
 use crate::daemon::shutdown_signal;
 use crate::dashboard::config::{
-    dump_config, parse_and_validate, read_config, structure_changed, write_config, ConfigError,
+    dump_config, parse_and_validate, read_config, write_config, ConfigError,
 };
 use crate::proc;
 
@@ -311,27 +311,12 @@ impl DashboardService {
         }
     }
 
-    pub async fn reload_services(&self) -> Value {
-        let mut out = Map::new();
-        for (name, url) in [("router", &self.router_url), ("controller", &self.controller_url)] {
-            match self
-                .client
-                .post(format!("{url}/reload"))
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    let st = resp.status().as_u16();
-                    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
-                    out.insert(name.into(), json!({ "status": st, "body": body }));
-                }
-                Err(e) => {
-                    out.insert(name.into(), json!({ "status": 0, "error": e.to_string() }));
-                }
-            }
+    fn reload_status(ok: bool) -> Value {
+        if ok {
+            json!({ "status": 200, "body": { "ok": true } })
+        } else {
+            json!({ "status": 0, "error": "unreachable" })
         }
-        Value::Object(out)
     }
 
     pub async fn save_config(&self, text: &str) -> Result<Value, ConfigError> {
@@ -340,17 +325,28 @@ impl DashboardService {
                 "dashboard started without --site; editing is unavailable".into(),
             ]));
         };
-        let old = read_config(site_path)?;
-        let data = parse_and_validate(site_path, text)?;
+        parse_and_validate(site_path, text)?;
         let backup = write_config(site_path, text).map_err(|e| {
             ConfigError(vec![format!("cannot write cluster.yaml: {e}")])
         })?;
         self.load_site_models().await;
+        let report = crate::apply::apply_rendered_cluster(site_path)
+            .await
+            .map_err(|e| ConfigError(vec![format!("apply failed: {e}")]))?;
         Ok(json!({
             "ok": true,
             "backup": backup.map(|p| p.to_string_lossy().into_owned()),
-            "restart_required": structure_changed(&old.data, &data),
-            "reloads": self.reload_services().await,
+            "restart_required": report.litellm_changed && !report.litellm_restarted,
+            "reloads": {
+                "controller": Self::reload_status(report.controller_reloaded),
+                "router": Self::reload_status(report.router_reloaded),
+            },
+            "apply": {
+                "controller_reloaded": report.controller_reloaded,
+                "router_reloaded": report.router_reloaded,
+                "litellm_restarted": report.litellm_restarted,
+                "litellm_changed": report.litellm_changed,
+            },
         }))
     }
 

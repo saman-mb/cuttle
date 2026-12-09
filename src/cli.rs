@@ -12,6 +12,7 @@ use crate::agent::{
     resolve_agent_run_config, run_agent, save_node_enrollment, save_slice, uninstall_agent_service,
     NodeEnrollment, DEFAULT_AGENT_HOST,
 };
+use crate::apply::apply_rendered_cluster;
 use crate::controller::{build_config, run_server, Controller};
 use crate::cluster_edit::{
     add_host, add_model, remove_model, set_host_hardware, set_local_only, set_tier, Change,
@@ -4036,7 +4037,9 @@ async fn cmd_model_get(
         EngineEnsureOutcome::GuidanceRequired { .. } => None,
     };
     let apply_opts = ApplyOptions {
-        render: true,
+        // Render once, after the cluster write, so apply can see whether
+        // litellm.yaml actually changed.
+        render: false,
         rendered_dir: None,
         controller_url: port_in_use(controller_port)
             .then(|| format!("http://127.0.0.1:{controller_port}")),
@@ -4065,15 +4068,38 @@ async fn cmd_model_get(
             return 1;
         }
     };
-    print_change(placement.change.clone(), Apply::Restart);
+    println!("{}", placement.change.summary);
+    println!("wrote {}", placement.change.path.display());
+    match &placement.change.backup {
+        Some(backup) => println!("backup {}", backup.display()),
+        None => println!("backup none — this file did not exist yet"),
+    }
     if placement.controller_reloaded {
         println!("reloaded controller");
     }
     if placement.router_reloaded {
         println!("reloaded router");
     }
-    if crate::proc::owned("cuttle-litellm") {
+    let report = match apply_rendered_cluster(&cluster_path).await {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("error applying cluster: {e}");
+            println!("note: run `cuttle apply` so litellm picks up the new model route");
+            return 1;
+        }
+    };
+    if report.controller_reloaded && !placement.controller_reloaded {
+        println!("reloaded controller");
+    }
+    if report.router_reloaded && !placement.router_reloaded {
+        println!("reloaded router");
+    }
+    if report.litellm_restarted {
+        println!("restarted litellm");
+    } else if report.litellm_changed && crate::proc::owned("cuttle-litellm") {
         println!("note: run `cuttle apply` so litellm picks up the new model route");
+    } else if report.litellm_changed {
+        println!("take effect with: cuttle apply");
     }
 
     if no_verify {
