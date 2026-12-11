@@ -78,7 +78,7 @@ duplicated; `--cluster PATH` is explicit.
 
 ## Agent skills and the install prompt
 
-cuttle ships three skills inside the binary. Installed into a coding agent's
+cuttle ships five skills inside the binary. Installed into a coding agent's
 skills directory, they give it the exact procedures and ownership rules for
 driving cuttle:
 
@@ -87,6 +87,8 @@ driving cuttle:
 | `cuttle-setup` | installing cuttle, `up --init`, a first cluster, adding machines |
 | `cuttle-admin` | day-2 work: status, loads, unloads, sweeps, routing checks |
 | `cuttle-troubleshoot` | a child is down, a port is taken, routing is falling back |
+| `cuttle-swarm` | multi-file feature delivery: spec lock, parallel authors, cross-family review |
+| `cuttle-delegate` | cloud planner delegates bounded tasks to local worker models, each with a self-check loop |
 
 List and install them:
 

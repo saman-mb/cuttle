@@ -26,5 +26,6 @@ mod tests {
         assert!(DashboardStatic::get("dashboard.js").is_some());
         assert!(HarnessAssets::get("pi_router.ts").is_some());
         assert!(SkillsAssets::get("cuttle-setup/SKILL.md").is_some());
+        assert!(SkillsAssets::get("cuttle-delegate/SKILL.md").is_some());
     }
 }

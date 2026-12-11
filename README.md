@@ -113,7 +113,7 @@ Open the gateway web UI anytime in your default browser with `cuttle gateway` (o
 
 ## Agent skills
 
-cuttle ships three skills — embedded in the binary — that teach a coding
+cuttle ships five skills — embedded in the binary — that teach a coding
 agent to install, run, and repair the cluster:
 
 | Skill | Covers |
@@ -121,6 +121,8 @@ agent to install, run, and repair the cluster:
 | `cuttle-setup` | install, first run, adding machines |
 | `cuttle-admin` | day-2 operations: loads, unloads, sweeps, routing checks |
 | `cuttle-troubleshoot` | diagnosis and recovery |
+| `cuttle-swarm` | multi-file feature delivery: spec lock, parallel authors, cross-family review |
+| `cuttle-delegate` | cloud planner delegates bounded tasks to local worker models, each with a self-check loop |
 
 ```bash
 cuttle skills list                              # what ships
