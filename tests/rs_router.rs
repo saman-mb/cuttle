@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
 };
 use cuttle::router::{create_app, RouterService};
-use cuttle::router::server::{estimate_tokens, model_fits};
+use cuttle::router::server::{estimate_tokens, model_fits, RouterConfig};
 use futures_util::stream;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -1423,4 +1423,17 @@ async fn route_payload_honors_messages_and_has_tools() {
         )
         .await;
     assert_ne!(res["tier"], "trivial", "tools + multi-turn ok must not drop to trivial: {res}");
+}
+
+#[test]
+fn router_fails_closed_by_default_when_controller_is_unreachable() {
+    // Issue #62: fail_open must be opt-in. A controller that cannot be
+    // reached means "cannot verify", which is a refusal, not a green light.
+    let cfg = RouterConfig::from_value(&serde_json::json!({}));
+    assert!(
+        !cfg.fail_open,
+        "controller-unreachable must fail closed unless the operator opts in"
+    );
+    let opted_in = RouterConfig::from_value(&serde_json::json!({ "fail_open": true }));
+    assert!(opted_in.fail_open, "explicit opt-in still works");
 }

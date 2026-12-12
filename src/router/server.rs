@@ -226,7 +226,7 @@ impl RouterConfig {
             fail_open: v
                 .get("fail_open")
                 .and_then(|x| x.as_bool())
-                .unwrap_or(true),
+                .unwrap_or(false),
             agentic_floor: v
                 .get("routing")
                 .and_then(|r| r.get("agentic_floor"))
