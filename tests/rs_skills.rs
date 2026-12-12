@@ -169,6 +169,89 @@ fn the_checker_flags_unknown_commands_curl_and_explicit_paths() {
 // --- issue-plan task 6: full skill trees install, not just SKILL.md --------
 
 #[test]
+fn swarm_planner_is_the_harness_session_not_a_probed_cloud_model() {
+    let root = format!("{}/skills/cuttle-swarm", env!("CARGO_MANIFEST_DIR"));
+    let mut docs = Vec::new();
+    collect_markdown(std::path::Path::new(&root), &mut docs);
+
+    for (path, text) in &docs {
+        assert!(
+            !text.contains("ping -c"),
+            "{path} still runs a Phase 0 ping gate"
+        );
+        assert!(
+            !text.contains("WAN"),
+            "{path} still gates the planner on WAN"
+        );
+        assert!(
+            !text.contains("Gate the cloud planner"),
+            "{path} still gates a cloud planner"
+        );
+        assert!(
+            !text.contains("strongest cloud model"),
+            "{path} still selects a cloud planner from the cluster"
+        );
+        assert!(
+            !text.contains("strongest planner/orchestrator"),
+            "{path} still tells the coordinator to switch models"
+        );
+        assert!(
+            !text.contains("provider-qualified"),
+            "{path} still binds the planner to a provider model"
+        );
+    }
+
+    let skill = doc_named(&docs, "SKILL.md");
+    for sentence in [
+        "The current harness session is always the coordinator and the planner.",
+        "Never try to select or bind a cloud planner from `cuttle model list`.",
+        "Never fail or block because no cloud model is configured in Cuttle.",
+        "only used to bind local workers (scout, authors, reviewer) from the Cuttle cluster.",
+        "Full mode and light mode (`/delegate`) record the coordinator/planner as the active harness session",
+        "unless the user explicitly sets a `planner` override in `~/.cuttle/swarm-roles.json`.",
+    ] {
+        assert!(skill.contains(sentence), "SKILL.md missing: {sentence}");
+    }
+
+    let run_state = doc_named(&docs, "run-state.md");
+    for sentence in [
+        "The coordinator/planner is the active harness session unless the user explicitly sets a `planner` override in `~/.cuttle/swarm-roles.json`.",
+        "There is no cloud-model requirement for the coordinator.",
+        "Do not rebind the coordinator from `cuttle model list`.",
+    ] {
+        assert!(
+            run_state.contains(sentence),
+            "run-state.md missing: {sentence}"
+        );
+    }
+}
+
+fn collect_markdown(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_markdown(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            out.push((path.display().to_string(), text));
+        }
+    }
+}
+
+fn doc_named<'a>(docs: &'a [(String, String)], name: &str) -> &'a str {
+    docs.iter()
+        .find(|(path, _)| path.ends_with(name))
+        .unwrap_or_else(|| panic!("missing {name}"))
+        .1
+        .as_str()
+}
+
+#[test]
 fn cuttle_swarm_skill_is_embedded_with_references() {
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/SKILL.md").is_some());
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/grill-spec.md").is_some());

@@ -1,6 +1,6 @@
 ---
 name: cuttle-swarm
-description: Orchestrate parallel local workers on the live cuttle cluster. Two modes — light ("/delegate", "delegate this", "use local workers", "let the local models do the work") for bounded tasks with a cloud planner and self-checking local workers; full ("/swarm", "swarm this", "run a swarm", "use the hive") for multi-file feature delivery that locks a spec, fans out authors bound to distinct cluster models, and gates on a cross-family adversarial review.
+description: Orchestrate parallel local workers on the live cuttle cluster. Two modes — light ("/delegate", "delegate this", "use local workers", "let the local models do the work") for bounded tasks planned by this harness session, with self-checking local workers; full ("/swarm", "swarm this", "run a swarm", "use the hive") for multi-file feature delivery that locks a spec, fans out authors bound to distinct cluster models, and gates on a cross-family adversarial review.
 ---
 
 # cuttle-swarm — cluster-bound parallel delivery
@@ -22,10 +22,15 @@ In harnesses without it, follow the same phases manually and say so.
 
 1. **Coordinator never codes.** You slice, dispatch, arbitrate, report. Implementation
    happens only in author children.
-2. **Cluster state is the source of truth.** Roles bind to models discovered at runtime.
-   Never hardcode model ids into dispatches; never assume a model is loaded.
+2. **Cluster state is the source of truth for workers.** Scout, authors, and the
+   reviewer bind to models discovered at runtime from `cuttle status --json` and
+   `cuttle model list`. Never hardcode model ids into dispatches; never assume a
+   worker model is loaded. The coordinator/planner is the harness session, not a
+   model discovered from the cluster.
 3. **Workers are named local models, never `auto`,** a tier name, or `cuttle/auto` — `auto`
-   can route a hard subtask to the cloud. The coordinator may be a cloud model, a named one.
+   can route a hard subtask to the cloud. The coordinator/planner is the current
+   harness session. The user already chose its model. Do not select another model
+   for that role, and do not block when Cuttle has no cloud model configured.
 4. **Never work around a cuttle guard.** A 409 busy, memory ceiling, or context-window
    error is reported to the user, not retried around. Never unload, kill, or restart
    anything to make room.
@@ -61,10 +66,22 @@ Before the first write in a git repo, append any missing lines to
 Do not edit a committed `.gitignore` unless the user asks. If there is no `.git`
 directory, skip the exclude step. The run file is state, not a transcript: no chat
 history, no secrets, and no model output beyond handoff summaries and review
-defects. Model fields record whatever `cuttle model list` or the response body
-reported at runtime.
+defects. The coordinator/planner field records the active harness session, or
+the `planner` override from `~/.cuttle/swarm-roles.json` when the user set one.
+Worker model fields record whatever `cuttle model list` or the response body
+reported at runtime. Do not invent a model id for the coordinator.
 
 ## Phase 0 — bind roles to the cluster
+
+The current harness session is always the coordinator and the planner.
+The user already chose its model in the harness (Pi, OpenCode, Claude Code, or another harness).
+Full mode and light mode (`/delegate`) record the coordinator/planner as the active harness session
+unless the user explicitly sets a `planner` override in `~/.cuttle/swarm-roles.json`.
+Never try to select or bind a cloud planner from `cuttle model list`.
+Never fail or block because no cloud model is configured in Cuttle.
+
+`cuttle status --json` and `cuttle model list` are only used to bind local workers (scout, authors, reviewer) from the Cuttle cluster.
+They do not choose the coordinator/planner.
 
 **Resume check.** Before binding, list `.agents/runs/*.json` and follow the resume
 rule in `references/run-state.md`. Do not dispatch until it finishes.
@@ -74,10 +91,13 @@ rule in `references/run-state.md`. Do not dispatch until it finishes.
   <r>). Resume from the last checkpoint, or start fresh?" Several `running` files:
   list every `run_id` with its `updated_at` and let the user pick. Never auto-expire
   a run.
-  - **Resume:** re-read the contract at `spec_path`. Keep the recorded `binding`
-    when those models are still eligible in `cuttle status --json` and
-    `cuttle model list`; otherwise rebind by the rules below and checkpoint the
-    change. Continue from the first incomplete step. Slices that are not
+  - **Resume:** re-read the contract at `spec_path`. Keep recorded local worker
+    models when they are still eligible in `cuttle status --json` and
+    `cuttle model list`; otherwise rebind those workers by the rules below and
+    checkpoint the change. Do not rebind the coordinator from `cuttle model list`.
+    The coordinator stays the active harness session, or the recorded `planner`
+    override when `~/.cuttle/swarm-roles.json` set one. Continue from the first
+    incomplete step. Slices that are not
     `handed_off` are re-dispatched with the same ownership and the same worktree
     or branch. All slices handed off but not integrated → Phase 3 integration.
     Integrated, with review round 1 `CHANGES_REQUESTED` → the round-2 repair only.
@@ -98,14 +118,19 @@ A new full run does not create the run file here. Create it when the contract is
 approved (Phase 1). A Phase 0 write happens only when resuming, and only to record
 `resumed` or a rebind. Do not move `phase` backward.
 
-1. Run `cuttle local`, `cuttle status --json`, and `cuttle model list`. Note which models
-   are loaded and on which backend/host each lives.
-2. If `~/.cuttle/swarm-roles.json` exists, it wins. Schema (all optional; light mode reads
-   only the first five keys):
+1. Record the coordinator/planner. It is this harness session. If
+   `~/.cuttle/swarm-roles.json` contains a `planner` value, record that override
+   instead. Do not look up a planner in `cuttle model list`. A cluster with no
+   cloud model still plans in this session.
+2. If `~/.cuttle/swarm-roles.json` exists, its worker keys override the default
+   worker binding below. Schema (all optional; light mode reads only the first
+   five keys). `planner` is an optional override of the harness session. It is
+   not a cloud model picked from Cuttle, and leaving it unset does not block
+   the run:
 
    ```json
    {
-     "planner": "<cloud model id>",
+     "planner": "<optional override>",
      "workers": ["<local model id>", "..."],
      "max_parallel": 2,
      "max_self_checks": 2,
@@ -118,37 +143,31 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
    }
    ```
 
-3. Otherwise bind by these rules, in order:
-   - **coordinator (main agent)** → run on your **strongest planner/orchestrator model** (frontier cloud when `local-only: off`, or your strongest local heavyweight when `local-only: on`). Spec locking and arbitration quality dominate swarm outcome.
-   - **solo-model host constraint** → never schedule smaller parallel subagents onto a host actively serving a solo model (>60% host RAM, e.g. a 181 GB model on a 256 GB host) or they will evict each other. Keep parallel local authors/reviewers on non-solo hosts or secondary engines.
+3. Bind local workers from `cuttle status --json` and `cuttle model list`. Note
+   which models are loaded and on which backend/host each lives. These commands
+   are for scout, authors, and reviewer only. Apply these rules, in order:
+   - **coordinator / planner** → already recorded in step 1. Do not replace it
+     with a model from the cluster. Spec locking and arbitration stay in this
+     session (or the `planner` override, when set).
+   - **solo-model host constraint** → never schedule smaller parallel subagents onto a host actively serving a solo model (>60% host RAM) or they will evict each other. Keep parallel local authors/reviewers on non-solo hosts or secondary engines.
    - **families**: infer from model-id prefixes (e.g. `glm-*` → glm family, `qwen*` → qwen,
      `inkling*` → inkling, `muse*` → muse, `bonsai*` → bonsai). Two models share a family when their prefixes match.
    - **scout / wiki** → the smallest/fastest local model (fewest GB in `cuttle model list`, e.g. on an auxiliary engine so it never evicts authors).
    - **author-\<slice\>** → a strong local coder; spread authors across distinct backends/hosts so parallel authors don't stack on one GPU.
    - **author-\<core\>** → the strongest non-solo local coder available (or strongest coder on a dedicated host).
-   - **reviewer** → a model from a **different family than the authors**. This is the whole
+   - **reviewer** → a local model from a **different family than the authors**. This is the whole
      point: same-family self-review has blind spots. If a bound local model is currently idle/unloaded and fits within host headroom, load it via `cuttle model load` (or let router auto-ensure load it); never silently review with a same-family model.
-4. **Gate the cloud planner on a live WAN probe.** Before binding a cloud planner or
-   reviewer, verify the path is healthy: `ping -c 3 <default gateway>` (LAN hop) and
-   `ping -c 3 <provider host>` (WAN hop). Both should be well under 100 ms; seconds mean
-   the link is degraded, and a 10 s provider connect timeout will then kill the swarm
-   mid-run even though every *local* lane is green — LAN peer-to-peer can be healthy while
-   the gateway link is not. On a slow or dead probe, bind the coordinator to the strongest
-   local model, say why in one line, and stop. Never silently proceed with a cloud brain
-   on a dead link.
-5. State the binding to the user in 1–3 lines before dispatching.
+4. State the binding to the user in 1–3 lines before dispatching. Name the
+   coordinator/planner as this harness session, or the `planner` override when
+   one is set. Name each local worker's cluster model.
 
-   Light mode binds `planner` + `workers` (and the numeric caps). Bind workers as
-   **local models only**, preferring models already loaded and spreading parallel workers
-   across different hosts or engines. **Never a worker:** a cloud model, a solo model
-   (needs more than 60% of its host's memory), or any model on a host serving a solo model.
-   The planner is the strongest cloud model from `cuttle model list` unless this session
-   already runs on a cloud model outside cuttle. **Local-only mode does not block a cloud
-   coordinator:** it removes cloud models from the *gateway*, while the coordinator and
-   reviewer run on the harness provider (`xai/…`, `opencode-go/…`), which never touches the
-   gateway. With local-only on, bind the planner and reviewer to a **provider-qualified**
-   model, never a `gateway/cloud-*` name — the gateway rejects it. Only when the harness has
-   no cloud provider configured should you offer the strongest local model as planner.
+   Light mode records that same planner, plus `workers` and the numeric caps.
+   Bind workers as **local models only**, preferring models already loaded and
+   spreading parallel workers across different hosts or engines. **Never a
+   worker:** a cloud model, a solo model (needs more than 60% of its host's
+   memory), or any model on a host serving a solo model. There is no
+   cloud-model requirement for the planner. Do not block light mode because
+   Cuttle has no cloud model configured.
    Defaults: `max_parallel` 2, `max_self_checks` 2, `max_fix_rounds` 2.
 
 ## Light path — bounded tasks, no gate

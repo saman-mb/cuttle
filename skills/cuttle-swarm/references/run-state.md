@@ -49,7 +49,7 @@ Do not edit a committed `.gitignore` unless the user asks. If there is no
     "fallback_reason": null
   },
   "binding": {
-    "coordinator": {"model": "<bound model>", "served_by": "<model that answered>"},
+    "coordinator": {"model": "<harness session or planner override>", "served_by": "<model that answered>"},
     "scout":       {"model": "<bound model>", "served_by": null},
     "authors":     {"<slice-id>": {"model": "<bound model>", "served_by": "<model>"}},
     "reviewer":    {"model": "<bound model>", "family": "<prefix family>", "served_by": "<model>"},
@@ -94,9 +94,15 @@ Do not edit a committed `.gitignore` unless the user asks. If there is no
 }
 ```
 
-Model fields hold whatever `cuttle model list` or the response body reported
-at runtime. Do not invent names and do not copy an example from this file
-into a real run.
+The coordinator/planner is the active harness session unless the user explicitly sets a `planner` override in `~/.cuttle/swarm-roles.json`.
+Record that session, or the override, in `binding.coordinator.model`.
+There is no cloud-model requirement for the coordinator.
+Do not fill this field from `cuttle model list`.
+
+Worker model fields (`binding.scout`, `binding.authors`, `binding.reviewer`,
+and `workers[].last_served_model`) hold whatever `cuttle model list` or the
+response body reported at runtime. Do not invent names and do not copy an
+example from this file into a real run.
 
 ### Enums
 
@@ -125,8 +131,11 @@ or does not apply.
 
 Same schema. Set `mode` to `light`, `spec_path` to null, and `phase` to
 `L1-plan` while planning and `L2-dispatch` from dispatch through the end.
-`binding.coordinator` is the planner. `binding.authors` has one entry per
-worker, keyed by task id. `binding.scout` and `binding.reviewer` are null.
+`binding.coordinator` is the planner: the active harness session, or the
+`planner` override from `~/.cuttle/swarm-roles.json` when the user set one.
+There is no cloud-model requirement for the coordinator.
+`binding.authors` has one entry per worker, keyed by task id.
+`binding.scout` and `binding.reviewer` are null.
 `review_rounds` is `[]`. Leave `integration` null unless you merged
 worktrees, in which case fill `merged_slices` and leave `verification` null.
 
@@ -182,10 +191,12 @@ At the very start of Phase 0, before binding, list `.agents/runs/*.json`.
    don't act: "Found unfinished run `<run_id>` at `<phase>` (<n>/<m> slices
    handed off, review round <r>). Resume from the last checkpoint, or start
    fresh?"
-   - **Resume.** Re-read the contract at `spec_path`. Keep the recorded
-     `binding` if those models are still eligible in `cuttle status --json`
-     and `cuttle model list`. Otherwise rebind by the Phase 0 rules and
-     checkpoint the change. Continue from the first incomplete step:
+   - **Resume.** Re-read the contract at `spec_path`. Keep recorded local
+     worker models if they are still eligible in `cuttle status --json` and
+     `cuttle model list`. Otherwise rebind those workers by the Phase 0 rules
+     and checkpoint the change. Do not rebind the coordinator from `cuttle model list`.
+     The coordinator stays the active harness session, or the recorded
+     `planner` override. Continue from the first incomplete step:
      - slices not `handed_off` → re-dispatch only those slices, with the same
        ownership and the same worktree or branch;
      - all slices handed off but not integrated → Phase 3 integration;
