@@ -67,7 +67,15 @@ In harnesses without it, follow the same phases manually and say so.
    - **author-\<core\>** → the strongest non-solo local coder available (or strongest coder on a dedicated host).
    - **reviewer** → a model from a **different family than the authors**. This is the whole
      point: same-family self-review has blind spots. If a bound local model is currently idle/unloaded and fits within host headroom, load it via `cuttle model load` (or let router auto-ensure load it); never silently review with a same-family model.
-4. State the binding to the user in 1–3 lines before dispatching.
+4. **Gate the cloud planner on a live WAN probe.** Before binding a cloud planner or
+   reviewer, verify the path is healthy: `ping -c 3 <default gateway>` (LAN hop) and
+   `ping -c 3 <provider host>` (WAN hop). Both should be well under 100 ms; seconds mean
+   the link is degraded, and a 10 s provider connect timeout will then kill the swarm
+   mid-run even though every *local* lane is green — LAN peer-to-peer can be healthy while
+   the gateway link is not. On a slow or dead probe, bind the coordinator to the strongest
+   local model, say why in one line, and stop. Never silently proceed with a cloud brain
+   on a dead link.
+5. State the binding to the user in 1–3 lines before dispatching.
 
    Light mode binds `planner` + `workers` (and the numeric caps). Bind workers as
    **local models only**, preferring models already loaded and spreading parallel workers
