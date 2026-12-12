@@ -91,3 +91,59 @@ fn cli_skills_install_prompt_and_harness_dry_run() {
     assert!(String::from_utf8_lossy(&har.stdout).contains("cuttle/auto"));
     assert!(!tmp.path().join("cuttle-router.json").exists());
 }
+
+#[test]
+fn up_starts_stopped_supervised_engine() {
+    // Issue #38: cuttle up must launch local supervised engines, not leave
+    // the cluster half-up after a reboot.
+    let tmp = TempDir::new().unwrap();
+    let ctrl = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let gw = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let litellm = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let marker = tmp.path().join("engine-started");
+    let yaml = format!(
+        r#"
+version: 2
+gateway:
+  port: {gw}
+  controller_port: {ctrl}
+  litellm_port: {litellm}
+  master_key: sk-test
+hosts:
+  local:
+    os: macos
+    memory_gb: 64
+    backend:
+      mtplx:
+        kind: supervised
+        port: 18000
+        command: "touch {marker}"
+        gateway_url: "http://127.0.0.1:18000/v1"
+        control_url: "http://127.0.0.1:18000"
+models:
+  m:
+    memory_gb: 1
+    placements:
+      - host: local
+        backend: mtplx
+        model_id: m
+routing:
+  tiers:
+    normal: [m]
+"#,
+        marker = marker.display()
+    );
+    let cluster = tmp.path().join("cluster.yaml");
+    std::fs::write(&cluster, yaml).unwrap();
+    let out = Command::new(cuttle_bin())
+        .args(["up", "--no-daemon", "--no-doctor", "--cluster", cluster.to_str().unwrap()])
+        .env("HOME", tmp.path())
+        .env("CUTTLE_RUN_DIR", tmp.path().join("run"))
+        .output()
+        .unwrap();
+    assert!(
+        marker.exists(),
+        "cuttle up must start the supervised engine:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

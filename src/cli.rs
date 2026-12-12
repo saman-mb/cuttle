@@ -2012,6 +2012,18 @@ async fn cmd_up(
     );
     let _ = record_cluster_path(&cluster_path);
 
+    // Issue #38: engines are detached processes, so a daemon restart does not
+    // bring them back. Start every stopped supervised engine now.
+    let rendered_config = std::fs::read_to_string(out.join("controller.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::json!({}));
+    let ctl = crate::controller::runtime::Controller::new(rendered_config);
+    let engines = ctl.start_supervised_backends().await;
+    for line in &engines {
+        println!("  engine:   {line}");
+    }
+
     for c in crate::cache_guard::enforce_engine_cache_caps(&site, true).await {
         if c.updated {
             println!("  cache cap  {}: {}", c.name, c.detail);

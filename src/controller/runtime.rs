@@ -331,6 +331,62 @@ impl Controller {
         *self.vitals_cache.lock().await = Some((Instant::now(), vitals));
     }
 
+    /// Start every stopped supervised engine declared in cluster.yaml.
+    ///
+    /// Issue #38: `cuttle up` must not leave the cluster half-up. Engines are
+    /// detached processes with their own pidfiles, so a daemon restart does
+    /// not bring them back. Manual backends are the user's to start.
+    pub async fn start_supervised_backends(&self) -> Vec<String> {
+        let cfg = self.config_snapshot().await;
+        let mut seen = HashSet::new();
+        let mut started = Vec::new();
+        for model in cfg.models.values() {
+            let Some(placements) = model.get("placements").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for p in placements {
+                if p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                if !is_supervised(p) {
+                    continue;
+                }
+                let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                let key = format!("{host}/{backend}");
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let name = supervised_name(p);
+                if proc::running(&name) {
+                    continue;
+                }
+                let cmd = p.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                let expanded = cmd
+                    .replace("{model_id}", model_id)
+                    .replace("{port}", &port.to_string());
+                let Some(argv) = shlex::split(&expanded) else {
+                    started.push(format!("{key}: invalid command"));
+                    continue;
+                };
+                match proc::spawn(&name, &argv, None) {
+                    Ok(info) => {
+                        if !proc::running_pid(info.pid) {
+                            let tail = proc::log_tail(&name, 200);
+                            started.push(format!("{key}: exited immediately ({tail})"));
+                        } else {
+                            started.push(format!("{key}: started"));
+                        }
+                    }
+                    Err(err) => started.push(format!("{key}: failed ({err})")),
+                }
+            }
+        }
+        started
+    }
+
     pub async fn state(&self) -> Value {
         let cfg = self.config_snapshot().await;
         let mut unique_backends: Vec<(String, Value)> = Vec::new();

@@ -1825,3 +1825,58 @@ async fn state_flags_local_network_privacy_for_blocked_lan_backend() {
         "expected Local Network Privacy hint, got entry: {entry}"
     );
 }
+
+#[tokio::test]
+async fn start_supervised_backends_launches_stopped_engine() {
+    // Issue #38: cuttle up must start local supervised engines, not leave the
+    // cluster half-up after a reboot.
+    let dir = TempDir::new().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let marker = dir.path().join("started");
+    let cmd = format!("touch {}", marker.display());
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "mtplx",
+                    "model_id": "m",
+                    "kind": "supervised",
+                    "command": cmd,
+                    "port": port,
+                    "control_url": format!("http://127.0.0.1:{port}"),
+                    "manual": false,
+                }]
+            }
+        },
+        "hosts": {
+            "h": {
+                "backends": {
+                    "mtplx": {
+                        "kind": "supervised",
+                        "command": cmd,
+                        "port": port,
+                        "control_url": format!("http://127.0.0.1:{port}"),
+                    }
+                }
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 50},
+    }));
+    let started = ctl.start_supervised_backends().await;
+    assert!(
+        marker.exists(),
+        "stopped supervised engine must be launched; report: {started:?}"
+    );
+    assert!(
+        started.iter().any(|s| s.contains("mtplx")),
+        "report must name the started backend: {started:?}"
+    );
+}
