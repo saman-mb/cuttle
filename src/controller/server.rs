@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+use crate::controller::downloads::DownloadStore;
 use crate::controller::runtime::Controller;
 use crate::daemon::shutdown_signal;
 use crate::render::render_controller;
@@ -24,6 +25,7 @@ use crate::schema::load_and_validate;
 pub struct AppState {
     pub controller: Arc<Controller>,
     pub site_path: Option<PathBuf>,
+    pub downloads: Arc<DownloadStore>,
 }
 
 pub fn build_config(site_path: Option<&Path>, config_path: Option<&Path>) -> Result<Value> {
@@ -242,7 +244,50 @@ async fn handle_nodes_probe(
     }
 }
 
+async fn handle_downloads_list(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.downloads.list_json()))
+}
+
+async fn handle_download_get(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match state.downloads.get_json(&id) {
+        Some(job) => (StatusCode::OK, Json(job)),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no such download job: {id}") })),
+        ),
+    }
+}
+
+async fn handle_downloads_submit(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let plan: crate::tui::browser::InstallPlan = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid install plan: {e}") })),
+            )
+        }
+    };
+    match state.downloads.submit(plan) {
+        Ok(id) => (StatusCode::OK, Json(json!({ "job_id": id }))),
+        Err(active_id) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "a download job is already running",
+                "job_id": active_id,
+            })),
+        ),
+    }
+}
+
 pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> Router {
+    let downloads = DownloadStore::new(crate::controller::downloads::default_executor());
     // Issue #57: the controller binds 0.0.0.0 on the LAN. Mutating routes
     // must carry the gateway master key; read-only routes stay open.
     let token = site_path
@@ -255,9 +300,19 @@ pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> R
                 .and_then(|k| k.as_str())
                 .map(ToString::to_string)
         });
+    make_router_with_store(controller, site_path, downloads, token)
+}
+
+pub fn make_router_with_store(
+    controller: Arc<Controller>,
+    site_path: Option<PathBuf>,
+    downloads: Arc<DownloadStore>,
+    master_key: Option<String>,
+) -> Router {
     let state = AppState {
         controller,
         site_path,
+        downloads,
     };
     let app = Router::new()
         .route("/", get(healthz))
@@ -271,11 +326,16 @@ pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> R
         .route("/unload-all", get(handle_unload_all).post(handle_unload_all))
         .route("/node/join", get(handle_node_join).post(handle_node_join))
         .route(
+            "/downloads",
+            get(handle_downloads_list).post(handle_downloads_submit),
+        )
+        .route("/downloads/{id}", get(handle_download_get))
+        .route(
             "/nodes/probe",
             get(handle_nodes_probe).post(handle_nodes_probe),
         )
         .with_state(state);
-    match token.filter(|t| !t.is_empty()) {
+    match master_key.filter(|t| !t.is_empty()) {
         Some(token) => app.layer(middleware::from_fn(move |req, next| {
             let token = token.clone();
             async move { controller_auth(req, next, token).await }
@@ -289,8 +349,11 @@ pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> R
 /// Read-only routes stay open. Mutating routes from another machine need the
 /// gateway master key. Loopback callers are exempt: they can read
 /// cluster.yaml, and the reported risk is a LAN peer unloading models.
+/// Download status is read-only (GET); submitting a download is a mutation
+/// (disk + cluster.yaml changes) and stays gated for LAN peers.
 fn controller_request_allowed(
     path: &str,
+    method: &axum::http::Method,
     peer_is_loopback: bool,
     presented: Option<&str>,
     token: &str,
@@ -298,7 +361,9 @@ fn controller_request_allowed(
     let read_only = matches!(
         path,
         "/" | "/healthz" | "/state" | "/status" | "/nodes/probe"
-    ) || path.starts_with("/vitals");
+    ) || path.starts_with("/vitals")
+        || (path == "/downloads" || path.starts_with("/downloads/"))
+            && method == axum::http::Method::GET;
     read_only || peer_is_loopback || presented == Some(token)
 }
 
@@ -321,7 +386,13 @@ async fn controller_auth(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    if controller_request_allowed(&path, peer_is_loopback, presented, &token) {
+    if controller_request_allowed(
+        &path,
+        req.method(),
+        peer_is_loopback,
+        presented,
+        &token,
+    ) {
         return next.run(req).await;
     }
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
@@ -375,22 +446,66 @@ pub async fn run_server(
 mod auth_tests {
     use super::controller_request_allowed;
 
+    use axum::http::Method;
+
     #[test]
     fn read_only_routes_stay_open() {
         for path in ["/healthz", "/state", "/status", "/nodes/probe", "/vitals"] {
-            assert!(controller_request_allowed(path, false, None, "sk"), "{path}");
+            assert!(
+                controller_request_allowed(path, &Method::GET, false, None, "sk"),
+                "{path}"
+            );
         }
     }
 
     #[test]
+    fn download_status_is_readable_but_submission_is_gated() {
+        assert!(controller_request_allowed("/downloads", &Method::GET, false, None, "sk"));
+        assert!(controller_request_allowed(
+            "/downloads/dl-1",
+            &Method::GET,
+            false,
+            None,
+            "sk"
+        ));
+        assert!(!controller_request_allowed("/downloads", &Method::POST, false, None, "sk"));
+        assert!(!controller_request_allowed("/downloads", &Method::POST, false, Some("nope"), "sk"));
+        assert!(controller_request_allowed("/downloads", &Method::POST, false, Some("sk"), "sk"));
+    }
+
+    #[test]
     fn lan_peer_needs_the_master_key() {
-        assert!(!controller_request_allowed("/unload-all", false, None, "sk"));
-        assert!(!controller_request_allowed("/unload-all", false, Some("nope"), "sk"));
-        assert!(controller_request_allowed("/unload-all", false, Some("sk"), "sk"));
+        assert!(!controller_request_allowed(
+            "/unload-all",
+            &Method::POST,
+            false,
+            None,
+            "sk"
+        ));
+        assert!(!controller_request_allowed(
+            "/unload-all",
+            &Method::POST,
+            false,
+            Some("nope"),
+            "sk"
+        ));
+        assert!(controller_request_allowed(
+            "/unload-all",
+            &Method::POST,
+            false,
+            Some("sk"),
+            "sk"
+        ));
     }
 
     #[test]
     fn loopback_is_exempt() {
-        assert!(controller_request_allowed("/unload-all", true, None, "sk"));
+        assert!(controller_request_allowed(
+            "/unload-all",
+            &Method::POST,
+            true,
+            None,
+            "sk"
+        ));
     }
 }

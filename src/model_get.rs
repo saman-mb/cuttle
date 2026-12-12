@@ -59,7 +59,7 @@ const PREFERRED_QUANT_ORDER: &[&str] = &[
 pub type ProgressSender = mpsc::UnboundedSender<DownloadProgress>;
 
 /// Configuration for Hugging Face, Ollama, local storage, and offline cache paths.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HubConfig {
     pub hf_api_base: String,
     pub hf_cdn_base: String,

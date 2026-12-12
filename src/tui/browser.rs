@@ -8,6 +8,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use serde_yaml_ng::Value as YamlValue;
 use std::collections::HashMap;
@@ -323,7 +324,7 @@ pub struct BrowserCandidate {
     pub auto_pick: AutoPickDecision,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstallPlan {
     pub model_alias: String,
     pub model_id: String,
@@ -347,7 +348,7 @@ pub struct InstallPlan {
     pub hub_config: Option<crate::model_get::HubConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
@@ -356,7 +357,7 @@ pub struct DownloadProgress {
     pub phase_step: usize, // 0=download, 1=place/apply, 2=verify
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserOutcome {
     pub ok: bool,
     pub model_alias: String,

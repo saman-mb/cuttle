@@ -3617,6 +3617,83 @@ struct ActionContext<'a> {
     worker: bool,
 }
 
+/// Polls a controller-owned download job, forwarding progress into the TUI
+/// event stream and returning the final install event. Tolerates transient
+/// poll errors (controller busy/restarting) but gives up after several in a
+/// row so the TUI never hangs on a dead daemon.
+async fn poll_controller_download(
+    client: &reqwest::Client,
+    base: &str,
+    job_id: &str,
+    work_id: u64,
+    tx: mpsc::Sender<AppEvent>,
+) -> AppEvent {
+    let url = format!("{base}/downloads/{job_id}");
+    let mut last_progress: Option<crate::tui::browser::DownloadProgress> = None;
+    let mut consecutive_errors = 0u32;
+    loop {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        match client.get(&url).send().await {
+            Ok(r) if r.status().is_success() => {
+                consecutive_errors = 0;
+                let job: serde_json::Value = match r.json().await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if let Some(progress) = job
+                    .get("progress")
+                    .filter(|p| !p.is_null())
+                    .and_then(|p| serde_json::from_value(p.clone()).ok())
+                {
+                    let progress: crate::tui::browser::DownloadProgress = progress;
+                    let changed = last_progress
+                        .as_ref()
+                        .map(|last| last.downloaded_bytes != progress.downloaded_bytes
+                            || last.phase_step != progress.phase_step
+                            || last.status != progress.status)
+                        .unwrap_or(true);
+                    if changed {
+                        let _ = tx
+                            .send(AppEvent::BrowserProgress { work_id, progress: progress.clone() })
+                            .await;
+                        last_progress = Some(progress);
+                    }
+                }
+                match job.get("status").and_then(|s| s.as_str()) {
+                    Some("done") | Some("failed") => {
+                        let result = if job.get("status").and_then(|s| s.as_str()) == Some("done") {
+                            job.get("outcome")
+                                .filter(|o| !o.is_null())
+                                .and_then(|o| serde_json::from_value(o.clone()).ok())
+                                .map(Ok)
+                                .unwrap_or_else(|| {
+                                    Err("controller download finished without an outcome".into())
+                                })
+                        } else {
+                            Err(job
+                                .get("error")
+                                .and_then(|e| e.as_str())
+                                .unwrap_or("download failed on the controller")
+                                .to_string())
+                        };
+                        return AppEvent::BrowserInstallDone { work_id, result };
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                consecutive_errors += 1;
+                if consecutive_errors >= 10 {
+                    return AppEvent::BrowserInstallDone {
+                        work_id,
+                        result: Err("lost contact with the controller while downloading".into()),
+                    };
+                }
+            }
+        }
+    }
+}
+
 async fn run_action(
     ctx: ActionContext<'_>,
     action: AppAction,
@@ -4028,22 +4105,71 @@ async fn run_action(
             }
         }
         AppAction::BrowserInstall(plan) => {
-            let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
-            let fwd_tx = tx.clone();
-            let fwd = tokio::spawn(async move {
-                while let Some(progress) = prx.recv().await {
-                    let _ = fwd_tx
-                        .send(AppEvent::BrowserProgress { work_id, progress })
-                        .await;
+            // Prefer the controller daemon: the download then outlives the
+            // TUI, and reopening the browser resumes polling instead of
+            // restarting. Fall back to in-process execution when the
+            // controller is unreachable (standalone / controller down).
+            let submit_url = format!("{base}/downloads");
+            let submit = client
+                .post(&submit_url)
+                .json(&*plan)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            match submit {
+                Ok(r) if r.status().is_success() => {
+                    let job_id: Option<String> = r
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.get("job_id")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string())
+                        });
+                    if let Some(job_id) = job_id {
+                        poll_controller_download(client, &base, &job_id, work_id, tx.clone()).await
+                    } else {
+                        AppEvent::BrowserInstallDone {
+                            work_id,
+                            result: Err(
+                                "controller accepted the download but returned no job id".into(),
+                            ),
+                        }
+                    }
                 }
-            });
-            let res = execute_install_plan(*plan, client, ptx)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = fwd.await;
-            AppEvent::BrowserInstallDone {
-                work_id,
-                result: res,
+                Ok(r) if r.status() == reqwest::StatusCode::CONFLICT => {
+                    let body: serde_json::Value = r.json().await.unwrap_or_else(|_| json!({}));
+                    let msg = body
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("a download job is already running on the controller")
+                        .to_string();
+                    AppEvent::BrowserInstallDone {
+                        work_id,
+                        result: Err(msg),
+                    }
+                }
+                _ => {
+                    // Controller unreachable (or submit failed): run locally.
+                    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+                    let fwd_tx = tx.clone();
+                    let fwd = tokio::spawn(async move {
+                        while let Some(progress) = prx.recv().await {
+                            let _ = fwd_tx
+                                .send(AppEvent::BrowserProgress { work_id, progress })
+                                .await;
+                        }
+                    });
+                    let res = execute_install_plan(*plan, client, ptx)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = fwd.await;
+                    AppEvent::BrowserInstallDone {
+                        work_id,
+                        result: res,
+                    }
+                }
             }
         }
     };
