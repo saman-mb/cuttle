@@ -145,6 +145,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     }
     rows.extend(fit_guard_and_audit_rows(site));
     rows.extend(untracked_child_rows(site));
+    rows.extend(autostart_rows(site, &engine_autostart_installed));
 
     let all_ok = rows.iter().all(|r| r.ok);
     (rows, all_ok)
@@ -479,4 +480,144 @@ fn untracked_child_rows(site: &Site) -> Vec<DoctorRow> {
         }
     }
     out
+}
+
+/// Issue #37: a local engine with no login autostart dies at reboot and
+/// nothing says so. Doctor names it. `installed` is injected so tests do not
+/// read the real login items.
+fn autostart_rows(site: &Site, installed: &dyn Fn(&str) -> bool) -> Vec<DoctorRow> {
+    let mut out = Vec::new();
+    let Some(hosts) = site.hosts_map() else {
+        return out;
+    };
+    for (h_key, h_val) in hosts {
+        let host = h_key.as_str().unwrap_or("?");
+        let local = h_val
+            .as_mapping()
+            .and_then(|m| m.get(YamlValue::from("is_local")))
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+            .unwrap_or(false);
+        if !local {
+            continue;
+        }
+        let Some(backends) = h_val
+            .as_mapping()
+            .and_then(|m| m.get(YamlValue::from("backend")))
+            .and_then(|v| v.as_mapping())
+        else {
+            continue;
+        };
+        for (b_key, b_val) in backends {
+            let backend = b_key.as_str().unwrap_or("?");
+            let supervised = b_val
+                .as_mapping()
+                .and_then(|m| m.get(YamlValue::from("kind")))
+                .and_then(|v| v.as_str())
+                == Some("supervised");
+            // Supervised engines are started by `cuttle up` (#38).
+            if supervised || installed(backend) {
+                continue;
+            }
+            out.push(DoctorRow {
+                name: format!("{host}/{backend} autostart"),
+                ok: false,
+                detail: format!(
+                    "{backend} has no login autostart; it will not survive a reboot. Install a login item or LaunchAgent for it."
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// True when a login item or user unit for this engine exists. Best-effort:
+/// a probe failure is reported as missing rather than hidden.
+fn engine_autostart_installed(backend: &str) -> bool {
+    let needle = backend.to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", "tell application \"System Events\" to get the name of every login item"])
+            .output()
+        {
+            if String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains(&needle) {
+                return true;
+            }
+        }
+        let agents = crate::proc::home_dir().join("Library/LaunchAgents");
+        if let Ok(entries) = std::fs::read_dir(agents) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains(&needle) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let unit = crate::proc::home_dir()
+            .join(".config/systemd/user")
+            .join(format!("{needle}.service"));
+        unit.exists()
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+
+    fn site_with_local_omlx() -> Site {
+        let raw: YamlValue = serde_yaml_ng::from_str(
+            r#"
+version: 2
+gateway:
+  port: 4000
+  master_key: sk-test
+hosts:
+  local:
+    os: macos
+    memory_gb: 64
+    is_local: true
+    backend:
+      omlx:
+        control_url: "http://127.0.0.1:8000"
+        gateway_url: "http://127.0.0.1:8000/v1"
+models:
+  m:
+    memory_gb: 1
+    placements:
+      - host: local
+        backend: omlx
+        model_id: m
+routing:
+  tiers:
+    normal: [m]
+"#,
+        )
+        .unwrap();
+        Site::from_value("site.yaml", raw).unwrap()
+    }
+
+    #[test]
+    fn missing_autostart_is_a_failed_row_naming_the_engine() {
+        let rows = autostart_rows(&site_with_local_omlx(), &|_| false);
+        let row = rows
+            .iter()
+            .find(|r| r.name.contains("autostart"))
+            .expect("engine without autostart must produce a row");
+        assert!(!row.ok);
+        assert!(row.detail.contains("omlx"), "{row:?}");
+        assert!(row.detail.contains("reboot"), "{row:?}");
+    }
+
+    #[test]
+    fn installed_autostart_produces_no_row() {
+        let rows = autostart_rows(&site_with_local_omlx(), &|_| true);
+        assert!(
+            !rows.iter().any(|r| r.name.contains("autostart")),
+            "{rows:?}"
+        );
+    }
 }

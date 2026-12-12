@@ -308,3 +308,4 @@ fn skills_ship_install_and_prompt() {
     let p = write_prompt(dir.path().join("prompt.md")).unwrap();
     assert!(std::fs::read_to_string(p).unwrap().contains("cuttle"));
 }
+
