@@ -1830,6 +1830,12 @@ async fn state_flags_local_network_privacy_for_blocked_lan_backend() {
 async fn start_supervised_backends_launches_stopped_engine() {
     // Issue #38: cuttle up must start local supervised engines, not leave the
     // cluster half-up after a reboot.
+    // Isolate the proc records: without this, a real h-mtplx.json in the
+    // operator's ~/.cuttle/run makes the spawn path observe live-cluster
+    // state and the marker never appears.
+    let run_dir = TempDir::new().unwrap();
+    let _g = ENV_LOCK.lock().await;
+    std::env::set_var("CUTTLE_RUN_DIR", run_dir.path().join("run"));
     let dir = TempDir::new().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1871,10 +1877,16 @@ async fn start_supervised_backends_launches_stopped_engine() {
         "wait_ms": {"normal": 50},
     }));
     let started = ctl.start_supervised_backends().await;
-    assert!(
-        marker.exists(),
-        "stopped supervised engine must be launched; report: {started:?}"
-    );
+    // The spawn returns as soon as the child exists; the exec that creates
+    // the marker lands microseconds later. Bounded-wait instead of asserting
+    // immediately, or the test flakes under suite load.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() {
+        if std::time::Instant::now() > deadline {
+            panic!("stopped supervised engine must be launched; report: {started:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert!(
         started.iter().any(|s| s.contains("mtplx")),
         "report must name the started backend: {started:?}"
