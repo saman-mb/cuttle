@@ -2228,6 +2228,42 @@ enum Op {
     ForceUnload,
 }
 
+/// Best-effort `host=count` pairs from the router's live-stream telemetry so
+/// `cuttle model unload` can hand the controller the in-flight guard signal.
+/// Returns None when the router is unreachable or reports nothing live; the
+/// unload then proceeds without the guard, exactly as before.
+async fn router_inflight_query(router_port: u16) -> Option<String> {
+    let client = reqwest::Client::builder().no_proxy().build().ok()?;
+    let resp = client
+        .get(format!("http://127.0.0.1:{router_port}/telemetry"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = resp.json().await.ok()?;
+    let streams = v.get("active_streams")?.as_array()?;
+    let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for s in streams {
+        let Some(node) = s.get("node").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        if node.is_empty() || node == "unknown" {
+            continue;
+        }
+        *counts.entry(node).or_insert(0) += 1;
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    Some(
+        counts
+            .iter()
+            .map(|(host, n)| format!("{host}={n}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 async fn cmd_model_op(
     op: Op,
     name: &str,
@@ -2238,7 +2274,7 @@ async fn cmd_model_op(
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
         return 1;
     };
-    let (_, controller_port, _) = cluster_ports(Some(&cluster));
+    let (router_port, controller_port, _) = cluster_ports(Some(&cluster));
     let path = match op {
         Op::Ensure => {
             let mut q = format!(
@@ -2250,7 +2286,14 @@ async fn cmd_model_op(
             }
             q
         }
-        Op::Unload => format!("/unload?model={}", urlencoding::encode(name)),
+        Op::Unload => {
+            let mut q = format!("/unload?model={}", urlencoding::encode(name));
+            if let Some(inflight) = router_inflight_query(router_port).await {
+                q.push_str("&inflight=");
+                q.push_str(&urlencoding::encode(&inflight));
+            }
+            q
+        }
         Op::ForceUnload => format!("/unload?model={}&force=true", urlencoding::encode(name)),
     };
     let url = format!("http://127.0.0.1:{controller_port}{path}");

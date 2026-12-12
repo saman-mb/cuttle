@@ -184,6 +184,33 @@ fn host_memory_assessment(
     (true, headroom_bonus, None)
 }
 
+/// Free-memory signal for a non-oMLX (llama.cpp / llama-swap) placement.
+///
+/// The llama_swap adapter reports no engine memory figures, so the signal is
+/// assembled from existing plumbing: the host's declared `ceiling_gb` (or
+/// `memory_gb` fallback) is the ceiling, and OS vitals `mem_used_gb` is
+/// current usage. `None` means the figure is unknown — callers must keep the
+/// placement's previous score; unknown memory is never treated as zero.
+///
+/// Returns `(fits, free_gb, needed_gb, ceiling_gb)` where `needed_gb` is the
+/// model size plus the configured headroom.
+fn non_omlx_memory_signal(
+    host: &str,
+    host_ceilings: &HashMap<String, f64>,
+    node_vitals: &HashMap<String, NodeVitals>,
+    model_mem_gb: f64,
+    headroom_gb: f64,
+) -> Option<(bool, f64, f64, f64)> {
+    let ceiling_gb = *host_ceilings.get(host)?;
+    let used_gb = node_vitals.get(host)?.mem_used_gb?;
+    if ceiling_gb <= 0.0 || used_gb <= 0.0 {
+        return None;
+    }
+    let free_gb = (ceiling_gb - used_gb).max(0.0);
+    let needed_gb = model_mem_gb + headroom_gb;
+    Some((free_gb >= needed_gb, free_gb, needed_gb, ceiling_gb))
+}
+
 fn placement_load_penalty(active_requests: u64, placement: &Value) -> f64 {
     if active_requests == 0 {
         return 0.0;
@@ -267,6 +294,18 @@ fn inflight_busy_refusal(model: &str, host: &str, inflight: u64, op: &str) -> (u
             ),
         }),
     )
+}
+
+/// Attach the scored memory exclusions (#43) to an ensure response so a
+/// caller can tell an excluded placement from one that merely scored lower.
+/// No-op when nothing was excluded, keeping existing response shapes intact.
+fn with_exclusions(mut body: Value, excluded: &[Value]) -> Value {
+    if !excluded.is_empty() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("excluded".into(), json!(excluded));
+        }
+    }
+    body
 }
 
 fn is_supervised(placement: &Value) -> bool {
@@ -873,7 +912,21 @@ impl Controller {
             self.collect_all_vitals(&cfg, true).await
         };
 
-        let (ranked, errors) = self
+        // Host memory ceilings for non-oMLX scoring (#30): the declared
+        // ceiling_gb, falling back to memory_gb, per the host config.
+        let host_ceilings: HashMap<String, f64> = cfg
+            .hosts
+            .iter()
+            .filter_map(|(h, hv)| {
+                hv.get("ceiling_gb")
+                    .or_else(|| hv.get("memory_gb"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|&c| c > 0.0)
+                    .map(|c| (h.clone(), c))
+            })
+            .collect();
+
+        let (ranked, errors, excluded) = self
             .score_placements(
                 &controllable,
                 cfg.headroom_gb,
@@ -881,6 +934,7 @@ impl Controller {
                 &node_vitals,
                 cfg.max_host_memory_pct,
                 host_inflight,
+                &host_ceilings,
             )
             .await;
 
@@ -927,6 +981,9 @@ impl Controller {
                 if !errors.is_empty() {
                     detail.insert("errors".into(), json!(errors));
                 }
+                if !excluded.is_empty() {
+                    detail.insert("excluded".into(), json!(excluded));
+                }
                 return (409, Value::Object(detail));
             };
             // Inspect-only — never load.
@@ -942,13 +999,16 @@ impl Controller {
             };
             return (
                 200,
-                json!({
-                    "model": model,
-                    "backend": backend,
-                    "host": host,
-                    "status": status,
-                    "reason": reason,
-                }),
+                with_exclusions(
+                    json!({
+                        "model": model,
+                        "backend": backend,
+                        "host": host,
+                        "status": status,
+                        "reason": reason,
+                    }),
+                    &excluded,
+                ),
             );
         }
 
@@ -956,18 +1016,21 @@ impl Controller {
             if respect_host_cap && !errors.is_empty() {
                 return (
                     409,
-                    json!({
-                        "model": model,
-                        "status": "host_memory_cap",
-                        "errors": errors,
-                    }),
+                    with_exclusions(
+                        json!({
+                            "model": model,
+                            "status": "host_memory_cap",
+                            "errors": errors,
+                        }),
+                        &excluded,
+                    ),
                 );
             }
             // Pass 3: nothing fits anywhere — fall back to the first controllable
             // placement so its guard produces the refusal (with eviction semantics
             // preserved for the single-host case).
             return self
-                .pass3_fallback(&controllable, model, wait, &cfg, host_inflight)
+                .pass3_fallback(&controllable, model, wait, &cfg, host_inflight, &excluded)
                 .await;
         };
 
@@ -987,8 +1050,9 @@ impl Controller {
 
         if backend == "omlx" {
             // Status strings and JSON shape preserved (no reason field); it
-            // performs the load.
-            return self.ensure_omlx(winner_p, model_id, wait, cfg.headroom_gb).await;
+            // performs the load. Exclusion diagnostics are attached around it.
+            let (code, body) = self.ensure_omlx(winner_p, model_id, wait, cfg.headroom_gb).await;
+            return (code, with_exclusions(body, &excluded));
         }
 
         let loaded = self.winner_loaded(winner_p, model_id, winner_loaded_flag).await;
@@ -1000,13 +1064,16 @@ impl Controller {
         };
         (
             200,
-            json!({
-                "model": model,
-                "backend": backend,
-                "host": host,
-                "status": status,
-                "reason": reason,
-            }),
+            with_exclusions(
+                json!({
+                    "model": model,
+                    "backend": backend,
+                    "host": host,
+                    "status": status,
+                    "reason": reason,
+                }),
+                &excluded,
+            ),
         )
     }
 
@@ -1016,8 +1083,17 @@ impl Controller {
     /// it only wins when nothing else is a candidate, and ensure_omlx takes
     /// over); placements that would evict (used + size + headroom > ceiling)
     /// are excluded. Every other placement: one available() call; an
-    /// available-but-absent model scores the spread-first coarse value.
-    /// Error responses are collected for the check_only 409 path.
+    /// available-but-absent model scores the spread-first coarse value, plus a
+    /// headroom bonus against the host's declared ceiling when both the
+    /// ceiling and current usage are known (issue #30) — a placement that
+    /// cannot fit is excluded rather than scored.
+    ///
+    /// Error responses are collected for the check_only 409 path. The third
+    /// return value lists every placement dropped for a memory reason, each
+    /// with its own `reason` (`excluded_host_memory`, `excluded_eviction`,
+    /// `excluded_memory`) so callers can tell "excluded" from "scored lower"
+    /// (issue #43).
+    #[allow(clippy::too_many_arguments)]
     async fn score_placements<'a>(
         &self,
         controllable: &[&'a Value],
@@ -1026,9 +1102,11 @@ impl Controller {
         node_vitals: &HashMap<String, NodeVitals>,
         max_host_memory_pct: f64,
         host_inflight: &HashMap<String, u64>,
-    ) -> (Vec<(f64, &'a Value, Option<bool>)>, Vec<String>) {
+        host_ceilings: &HashMap<String, f64>,
+    ) -> (Vec<(f64, &'a Value, Option<bool>)>, Vec<String>, Vec<Value>) {
         let mut ranked = Vec::new();
         let mut errors = Vec::new();
+        let mut excluded: Vec<Value> = Vec::new();
         for p in controllable.iter().copied() {
             if is_supervised(p) {
                 continue;
@@ -1058,7 +1136,13 @@ impl Controller {
                 );
                 if !fits_host {
                     if let Some(msg) = host_err {
-                        errors.push(msg);
+                        errors.push(msg.clone());
+                        excluded.push(json!({
+                            "host": host,
+                            "backend": backend,
+                            "reason": "excluded_host_memory",
+                            "detail": msg,
+                        }));
                     }
                     continue;
                 }
@@ -1079,7 +1163,24 @@ impl Controller {
                 } else {
                     let needed = target.size_bytes + (headroom_gb * 1024_f64.powi(3)) as u64;
                     if act.used_bytes.saturating_add(needed) > ceiling {
-                        continue; // eviction risk — leave this host serving
+                        // Eviction risk — leave this host serving. Recorded
+                        // with its own reason so the exclusion is observable
+                        // (#43), not silently indistinguishable from a lower
+                        // score.
+                        let gb = |b: u64| ((b as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
+                        excluded.push(json!({
+                            "host": host,
+                            "backend": backend,
+                            "reason": "excluded_eviction",
+                            "detail": format!(
+                                "host '{host}': {} GB free under its {} GB ceiling; {} needs {} GB (model + headroom)",
+                                gb(ceiling.saturating_sub(act.used_bytes)),
+                                gb(ceiling),
+                                model_id,
+                                gb(needed)
+                            ),
+                        }));
+                        continue;
                     }
                     ceiling.saturating_sub(act.used_bytes) as f64
                 };
@@ -1119,7 +1220,13 @@ impl Controller {
             );
             if !fits_host {
                 if let Some(msg) = host_err {
-                    errors.push(msg);
+                    errors.push(msg.clone());
+                    excluded.push(json!({
+                        "host": host,
+                        "backend": backend,
+                        "reason": "excluded_host_memory",
+                        "detail": msg,
+                    }));
                 }
                 continue;
             }
@@ -1138,10 +1245,35 @@ impl Controller {
                 .unwrap_or(0);
             let from_router = host_inflight.get(host).copied().unwrap_or(0);
             let active_reqs = from_activity.max(from_models).max(from_router);
-            let score = unobservable_score(active_reqs, p, host_penalty);
+            let mut score = unobservable_score(active_reqs, p, host_penalty);
+            // Issue #30: llama.cpp/llama-swap placements score against the
+            // host's declared memory ceiling when both figures are known. The
+            // bonus uses the same per-GB unit as the OS-RAM headroom bonus and
+            // stays far below BUSY_REQUEST_PENALTY. Unknown figures leave the
+            // score untouched.
+            if let Some((fits, free_gb, needed_gb, ceiling_gb)) = non_omlx_memory_signal(
+                host,
+                host_ceilings,
+                node_vitals,
+                model_mem_gb,
+                headroom_gb,
+            ) {
+                if !fits {
+                    excluded.push(json!({
+                        "host": host,
+                        "backend": backend,
+                        "reason": "excluded_memory",
+                        "detail": format!(
+                            "host '{host}' has {free_gb:.1} GB free under its {ceiling_gb:.0} GB ceiling; {model_id} needs {needed_gb:.1} GB (model + headroom)"
+                        ),
+                    }));
+                    continue;
+                }
+                score += free_gb * 1_000_000_000.0;
+            }
             ranked.push((score, p, is_loaded));
         }
-        (ranked, errors)
+        (ranked, errors, excluded)
     }
 
     /// Resolve the winner's loaded flag: omlx keeps the models() read from the
@@ -1174,6 +1306,7 @@ impl Controller {
         wait: u64,
         cfg: &ControllerConfig,
         host_inflight: &HashMap<String, u64>,
+        excluded: &[Value],
     ) -> (u16, Value) {
         // Supervised placements are excluded from the scored loop, so the
         // first controllable placement is almost never one — find the first
@@ -1217,22 +1350,28 @@ impl Controller {
             }
             return (
                 409,
-                json!({
-                    "model": model,
-                    "backend": backend,
-                    "status": "unavailable",
-                    "error": format!("{backend} does not list model {model_id}"),
-                }),
+                with_exclusions(
+                    json!({
+                        "model": model,
+                        "backend": backend,
+                        "status": "unavailable",
+                        "error": format!("{backend} does not list model {model_id}"),
+                    }),
+                    excluded,
+                ),
             );
         }
 
         (
             409,
-            json!({
-                "model": model,
-                "status": "no_controllable_placement",
-                "error": "no backend can load this model",
-            }),
+            with_exclusions(
+                json!({
+                    "model": model,
+                    "status": "no_controllable_placement",
+                    "error": "no backend can load this model",
+                }),
+                excluded,
+            ),
         )
     }
 
@@ -2180,6 +2319,232 @@ fn evicted_bytes(models: &[BackendModel], evicted: &[String]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::any;
+    use axum::Router;
+
+    fn gib(n: u64) -> u64 {
+        n * 1024u64.pow(3)
+    }
+
+    async fn start_mock(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(l, app).await.unwrap();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Idle llama_swap host: model listed as available, nothing running.
+    fn llama_swap_mock() -> Router {
+        Router::new()
+            .route(
+                "/v1/models",
+                any(|| async { axum::Json(json!({"data": [{"id": "m"}]})) }),
+            )
+            .route("/running", any(|| async { axum::Json(json!({"running": []})) }))
+    }
+
+    /// Busy oMLX host: 100 GiB model loaded, 90 GiB used of a 95 GiB soft
+    /// ceiling — a load needing model + headroom can never fit (issue #43
+    /// eviction-exclusion fixture).
+    fn busy_omlx_mock() -> Router {
+        Router::new()
+            .route(
+                "/admin/api/models",
+                any(|| async {
+                    axum::Json(json!({"models": [
+                        {"id": "m", "loaded": true, "actual_size": gib(100)}
+                    ]}))
+                }),
+            )
+            .route(
+                "/admin/api/activity",
+                any(|| async {
+                    axum::Json(json!({"active_models": {
+                        "model_memory_used": gib(90),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }}))
+                }),
+            )
+    }
+
+    fn vitals(host: &str, used_gb: f64, total_gb: f64) -> HashMap<String, NodeVitals> {
+        HashMap::from([(
+            host.to_string(),
+            NodeVitals {
+                host: host.to_string(),
+                mem_used_gb: Some(used_gb),
+                mem_total_gb: Some(total_gb),
+                ..Default::default()
+            },
+        )])
+    }
+
+    // Issue #43: an eviction-excluded placement must be observable with its
+    // own reason, distinguishable from a placement that merely scored lower.
+    #[tokio::test]
+    async fn excluded_omlx_eviction_reports_distinct_reason() {
+        let omlx_base = start_mock(busy_omlx_mock()).await;
+        let swap_base = start_mock(llama_swap_mock()).await;
+        let ctl = Controller::new(json!({
+            "models": { "m": { "memory_gb": 100, "placements": [
+                {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+                {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": swap_base},
+            ]}},
+            "headroom_gb": 8,
+            "wait_ms": {"normal": 1000},
+        }));
+        let (code, body) = ctl.ensure("m", None, true).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["host"], "idle", "{body}");
+        let excluded = body["excluded"]
+            .as_array()
+            .expect("exclusion diagnostics must be reported in the response");
+        assert_eq!(excluded.len(), 1, "{excluded:?}");
+        assert_eq!(excluded[0]["reason"], "excluded_eviction", "{excluded:?}");
+        assert_eq!(excluded[0]["host"], "busy", "{excluded:?}");
+    }
+
+    // Issue #43: when every placement is excluded, the check_only 409 must
+    // carry the exclusion reasons, not an empty errors list.
+    #[tokio::test]
+    async fn check_only_409_reports_exclusions() {
+        let omlx_base = start_mock(busy_omlx_mock()).await;
+        let ctl = Controller::new(json!({
+            "models": { "m": { "memory_gb": 100, "placements": [
+                {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+            ]}},
+            "headroom_gb": 8,
+        }));
+        let (code, body) = ctl.ensure("m", None, true).await;
+        assert_eq!(code, 409, "{body}");
+        let excluded = body["excluded"]
+            .as_array()
+            .expect("409 must report why the placement was excluded");
+        assert_eq!(excluded[0]["reason"], "excluded_eviction", "{excluded:?}");
+    }
+
+    // Issue #30: with the host's declared ceiling and current OS usage known,
+    // a roomy llama_swap host must outscore an otherwise-identical
+    // low-headroom one.
+    #[tokio::test]
+    async fn low_headroom_llama_swap_host_scores_below_roomy_host() {
+        let tight_base = start_mock(llama_swap_mock()).await;
+        let roomy_base = start_mock(llama_swap_mock()).await;
+        let tight = json!({"host": "tight", "backend": "llama_swap", "model_id": "m", "control_url": tight_base});
+        let roomy = json!({"host": "roomy", "backend": "llama_swap", "model_id": "m", "control_url": roomy_base});
+        let controllable: Vec<&Value> = vec![&tight, &roomy];
+        let mut node_vitals = vitals("tight", 10.0, 64.0);
+        node_vitals.extend(vitals("roomy", 10.0, 64.0));
+        let ceilings: HashMap<String, f64> =
+            HashMap::from([("tight".to_string(), 40.0), ("roomy".to_string(), 128.0)]);
+        let ctl = Controller::new(json!({}));
+        let (ranked, _errors, excluded) = ctl
+            .score_placements(
+                &controllable,
+                5.0,
+                10.0,
+                &node_vitals,
+                85.0,
+                &HashMap::new(),
+                &ceilings,
+            )
+            .await;
+        assert!(excluded.is_empty(), "{excluded:?}");
+        assert_eq!(ranked.len(), 2);
+        let tight_score = ranked
+            .iter()
+            .find(|(_, p, _)| p["host"] == "tight")
+            .map(|(s, _, _)| *s)
+            .unwrap();
+        let roomy_score = ranked
+            .iter()
+            .find(|(_, p, _)| p["host"] == "roomy")
+            .map(|(s, _, _)| *s)
+            .unwrap();
+        assert!(
+            roomy_score > tight_score,
+            "roomy {roomy_score} must outrank tight {tight_score}"
+        );
+    }
+
+    // Issue #30: a llama_swap host whose ceiling leaves no room for the model
+    // + headroom is excluded with a distinct memory reason naming free GB.
+    #[tokio::test]
+    async fn llama_swap_host_without_room_is_excluded_with_memory_reason() {
+        let tight_base = start_mock(llama_swap_mock()).await;
+        let tight =
+            json!({"host": "tight", "backend": "llama_swap", "model_id": "m", "control_url": tight_base});
+        let controllable: Vec<&Value> = vec![&tight];
+        // ceiling 40, used 34 → 6 GB free < 10 GB model + 5 GB headroom.
+        let node_vitals = vitals("tight", 34.0, 64.0);
+        let ceilings: HashMap<String, f64> = HashMap::from([("tight".to_string(), 40.0)]);
+        let ctl = Controller::new(json!({}));
+        let (ranked, _errors, excluded) = ctl
+            .score_placements(
+                &controllable,
+                5.0,
+                10.0,
+                &node_vitals,
+                85.0,
+                &HashMap::new(),
+                &ceilings,
+            )
+            .await;
+        assert!(ranked.is_empty(), "{ranked:?}");
+        assert_eq!(excluded.len(), 1, "{excluded:?}");
+        assert_eq!(excluded[0]["reason"], "excluded_memory", "{excluded:?}");
+        let detail = excluded[0]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("6"), "detail must name free GB: {detail}");
+        assert!(detail.contains("15"), "detail must name needed GB: {detail}");
+    }
+
+    // Issue #30: a backend that reports no memory figure (no declared ceiling
+    // or no vitals usage) keeps its previous score — unknown is never zero.
+    #[tokio::test]
+    async fn unknown_memory_host_keeps_previous_score() {
+        let base = start_mock(llama_swap_mock()).await;
+        let p = json!({"host": "h", "backend": "llama_swap", "model_id": "m", "control_url": base});
+        let controllable: Vec<&Value> = vec![&p];
+        let ctl = Controller::new(json!({}));
+
+        // No ceilings, no vitals: the idle sentinel score stands.
+        let (ranked, _errors, excluded) = ctl
+            .score_placements(
+                &controllable,
+                5.0,
+                10.0,
+                &HashMap::new(),
+                85.0,
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .await;
+        assert!(excluded.is_empty(), "{excluded:?}");
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].0, IDLE_UNOBSERVABLE_SCORE);
+
+        // Ceiling declared but usage unknown: still unchanged, still ranked.
+        let ceilings: HashMap<String, f64> = HashMap::from([("h".to_string(), 64.0)]);
+        let (ranked2, _errors2, excluded2) = ctl
+            .score_placements(
+                &controllable,
+                5.0,
+                10.0,
+                &HashMap::new(),
+                85.0,
+                &HashMap::new(),
+                &ceilings,
+            )
+            .await;
+        assert!(excluded2.is_empty(), "{excluded2:?}");
+        assert_eq!(ranked2.len(), 1);
+        assert_eq!(ranked2[0].0, IDLE_UNOBSERVABLE_SCORE);
+    }
 
     // Ensure-path vitals collection must never shell out to SSH: with two
     // dead TEST-NET-1 hosts (192.0.2.0/24, guaranteed non-answering) the

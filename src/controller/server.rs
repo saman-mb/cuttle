@@ -52,6 +52,8 @@ struct EnsureQuery {
 struct UnloadQuery {
     model: Option<String>,
     force: Option<bool>,
+    /// `host=count` pairs, comma-separated, from the router's live streams.
+    inflight: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -145,7 +147,15 @@ async fn handle_unload(
         );
     };
     let force = q.force.unwrap_or(false);
-    let (code, payload) = state.controller.unload_with_options(&model, force).await;
+    let host_inflight = q
+        .inflight
+        .as_deref()
+        .map(crate::controller::runtime::parse_host_inflight)
+        .unwrap_or_default();
+    let (code, payload) = state
+        .controller
+        .unload_with_inflight(&model, force, &host_inflight)
+        .await;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(payload))
 }

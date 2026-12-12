@@ -53,6 +53,9 @@ pub struct RouterConfig {
     pub routing_hash: String,
     pub default_tier: String,
     pub wait_ms: HashMap<String, u64>,
+    /// Issue #16: total wait-and-retry budget (ms) for busy 409s from the
+    /// controller `/ensure` guard. 0 disables the retry (refuse immediately).
+    pub busy_retry_ms: u64,
     pub fail_open: bool,
     pub model_nodes: HashMap<String, String>,
     /// Declared context window per model. Absent means unknown — never reject.
@@ -223,6 +226,10 @@ impl RouterConfig {
             criteria,
             default_tier: val_str("default_tier"),
             wait_ms,
+            busy_retry_ms: v
+                .get("busy_retry_ms")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(1500),
             fail_open: v
                 .get("fail_open")
                 .and_then(|x| x.as_bool())
@@ -1074,6 +1081,12 @@ impl RouterService {
     /// names a model goes through the same controller `ensure` the auto path
     /// uses, so a second window cannot evict a serving model mid-stream.
     /// Returns the refusal response when the guard blocks the request.
+    ///
+    /// Issue #16: a busy 409 (stream draining) is transient — the guard
+    /// waits it out within `cfg.busy_retry_ms` (default 1500; 0 disables)
+    /// instead of refusing outright. Non-busy refusals and other 4xx/5xx are
+    /// returned unchanged. The `cfg` snapshot is owned by the caller, so no
+    /// config lock is held across the retry sleeps (issue #82 pattern).
     async fn guard_explicit(
         &self,
         cfg: &RouterConfig,
@@ -1095,58 +1108,79 @@ impl RouterService {
         let url = format!("{}/ensure", cfg.controller_url);
         let wait_str = wait.to_string();
         let inflight = Self::host_inflight_query(&self.telemetry);
-        let mut req = self.api_client.post(&url).query(&[
-            ("model", model),
-            ("wait_ms", &wait_str),
-        ]);
-        if let Some(inflight) = inflight.as_deref() {
-            req = req.query(&[("inflight", inflight)]);
-        }
-        let resp = req
-            .timeout(Duration::from_secs_f64(timeout_s))
-            .send()
-            .await;
-        self.counters.lock().unwrap().preflight_ensure += 1;
+        let build_req = || {
+            let mut req = self.api_client.post(&url).query(&[
+                ("model", model),
+                ("wait_ms", &wait_str),
+            ]);
+            if let Some(inflight) = inflight.as_deref() {
+                req = req.query(&[("inflight", inflight)]);
+            }
+            req.timeout(Duration::from_secs_f64(timeout_s))
+        };
         let host_of = |payload: &Value| {
             payload
                 .get("host")
                 .and_then(|h| h.as_str())
                 .map(ToString::to_string)
         };
-        match resp {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => {
-                let payload = r.json::<Value>().await.unwrap_or(Value::Null);
-                Ok(host_of(&payload))
-            }
-            // Still loading on another placement: the forward waits it out.
-            Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
-                let payload = r.json::<Value>().await.unwrap_or(Value::Null);
-                Ok(host_of(&payload))
-            }
-            Ok(r) => {
-                let status = r.status();
-                let payload = r.json::<Value>().await.unwrap_or_else(|_| {
-                    json!({ "error": { "message": format!("controller refused {model}") } })
-                });
-                Err((
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::CONFLICT),
-                    Json(payload),
-                )
-                    .into_response())
-            }
-            Err(_) if cfg.fail_open => Ok(None),
-            Err(_) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": {
-                        "message": format!(
-                            "controller unreachable; cannot verify {model} fits memory"
-                        ),
-                        "type": "guard_unreachable",
-                    }
-                })),
+        let refuse = |status: reqwest::StatusCode, payload: Value| {
+            Err((
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::CONFLICT),
+                Json(payload),
             )
-                .into_response()),
+                .into_response())
+        };
+
+        let retry_interval = Duration::from_millis(150);
+        let mut budget_left = Duration::from_millis(cfg.busy_retry_ms);
+        loop {
+            let resp = build_req().send().await;
+            self.counters.lock().unwrap().preflight_ensure += 1;
+            match resp {
+                Ok(r) if r.status() == reqwest::StatusCode::OK => {
+                    let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                    return Ok(host_of(&payload));
+                }
+                // Still loading on another placement: the forward waits it out.
+                Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
+                    let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                    return Ok(host_of(&payload));
+                }
+                Ok(r) if r.status() == reqwest::StatusCode::CONFLICT && budget_left > Duration::ZERO => {
+                    let status = r.status();
+                    let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                    if ensure_refusal_is_busy(&payload) {
+                        let nap = retry_interval.min(budget_left);
+                        budget_left -= nap;
+                        tokio::time::sleep(nap).await;
+                        continue;
+                    }
+                    return refuse(status, payload);
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let payload = r.json::<Value>().await.unwrap_or_else(|_| {
+                        json!({ "error": { "message": format!("controller refused {model}") } })
+                    });
+                    return refuse(status, payload);
+                }
+                Err(_) if cfg.fail_open => return Ok(None),
+                Err(_) => {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": {
+                                "message": format!(
+                                    "controller unreachable; cannot verify {model} fits memory"
+                                ),
+                                "type": "guard_unreachable",
+                            }
+                        })),
+                    )
+                        .into_response())
+                }
+            }
         }
     }
 
@@ -1396,6 +1430,29 @@ impl RouterService {
             "tiers": cfg.tier_order,
         })
     }
+}
+
+/// Issue #16: distinguishes a transient-busy 409 from the controller from a
+/// permanent refusal. Busy refusals carry `status: "busy"`, an `error` string
+/// starting with "busy" (oMLX solo-model / cannot-evict), or a non-empty
+/// `busy_models` list. Permanent 409s (`insufficient memory`,
+/// `no_controllable_placement`, `unavailable`, `host_memory_cap`) never clear
+/// by waiting and must not be retried.
+fn ensure_refusal_is_busy(payload: &Value) -> bool {
+    if payload.get("status").and_then(|v| v.as_str()) == Some("busy") {
+        return true;
+    }
+    if payload
+        .get("error")
+        .and_then(|v| v.as_str())
+        .is_some_and(|e| e.starts_with("busy"))
+    {
+        return true;
+    }
+    payload
+        .get("busy_models")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
 }
 
 /// Ordered model candidates for a tier: the tier's own members first, then
@@ -2340,7 +2397,10 @@ async fn handle_model_request(
             }
         }
         let (pinned, actual_host) = {
-            let cfg = st.router.config.read().await;
+            // Clone and drop the config guard before awaiting the controller:
+            // the guard may sleep through busy-retry budget (issue #16) and
+            // must not hold the lock across that wait (issue #82).
+            let cfg = st.router.config.read().await.clone();
             match st.router.guard_explicit(&cfg, &model).await {
                 Ok(host) => {
                     let pinned = RouterService::pinned_name(&cfg, &model, host.as_deref());
@@ -2580,4 +2640,235 @@ pub async fn run_router(
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod busy_retry_tests {
+    //! Issue #16: bounded wait-and-retry on busy 409s from the controller
+    //! `/ensure` guard, instead of refusing the explicit request outright.
+    use super::*;
+    use axum::{routing::post, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn guard_cfg(controller_url: &str, busy_retry_ms: Option<u64>) -> Value {
+        let mut v = json!({
+            "controller_url": controller_url,
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+            "wait_ms": {"normal": 6000},
+        });
+        if let Some(b) = busy_retry_ms {
+            v["busy_retry_ms"] = json!(b);
+        }
+        v
+    }
+
+    /// Mock `/ensure` whose responses are decided by the call count:
+    /// the first `busy_until` calls answer with the oMLX solo-busy 409,
+    /// anything else answers 200 loaded on host "studio".
+    async fn mock_controller(busy_until: usize) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let calls = calls.clone();
+            Router::new().route(
+                "/ensure",
+                post(move || {
+                    let calls = calls.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n < busy_until {
+                            (
+                                StatusCode::CONFLICT,
+                                Json(json!({
+                                    "model": "mid",
+                                    "backend": "omlx",
+                                    "error": "busy: solo model requires all memory; other models have active requests",
+                                    "busy_models": ["glm-5.3"],
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({"status": "loaded", "host": "studio"})),
+                            )
+                        }
+                    }
+                }),
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}"), calls)
+    }
+
+    async fn mock_controller_fixed(status: u16, payload: Value) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let calls = calls.clone();
+            Router::new().route(
+                "/ensure",
+                post(move || {
+                    let calls = calls.clone();
+                    let payload = payload.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(payload),
+                        )
+                    }
+                }),
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}"), calls)
+    }
+
+    fn service(cfg: Value) -> RouterService {
+        RouterService::with_options(cfg, "http://127.0.0.1:1", 0, Arc::new(TelemetryStore::new_default()), None)
+    }
+
+    fn busy_payload() -> Value {
+        json!({
+            "model": "mid",
+            "backend": "omlx",
+            "error": "busy: solo model requires all memory; other models have active requests",
+            "busy_models": ["glm-5.3"],
+        })
+    }
+
+    #[tokio::test]
+    async fn busy_409_is_retried_and_eventually_succeeds() {
+        let (url, calls) = mock_controller(2).await;
+        let cfg_value = guard_cfg(&url, Some(1500));
+        let router = service(cfg_value.clone());
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let start = Instant::now();
+        let result = router.guard_explicit(&cfg, "mid").await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(&result, Ok(host) if host.as_deref() == Some("studio")),
+            "second explicit request must wait out the busy stream, got {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "ensure asked once, retried twice");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "retry must land inside the budget, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_budget_refuses_immediately_without_retrying() {
+        let (url, calls) = mock_controller(usize::MAX).await;
+        let cfg_value = guard_cfg(&url, Some(0));
+        let router = service(cfg_value.clone());
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let start = Instant::now();
+        let result = router.guard_explicit(&cfg, "mid").await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err(), "budget 0 is the documented escape hatch: refuse now");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry when budget is 0");
+        assert!(elapsed < Duration::from_millis(500), "refusal must be immediate, took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn still_busy_after_budget_returns_the_409() {
+        let (url, calls) = mock_controller(usize::MAX).await;
+        let cfg_value = guard_cfg(&url, Some(450));
+        let router = service(cfg_value.clone());
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let start = Instant::now();
+        let result = router.guard_explicit(&cfg, "mid").await;
+        let elapsed = start.elapsed();
+
+        let refusal = result.expect_err("a permanently busy slot must refuse");
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        assert!(calls.load(Ordering::SeqCst) > 1, "busy 409 must be retried");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "retry must stop at the budget, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_busy_4xx_is_never_retried() {
+        let (url, calls) = mock_controller_fixed(
+            400,
+            json!({"error": {"message": "malformed ensure request"}}),
+        )
+        .await;
+        let cfg_value = guard_cfg(&url, Some(1500));
+        let router = service(cfg_value.clone());
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let result = router.guard_explicit(&cfg, "mid").await;
+        let refusal = result.expect_err("400 must surface unchanged");
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "non-busy 4xx is never retried");
+    }
+
+    #[tokio::test]
+    async fn permanent_409_is_never_retried() {
+        // "insufficient memory" is a real refusal: waiting cannot free memory.
+        let (url, calls) = mock_controller_fixed(
+            409,
+            json!({
+                "model": "mid",
+                "backend": "omlx",
+                "error": "insufficient memory: mid needs 30 GB with headroom, 12 GB free on the engine's soft limit",
+                "free_gb": 12.0,
+                "needed_gb": 30.0,
+            }),
+        )
+        .await;
+        let cfg_value = guard_cfg(&url, Some(1500));
+        let router = service(cfg_value.clone());
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let refusal = router
+            .guard_explicit(&cfg, "mid")
+            .await
+            .expect_err("memory refusals must surface");
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "permanent 409 is never retried");
+    }
+
+    #[test]
+    fn busy_detection_separates_transient_from_permanent_409s() {
+        assert!(ensure_refusal_is_busy(&json!({
+            "model": "mid", "host": "studio", "status": "busy",
+            "error": "busy: 2 in-flight router stream(s) on host 'studio'; refusing to swap",
+        })));
+        assert!(ensure_refusal_is_busy(&busy_payload()));
+        assert!(!ensure_refusal_is_busy(&json!({
+            "model": "mid", "status": "unavailable",
+            "error": "omlx does not list model glm-5.3",
+        })));
+        assert!(!ensure_refusal_is_busy(&json!({
+            "model": "mid", "status": "no_controllable_placement",
+            "error": "no backend can load this model",
+        })));
+        assert!(!ensure_refusal_is_busy(&json!({
+            "model": "mid", "status": "host_memory_cap", "errors": ["cap"],
+        })));
+        assert!(!ensure_refusal_is_busy(&json!({
+            "model": "mid", "backend": "omlx",
+            "error": "insufficient memory: mid needs 30 GB with headroom",
+        })));
+        assert!(!ensure_refusal_is_busy(&Value::Null));
+    }
 }

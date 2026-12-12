@@ -484,6 +484,10 @@ async fn explicit_model_goes_through_the_memory_guard() {
 
     let mut cfg = router_config_fixture("", "");
     cfg["controller_url"] = json!(format!("http://127.0.0.1:{cport}"));
+    // This test pins the refusal-surfacing contract: with busy_retry_ms off,
+    // a busy guard refusal must reach the caller as 409 (the queueing
+    // behaviour itself is covered by router::server::busy_retry_tests).
+    cfg["busy_retry_ms"] = json!(0);
 
     let _g = ENV_LOCK.lock().await;
     std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
