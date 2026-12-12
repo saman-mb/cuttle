@@ -8,8 +8,8 @@ use std::time::Duration;
 use crate::agent::NodeEnrollment;
 use crate::controller::runtime::{Controller, ControllerConfig};
 use crate::daemon::{ChildStatus, Daemon};
-use crate::render::render_controller;
-use crate::schema::load_site;
+use crate::render::{host_is_local, gateway_local_only, render_controller};
+use crate::schema::{load_site, Site};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostSummary {
@@ -44,6 +44,64 @@ pub struct StatusSource {
     pub via: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DecisioningStatus {
+    /// Configured classifier model; empty when no decisioning block exists.
+    pub model: String,
+    /// `"structured"` when the router runs the classifier, `"heuristic"` when
+    /// unset or degraded — an off-box classifier under local-only is rejected
+    /// by the router, matching the doctor "local-only decisioning" row.
+    pub method: String,
+    /// Runtime health requires a live router probe at :4000, which status does
+    /// not collect; null until a follow-up wires it.
+    pub healthy: Option<bool>,
+}
+
+impl Default for DecisioningStatus {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            method: "heuristic".to_string(),
+            healthy: None,
+        }
+    }
+}
+
+/// Site-config policy state for the status JSON (#93): local-only detection
+/// reuses `render::gateway_local_only` — the same definition the render and
+/// doctor paths use — so status never carries its own second definition.
+fn policy_from_site(site: &Site) -> (bool, DecisioningStatus) {
+    let local_only = gateway_local_only(site);
+    let dec_field = |key: &str| {
+        site.get("decisioning")
+            .and_then(|d| d.get(serde_yaml_ng::Value::from(key)))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let model = dec_field("model");
+    let base_url = dec_field("base_url");
+    // Unset decisioning, or a public-cloud classifier under local-only, both
+    // end up on the router's heuristic path.
+    let method = if model.is_empty()
+        || base_url.is_empty()
+        || (local_only && !host_is_local(&base_url))
+    {
+        "heuristic"
+    } else {
+        "structured"
+    };
+    (
+        local_only,
+        DecisioningStatus {
+            model,
+            method: method.to_string(),
+            healthy: None,
+        },
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub cluster: String,
@@ -57,6 +115,12 @@ pub struct StatusSnapshot {
     pub hosts: Vec<HostSummary>,
     #[serde(default)]
     pub controller: Option<Value>,
+    /// Local-only mode as declared in the coordinator's site config (#93).
+    #[serde(default)]
+    pub local_only: bool,
+    /// Decisioning model/method as declared in the coordinator's site config (#93).
+    #[serde(default)]
+    pub decisioning: DecisioningStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<StatusSource>,
 }
@@ -245,7 +309,7 @@ pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSna
     let state = daemon.status();
     let children: BTreeMap<String, ChildStatus> = state.children.into_iter().collect();
 
-    let (cluster_name, site_hosts) = match load_site(cluster) {
+    let (cluster_name, site_hosts, policy) = match load_site(cluster) {
         Ok(site) => {
             let cname = site
                 .raw
@@ -255,9 +319,10 @@ pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSna
             let hosts = render_controller(&site)
                 .ok()
                 .and_then(|v| v.get("hosts").and_then(|h| h.as_object()).cloned());
-            (cname, hosts)
+            let policy = policy_from_site(&site);
+            (cname, hosts, policy)
         }
-        Err(_) => (None, None),
+        Err(_) => (None, None, (false, DecisioningStatus::default())),
     };
 
     let coordinator = site_hosts
@@ -273,6 +338,8 @@ pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSna
         children,
         hosts,
         controller: ctl_state,
+        local_only: policy.0,
+        decisioning: policy.1,
         source: Some(StatusSource {
             mode: "local".to_string(),
             coordinator: Some(coordinator),
@@ -289,6 +356,11 @@ pub async fn build_controller_status(
 ) -> StatusSnapshot {
     let ctl_state = controller.state().await;
     let cfg = controller.config_snapshot().await;
+    let site = site_path.and_then(|p| load_site(p).ok());
+    let (local_only, decisioning) = site
+        .as_ref()
+        .map(policy_from_site)
+        .unwrap_or((false, DecisioningStatus::default()));
 
     let cluster_name = cfg
         .raw
@@ -296,10 +368,8 @@ pub async fn build_controller_status(
         .and_then(|v| v.as_str())
         .map(ToString::to_string)
         .or_else(|| {
-            site_path.and_then(|p| {
-                load_site(p)
-                    .ok()
-                    .and_then(|s| s.raw.get("name").and_then(|v| v.as_str()).map(ToString::to_string))
+            site.as_ref().and_then(|s| {
+                s.raw.get("name").and_then(|v| v.as_str()).map(ToString::to_string)
             })
         });
 
@@ -332,6 +402,8 @@ pub async fn build_controller_status(
         children,
         hosts,
         controller: Some(ctl_state),
+        local_only,
+        decisioning,
         source: None,
     }
 }
@@ -414,6 +486,8 @@ pub async fn fetch_coordinator_status(
             children: BTreeMap::new(),
             hosts,
             controller: Some(ctl_state),
+            local_only: false,
+            decisioning: DecisioningStatus::default(),
             source: Some(StatusSource {
                 mode: "remote".to_string(),
                 coordinator: None,
@@ -698,6 +772,11 @@ pub fn render_status_json(snapshot: &StatusSnapshot) -> Value {
     out.insert(
         "controller".into(),
         snapshot.controller.clone().unwrap_or(Value::Null),
+    );
+    out.insert("local_only".into(), json!(snapshot.local_only));
+    out.insert(
+        "decisioning".into(),
+        serde_json::to_value(&snapshot.decisioning).unwrap_or(Value::Null),
     );
     Value::Object(out)
 }

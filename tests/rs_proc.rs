@@ -234,3 +234,53 @@ fn spawn_records_post_exec_cmdline_and_log() {
     let log = std::fs::read_to_string(dir.path().join("run/t-echo.log")).unwrap();
     assert!(log.contains("hello-from-child"));
 }
+
+/// Issue #81: a child log grown past CUTTLE_LOG_CAP_MB is truncated to its
+/// tail half at spawn — capped, tail preserved, no log deleted.
+#[test]
+fn spawn_rotates_child_log_past_cap() {
+    let (_g, dir) = setup_run_dir();
+    std::env::set_var("CUTTLE_LOG_CAP_MB", "1");
+    let run = dir.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let log = run.join("t-cap.log");
+    let mut grown = vec![b'a'; 1_500_000];
+    grown.extend_from_slice(b"TAIL-MARKER\n");
+    std::fs::write(&log, grown).unwrap();
+
+    proc::spawn("t-cap", &["sleep".into(), "30".into()], None).unwrap();
+    let capped_len = std::fs::metadata(&log).unwrap().len();
+    assert!(
+        capped_len <= 1_024 * 1_024,
+        "log still {capped_len} bytes after spawn"
+    );
+    assert!(
+        std::fs::read_to_string(&log).unwrap().ends_with("TAIL-MARKER\n"),
+        "rotation must preserve the tail"
+    );
+    std::env::remove_var("CUTTLE_LOG_CAP_MB");
+    assert!(proc::stop("t-cap", Duration::from_secs(5)));
+}
+
+/// Issue #81: the daemon/TUI health poll (owned/running) is the periodic
+/// touch — a log that grew past the cap while the child runs gets capped.
+#[test]
+fn owned_caps_oversized_child_log() {
+    let (_g, dir) = setup_run_dir();
+    std::env::set_var("CUTTLE_LOG_CAP_MB", "1");
+    proc::spawn("t-cap2", &["sleep".into(), "30".into()], None).unwrap();
+    let log = dir.path().join("run/t-cap2.log");
+    let mut grown = vec![b'b'; 1_500_000];
+    grown.extend_from_slice(b"TAIL-MARKER\n");
+    std::fs::write(&log, grown).unwrap();
+
+    assert!(proc::owned("t-cap2"));
+    let capped_len = std::fs::metadata(&log).unwrap().len();
+    assert!(
+        capped_len <= 1_024 * 1_024,
+        "log still {capped_len} bytes after owned() touch"
+    );
+    assert!(std::fs::read_to_string(&log).unwrap().ends_with("TAIL-MARKER\n"));
+    std::env::remove_var("CUTTLE_LOG_CAP_MB");
+    assert!(proc::stop("t-cap2", Duration::from_secs(5)));
+}

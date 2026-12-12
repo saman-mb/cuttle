@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -958,14 +959,71 @@ fn resolve_stats_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".cuttle").join("stats.json"))
 }
 
-fn write_atomic(path: &PathBuf, data: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &PathBuf, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // Issue #81: a unique tmp name per call — pid + nanos + a per-process
+    // counter. The old fixed `with_extension("json.tmp")` made two concurrent
+    // flushers share one tmp path, so one could rename a file the other was
+    // still filling (torn stats) or rename a tmp already consumed (ENOENT).
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cuttle".to_string());
+    let tmp = path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!(".{stem}.tmp.{}.{}.{}", std::process::id(), nanos, seq));
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Issue #81: size cap for append-only cuttle logs (child logs, decision
+/// log). Override with CUTTLE_LOG_CAP_MB; default 50 MB.
+pub fn log_cap_bytes() -> u64 {
+    const DEFAULT_MB: u64 = 50;
+    std::env::var("CUTTLE_LOG_CAP_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| *mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MB * 1024 * 1024)
+}
+
+/// Issue #81: size-capped rotation for append-only logs opened fresh per
+/// write (the decision log written by `Router::log_decision_with_reason`).
+/// Over `cap_bytes`, `path` is renamed to `{path}.1`, replacing any previous
+/// generation — retention is the live file plus one rotated generation, so
+/// at most 2×cap bytes. Rename keeps whole JSON lines (unlike in-place
+/// truncation) and is safe here because no long-lived fd outlives a write.
+/// Returns true when a rotation happened; a file already renamed by a
+/// concurrent rotator (NotFound) reports false, not an error.
+pub fn rotate_log_if_over_cap(path: &Path, cap_bytes: u64) -> std::io::Result<bool> {
+    let len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if len <= cap_bytes {
+        return Ok(false);
+    }
+    let Some(stem) = path.file_name() else {
+        return Ok(false);
+    };
+    let rotated = path.with_file_name(format!("{}.1", stem.to_string_lossy()));
+    match std::fs::rename(path, &rotated) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn now_ts() -> f64 {
@@ -1006,4 +1064,100 @@ fn percentile(samples: &[f64], p: f64) -> Option<f64> {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
     sorted.get(idx).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{log_cap_bytes, rotate_log_if_over_cap, write_atomic};
+    use std::sync::{Arc, Barrier};
+
+    /// Issue #81: concurrent flushers must never share a tmp path. N writers
+    /// race on one target; every write must succeed and the final file must
+    /// be byte-exact one writer's payload — never torn.
+    #[test]
+    fn write_atomic_concurrent_writers_never_torn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("stats.json");
+        let writers = 32;
+        let payloads: Vec<Vec<u8>> = (0..writers)
+            .map(|i| {
+                let mut v = format!("{{\"writer\":{i}}}").into_bytes();
+                v.resize(8 * 1024, b'x');
+                v
+            })
+            .collect();
+        let barrier = Arc::new(Barrier::new(writers));
+        let handles: Vec<_> = payloads
+            .iter()
+            .map(|payload| {
+                let path = path.clone();
+                let payload = payload.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    write_atomic(&path, &payload)
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let final_bytes = std::fs::read(&path).unwrap();
+        assert!(
+            payloads.contains(&final_bytes),
+            "final file ({} bytes) matches no writer's payload — torn write",
+            final_bytes.len()
+        );
+        let mut leftovers = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.contains(".tmp") {
+                leftovers.push(name);
+            }
+        }
+        assert!(leftovers.is_empty(), "tmp files left behind: {leftovers:?}");
+    }
+
+    /// Issue #81: an append-only log over the cap rotates to a single `.1`
+    /// generation keeping every byte; one under the cap is untouched, and a
+    /// second rotation replaces the prior generation instead of piling up.
+    #[test]
+    fn rotate_log_if_over_cap_keeps_one_generation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("decisions.jsonl");
+
+        std::fs::write(&path, vec![b'a'; 300]).unwrap();
+        assert!(!rotate_log_if_over_cap(&path, 1024).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap().len(), 300);
+        assert!(!dir.path().join("decisions.jsonl.1").exists());
+
+        assert!(rotate_log_if_over_cap(&path, 100).unwrap());
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("decisions.jsonl.1")).unwrap(),
+            vec![b'a'; 300]
+        );
+
+        std::fs::write(&path, vec![b'b'; 200]).unwrap();
+        assert!(rotate_log_if_over_cap(&path, 100).unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join("decisions.jsonl.1")).unwrap(),
+            vec![b'b'; 200]
+        );
+
+        // A missing file is a no-op, not an error (a concurrent rotator that
+        // already renamed the file reports the same way).
+        assert!(!rotate_log_if_over_cap(&path, 100).unwrap());
+    }
+
+    #[test]
+    fn log_cap_bytes_defaults_to_50mb_and_reads_env_override() {
+        std::env::remove_var("CUTTLE_LOG_CAP_MB");
+        assert_eq!(log_cap_bytes(), 50 * 1024 * 1024);
+        std::env::set_var("CUTTLE_LOG_CAP_MB", "2");
+        assert_eq!(log_cap_bytes(), 2 * 1024 * 1024);
+        std::env::set_var("CUTTLE_LOG_CAP_MB", "not-a-number");
+        assert_eq!(log_cap_bytes(), 50 * 1024 * 1024);
+        std::env::remove_var("CUTTLE_LOG_CAP_MB");
+    }
 }

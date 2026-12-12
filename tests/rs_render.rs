@@ -317,6 +317,120 @@ fn local_only_keeps_loopback_callbacks_and_drops_remote_ones() {
     let _ = site;
 }
 
+/// Minimal one-host cluster with a gateway `litellm_settings` block, written
+/// into a temp dir so a sibling `.env` can supply LANGFUSE_HOST.
+fn callbacks_cluster_yaml(litellm_settings: &str, local_only: bool) -> String {
+    let local_line = if local_only { "\n  local_only: true" } else { "" };
+    format!(
+        r#"version: 2
+name: callback-test
+gateway:
+  port: 4000{local_line}
+  litellm_settings:
+{litellm_settings}hosts:
+  alpha:
+    os: linux
+    memory_gb: 64
+    backend:
+      omlx:
+        gateway_url: "http://10.0.0.1:8000/v1"
+        control_url: "http://10.0.0.1:8000"
+models:
+  alpha-model:
+    memory_gb: 8
+    placements:
+      - host: alpha
+        backend: omlx
+        model_id: alpha-model
+routing:
+  tiers: {{normal: [alpha-model]}}
+  fallbacks: {{}}
+  policy: {{default_tier: normal}}
+"#
+    )
+}
+
+fn render_from_temp_cluster(dir: &TempDir, cluster: &str, langfuse_host: Option<&str>) -> serde_json::Value {
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster).unwrap();
+    match langfuse_host {
+        Some(host) => std::fs::write(dir.path().join(".env"), format!("LANGFUSE_HOST={host}\n")).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(dir.path().join(".env"));
+        }
+    }
+    let site = load_and_validate(&path).unwrap();
+    render_litellm(&site).unwrap()
+}
+
+/// #39: litellm only emits ERROR observations for failed calls when
+/// failure_callback is registered. A site that declares only
+/// success_callback: [langfuse] must still render failure_callback, so the
+/// 2026-12-07-style engine-down 500s reach Langfuse.
+#[test]
+fn langfuse_site_gains_failure_callback_beside_success() {
+    let dir = TempDir::new().unwrap();
+    let cfg = render_from_temp_cluster(
+        &dir,
+        &callbacks_cluster_yaml("    success_callback:\n    - langfuse\n", false),
+        // Off-box host is fine when the site is not local-only: the strip
+        // gate is the local-only promise, not callback presence.
+        Some("https://cloud.langfuse.com"),
+    );
+    let ls = &cfg["litellm_settings"];
+    assert!(
+        ls["success_callback"].as_array().unwrap()
+            .iter().any(|v| v.as_str() == Some("langfuse")),
+        "{ls}"
+    );
+    let failure = ls["failure_callback"]
+        .as_array()
+        .unwrap_or_else(|| panic!("failure_callback must be registered for failed calls: {ls}"));
+    assert!(failure.iter().any(|v| v.as_str() == Some("langfuse")), "{ls}");
+}
+
+/// #39 privacy gate unchanged: local-only with a hosted (or absent)
+/// LANGFUSE_HOST strips BOTH callbacks even when the site declares them.
+#[test]
+fn local_only_strips_both_declared_callbacks_for_remote_host() {
+    let dir = TempDir::new().unwrap();
+    let cfg = render_from_temp_cluster(
+        &dir,
+        &callbacks_cluster_yaml(
+            "    success_callback:\n    - langfuse\n    failure_callback:\n    - langfuse\n",
+            true,
+        ),
+        Some("https://cloud.langfuse.com"),
+    );
+    let ls = &cfg["litellm_settings"];
+    assert!(ls.get("success_callback").is_none(), "{}", ls);
+    assert!(ls.get("failure_callback").is_none(), "{}", ls);
+}
+
+/// The LANGFUSE_HOST override (sibling .env, loopback) keeps both callbacks
+/// under local-only: a failed call stays visible without breaking the
+/// local-only promise.
+#[test]
+fn local_only_loopback_env_keeps_both_callbacks() {
+    let dir = TempDir::new().unwrap();
+    let cfg = render_from_temp_cluster(
+        &dir,
+        &callbacks_cluster_yaml("    success_callback:\n    - langfuse\n", true),
+        Some("http://127.0.0.1:3000"),
+    );
+    let ls = &cfg["litellm_settings"];
+    assert!(
+        ls["success_callback"].as_array().unwrap()
+            .iter().any(|v| v.as_str() == Some("langfuse")),
+        "{ls}"
+    );
+    assert!(
+        ls["failure_callback"].as_array().unwrap()
+            .iter().any(|v| v.as_str() == Some("langfuse")),
+        "{ls}"
+    );
+}
+
 #[test]
 fn multi_host_model_gets_a_pinnable_alias_per_host() {
     // Two placements for one model must not collapse into two deployments with

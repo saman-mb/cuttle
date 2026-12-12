@@ -266,7 +266,7 @@ pub fn callbacks_allowed_with_host(langfuse_host: Option<&str>) -> bool {
     }
 }
 
-fn gateway_local_only(site: &Site) -> bool {
+pub fn gateway_local_only(site: &Site) -> bool {
     site.gateway_map()
         .and_then(|g| g.get(YamlValue::from("local_only")))
         .and_then(|v| v.as_bool())
@@ -372,6 +372,12 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         .map(yaml_to_json)
         .filter(|v| !v.is_null())
         .unwrap_or_else(|| {
+            // Observability blind spot (#39): a request that dies in the
+            // router before forwarding (guard refusal, cloud block, gateway
+            // down) never reaches litellm, so no rendered config here can
+            // make it appear in Langfuse. Making it visible requires a
+            // pre-forward logging hook in the router itself
+            // (src/router/server.rs) — not expressible in this output.
             json!({
                 "routing_strategy": "least-busy",
                 // A cold model load takes minutes; retrying it doubles the
@@ -400,6 +406,8 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         // cloud — the opposite of what local-only promises.
         litellm_settings.remove("success_callback");
         litellm_settings.remove("failure_callback");
+    } else {
+        ensure_langfuse_callbacks(&mut litellm_settings);
     }
 
     let local_only = gateway_local_only(site);
@@ -469,6 +477,45 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         "router_settings": router_settings,
         "litellm_settings": JsonValue::Object(litellm_settings),
     }))
+}
+
+fn callback_mentions_langfuse(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Array(items) => items.iter().any(|i| i.as_str() == Some("langfuse")),
+        JsonValue::String(s) => s.split(',').any(|c| c.trim() == "langfuse"),
+        _ => false,
+    }
+}
+
+/// litellm only records a failed call when failure_callback is registered:
+/// a site declaring just `success_callback: [langfuse]` renders 500s (engine
+/// down, connection refused) with zero Langfuse ERROR observations (#39).
+/// When the site uses langfuse callbacks and the local-only strip gate has
+/// not fired, both success_callback and failure_callback must name langfuse.
+/// Sites that never opted into langfuse callbacks are left untouched.
+fn ensure_langfuse_callbacks(litellm_settings: &mut Map<String, JsonValue>) {
+    if !["success_callback", "failure_callback"]
+        .iter()
+        .any(|k| litellm_settings.get(*k).is_some_and(callback_mentions_langfuse))
+    {
+        return;
+    }
+    for key in ["success_callback", "failure_callback"] {
+        match litellm_settings.get(key) {
+            None => {
+                litellm_settings.insert(key.to_string(), json!(["langfuse"]));
+            }
+            Some(JsonValue::Array(items)) if !items.iter().any(|i| i.as_str() == Some("langfuse")) => {
+                let mut items = items.clone();
+                items.push(json!("langfuse"));
+                litellm_settings.insert(key.to_string(), JsonValue::Array(items));
+            }
+            Some(JsonValue::String(s)) if !s.split(',').any(|c| c.trim() == "langfuse") => {
+                litellm_settings.insert(key.to_string(), json!(format!("{s},langfuse")));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn yaml_scalar_to_flag_str(v: &YamlValue) -> Option<String> {

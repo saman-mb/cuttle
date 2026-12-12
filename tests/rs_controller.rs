@@ -1830,12 +1830,6 @@ async fn state_flags_local_network_privacy_for_blocked_lan_backend() {
 async fn start_supervised_backends_launches_stopped_engine() {
     // Issue #38: cuttle up must start local supervised engines, not leave the
     // cluster half-up after a reboot.
-    // Isolate the proc records: without this, a real h-mtplx.json in the
-    // operator's ~/.cuttle/run makes the spawn path observe live-cluster
-    // state and the marker never appears.
-    let run_dir = TempDir::new().unwrap();
-    let _g = ENV_LOCK.lock().await;
-    std::env::set_var("CUTTLE_RUN_DIR", run_dir.path().join("run"));
     let dir = TempDir::new().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1877,16 +1871,16 @@ async fn start_supervised_backends_launches_stopped_engine() {
         "wait_ms": {"normal": 50},
     }));
     let started = ctl.start_supervised_backends().await;
-    // The spawn returns as soon as the child exists; the exec that creates
-    // the marker lands microseconds later. Bounded-wait instead of asserting
-    // immediately, or the test flakes under suite load.
+    // spawn() returns before the child executes `touch`; poll boundedly
+    // instead of racing the process scheduler.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !marker.exists() {
-        if std::time::Instant::now() > deadline {
-            panic!("stopped supervised engine must be launched; report: {started:?}");
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    assert!(
+        marker.exists(),
+        "stopped supervised engine must be launched; report: {started:?}"
+    );
     assert!(
         started.iter().any(|s| s.contains("mtplx")),
         "report must name the started backend: {started:?}"
@@ -2141,4 +2135,166 @@ async fn supervised_swap_refuses_while_host_has_inflight_streams() {
     );
 
     proc::stop(name, Duration::from_secs(5));
+}
+
+fn stale_vitals(host: &str) -> HashMap<String, cuttle::vitals::NodeVitals> {
+    let mut map = HashMap::new();
+    map.insert(
+        host.to_string(),
+        cuttle::vitals::NodeVitals {
+            host: host.to_string(),
+            os: String::new(),
+            chip: None,
+            online: true,
+            source: "test".to_string(),
+            cpu_pct: None,
+            cpu_cores: None,
+            load_1m: None,
+            mem_used_gb: Some(999.0),
+            mem_total_gb: Some(888.0),
+            swap_used_gb: None,
+            swap_total_gb: None,
+            mem_pressure: None,
+            gpu_name: None,
+            gpu_util_pct: None,
+            gpu_mem_used_gb: None,
+            gpu_mem_total_gb: None,
+            gpu_temp_c: None,
+            gpu_power_w: None,
+            uptime_s: None,
+            ts: 0.0,
+        },
+    );
+    map
+}
+
+/// Issue #92: `state()` must report the backend's live probe, never a
+/// pre-seeded (stale) vitals snapshot. The vitals cache feeds `nodes` only;
+/// `backends` figures come from the adapters' current models()/activity().
+#[tokio::test]
+async fn state_reports_live_backend_figures_not_stale_vitals_cache() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [
+                    {"id": "qwen", "loaded": true, "actual_size": 36 * 1024u64.pow(3)}
+                ]}),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({"active_models": {
+                    "model_memory_used": 36 * 1024u64.pow(3),
+                    "model_memory_max": 48 * 1024u64.pow(3),
+                    "total_active_requests": 0,
+                    "models": []
+                }}),
+            ),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {"q": {
+            "memory_gb": 36,
+            "placements": [{"host": "h", "backend": "omlx", "model_id": "qwen", "control_url": base}]
+        }},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+    }));
+    // Pre-restart style stale snapshot in the cache: must not leak into backends.
+    ctl.set_vitals_cache(stale_vitals("h")).await;
+
+    let state = ctl.state().await;
+    let b = &state["backends"]["h/omlx"];
+    assert_eq!(b["used_gb"].as_f64().unwrap(), 36.0, "{b}");
+    assert_eq!(b["max_gb"].as_f64().unwrap(), 48.0, "{b}");
+    assert_eq!(b["models"][0]["id"].as_str().unwrap(), "qwen", "{b}");
+    assert!(b["probed_at"].as_f64().is_some(), "entry lacks probed_at: {b}");
+    // The vitals cache TTL behaviour is unchanged: nodes still serve the cache.
+    assert_eq!(state["nodes"]["h"]["mem_used_gb"].as_f64().unwrap(), 999.0);
+}
+
+/// Issue #92: a backend whose probes fail must carry honest markers —
+/// explicit nulls and errors — never figures that read as current.
+#[tokio::test]
+async fn state_marks_unprobeable_backend_with_honest_markers() {
+    let dead = free_port();
+    let ctl = Controller::new(json!({
+        "models": {"q": {
+            "memory_gb": 36,
+            "placements": [{"host": "h", "backend": "omlx", "model_id": "qwen",
+                "control_url": format!("http://127.0.0.1:{dead}")}]
+        }},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+    }));
+    // Seed the vitals cache so state() does not shell out to real host probing.
+    ctl.set_vitals_cache(stale_vitals("h")).await;
+
+    let state = ctl.state().await;
+    let b = &state["backends"]["h/omlx"];
+    assert!(b["models"].is_null(), "failed models probe must not read as []: {b}");
+    assert!(b["error"].as_str().is_some(), "failed models probe needs an error: {b}");
+    assert!(b["used_gb"].is_null(), "failed activity probe must be explicit null: {b}");
+    assert!(b["max_gb"].is_null(), "failed activity probe must be explicit null: {b}");
+    assert!(
+        b["activity_error"].as_str().is_some(),
+        "failed activity probe needs activity_error: {b}"
+    );
+    assert!(b["probed_at"].as_f64().is_some(), "entry lacks probed_at: {b}");
+}
+
+/// Issue #92: three states, three shapes — a healthy idle backend shows
+/// `models: []`, while a failed models probe shows `models: null`.
+#[tokio::test]
+async fn state_distinguishes_idle_backend_from_failed_models_probe() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/admin/api/models".into()),
+        (StatusCode::OK, json!({"models": []})),
+    );
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/admin/api/activity".into()),
+        (
+            StatusCode::OK,
+            json!({"active_models": {
+                "model_memory_used": 0,
+                "model_memory_max": 48 * 1024u64.pow(3),
+                "total_active_requests": 0,
+                "models": []
+            }}),
+        ),
+    );
+    let base = start_mock(st.clone()).await;
+    let dead = free_port();
+
+    let placement = |host: &str, url: String| {
+        json!({"host": host, "backend": "omlx", "model_id": "qwen", "control_url": url})
+    };
+    let ctl = Controller::new(json!({
+        "models": {"q": {
+            "memory_gb": 36,
+            "placements": [placement("live", base.clone()), placement("dead", format!("http://127.0.0.1:{dead}"))]
+        }},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+    }));
+    ctl.set_vitals_cache(stale_vitals("live")).await;
+
+    let state = ctl.state().await;
+    let live = &state["backends"]["live/omlx"];
+    let dead_entry = &state["backends"]["dead/omlx"];
+    assert!(live["models"].is_array(), "idle backend keeps models: []: {live}");
+    assert_eq!(live["models"].as_array().unwrap().len(), 0, "{live}");
+    assert!(live["error"].is_null(), "{live}");
+    assert_eq!(live["used_gb"].as_f64().unwrap(), 0.0, "{live}");
+    assert!(dead_entry["models"].is_null(), "{dead_entry}");
+    assert!(dead_entry["error"].as_str().is_some(), "{dead_entry}");
 }

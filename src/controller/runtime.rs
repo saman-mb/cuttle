@@ -571,6 +571,10 @@ impl Controller {
                             entry.insert("hint".into(), json!(hint));
                         }
                         entry.insert("error".into(), json!(msg));
+                        // #92: a failed models probe must never read as
+                        // "nothing loaded" — models: null is the explicit
+                        // unknown, models: [] stays the probed-and-idle shape.
+                        entry.insert("models".into(), Value::Null);
                     }
                 }
 
@@ -578,7 +582,11 @@ impl Controller {
                     let round_gb = |bytes: u64| {
                         ((bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0
                     };
-                    if let Ok(act) = adapter.activity(&client, &control_url).await {
+                    // #92: activity probe result is explicit — Ok fills the
+                    // figures, Err emits nulls + activity_error so an
+                    // unprobeable backend never reads as idle/current.
+                    match adapter.activity(&client, &control_url).await {
+                        Ok(act) => {
                         if act.max_bytes > 0 {
                             entry.insert("used_gb".into(), json!(round_gb(act.used_bytes)));
                             entry.insert("max_gb".into(), json!(round_gb(act.max_bytes)));
@@ -625,6 +633,12 @@ impl Controller {
                                 }
                             }
                         }
+                        }
+                        Err(err) => {
+                            entry.insert("used_gb".into(), Value::Null);
+                            entry.insert("max_gb".into(), Value::Null);
+                            entry.insert("activity_error".into(), json!(err.to_string()));
+                        }
                     }
 
                     let usage_url = format!("{}/admin/api/usage", control_url.trim_end_matches('/'));
@@ -660,6 +674,9 @@ impl Controller {
                     }
                 }
 
+                // #92: freshness stamp — consumers can compute the entry's
+                // age instead of guessing whether the figures are current.
+                entry.insert("probed_at".into(), json!(now_ts()));
                 (key, Value::Object(entry))
             }
         });

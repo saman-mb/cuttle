@@ -13,7 +13,7 @@
   <a href="https://crates.io/crates/cuttle-local-llm"><img src="https://img.shields.io/crates/v/cuttle-local-llm.svg" alt="crates.io"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/status-v0.6-orange.svg" alt="Status: v0.6">
+  <img src="https://img.shields.io/badge/status-v0.8.14-orange.svg" alt="Status: v0.8.14">
 </p>
 
 <p align="center"><strong>Local LLM orchestrator — serve every model on every machine you own at one address.</strong></p>
@@ -232,7 +232,7 @@ by URL today; the agent data-plane proxy is on the roadmap.
 
 ## Status
 
-v0.6 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
+v0.8.14 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
 `axum` control plane, `cuttled` supervisor). Published on crates.io as
 [`cuttle-local-llm`](https://crates.io/crates/cuttle-local-llm)
 (`cargo install cuttle-local-llm`), with prebuilt GitHub release binaries and

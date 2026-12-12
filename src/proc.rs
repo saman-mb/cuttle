@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -65,6 +66,46 @@ fn meta_path(name: &str) -> PathBuf {
 
 fn log_path(name: &str) -> PathBuf {
     run_dir().join(format!("{name}.log"))
+}
+
+/// Issue #81: bound a child log by truncating it in place to its tail half
+/// when it grows past `log_cap_bytes()` (CUTTLE_LOG_CAP_MB, default 50 MB).
+///
+/// In-place rather than a rename because the child holds this file open for
+/// its whole life: O_APPEND writers keep landing after the retained tail and
+/// no file a user might be reading disappears. The head half is dropped, not
+/// archived — the simplest honest bound: the log never exceeds the cap and
+/// the most recent (most crash-relevant) content survives. Checked at spawn
+/// and from the `owned()`/`running()` health polls, so growth stays bounded
+/// even while a child runs for weeks; costs one stat() when under the cap.
+fn cap_child_log(path: &Path) {
+    let cap = crate::router::telemetry::log_cap_bytes();
+    let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
+        return; // absent: nothing to cap
+    };
+    if len <= cap {
+        return;
+    }
+    let Ok(mut f) = OpenOptions::new().read(true).open(path) else {
+        return;
+    };
+    // Keep the tail half, snapped forward to the next newline when one is
+    // findable in the first 4 KiB so the first retained line stays whole.
+    let mut start = len / 2;
+    let mut probe = [0u8; 4096];
+    if f.seek(SeekFrom::Start(start)).is_ok() {
+        if let Ok(n) = f.read(&mut probe) {
+            if let Some(nl) = probe[..n].iter().position(|&b| b == b'\n') {
+                start += nl as u64 + 1;
+            }
+        }
+    }
+    let mut tail: Vec<u8> = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_ok() && f.read_to_end(&mut tail).is_ok() {
+        // Rewrite the same inode; concurrent appends may interleave in the
+        // brief truncate window — acceptable for a best-effort bound.
+        let _ = fs::write(path, &tail);
+    }
 }
 
 fn read_meta(name: &str) -> Option<ProcMeta> {
@@ -204,6 +245,8 @@ pub fn spawn(
     let rdir = run_dir();
     fs::create_dir_all(&rdir)?;
     let lpath = log_path(name);
+    // Issue #81: bound the log before the new child starts appending.
+    cap_child_log(&lpath);
     let log_out = OpenOptions::new()
         .create(true)
         .append(true)
@@ -263,6 +306,8 @@ pub fn spawn(
 }
 
 pub fn running(name: &str) -> bool {
+    // Issue #81: TUI/controller health poll — same periodic touch as `owned`.
+    cap_child_log(&log_path(name));
     let Some(meta) = read_meta(name) else {
         return false;
     };
@@ -274,6 +319,9 @@ pub fn running_pid(pid: u32) -> bool {
 }
 
 pub fn owned(name: &str) -> bool {
+    // Issue #81: the daemon polls this per child — the periodic touch that
+    // bounds a long-running child's log.
+    cap_child_log(&log_path(name));
     let Some(meta) = read_meta(name) else {
         return false;
     };

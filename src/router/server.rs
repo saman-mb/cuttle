@@ -1279,6 +1279,12 @@ impl RouterService {
         if let Some(r) = reason {
             entry["reason"] = json!(r);
         }
+        // Issue #81: bound the append-only decision log; rotation failure
+        // must not break logging, so the result is intentionally dropped.
+        let _ = crate::router::telemetry::rotate_log_if_over_cap(
+            &self.decision_log_path,
+            crate::router::telemetry::log_cap_bytes(),
+        );
         if let Ok(mut fh) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1930,10 +1936,9 @@ impl StickyTiers {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json_bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+            // Issue #81: unique-tmp atomic write via telemetry::write_atomic —
+            // a fixed "json.tmp" name lets two concurrent flushes interleave.
+            let _ = crate::router::telemetry::write_atomic(path, &json_bytes);
         }
     }
 }
@@ -2870,5 +2875,209 @@ mod busy_retry_tests {
             "error": "insufficient memory: mid needs 30 GB with headroom",
         })));
         assert!(!ensure_refusal_is_busy(&Value::Null));
+    }
+}
+
+#[cfg(test)]
+mod issue82_tests {
+    //! Issue #82: the request path must not hold the config read guard
+    //! across the controller guard await. A config reload (write lock,
+    //! e.g. TUI/dashboard/CLI `/reload`) has to acquire while a slow
+    //! `/ensure` is in flight, or unrelated requests stall behind it.
+    use super::*;
+    use axum::Router;
+    use tokio::sync::Notify;
+
+    /// Mock controller whose `/ensure` signals arrival, then delays the
+    /// response by `delay` — the window in which a held read guard would
+    /// block a config writer.
+    async fn slow_ensure_controller(delay: Duration) -> (String, Arc<Notify>) {
+        let notify = Arc::new(Notify::new());
+        let app = {
+            let notify = notify.clone();
+            Router::new().route(
+                "/ensure",
+                post(move || {
+                    let notify = notify.clone();
+                    async move {
+                        notify.notify_one();
+                        tokio::time::sleep(delay).await;
+                        (
+                            StatusCode::OK,
+                            Json(json!({"status": "loaded", "host": "studio"})),
+                        )
+                    }
+                }),
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}"), notify)
+    }
+
+    #[tokio::test]
+    async fn config_write_acquires_while_slow_ensure_is_in_flight() {
+        let (url, ensure_started) = slow_ensure_controller(Duration::from_millis(800)).await;
+        let cfg_value = json!({
+            "controller_url": url,
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+            "wait_ms": {"normal": 6000},
+            "busy_retry_ms": 0,
+        });
+        let router = Arc::new(RouterService::with_options(
+            cfg_value,
+            "http://127.0.0.1:1",
+            0,
+            Arc::new(TelemetryStore::new_default()),
+            None,
+        ));
+        let st = AppState {
+            router: router.clone(),
+            site_path: None,
+        };
+        let body = json!({
+            "model": "mid",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let request = tokio::spawn(handle_model_request(
+            st,
+            HeaderMap::new(),
+            body,
+            "/v1/chat/completions",
+            "hi".to_string(),
+        ));
+
+        // The slow /ensure is now in flight inside the request handler.
+        ensure_started.notified().await;
+
+        // A held read guard across the guard_explicit await would keep this
+        // write lock waiting for the full controller delay (~800ms).
+        let acquired =
+            tokio::time::timeout(Duration::from_millis(300), router.config.write()).await;
+        assert!(
+            acquired.is_ok(),
+            "config write lock blocked behind a request-path read guard (issue #82)"
+        );
+        drop(acquired.unwrap());
+
+        // Upstream (port 1) is unreachable by design; we only care that the
+        // spawned request completed rather than deadlocked.
+        let _ = request.await;
+    }
+}
+
+#[cfg(test)]
+mod sticky_atomic_tests {
+    #![allow(unused_imports)]
+    //! Issue #81: sticky-tier persistence must not share one tmp filename
+    //! between concurrent flushes (a fixed "json.tmp" lets two writers
+    //! interleave and one rename clobber the other mid-write).
+
+    #[test]
+    fn concurrent_sticky_writes_never_interleave() {
+        use std::path::PathBuf;
+        let dir = std::env::temp_dir().join(format!(
+            "cuttle-sticky-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sticky.json");
+
+        // Two distinct payloads, written concurrently many times. Whatever
+        // wins each rename, the surviving file must be exactly one payload —
+        // never a mix of both.
+        let a = vec![b'a'; 200_000];
+        let b = vec![b'b'; 200_000];
+        let pa: PathBuf = path.clone();
+        let pb: PathBuf = path.clone();
+        let (ca, cb) = (a.clone(), b.clone());
+        let ta = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let _ = crate::router::telemetry::write_atomic(&pa, &ca);
+            }
+        });
+        let tb = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let _ = crate::router::telemetry::write_atomic(&pb, &cb);
+            }
+        });
+        ta.join().unwrap();
+        tb.join().unwrap();
+
+        let got = std::fs::read(&path).unwrap();
+        assert!(
+            got == a || got == b,
+            "torn write: file is {} bytes with mixed content",
+            got.len()
+        );
+
+        // No tmp leftovers either.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod issue81_tests {
+    //! Issue #81: the append-only decision log must stay size-bounded. Once
+    //! the live file exceeds `log_cap_bytes()`, `log_decision_with_reason`
+    //! rotates it to a single `.1` generation and keeps logging into a fresh
+    //! live file with the same JSON-lines format.
+    use super::*;
+
+    #[test]
+    fn decision_log_rotates_once_over_cap_and_keeps_logging() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_path = dir.path().join("decisions.jsonl");
+
+        // Exceed any cap this test binary can resolve (default 50 MB; the
+        // telemetry tests only ever set 2 MB) without touching
+        // CUTTLE_LOG_CAP_MB, so cap-resolution races cannot affect the test.
+        let filler_len = 51 * 1024 * 1024;
+        std::fs::write(&log_path, vec![b'x'; filler_len]).unwrap();
+
+        let config = json!({
+            "controller_url": "http://127.0.0.1:1",
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+        });
+        let mut service = RouterService::new(config, "http://127.0.0.1:1/v1", 4000);
+        // Override the env-derived path so the test does not depend on or
+        // mutate CUTTLE_DECISION_LOG.
+        service.decision_log_path = log_path.clone();
+
+        service.log_decision_with_reason("prompt", "small", "m", "p", &[], None);
+
+        let rotated = dir.path().join("decisions.jsonl.1");
+        assert!(rotated.exists(), "over-cap decision log must rotate to .1");
+        assert_eq!(
+            std::fs::metadata(&rotated).unwrap().len() as usize,
+            filler_len,
+            "rotation must keep the whole over-cap generation"
+        );
+
+        // Logging continues on a fresh live file, same line format.
+        let live = std::fs::read_to_string(&log_path).unwrap();
+        let entry: Value = live.lines().last().unwrap().parse().unwrap();
+        assert_eq!(entry["tier"], "small");
+        assert_eq!(entry["prompt_hash"].as_str().unwrap().len(), 16);
     }
 }

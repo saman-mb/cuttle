@@ -256,13 +256,13 @@ Manual download still works if you prefer to inspect the archive:
 | Linux x86_64 | `cuttle-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux arm64 | `cuttle-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 
-For example, on macOS arm64 with 0.6.0:
+For example, on macOS arm64 with 0.8.14:
 
 ```bash
-curl -fsSLO https://github.com/saman-mb/cuttle/releases/download/v0.6.0/cuttle-0.6.0-aarch64-apple-darwin.tar.gz
-curl -fsSLO https://github.com/saman-mb/cuttle/releases/download/v0.6.0/SHA256SUMS
-grep cuttle-0.6.0-aarch64-apple-darwin.tar.gz SHA256SUMS | shasum -a 256 -c -
-tar xzf cuttle-0.6.0-aarch64-apple-darwin.tar.gz
+curl -fsSLO https://github.com/saman-mb/cuttle/releases/download/v0.8.14/cuttle-0.8.14-aarch64-apple-darwin.tar.gz
+curl -fsSLO https://github.com/saman-mb/cuttle/releases/download/v0.8.14/SHA256SUMS
+grep cuttle-0.8.14-aarch64-apple-darwin.tar.gz SHA256SUMS | shasum -a 256 -c -
+tar xzf cuttle-0.8.14-aarch64-apple-darwin.tar.gz
 mv cuttle ~/.local/bin/        # or /usr/local/bin
 ```
 
@@ -278,7 +278,7 @@ A prebuilt install self-replaces:
 ```bash
 cuttle upgrade                 # latest release; checksum-verified before swapping
 cuttle upgrade --check         # is a newer release available?
-cuttle upgrade --version 0.6.0 # pin a version
+cuttle upgrade --version 0.8.14 # pin a version
 cuttle upgrade --rollback      # restore the previous binary (cuttle.prev)
 cuttle apply                   # restart children on the new binary
 ```

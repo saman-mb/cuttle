@@ -13,7 +13,8 @@ use cuttle::daemon::ChildStatus;
 use cuttle::render::render_controller;
 use cuttle::schema::load_and_validate;
 use cuttle::status::{
-    render_status_human, render_status_json, HostSummary, StatusSnapshot, StatusSource,
+    build_local_status, render_status_human, render_status_json, DecisioningStatus, HostSummary,
+    StatusSnapshot, StatusSource,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -183,6 +184,8 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
                 "framework/ollama": { "models": [], "error": "connection refused", "capabilities": { "supervise": false } }
             }
         })),
+        local_only: false,
+        decisioning: DecisioningStatus::default(),
         source: Some(StatusSource {
             mode: "local".to_string(),
             coordinator: Some("studio".to_string()),
@@ -364,6 +367,11 @@ async fn worker_cuttle_status_fetches_all_hosts_and_backends_from_coordinator() 
     assert_eq!(host_names, vec!["framework", "studio"]);
     assert!(parsed["controller"]["backends"]["studio/ollama"].is_object());
     assert!(parsed["controller"]["backends"]["framework/ollama"].is_object());
+    // Issue #93: remote snapshots must still carry local_only/decisioning,
+    // reflecting the coordinator's state (off here: the cluster declares neither).
+    assert_eq!(parsed["local_only"], json!(false));
+    assert_eq!(parsed["decisioning"]["method"], json!("heuristic"));
+    assert!(parsed["decisioning"].get("healthy").is_some());
 }
 
 #[tokio::test]
@@ -628,6 +636,76 @@ async fn unreachable_coordinator_and_unenrolled_node_return_actionable_errors() 
     assert!(stderr3.contains("cuttle join"), "{stderr3}");
 }
 
+fn write_local_only_cluster(dir: &TempDir, decisioning_base_url: &str) -> std::path::PathBuf {
+    let cluster_yaml = format!(
+        r#"
+version: 2
+name: local-only-fleet
+gateway:
+  port: 4100
+  local_only: true
+hosts:
+  studio:
+    os: macos
+    memory_gb: 64
+    backend:
+      ollama:
+        gateway_url: "http://127.0.0.1:1235/v1"
+models:
+  qwen-small:
+    memory_gb: 4
+    placements:
+      - host: studio
+        backend: ollama
+        model_id: qwen-small
+routing:
+  tiers:
+    normal: [qwen-small]
+  fallbacks: {{}}
+  policy:
+    default_tier: normal
+decisioning:
+  model: glm-router
+  base_url: "{decisioning_base_url}"
+"#
+    );
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster_yaml).unwrap();
+    path
+}
+
+#[test]
+fn status_json_exposes_local_only_and_decisioning_from_site_config() {
+    // Issue #93: agents reading `status --json` must see the same local-only
+    // and decisioning state the doctor rows report.
+    let dir = TempDir::new().unwrap();
+    // Off-box classifier under local-only: the router degrades to heuristic
+    // (the doctor "local-only decisioning" line).
+    let path = write_local_only_cluster(&dir, "https://api.openai.com/v1");
+
+    let snap = build_local_status(&path, None);
+    let out = render_status_json(&snap);
+
+    assert_eq!(out["local_only"], json!(true), "gateway.local_only must surface: {out}");
+    assert_eq!(out["decisioning"]["model"], json!("glm-router"));
+    assert_eq!(
+        out["decisioning"]["method"],
+        json!("heuristic"),
+        "public-cloud decisioning under local-only degrades to heuristic (doctor line)"
+    );
+    assert!(
+        out["decisioning"].get("healthy").is_some(),
+        "healthy key must be present even when status does not collect router health: {out}"
+    );
+
+    // Local classifier stays structured under local-only.
+    let local_dir = TempDir::new().unwrap();
+    let local_path = write_local_only_cluster(&local_dir, "http://127.0.0.1:8000/v1");
+    let local_out = render_status_json(&build_local_status(&local_path, None));
+    assert_eq!(local_out["local_only"], json!(true));
+    assert_eq!(local_out["decisioning"]["method"], json!("structured"));
+}
+
 #[test]
 fn status_human_prints_backend_privacy_hint() {
     // Issue #78: a controller-provided hint must reach the human output.
@@ -647,6 +725,8 @@ fn status_human_prints_backend_privacy_hint() {
                 }
             }
         })),
+        local_only: false,
+        decisioning: DecisioningStatus::default(),
         source: None,
     };
     let out = render_status_human(&snap);
@@ -679,6 +759,8 @@ fn status_human_names_untracked_process_on_child_port() {
         children,
         hosts: vec![],
         controller: None,
+        local_only: false,
+        decisioning: DecisioningStatus::default(),
         source: None,
     };
     let out = render_status_human(&snap);
@@ -711,6 +793,8 @@ fn status_human_flags_stale_binary_and_recommends_cuttle_apply() {
         children,
         hosts: vec![],
         controller: None,
+        local_only: false,
+        decisioning: DecisioningStatus::default(),
         source: None,
     };
     let out = render_status_human(&snap);
@@ -746,6 +830,8 @@ fn status_human_is_silent_about_fresh_binaries() {
         children,
         hosts: vec![],
         controller: None,
+        local_only: false,
+        decisioning: DecisioningStatus::default(),
         source: None,
     };
     let out = render_status_human(&snap);
