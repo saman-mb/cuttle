@@ -12,6 +12,19 @@ const MAX_TTFT_SAMPLES: usize = 100;
 const LIVE_WINDOW: Duration = Duration::from_secs(2);
 const MIN_DECODE_SECS: f64 = 0.05;
 const MAX_JSON_ACCUM_BYTES: usize = 2 * 1024 * 1024;
+/// Issue #89: slot-exhausted errors older than this window no longer count
+/// toward wedged detection; the placement has likely recovered or rotated.
+const WEDGED_RECENT_SECS: f64 = 300.0;
+
+/// Issue #89: a deployment is wedged when litellm reported its concurrency
+/// slots exhausted while cuttle has zero in-flight streams for that host and
+/// the last such error is recent. A rate-limit error with requests genuinely
+/// in flight is normal backpressure, not wedged.
+pub fn is_wedged(slots_exhausted_errors: u64, inflight: u64, seconds_since_last_error: f64) -> bool {
+    slots_exhausted_errors > 0
+        && inflight == 0
+        && (0.0..=WEDGED_RECENT_SECS).contains(&seconds_since_last_error)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +213,12 @@ impl Default for PersistedStats {
     }
 }
 
+#[derive(Debug)]
+struct SlotExhaustedRecord {
+    errors: u64,
+    last_error: Instant,
+}
+
 #[derive(Debug, Default)]
 struct TelemetryInner {
     next_id: u64,
@@ -208,6 +227,8 @@ struct TelemetryInner {
     historic: PersistedStats,
     cluster_buckets: VecDeque<(u64, f64)>,
     cluster_buckets_5m: VecDeque<(u64, f64)>,
+    /// Issue #89: litellm slot-exhaustion errors per (model, host) placement.
+    slot_exhausted: HashMap<(String, String), SlotExhaustedRecord>,
 }
 
 pub struct TelemetryStore {
@@ -235,9 +256,26 @@ impl TelemetryStore {
                 historic,
                 cluster_buckets: VecDeque::new(),
                 cluster_buckets_5m: VecDeque::new(),
+                slot_exhausted: HashMap::new(),
             }),
             stats_path,
         }
+    }
+
+    /// Issue #89: record one litellm slot-exhaustion rate-limit error for a
+    /// model placement. Wedgedness is evaluated against live in-flight counts
+    /// at snapshot time, not recorded here.
+    pub fn record_slot_exhausted(&self, model: &str, node: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        let rec = guard
+            .slot_exhausted
+            .entry((model.to_string(), node.to_string()))
+            .or_insert_with(|| SlotExhaustedRecord {
+                errors: 0,
+                last_error: Instant::now(),
+            });
+        rec.errors = rec.errors.saturating_add(1);
+        rec.last_error = Instant::now();
     }
 
     /// Live streams per host. Empty and unknown nodes are omitted.
@@ -687,6 +725,8 @@ impl TelemetryStore {
             );
         }
 
+        let wedged = Self::wedged_entries(&guard);
+
         json!({
             "ts": ts,
             "active_count": guard.active.len(),
@@ -700,7 +740,49 @@ impl TelemetryStore {
             "active_streams": active_streams,
             "recent_requests": recent_requests,
             "models": Value::Object(models_out),
+            "wedged": Value::Array(wedged),
         })
+    }
+
+    /// Issue #89: placements whose slots litellm reports exhausted while the
+    /// store shows zero in-flight streams for that host, error still recent.
+    fn wedged_entries(inner: &TelemetryInner) -> Vec<Value> {
+        let mut inflight: HashMap<&str, u64> = HashMap::new();
+        for st in &inner.active {
+            if st.node.is_empty() || st.node == "unknown" {
+                continue;
+            }
+            *inflight.entry(st.node.as_str()).or_insert(0) += 1;
+        }
+        let mut out: Vec<Value> = inner
+            .slot_exhausted
+            .iter()
+            .filter_map(|((model, node), rec)| {
+                let secs = rec.last_error.elapsed().as_secs_f64();
+                let busy = inflight.get(node.as_str()).copied().unwrap_or(0);
+                if !is_wedged(rec.errors, busy, secs) {
+                    return None;
+                }
+                let deployment = if node.is_empty() || node == "unknown" {
+                    model.clone()
+                } else {
+                    format!("{model}@{node}")
+                };
+                Some(json!({
+                    "model": model,
+                    "host": node,
+                    "deployment": deployment,
+                    "slots_exhausted_errors": rec.errors,
+                    "seconds_since_last_error": round1(secs),
+                }))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let da = a["deployment"].as_str().unwrap_or("");
+            let db = b["deployment"].as_str().unwrap_or("");
+            da.cmp(db)
+        });
+        out
     }
 }
 

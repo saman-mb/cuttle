@@ -2057,6 +2057,15 @@ async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "ok": true, "tiers": tiers })))
 }
 
+/// Issue #89: context for watching a forwarded request's upstream response
+/// for litellm slot-exhaustion errors (429 "all max_parallel_requests slots
+/// in use") so wedged placements surface in `/telemetry`.
+struct SlotWatch {
+    model: String,
+    node: String,
+    telemetry: Arc<TelemetryStore>,
+}
+
 async fn forward_upstream(
     upstream_path: &str,
     req_headers: &HeaderMap,
@@ -2064,6 +2073,7 @@ async fn forward_upstream(
     router: &RouterService,
     extra_headers: Option<&[(&str, &str)]>,
     tracker: Option<StreamTracker>,
+    slot_watch: Option<&SlotWatch>,
 ) -> Response {
     let url = format!("{}{}", router.litellm_url, upstream_path);
     let mut req = router
@@ -2086,15 +2096,25 @@ async fn forward_upstream(
             req = req.header(*k, *v);
         }
     }
-    stream_upstream_response(req.json(body).send().await, extra_headers, tracker).await
+    stream_upstream_response(
+        req.json(body).send().await,
+        extra_headers,
+        tracker,
+        slot_watch,
+    )
+    .await
 }
+
+const SLOT_EXHAUSTED_MARKER: &str = "max_parallel_requests slots";
+const SLOT_EXHAUSTED_PEEK_LIMIT: usize = 64 * 1024;
 
 async fn stream_upstream_response(
     upstream_res: Result<reqwest::Response, reqwest::Error>,
     extra_headers: Option<&[(&str, &str)]>,
     mut tracker: Option<StreamTracker>,
+    slot_watch: Option<&SlotWatch>,
 ) -> Response {
-    let upstream = match upstream_res {
+    let mut upstream = match upstream_res {
         Ok(r) => r,
         Err(e) => {
             if let Some(t) = tracker.take() {
@@ -2115,6 +2135,52 @@ async fn stream_upstream_response(
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     if let Some(t) = tracker.as_mut() {
         t.set_sse(is_sse);
+    }
+    // Issue #89: litellm signals a wedged deployment with 429 plus a
+    // slot-exhaustion error body. Buffer that small JSON error, record the
+    // event, and pass the body through unchanged; other responses stream
+    // through as before.
+    if status == StatusCode::TOO_MANY_REQUESTS && !is_sse {
+        let mut buf = Vec::new();
+        let mut capped = false;
+        while let Some(chunk) = upstream.chunk().await.unwrap_or(None) {
+            buf.extend_from_slice(&chunk);
+            if buf.len() > SLOT_EXHAUSTED_PEEK_LIMIT {
+                capped = true;
+                break;
+            }
+        }
+        let hit = !capped
+            && buf
+                .windows(SLOT_EXHAUSTED_MARKER.len())
+                .any(|w| w.eq_ignore_ascii_case(SLOT_EXHAUSTED_MARKER.as_bytes()));
+        if hit {
+            if let Some(watch) = slot_watch {
+                watch
+                    .telemetry
+                    .record_slot_exhausted(&watch.model, &watch.node);
+            }
+        }
+        let mut resp = Response::new(Body::from(buf));
+        *resp.status_mut() = status;
+        for (k, v) in upstream.headers() {
+            let lower = k.as_str().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "transfer-encoding" | "content-encoding" | "content-length"
+            ) {
+                continue;
+            }
+            resp.headers_mut().append(k.clone(), v.clone());
+        }
+        if let Some(extras) = extra_headers {
+            for (k, v) in extras {
+                if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                    resp.headers_mut().insert(hn, hv);
+                }
+            }
+        }
+        return resp;
     }
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream.headers() {
@@ -2296,12 +2362,26 @@ async fn handle_model_request(
             Some(h) => h,
             None => st.router.config.read().await.node_for(&model),
         };
+        let watch = SlotWatch {
+            model: model.clone(),
+            node: node.clone(),
+            telemetry: Arc::clone(&st.router.telemetry),
+        };
         let tracker = if model.is_empty() {
             None
         } else {
             Some(st.router.telemetry.begin_stream(model, node, None))
         };
-        return forward_upstream(upstream_path, &headers, &body, &st.router, None, tracker).await;
+        return forward_upstream(
+            upstream_path,
+            &headers,
+            &body,
+            &st.router,
+            None,
+            tracker,
+            Some(&watch),
+        )
+        .await;
     }
 
     st.router.counters.lock().unwrap().auto_routed += 1;
@@ -2369,6 +2449,11 @@ async fn handle_model_request(
         Some(h) => h,
         None => st.router.config.read().await.node_for(&resolved),
     };
+    let watch = SlotWatch {
+        model: resolved.clone(),
+        node: node.clone(),
+        telemetry: Arc::clone(&st.router.telemetry),
+    };
     let tracker = Some(st.router.telemetry.begin_stream(resolved.clone(), node, Some(tier)));
     forward_upstream(
         upstream_path,
@@ -2377,6 +2462,7 @@ async fn handle_model_request(
         &st.router,
         Some(&[("x-served-model", &resolved)]),
         tracker,
+        Some(&watch),
     )
     .await
 }
@@ -2448,7 +2534,7 @@ async fn handle_passthrough(
     if matches!(method, Method::POST | Method::PUT | Method::PATCH) && !body.is_empty() {
         req = req.body(body.to_vec());
     }
-    stream_upstream_response(req.send().await, None, None).await
+    stream_upstream_response(req.send().await, None, None, None).await
 }
 
 pub fn create_app(

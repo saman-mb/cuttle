@@ -1954,3 +1954,179 @@ routing:
         .unwrap();
     assert_ne!(with_key.status(), reqwest::StatusCode::UNAUTHORIZED, "valid key must pass the gate");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #68: never unload, swap, or restart a model while a request is
+// streaming to it. The router tracks live streams per host; the controller
+// receives those counts as `host=count` pairs (parse_host_inflight) and must
+// refuse lifecycle ops that would kill a stream.
+// ---------------------------------------------------------------------------
+
+fn inflight_unload_fixture(ctl_base: &str) -> Controller {
+    Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": ctl_base,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }))
+}
+
+async fn start_loaded_llama_swap_mock() -> (Arc<Mutex<MockEngine>>, String) {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/running".into()),
+        (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
+    );
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/v1/models".into()),
+        (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+    );
+    let base = start_mock(st.clone()).await;
+    (st, base)
+}
+
+#[tokio::test]
+async fn unload_with_inflight_refuses_while_router_streams_are_live() {
+    let (st, base) = start_loaded_llama_swap_mock().await;
+    let ctl = inflight_unload_fixture(&base);
+
+    // (a) The router is streaming on the placement's host: force=false must
+    // refuse with 409 naming the model and the in-flight count, and the
+    // engine must not be touched.
+    let inflight = HashMap::from([("h".to_string(), 2u64)]);
+    let (code, body) = ctl.unload_with_inflight("m", false, &inflight).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["model"], "m", "{body}");
+    assert_eq!(body["active_requests"], 2, "{body}");
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(err.contains("in-flight") && err.contains('2'), "{err}");
+    assert!(
+        st.lock().unwrap().unloads.is_empty(),
+        "a refused unload must never reach the engine: {:?}",
+        st.lock().unwrap().unloads
+    );
+
+    // (b) force=true proceeds despite the live streams.
+    let (code, body) = ctl.unload_with_inflight("m", true, &inflight).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "unloaded", "{body}");
+    assert_eq!(st.lock().unwrap().unloads, vec!["m".to_string()]);
+
+    // (d) Zero in-flight: plain unload still succeeds (no regression).
+    st.lock().unwrap().unloads.clear();
+    let (code, body) = ctl.unload_with_inflight("m", false, &HashMap::new()).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "unloaded", "{body}");
+    assert_eq!(st.lock().unwrap().unloads, vec!["m".to_string()]);
+}
+
+#[tokio::test]
+async fn unload_with_options_shim_carries_no_inflight_signal_yet() {
+    // Documents the pending HTTP wiring: the back-compat shim passes an empty
+    // map, so a host the router is streaming to is NOT protected through
+    // `unload_with_options`. Once /unload carries the inflight param, callers
+    // move to `unload_with_inflight`.
+    let (st, base) = start_loaded_llama_swap_mock().await;
+    let ctl = inflight_unload_fixture(&base);
+
+    let (code, body) = ctl.unload_with_options("m", false).await;
+    assert_eq!(code, 200, "shim has no in-flight signal, so it proceeds: {body}");
+    assert!(
+        st.lock().unwrap().unloads.contains(&"m".to_string()),
+        "the shim must reach the engine (no signal to consult): {body}"
+    );
+}
+
+#[tokio::test]
+async fn supervised_swap_refuses_while_host_has_inflight_streams() {
+    // (c) The swap path — ensure() that would stop/restart a running
+    // supervised engine — must refuse with 409 while the router has live
+    // streams on that engine's host, instead of killing the stream.
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+
+    let srv = dir.path().join("srv");
+    std::fs::create_dir_all(srv.join("v1")).unwrap();
+    std::fs::write(
+        srv.join("v1/models"),
+        serde_json::to_string(&json!({"data": [{"id": "old-model"}]})).unwrap(),
+    )
+    .unwrap();
+    let port = free_port();
+    let command = format!(
+        "python3 -m http.server {{port}} --directory {:?}",
+        srv.to_string_lossy()
+    );
+
+    let name = "studio-llama_cpp";
+    let _ = proc::stop(name, Duration::from_secs(1));
+    let ctl = Controller::new(json!({
+        "models": {
+            "new-model": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "studio",
+                    "backend": "llama_cpp",
+                    "kind": "supervised",
+                    "model_id": "new-model",
+                    "control_url": format!("http://127.0.0.1:{port}/v1"),
+                    "manual": false,
+                    "command": command,
+                    "port": port,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 6000},
+    }));
+
+    let started = ctl.start_supervised_backends().await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut ready = false;
+    for _ in 0..50 {
+        if proc::alive(name)
+            && client
+                .get(format!("http://127.0.0.1:{port}/v1/models"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "supervised engine never became ready: {started:?}");
+
+    // The running engine lists old-model, so ensuring new-model lands on the
+    // supervised swap branch (stop + restart). With a router stream on the
+    // host, that must be refused — the stream must survive.
+    let inflight = HashMap::from([("studio".to_string(), 1u64)]);
+    let (code, body) = ctl
+        .ensure_with_options("new-model", Some(1500), false, false, &inflight)
+        .await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["model"], "new-model", "{body}");
+    assert_eq!(body["active_requests"], 1, "{body}");
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(err.contains("in-flight") && err.contains("swap"), "{err}");
+    assert!(
+        proc::alive(name),
+        "the supervised engine must survive a refused swap: {body}"
+    );
+
+    proc::stop(name, Duration::from_secs(5));
+}

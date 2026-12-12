@@ -6,6 +6,7 @@ use axum::{
     Router,
 };
 use cuttle::router::{create_app, TelemetryStore};
+use cuttle::router::telemetry::is_wedged;
 use futures_util::stream;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -177,6 +178,112 @@ async fn http_router_streams_sse_and_exposes_telemetry() {
     assert_eq!(tel["models"]["test-model"]["requests"], 1);
     assert_eq!(tel["models"]["test-model"]["cache_hit_pct"], 80.0);
     assert!(tel["models"]["test-model"]["nodes"]["studio"].is_object());
+}
+
+#[test]
+fn is_wedged_requires_recent_slot_exhaustion_with_zero_inflight() {
+    // (a) exhausted errors + zero in-flight + recent => wedged
+    assert!(is_wedged(2, 0, 5.0));
+    // (b) a normal rate-limit error while requests are genuinely in flight
+    // is not wedged
+    assert!(!is_wedged(2, 1, 5.0));
+    // (c) zero errors => never wedged
+    assert!(!is_wedged(0, 0, 5.0));
+    // errors older than the detection window have likely recovered
+    assert!(!is_wedged(2, 0, 301.0));
+    assert!(is_wedged(2, 0, 300.0));
+}
+
+#[test]
+fn slot_exhaustion_with_zero_inflight_surfaces_wedged_deployment() {
+    let store = Arc::new(TelemetryStore::with_stats_path(None));
+    store.record_slot_exhausted("qwen4-35b", "framework");
+
+    let snap = store.snapshot();
+    let wedged = snap["wedged"].as_array().unwrap();
+    assert_eq!(wedged.len(), 1, "wedged entry missing: {snap}");
+    assert_eq!(wedged[0]["model"], "qwen4-35b");
+    assert_eq!(wedged[0]["host"], "framework");
+    assert_eq!(wedged[0]["deployment"], "qwen4-35b@framework");
+    assert_eq!(wedged[0]["slots_exhausted_errors"], 1);
+
+    // A live stream on that host means the slots are legitimately busy:
+    // the deployment must not be reported wedged.
+    let live = store.begin_stream("qwen4-35b", "framework", None);
+    let snap_busy = store.snapshot();
+    assert_eq!(snap_busy["wedged"].as_array().unwrap().len(), 0);
+    drop(live);
+}
+
+#[tokio::test]
+async fn upstream_429_slot_exhaustion_marks_deployment_wedged_in_telemetry() {
+    let mock_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"error":{"message":"litellm.RateLimitError: Deployment has all max_parallel_requests slots in use.","type":"rate_limit_error"}}"#,
+            )
+                .into_response()
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, mock_upstream).await;
+    });
+
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+    let cfg = json!({
+        "controller_url": "http://127.0.0.1:8099",
+        "decisioning_url": "",
+        "decisioning_model": "",
+        "tier_order": ["normal"],
+        "tiers": {"normal": ["test-model"]},
+        "criteria": {"normal": "routine"},
+        "default_tier": "normal",
+        "wait_ms": {"default": 0},
+        "model_nodes": {"test-model": "studio"},
+    });
+    let (app, _) = create_app(cfg, format!("http://127.0.0.1:{up_port}"), 0, None);
+    let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_port = r_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(r_listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let chat_resp = client
+        .post(format!("http://127.0.0.1:{r_port}/v1/chat/completions"))
+        .json(&json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    // The upstream error must pass through to the caller unchanged.
+    assert_eq!(chat_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body: Value = chat_resp.json().await.unwrap();
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("max_parallel_requests slots"));
+
+    let tel: Value = client
+        .get(format!("http://127.0.0.1:{r_port}/telemetry"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wedged = tel["wedged"].as_array().unwrap();
+    assert_eq!(wedged.len(), 1, "expected wedged entry in /telemetry: {tel}");
+    assert_eq!(wedged[0]["model"], "test-model");
+    assert_eq!(wedged[0]["host"], "studio");
+    assert_eq!(wedged[0]["deployment"], "test-model@studio");
 }
 
 #[test]

@@ -128,8 +128,8 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                     ok: b_ok,
                     detail: b_detail,
                 });
-                if backend == "omlx" && b_ok {
-                    rows.extend(omlx_context_rows(&client, site, host, backend, url).await);
+                if b_ok && supports_context_check(backend) {
+                    rows.extend(served_context_rows(&client, site, host, backend, url).await);
                 }
             }
         }
@@ -337,10 +337,176 @@ async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow
     out
 }
 
+/// Backends whose listing endpoint reports (or can reveal) the context the
+/// engine actually serves. Other backends get no context comparison.
+fn supports_context_check(backend: &str) -> bool {
+    matches!(backend, "omlx" | "llama_swap" | "llama_cpp" | "mtplx")
+}
+
+/// Keys engines report the served context window under, in preference order
+/// (oMLX `/admin/api/models`, llama-swap `/running`, llama.cpp `/props`,
+/// LM Studio `/v1/models`). Mirrors the raw-field chain in the author TUI.
+const SERVED_CONTEXT_KEYS: [&str; 7] = [
+    "max_context_window",
+    "max_context_length",
+    "loaded_context_length",
+    "context_length",
+    "n_ctx",
+    "num_ctx",
+    "max_position_embeddings",
+];
+
+/// Context figure from one engine listing entry: a known context field, or
+/// (llama-swap) the last `-c`/`--ctx-size` on the launch command — the value
+/// llama-server actually runs with — or (llama.cpp `/props`) the server's
+/// default generation settings.
+fn observed_context(entry: &serde_json::Value) -> Option<u64> {
+    served_context_from(entry)
+        .or_else(|| {
+            entry
+                .get("cmd")
+                .and_then(|v| v.as_str())
+                .and_then(context_from_cmdline)
+        })
+        .or_else(|| {
+            entry
+                .get("default_generation_settings")
+                .and_then(|d| d.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+        })
+}
+
+fn served_context_from(entry: &serde_json::Value) -> Option<u64> {
+    SERVED_CONTEXT_KEYS
+        .iter()
+        .filter_map(|k| entry.get(*k).and_then(|v| v.as_u64()))
+        .next()
+        .or_else(|| entry.get("settings").and_then(served_context_from))
+}
+
+/// llama-server's argument parser takes the *last* `-c`/`--ctx-size` on the
+/// command line, so parse the final occurrence, not the first.
+fn context_from_cmdline(cmd: &str) -> Option<u64> {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let mut found = None;
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        if matches!(tokens[i], "-c" | "--ctx-size") {
+            if let Ok(n) = tokens[i + 1].parse::<u64>() {
+                found = Some(n);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+/// Listing entries key models as `id` (oMLX, LM Studio) or `model`
+/// (llama-swap).
+fn entry_matches_model(entry: &serde_json::Value, model_id: &str) -> bool {
+    ["id", "model"]
+        .iter()
+        .any(|k| entry.get(*k).and_then(|v| v.as_str()) == Some(model_id))
+}
+
+/// Issue #90: compare a placement's declared `context` with what the engine
+/// actually serves. oMLX defaults to a 32k window and llama-swap can launch
+/// llama-server with a smaller `-c` than declared, so a declared large-context
+/// model can silently be served smaller and reject real prompts. Three states:
+/// loaded with a figure → compare; loaded but silent → FAIL (cannot verify);
+/// not loaded at all (`loaded == false`) → OK, nothing to verify. An
+/// unreachable endpoint produces no rows at all, as before.
+fn context_row(host: &str, model_id: &str, declared: u64, observed: Option<u64>, loaded: bool) -> DoctorRow {
+    let name = format!("{host}/{model_id} context");
+    if !loaded {
+        return DoctorRow {
+            name,
+            ok: true,
+            detail: format!("not loaded; nothing to verify (declared {declared})"),
+        };
+    }
+    match observed {
+        Some(obs) if obs < declared => DoctorRow {
+            name,
+            ok: false,
+            detail: format!(
+                "engine serves {obs} tokens but cluster.yaml declares {declared}; long prompts will be rejected"
+            ),
+        },
+        Some(obs) => DoctorRow {
+            name,
+            ok: true,
+            detail: format!("engine serves {obs} tokens (declared {declared})"),
+        },
+        None => DoctorRow {
+            name,
+            ok: false,
+            detail: format!("engine reports no context figure; declared {declared} — cannot verify"),
+        },
+    }
+}
+
+/// A snapshot of what a backend currently serves.
+enum ServedSnapshot {
+    /// Per-model listing (oMLX `/admin/api/models`, llama-swap `/running`,
+    /// LM Studio `/v1/models`).
+    Models(Vec<serde_json::Value>),
+    /// Server-level `/props` document (llama.cpp): the figure applies to the
+    /// single model that server runs.
+    Server(serde_json::Value),
+}
+
+async fn fetch_served_snapshot(
+    client: &reqwest::Client,
+    backend: &str,
+    base: &str,
+) -> Option<ServedSnapshot> {
+    let (suffix, array_key) = match backend {
+        "omlx" => ("/admin/api/models", "models"),
+        "llama_swap" => ("/running", "running"),
+        "mtplx" => ("/v1/models", "data"),
+        "llama_cpp" => ("/props", ""),
+        _ => return None,
+    };
+    for candidate in candidates(base.trim_end_matches('/')) {
+        let url = format!("{candidate}{suffix}");
+        let Ok(resp) = client.get(&url).timeout(Duration::from_secs(2)).send().await else {
+            continue;
+        };
+        let Ok(json) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if array_key.is_empty() {
+            if json.is_object() {
+                return Some(ServedSnapshot::Server(json));
+            }
+        } else if let Some(arr) = json.get(array_key).and_then(|v| v.as_array()) {
+            return Some(ServedSnapshot::Models(arr.clone()));
+        }
+    }
+    None
+}
+
+/// (loaded, observed figure). A model is loaded when its engine listing
+/// carries an entry for it; the llama.cpp `/props` document belongs to the
+/// single model that server runs, so it is always loaded.
+fn observed_for(snapshot: &ServedSnapshot, model_id: &str) -> (bool, Option<u64>) {
+    match snapshot {
+        ServedSnapshot::Server(props) => (true, observed_context(props)),
+        ServedSnapshot::Models(entries) => match entries
+            .iter()
+            .find(|m| entry_matches_model(m, model_id))
+        {
+            Some(entry) => (true, observed_context(entry)),
+            None => (false, None),
+        },
+    }
+}
+
 /// Compare each declared placement context with what the engine actually runs.
-/// oMLX defaults to a 32k window, so a declared 1M-context model can silently
-/// be served at 32k and reject real prompts.
-async fn omlx_context_rows(
+async fn served_context_rows(
     client: &reqwest::Client,
     site: &Site,
     host: &str,
@@ -351,19 +517,8 @@ async fn omlx_context_rows(
     let Some(models) = site.models_map() else {
         return out;
     };
-    let mut data = None;
-    for candidate in candidates(base.trim_end_matches('/')) {
-        let url = format!("{candidate}/admin/api/models");
-        let Ok(resp) = client.get(&url).timeout(Duration::from_secs(2)).send().await else {
-            continue;
-        };
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            data = Some(json);
-            break;
-        }
-    }
-    let Some(data) = data else { return out };
-    let Some(arr) = data.get("models").and_then(|v| v.as_array()) else {
+    // Unreachable or unparseable endpoint: no rows, as before generalisation.
+    let Some(snapshot) = fetch_served_snapshot(client, backend, base).await else {
         return out;
     };
 
@@ -394,32 +549,8 @@ async fn omlx_context_rows(
                 .get(YamlValue::from("model_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(name);
-            let effective = arr
-                .iter()
-                .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model_id))
-                .and_then(|m| m.get("settings"))
-                .and_then(|s| s.get("max_context_window"))
-                .and_then(|v| v.as_u64());
-            let row = match effective {
-                Some(ctx) if ctx < declared => DoctorRow {
-                    name: format!("{host}/{model_id} context"),
-                    ok: false,
-                    detail: format!(
-                        "engine runs {ctx} tokens but cluster.yaml declares {declared}; long prompts will be rejected"
-                    ),
-                },
-                Some(ctx) => DoctorRow {
-                    name: format!("{host}/{model_id} context"),
-                    ok: true,
-                    detail: format!("{ctx} tokens"),
-                },
-                None => DoctorRow {
-                    name: format!("{host}/{model_id} context"),
-                    ok: false,
-                    detail: format!("engine reports no max_context_window; declared {declared}"),
-                },
-            };
-            out.push(row);
+            let (loaded, observed) = observed_for(&snapshot, model_id);
+            out.push(context_row(host, model_id, declared, observed, loaded));
         }
     }
     out
@@ -619,5 +750,100 @@ routing:
             !rows.iter().any(|r| r.name.contains("autostart")),
             "{rows:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn observed_below_declared_fails_naming_both_figures() {
+        let row = context_row("framework", "qwen4-35b", 262144, Some(131072), true);
+        assert!(!row.ok, "{row:?}");
+        assert_eq!(row.name, "framework/qwen4-35b context");
+        assert!(row.detail.contains("131072") && row.detail.contains("262144"), "{row:?}");
+    }
+
+    #[test]
+    fn observed_equal_to_declared_is_ok() {
+        let row = context_row("framework", "qwen4-35b", 262144, Some(262144), true);
+        assert!(row.ok, "{row:?}");
+        assert!(row.detail.contains("262144"), "{row:?}");
+    }
+
+    #[test]
+    fn observed_above_declared_is_ok_and_reports_the_real_figure() {
+        let row = context_row("framework", "qwen4-35b", 131072, Some(262144), true);
+        assert!(row.ok, "{row:?}");
+        assert!(row.detail.contains("262144"), "{row:?}");
+    }
+
+    #[test]
+    fn observed_unknown_is_a_clear_fail_row_not_a_silent_pass() {
+        let row = context_row("framework", "qwen4-35b", 262144, None, true);
+        assert!(!row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("no context figure") && row.detail.contains("262144"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn not_loaded_is_an_ok_row_with_nothing_to_verify() {
+        // Issue #90 round 2: a model absent from the engine's loaded list is
+        // not a defect — doctor must not go red for it.
+        let row = context_row("framework", "inkling-2-mini", 262144, None, false);
+        assert!(row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("not loaded") && row.detail.contains("262144"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn served_context_reads_engine_key_chain_and_nested_settings() {
+        let swap_entry: serde_json::Value = serde_json::json!({"id": "m", "n_ctx": 16384});
+        assert_eq!(observed_context(&swap_entry), Some(16384));
+        let omlx_entry: serde_json::Value =
+            serde_json::json!({"id": "m", "settings": {"max_context_window": 1048576}});
+        assert_eq!(observed_context(&omlx_entry), Some(1048576));
+        let props_entry: serde_json::Value = serde_json::json!({
+            "default_generation_settings": {"n_ctx": 32768}
+        });
+        assert_eq!(observed_context(&props_entry), Some(32768));
+        assert_eq!(observed_context(&serde_json::json!({"id": "m"})), None);
+    }
+
+    #[test]
+    fn cmdline_context_takes_the_last_flag_like_llama_server() {
+        let cmd = "llama-server --host 127.0.0.1 -c 131072 -np 1 -m /models/a.gguf -c 262144";
+        assert_eq!(context_from_cmdline(cmd), Some(262144));
+        assert_eq!(
+            context_from_cmdline("llama-server --ctx-size 32768 -m a.gguf"),
+            Some(32768)
+        );
+        assert_eq!(context_from_cmdline("llama-server -m a.gguf"), None);
+    }
+
+    #[test]
+    fn swap_running_entry_matches_on_model_field_and_falls_back_to_cmd() {
+        let entry: serde_json::Value = serde_json::json!({
+            "model": "qwen4-35b",
+            "state": "ready",
+            "cmd": "llama-server -c 131072 -np 1 -m /models/x.gguf"
+        });
+        assert!(entry_matches_model(&entry, "qwen4-35b"));
+        assert!(!entry_matches_model(&entry, "other-model"));
+        assert_eq!(observed_context(&entry), Some(131072));
+    }
+
+    #[test]
+    fn context_check_covers_swap_style_backends_only() {
+        for backend in ["omlx", "llama_swap", "llama_cpp", "mtplx"] {
+            assert!(supports_context_check(backend), "{backend}");
+        }
+        assert!(!supports_context_check("ollama"));
+        assert!(!supports_context_check("supervised"));
     }
 }

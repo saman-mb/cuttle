@@ -252,6 +252,23 @@ pub(crate) fn parse_host_inflight(raw: &str) -> HashMap<String, u64> {
     out
 }
 
+/// Uniform 409 for lifecycle ops blocked by router-tracked streams: the
+/// payload names the model and the in-flight count that held it up.
+fn inflight_busy_refusal(model: &str, host: &str, inflight: u64, op: &str) -> (u16, Value) {
+    (
+        409,
+        json!({
+            "model": model,
+            "host": host,
+            "status": "busy",
+            "active_requests": inflight,
+            "error": format!(
+                "busy: {inflight} in-flight router stream(s) on host '{host}'; refusing to {op}"
+            ),
+        }),
+    )
+}
+
 fn is_supervised(placement: &Value) -> bool {
     placement.get("kind").and_then(|v| v.as_str()) == Some("supervised")
 }
@@ -949,7 +966,9 @@ impl Controller {
             // Pass 3: nothing fits anywhere — fall back to the first controllable
             // placement so its guard produces the refusal (with eviction semantics
             // preserved for the single-host case).
-            return self.pass3_fallback(&controllable, model, wait, &cfg).await;
+            return self
+                .pass3_fallback(&controllable, model, wait, &cfg, host_inflight)
+                .await;
         };
 
         let backend = winner_p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
@@ -1154,12 +1173,13 @@ impl Controller {
         model: &str,
         wait: u64,
         cfg: &ControllerConfig,
+        host_inflight: &HashMap<String, u64>,
     ) -> (u16, Value) {
         // Supervised placements are excluded from the scored loop, so the
         // first controllable placement is almost never one — find the first
         // supervised placement anywhere in the set before falling back.
         if let Some(p) = controllable.iter().find(|p| is_supervised(p)) {
-            return self.ensure_supervised(p, wait).await;
+            return self.ensure_supervised(p, wait, host_inflight).await;
         }
         if let Some(p) = controllable.first() {
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
@@ -1216,7 +1236,12 @@ impl Controller {
         )
     }
 
-    async fn ensure_supervised(&self, placement: &Value, wait_ms: u64) -> (u16, Value) {
+    async fn ensure_supervised(
+        &self,
+        placement: &Value,
+        wait_ms: u64,
+        host_inflight: &HashMap<String, u64>,
+    ) -> (u16, Value) {
         let base = placement
             .get("control_url")
             .and_then(|v| v.as_str())
@@ -1231,6 +1256,10 @@ impl Controller {
             .unwrap_or("");
         let backend = placement
             .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let host = placement
+            .get("host")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let cmd_template = placement
@@ -1259,6 +1288,13 @@ impl Controller {
         }
 
         if proc::running(&name) && probe_ok && !avail.is_empty() {
+            // Issue #68: never stop/restart an engine the router is still
+            // streaming to; the port_busy check below only sees established
+            // TCP connections on this host.
+            let inflight = host_inflight.get(host).copied().unwrap_or(0);
+            if inflight > 0 {
+                return inflight_busy_refusal(model_id, host, inflight, "swap");
+            }
             if (self.port_busy)(port) {
                 return (
                     409,
@@ -1578,7 +1614,21 @@ impl Controller {
         self.unload_with_options(model, false).await
     }
 
+    /// Back-compat shim: this call site carries no router in-flight signal
+    /// yet, so it passes an empty map. The guard lives in `unload_with_inflight`.
     pub async fn unload_with_options(&self, model: &str, force: bool) -> (u16, Value) {
+        self.unload_with_inflight(model, force, &HashMap::new()).await
+    }
+
+    /// Unload with the router in-flight map (`host=count` live streams).
+    /// A placement whose host is streaming is never unloaded unless `force`:
+    /// the 409 names the model and the in-flight count.
+    pub async fn unload_with_inflight(
+        &self,
+        model: &str,
+        force: bool,
+        host_inflight: &HashMap<String, u64>,
+    ) -> (u16, Value) {
         let lock = self.model_lock(model).await;
         let _guard = lock.lock().await;
 
@@ -1613,6 +1663,12 @@ impl Controller {
                 }
                 controllable = true;
                 let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                if !force {
+                    let inflight = host_inflight.get(host).copied().unwrap_or(0);
+                    if inflight > 0 {
+                        return inflight_busy_refusal(model, host, inflight, "unload");
+                    }
+                }
                 if !force && (self.port_busy)(port) {
                     return (
                         409,
@@ -1650,6 +1706,12 @@ impl Controller {
                     skipped.push(json!({ "host": host, "backend": backend, "reason": "not_loaded" }));
                     continue;
                 }
+                if !force {
+                    let inflight = host_inflight.get(host).copied().unwrap_or(0);
+                    if inflight > 0 {
+                        return inflight_busy_refusal(model, host, inflight, "unload");
+                    }
+                }
                 match adapter.unload(&self.client, base, model_id).await {
                     Ok(()) => unloaded.push(json!({ "host": host, "backend": backend })),
                     Err(e) => errors.push(json!({
@@ -1676,6 +1738,12 @@ impl Controller {
             if !models.iter().any(|m| m.loaded && m.id == model_id) {
                 skipped.push(json!({ "host": host, "backend": backend, "reason": "not_loaded" }));
                 continue;
+            }
+            if !force {
+                let inflight = host_inflight.get(host).copied().unwrap_or(0);
+                if inflight > 0 {
+                    return inflight_busy_refusal(model, host, inflight, "unload");
+                }
             }
             let act = match adapter.activity(&self.client, base).await {
                 Ok(a) => a,
