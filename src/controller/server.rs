@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
+    middleware,
     response::IntoResponse,
     routing::get,
     Json, Router,
@@ -242,11 +243,23 @@ async fn handle_nodes_probe(
 }
 
 pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> Router {
+    // Issue #57: the controller binds 0.0.0.0 on the LAN. Mutating routes
+    // must carry the gateway master key; read-only routes stay open.
+    let token = site_path
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|t| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("gateway")
+                .and_then(|g| g.get("master_key"))
+                .and_then(|k| k.as_str())
+                .map(ToString::to_string)
+        });
     let state = AppState {
         controller,
         site_path,
     };
-    Router::new()
+    let app = Router::new()
         .route("/", get(healthz))
         .route("/healthz", get(healthz))
         .route("/reload", get(handle_reload).post(handle_reload))
@@ -261,7 +274,57 @@ pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> R
             "/nodes/probe",
             get(handle_nodes_probe).post(handle_nodes_probe),
         )
-        .with_state(state)
+        .with_state(state);
+    match token.filter(|t| !t.is_empty()) {
+        Some(token) => app.layer(middleware::from_fn(move |req, next| {
+            let token = token.clone();
+            async move { controller_auth(req, next, token).await }
+        })),
+        None => app,
+    }
+}
+
+/// Whether a controller request may proceed (issue #57).
+///
+/// Read-only routes stay open. Mutating routes from another machine need the
+/// gateway master key. Loopback callers are exempt: they can read
+/// cluster.yaml, and the reported risk is a LAN peer unloading models.
+fn controller_request_allowed(
+    path: &str,
+    peer_is_loopback: bool,
+    presented: Option<&str>,
+    token: &str,
+) -> bool {
+    let read_only = matches!(
+        path,
+        "/" | "/healthz" | "/state" | "/status" | "/nodes/probe"
+    ) || path.starts_with("/vitals");
+    read_only || peer_is_loopback || presented == Some(token)
+}
+
+/// Gate mutating controller routes on the gateway master key (issue #57).
+async fn controller_auth(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+    token: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = req.uri().path().to_string();
+    let peer_is_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(true);
+    let presented = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    if controller_request_allowed(&path, peer_is_loopback, presented, &token) {
+        return next.run(req).await;
+    }
+    (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
 }
 
 pub async fn run_server(
@@ -306,4 +369,28 @@ pub async fn run_server(
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::controller_request_allowed;
+
+    #[test]
+    fn read_only_routes_stay_open() {
+        for path in ["/healthz", "/state", "/status", "/nodes/probe", "/vitals"] {
+            assert!(controller_request_allowed(path, false, None, "sk"), "{path}");
+        }
+    }
+
+    #[test]
+    fn lan_peer_needs_the_master_key() {
+        assert!(!controller_request_allowed("/unload-all", false, None, "sk"));
+        assert!(!controller_request_allowed("/unload-all", false, Some("nope"), "sk"));
+        assert!(controller_request_allowed("/unload-all", false, Some("sk"), "sk"));
+    }
+
+    #[test]
+    fn loopback_is_exempt() {
+        assert!(controller_request_allowed("/unload-all", true, None, "sk"));
+    }
 }

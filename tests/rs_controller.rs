@@ -1880,3 +1880,77 @@ async fn start_supervised_backends_launches_stopped_engine() {
         "report must name the started backend: {started:?}"
     );
 }
+
+#[tokio::test]
+async fn mutating_controller_routes_require_master_key() {
+    // Issue #57: the controller binds 0.0.0.0; anyone on the LAN must not be
+    // able to unload models or reload config without the gateway key.
+    let dir = TempDir::new().unwrap();
+    let site = dir.path().join("cluster.yaml");
+    std::fs::write(
+        &site,
+        r#"
+version: 2
+gateway:
+  port: 4000
+  master_key: sk-secret
+hosts:
+  h:
+    os: linux
+    memory_gb: 64
+    backend:
+      omlx:
+        control_url: "http://127.0.0.1:8000"
+        gateway_url: "http://127.0.0.1:8000/v1"
+models:
+  m:
+    memory_gb: 1
+    placements:
+      - host: h
+        backend: omlx
+        model_id: m
+routing:
+  tiers:
+    normal: [m]
+"#,
+    )
+    .unwrap();
+    let ctl = Controller::new(json!({ "models": {}, "idle_minutes": 15, "headroom_gb": 8, "wait_ms": {"normal": 50} }));
+    let app = cuttle::controller::make_router(std::sync::Arc::new(ctl), Some(site))
+        // Pretend the request arrives from another LAN machine so the
+        // non-loopback branch of the gate is exercised over real HTTP.
+        .layer(axum::middleware::from_fn(|mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([10, 0, 0, 99], 5555)),
+            ));
+            next.run(req).await
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let no_key = client.post(format!("{base}/unload-all")).send().await.unwrap();
+    assert_eq!(no_key.status(), reqwest::StatusCode::UNAUTHORIZED, "no key must be refused");
+
+    let wrong = client
+        .post(format!("{base}/unload-all"))
+        .bearer_auth("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED, "wrong key must be refused");
+
+    let read_only = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(read_only.status(), reqwest::StatusCode::OK, "health stays open");
+
+    let with_key = client
+        .post(format!("{base}/unload-all"))
+        .bearer_auth("sk-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(with_key.status(), reqwest::StatusCode::UNAUTHORIZED, "valid key must pass the gate");
+}
