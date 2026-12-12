@@ -87,8 +87,7 @@ driving cuttle:
 | `cuttle-setup` | installing cuttle, `up --init`, a first cluster, adding machines |
 | `cuttle-admin` | day-2 work: status, loads, unloads, sweeps, routing checks |
 | `cuttle-troubleshoot` | a child is down, a port is taken, routing is falling back |
-| `cuttle-swarm` | multi-file feature delivery: spec lock, parallel authors, cross-family review |
-| `cuttle-delegate` | cloud planner delegates bounded tasks to local worker models, each with a self-check loop |
+| `cuttle-swarm` | parallel local workers: light delegate pass, or multi-file feature delivery with spec lock and cross-family review |
 
 List and install them:
 

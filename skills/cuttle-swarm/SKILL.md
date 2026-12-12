@@ -1,15 +1,19 @@
 ---
 name: cuttle-swarm
-description: Orchestrate a swarm of coding agents across the live cuttle cluster. Use when the user says "/swarm", "swarm this", "run a swarm", "use the hive", or asks to deliver a multi-file feature via parallel agents on local cluster models. Locks a spec first, fans out author agents bound to distinct cluster models, gates delivery on a cross-family adversarial review, and writes lessons back.
+description: Orchestrate parallel local workers on the live cuttle cluster. Two modes — light ("/delegate", "delegate this", "use local workers", "let the local models do the work") for bounded tasks with a cloud planner and self-checking local workers; full ("/swarm", "swarm this", "run a swarm", "use the hive") for multi-file feature delivery that locks a spec, fans out authors bound to distinct cluster models, and gates on a cross-family adversarial review.
 ---
 
-# cuttle-swarm — cluster-bound agent swarm delivery
+# cuttle-swarm — cluster-bound parallel delivery
 
-Deliver multi-file features as a heterogeneous swarm: a coordinator (you) never writes
-implementation code. Author agents run in parallel, each pinned to a different model from
-the live cuttle cluster; a reviewer from a *different model family* gates delivery at 90/100.
-The methodology is the Antigravity swarm-delivery pipeline, bound to whatever models the
-cluster actually has loaded.
+Deliver work as parallel agents bound to the live cuttle cluster: a coordinator (you) never
+writes implementation code. Workers run in parallel, each pinned to a named local model.
+Pick the mode first — they share Phase 0 and the guard rules, and differ only in how much
+ceremony the work justifies.
+
+| Mode | When | Phases |
+|---|---|---|
+| **light** (a.k.a. delegate) | bounded, independent tasks; no delivery gate needed | 0 → L1 → L2 |
+| **full** (swarm) | multi-file feature, needs spec + review gate | 0 → 1 → 2 → 3 → 4 |
 
 Requires the `pi-subagents` tool (parallel workflow fanout with per-child model routing).
 In harnesses without it, follow the same phases manually and say so.
@@ -20,20 +24,31 @@ In harnesses without it, follow the same phases manually and say so.
    happens only in author children.
 2. **Cluster state is the source of truth.** Roles bind to models discovered at runtime.
    Never hardcode model ids into dispatches; never assume a model is loaded.
-3. **Never work around a cuttle guard.** A 409 refusal, memory ceiling, or context-window
-   error is reported to the user, not retried around.
-4. **Two review rounds, then stop.** A third blind repair round is forbidden; escalate.
-5. **Disjoint file ownership.** Two authors never own the same file. This is the isolation
+3. **Workers are named local models, never `auto`,** a tier name, or `cuttle/auto` — `auto`
+   can route a hard subtask to the cloud. The coordinator may be a cloud model, a named one.
+4. **Never work around a cuttle guard.** A 409 busy, memory ceiling, or context-window
+   error is reported to the user, not retried around. Never unload, kill, or restart
+   anything to make room.
+5. **Two review rounds, then stop.** A third blind repair round is forbidden; escalate.
+6. **Disjoint file ownership.** Two authors never own the same file. This is the isolation
    rule that replaces git worktrees.
+7. **Check who actually answered.** A local worker can fall back to a cloud model. Report
+   any result served by a different model; do not count it as local work.
 
 ## Phase 0 — bind roles to the cluster
 
-1. Run `cuttle status --json` and `cuttle model list`. Note which models are loaded and on
-   which backend/host each lives.
-2. If `~/.cuttle/swarm-roles.json` exists, it wins. Schema (all optional):
+1. Run `cuttle local`, `cuttle status --json`, and `cuttle model list`. Note which models
+   are loaded and on which backend/host each lives.
+2. If `~/.cuttle/swarm-roles.json` exists, it wins. Schema (all optional; light mode reads
+   only the first five keys):
 
    ```json
    {
+     "planner": "<cloud model id>",
+     "workers": ["<local model id>", "..."],
+     "max_parallel": 2,
+     "max_self_checks": 2,
+     "max_fix_rounds": 2,
      "scout": "<model-id>",
      "authorSlice": "<model-id>",
      "authorCore": "<model-id>",
@@ -52,7 +67,49 @@ In harnesses without it, follow the same phases manually and say so.
    - **author-\<core\>** → the strongest non-solo local coder available (or strongest coder on a dedicated host).
    - **reviewer** → a model from a **different family than the authors**. This is the whole
      point: same-family self-review has blind spots. If a bound local model is currently idle/unloaded and fits within host headroom, load it via `cuttle model load` (or let router auto-ensure load it); never silently review with a same-family model.
-4. State the binding to the user in 2–3 lines before dispatching.
+4. State the binding to the user in 1–3 lines before dispatching.
+
+   Light mode binds `planner` + `workers` (and the numeric caps). Bind workers as
+   **local models only**, preferring models already loaded and spreading parallel workers
+   across different hosts or engines. **Never a worker:** a cloud model, a solo model
+   (needs more than 60% of its host's memory), or any model on a host serving a solo model.
+   The planner is the strongest cloud model from `cuttle model list` unless this session
+   already runs on a cloud model outside cuttle. If local-only mode is on, or no cloud model
+   is configured, tell the user and offer the strongest local model as planner — never
+   switch silently. Defaults: `max_parallel` 2, `max_self_checks` 2, `max_fix_rounds` 2.
+
+## Light path — bounded tasks, no gate
+
+Use when the work splits into independent tasks and nothing needs a delivery gate. No spec
+file, no approval step, no reviewer.
+
+**L1 — plan and brief.** Read the request and the files it touches. Split into 1–4
+independent tasks; if it will not split, say so and do it directly or with one worker.
+Every worker gets the `references/worker-briefs.md` template verbatim, with the contract
+line replaced by the concrete inputs it needs (it cannot see your history).
+
+**L2 — dispatch, check, verify.**
+- Pin each worker to its named local model:
+
+  | Harness | How |
+  |---|---|
+  | Pi with `pi-subagents` | per-child `model`: `gateway/<local model name>` |
+  | OpenCode | subagent `model`: `litellm/<local model name>` |
+  | Claude Code | subagent definition naming the local cuttle model explicitly |
+  | No per-subagent model | headless worker or `POST /v1/chat/completions` with `model: "<local model name>"`, all context in the brief |
+
+- Run at most `max_parallel` at once. First use in a harness: send one tiny worker and
+  confirm which model served it.
+- Named-model responses carry no `x-served-model` header, so read the `model` field in the
+  response body (the `model@host` form of the same model is fine). A result served by a
+  different model is labelled "served by <model>", not counted as local work.
+- Check each report against its brief; send failures back to the same worker with precise
+  fixes, at most `max_fix_rounds` times, then finish it yourself or ask the user.
+- To stop a local worker falling back to the cloud, tell the user to drop cloud entries from
+  that model's `routing.fallbacks` and run `cuttle apply`. Never edit config yourself.
+
+**Report:** under 10 lines — what was done, planner and worker models, who served each
+worker, check results, anything refused or escalated.
 
 ## Phase 1 — lock the spec (grill-spec)
 
@@ -101,3 +158,8 @@ After authors hand off:
   same-family without telling the user.
 - Spec contradiction discovered mid-flight → authors ESCALATE per their brief; you amend
   the contract with the user before continuing.
+- **Light path:** 409 busy or memory ceiling → report it; re-dispatch that one task to
+  another eligible local worker once, and say so. Context too long (400) → split the brief
+  or pick a worker with a larger context, else report. Worker hangs or dies → keep its
+  partial result, re-dispatch once, note it. No eligible local worker → stop and tell the
+  user; never send worker tasks to the cloud without asking.

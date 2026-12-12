@@ -121,8 +121,7 @@ agent to install, run, and repair the cluster:
 | `cuttle-setup` | install, first run, adding machines |
 | `cuttle-admin` | day-2 operations: loads, unloads, sweeps, routing checks |
 | `cuttle-troubleshoot` | diagnosis and recovery |
-| `cuttle-swarm` | multi-file feature delivery: spec lock, parallel authors, cross-family review |
-| `cuttle-delegate` | cloud planner delegates bounded tasks to local worker models, each with a self-check loop |
+| `cuttle-swarm` | parallel local workers: light delegate pass, or multi-file feature delivery with spec lock and cross-family review |
 
 ```bash
 cuttle skills list                              # what ships

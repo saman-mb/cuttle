@@ -290,7 +290,6 @@ fn skills_ship_install_and_prompt() {
         names,
         vec![
             "cuttle-admin",
-            "cuttle-delegate",
             "cuttle-setup",
             "cuttle-swarm",
             "cuttle-troubleshoot"
