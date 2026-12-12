@@ -28,6 +28,10 @@ fn free_port() -> u16 {
 
 fn stub_child(name: &str) -> Child {
     let port = free_port();
+    stub_child_on(name, port)
+}
+
+fn stub_child_on(name: &str, port: u16) -> Child {
     let py = std::env::current_dir()
         .unwrap()
         .join(".venv/bin/python")
@@ -350,4 +354,31 @@ fn launchd_plist_marks_launch_context_for_local_network_privacy() {
         plist.contains("<key>CUTTLE_LAUNCH_CONTEXT</key><string>launchd</string>"),
         "plist must set CUTTLE_LAUNCH_CONTEXT=launchd:\n{plist}"
     );
+}
+
+#[test]
+fn status_reports_untracked_child_holding_its_port() {
+    // Issue #36: a child that died and lost its pidfile must still be visible
+    // when something else (a stale copy) is listening on its port.
+    let (_g, dir) = setup_env();
+    let port = free_port();
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let d = Daemon::new(dir.path().join("cluster.yaml"), Some(vec![stub_child_on("router", port)]), "rendered");
+    let st = d.status();
+    let child = st.children.get("router").unwrap();
+    assert!(!child.alive, "no pidfile means the child is not tracked as alive");
+    assert_eq!(
+        child.untracked_pid,
+        Some(std::process::id()),
+        "the process holding the port must be reported as untracked: {child:?}"
+    );
+}
+
+#[test]
+fn status_untracked_pid_is_none_when_port_is_free() {
+    let (_g, dir) = setup_env();
+    let port = free_port();
+    let d = Daemon::new(dir.path().join("cluster.yaml"), Some(vec![stub_child_on("router", port)]), "rendered");
+    let st = d.status();
+    assert_eq!(st.children.get("router").unwrap().untracked_pid, None);
 }

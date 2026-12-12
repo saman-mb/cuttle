@@ -138,6 +138,7 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
             pid: Some(1001),
             port: 8099,
             healthy: true,
+            untracked_pid: None,
         },
     );
     children.insert(
@@ -147,6 +148,7 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
             pid: Some(1002),
             port: 4000,
             healthy: true,
+            untracked_pid: None,
         },
     );
 
@@ -649,5 +651,36 @@ fn status_human_prints_backend_privacy_hint() {
     assert!(
         out.contains("Local Network Privacy"),
         "status must surface the controller hint:\n{out}"
+    );
+}
+
+#[test]
+fn status_human_names_untracked_process_on_child_port() {
+    // Issue #36: a dead child whose port is held by an untracked pid must be
+    // visible in the human status, not silently absent.
+    let mut children = BTreeMap::new();
+    children.insert(
+        "router".to_string(),
+        ChildStatus {
+            alive: false,
+            pid: None,
+            port: 4000,
+            healthy: false,
+            untracked_pid: Some(4242),
+        },
+    );
+    let snap = StatusSnapshot {
+        cluster: "/srv/cuttle/cluster.yaml".to_string(),
+        cluster_name: None,
+        coordinator: None,
+        children,
+        hosts: vec![],
+        controller: None,
+        source: None,
+    };
+    let out = render_status_human(&snap);
+    assert!(
+        out.contains("untracked pid 4242"),
+        "status must name the untracked pid:\n{out}"
     );
 }

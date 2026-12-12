@@ -57,6 +57,11 @@ pub struct ChildStatus {
     pub pid: Option<u32>,
     pub port: u16,
     pub healthy: bool,
+    /// Pid listening on the child's port that the daemon does not track.
+    /// Set only when the child itself is not alive: a stale copy left behind
+    /// after a crash, or another program that took the port (issue #36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untracked_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,6 +460,11 @@ impl Daemon {
                 // A stale record must not surface as a live pid.
                 None
             };
+            let untracked_pid = if alive {
+                None
+            } else {
+                proc::pid_listening_on(child.port).filter(|_| !proc::owned(&child.name))
+            };
             children.insert(
                 child.name.clone(),
                 ChildStatus {
@@ -462,6 +472,7 @@ impl Daemon {
                     pid,
                     port: child.port,
                     healthy: health_ok(child.port, &child.health_path, Duration::from_secs(2)),
+                    untracked_pid,
                 },
             );
         }

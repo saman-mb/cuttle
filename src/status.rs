@@ -559,8 +559,12 @@ pub fn render_status_human(snapshot: &StatusSnapshot) -> String {
             .pid
             .map(|p| p.to_string())
             .unwrap_or_else(|| "-".to_string());
+        let untracked = info
+            .untracked_pid
+            .map(|p| format!("  untracked pid {p}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "  {:<18} {:<9} pid {}  port {}",
+            "  {:<18} {:<9} pid {}  port {}{untracked}",
             name, mark, pid, info.port
         ));
     }

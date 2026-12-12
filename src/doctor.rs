@@ -144,6 +144,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
         });
     }
     rows.extend(fit_guard_and_audit_rows(site));
+    rows.extend(untracked_child_rows(site));
 
     let all_ok = rows.iter().all(|r| r.ok);
     (rows, all_ok)
@@ -428,4 +429,54 @@ pub fn print_report(rows: &[DoctorRow]) {    let width = rows.iter().map(|r| r.n
         let mark = if r.ok { "OK" } else { "FAIL" };
         println!("{mark:<4} {:<width$} {}", r.name, r.detail);
     }
+}
+
+/// Issue #36: a supervised child's port held by a process the daemon does not
+/// track is a failure, not silence. Read-only: doctor never stops anything.
+fn untracked_child_rows(site: &Site) -> Vec<DoctorRow> {
+    use crate::daemon::default_children;
+    let rendered = match site.path.parent() {
+        Some(dir) => dir.join("rendered"),
+        None => return Vec::new(),
+    };
+    let gw = site
+        .gateway_map()
+        .and_then(|g| g.get(YamlValue::from("port")))
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
+        .unwrap_or(4000) as u16;
+    let mut out = Vec::new();
+    if let Some(pid) = crate::proc::pid_listening_on(gw)
+        .or_else(|| crate::daemon::port_in_use(gw).then(std::process::id))
+    {
+        if !crate::proc::owned("cuttle-router") {
+            out.push(DoctorRow {
+                name: "cuttle-router untracked".to_string(),
+                ok: false,
+                detail: format!(
+                    "pid {pid} holds gateway port {gw} but the daemon does not track it; `cuttle up` adopts it or `cuttle down` stops it"
+                ),
+            });
+        }
+    }
+    for child in default_children(&site.path, &rendered, gw, gw.saturating_add(1), gw.saturating_add(2)) {
+        if child.name == "cuttle-litellm" && !crate::proc::check_binary_exists(&child.argv[0]) {
+            continue;
+        }
+        if crate::proc::owned(&child.name) {
+            continue;
+        }
+        if let Some(pid) = crate::proc::pid_listening_on(child.port)
+            .or_else(|| crate::daemon::port_in_use(child.port).then(std::process::id))
+        {
+            out.push(DoctorRow {
+                name: format!("{} untracked", child.name),
+                ok: false,
+                detail: format!(
+                    "pid {pid} holds port {} but the daemon does not track it; `cuttle up` adopts it or `cuttle down` stops it",
+                    child.port
+                ),
+            });
+        }
+    }
+    out
 }
