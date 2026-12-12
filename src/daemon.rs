@@ -177,6 +177,19 @@ pub fn cluster_ports(cluster_path: Option<&Path>) -> (u16, u16, u16) {
     (router, controller, litellm)
 }
 
+/// Resolve the rendered directory to an absolute path.
+///
+/// The launchd plist sets `WorkingDirectory` to the cluster directory, so a
+/// relative `rendered/` resolves there. Started by hand from anywhere else it
+/// must not hand LiteLLM a relative `--config` path (it would not find the file).
+fn resolve_rendered_dir(rendered_dir: &Path, cluster_dir: &Path) -> PathBuf {
+    match fs::canonicalize(rendered_dir) {
+        Ok(p) => p,
+        Err(_) if rendered_dir.is_absolute() => rendered_dir.to_path_buf(),
+        Err(_) => cluster_dir.join(rendered_dir),
+    }
+}
+
 pub fn default_children(
     cluster_path: impl AsRef<Path>,
     rendered_dir: impl AsRef<Path>,
@@ -192,8 +205,7 @@ pub fn default_children(
         .unwrap_or_else(|_| cluster_path.as_ref().to_path_buf());
     let cluster_str = cluster.to_string_lossy().into_owned();
     let cluster_dir = cluster.parent().unwrap_or_else(|| Path::new("."));
-    let rendered = fs::canonicalize(rendered_dir.as_ref())
-        .unwrap_or_else(|_| rendered_dir.as_ref().to_path_buf());
+    let rendered = resolve_rendered_dir(rendered_dir.as_ref(), cluster_dir);
     let litellm_config = rendered.join("litellm.yaml").to_string_lossy().into_owned();
 
     let master_key = fs::read_to_string(&cluster)

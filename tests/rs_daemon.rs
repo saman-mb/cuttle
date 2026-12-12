@@ -170,6 +170,18 @@ fn cluster_ports_default_children_and_env_file() {
         litellm.env.get("LITELLM_MASTER_KEY").map(String::as_str),
         Some("sk-x")
     );
+    // `--config` must be absolute: the daemon can be started from any cwd.
+    let cfg = litellm
+        .argv
+        .iter()
+        .position(|a| a == "--config")
+        .map(|i| litellm.argv[i + 1].clone())
+        .unwrap();
+    let canonical_cluster_dir = std::fs::canonicalize(dir.path()).unwrap();
+    assert!(
+        cfg.starts_with(canonical_cluster_dir.to_str().unwrap()),
+        "litellm config must resolve under the cluster dir, got {cfg}"
+    );
 
     let env_file = dir.path().join(".env");
     std::fs::write(&env_file, "CLOUD_KEY=abc\n# comment\nEMPTY_LINE_OK=yes\n").unwrap();
