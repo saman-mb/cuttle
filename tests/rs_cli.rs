@@ -135,10 +135,40 @@ routing:
     );
     let cluster = tmp.path().join("cluster.yaml");
     std::fs::write(&cluster, yaml).unwrap();
+    // Hermetic: CI has no litellm install. A stub binary is enough; this test
+    // only asserts that the supervised engine starts.
+    let stub = tmp.path().join("stub-litellm");
+    // Answers the litellm health path on the port it is given.
+    std::fs::write(
+        &stub,
+        r#"#!/usr/bin/env python3
+import http.server, socketserver, sys
+port = int(sys.argv[sys.argv.index("--port") + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let out = Command::new(cuttle_bin())
         .args(["up", "--no-daemon", "--no-doctor", "--cluster", cluster.to_str().unwrap()])
         .env("HOME", tmp.path())
         .env("CUTTLE_RUN_DIR", tmp.path().join("run"))
+        .env("CUTTLE_LITELLM_BIN", &stub)
         .output()
         .unwrap();
     assert!(
