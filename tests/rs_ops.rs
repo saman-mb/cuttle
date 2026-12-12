@@ -288,7 +288,13 @@ fn skills_ship_install_and_prompt() {
     let names = skill_names();
     assert_eq!(
         names,
-        vec!["cuttle-admin", "cuttle-setup", "cuttle-swarm", "cuttle-troubleshoot"]
+        vec![
+            "cuttle-admin",
+            "cuttle-delegate",
+            "cuttle-setup",
+            "cuttle-swarm",
+            "cuttle-troubleshoot"
+        ]
     );
     let dir = TempDir::new().unwrap();
     let dest = dir.path().join("skills");
