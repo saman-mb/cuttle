@@ -88,6 +88,7 @@ driving cuttle:
 | `cuttle-admin` | day-2 work: status, loads, unloads, sweeps, routing checks |
 | `cuttle-troubleshoot` | a child is down, a port is taken, routing is falling back |
 | `cuttle-swarm` | parallel local workers: light delegate pass, or multi-file feature delivery with spec lock and cross-family review |
+| `cuttle-dream` | propose PITFALLS updates and skill tweaks from recent swarm runs; local file by default, draft pull request only when enabled |
 
 List and install them:
 

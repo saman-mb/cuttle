@@ -174,7 +174,15 @@ fn cuttle_swarm_skill_is_embedded_with_references() {
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/grill-spec.md").is_some());
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/strict-review.md").is_some());
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/worker-briefs.md").is_some());
+    assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/run-state.md").is_some());
     assert!(skill_names().contains(&"cuttle-swarm".to_string()));
+}
+
+#[test]
+fn cuttle_dream_skill_is_embedded_with_references() {
+    assert!(cuttle::assets::SkillsAssets::get("cuttle-dream/SKILL.md").is_some());
+    assert!(cuttle::assets::SkillsAssets::get("cuttle-dream/references/schedule.md").is_some());
+    assert!(skill_names().contains(&"cuttle-dream".to_string()));
 }
 
 #[test]
@@ -189,4 +197,8 @@ fn install_skills_writes_reference_files() {
         ref_path.display()
     );
     assert!(dir.path().join("cuttle-swarm/SKILL.md").exists());
+    assert!(dir.path().join("cuttle-swarm/references/run-state.md").exists());
+    assert!(names.contains(&"cuttle-dream".to_string()));
+    assert!(dir.path().join("cuttle-dream/SKILL.md").exists());
+    assert!(dir.path().join("cuttle-dream/references/schedule.md").exists());
 }
