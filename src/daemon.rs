@@ -668,6 +668,7 @@ pub fn render_launchd_plist(cluster_dir: &str, exe: &str) -> String {
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key><string>{path_env}</string>
+        <key>CUTTLE_LAUNCH_CONTEXT</key><string>launchd</string>
     </dict>
     <key>WorkingDirectory</key><string>{cluster_dir}</string>
     <key>RunAtLoad</key><true/>

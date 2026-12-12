@@ -450,7 +450,15 @@ impl Controller {
                         entry.insert("models".into(), Value::Array(loaded));
                     }
                     Err(err) => {
-                        entry.insert("error".into(), json!(err.to_string()));
+                        let msg = err.to_string();
+                        if let Some(hint) = crate::netcheck::lan_privacy_hint(
+                            &control_url,
+                            &msg,
+                            crate::netcheck::detect_launchd_managed(),
+                        ) {
+                            entry.insert("hint".into(), json!(hint));
+                        }
+                        entry.insert("error".into(), json!(msg));
                     }
                 }
 

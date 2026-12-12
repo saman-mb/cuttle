@@ -623,3 +623,31 @@ async fn unreachable_coordinator_and_unenrolled_node_return_actionable_errors() 
     assert!(stderr3.contains("not enrolled"), "{stderr3}");
     assert!(stderr3.contains("cuttle join"), "{stderr3}");
 }
+
+#[test]
+fn status_human_prints_backend_privacy_hint() {
+    // Issue #78: a controller-provided hint must reach the human output.
+    let snap = StatusSnapshot {
+        cluster: "/srv/cuttle/cluster.yaml".to_string(),
+        cluster_name: None,
+        coordinator: None,
+        children: Default::default(),
+        hosts: vec![],
+        controller: Some(json!({
+            "backends": {
+                "framework/llama_swap": {
+                    "models": [],
+                    "error": "error sending request for url (http://10.0.0.50:8080/v1/models)",
+                    "hint": "possible macOS Local Network Privacy block: enable cuttle in System Settings",
+                    "capabilities": { "supervise": false }
+                }
+            }
+        })),
+        source: None,
+    };
+    let out = render_status_human(&snap);
+    assert!(
+        out.contains("Local Network Privacy"),
+        "status must surface the controller hint:\n{out}"
+    );
+}

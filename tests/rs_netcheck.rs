@@ -22,6 +22,7 @@ fn lan_env() -> NetworkEnv {
             prefix_len: 24,
         }],
         tailscale_up: false,
+        launchd_managed: false,
     }
 }
 
@@ -32,6 +33,7 @@ fn offline_env() -> NetworkEnv {
         default_interface: None,
         local_interfaces: vec![],
         tailscale_up: false,
+        launchd_managed: false,
     }
 }
 

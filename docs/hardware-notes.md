@@ -43,4 +43,7 @@ record sources and dates when adding rows.
 - LM Studio's packaged runtime is measurably slower on Strix Halo than an
   upstream Vulkan build.
 - macOS launchd jobs can be blocked from the LAN by Local Network privacy;
-  Docker Desktop containers are not.
+  Docker Desktop containers are not. cuttle detects this signature (launchd
+  context + LAN peer failing before ARP) and names the remedy: enable cuttle
+  in System Settings → Privacy & Security → Local Network, then
+  `cuttle down && cuttle up`. `cuttle netcheck` and `cuttle status` surface it.

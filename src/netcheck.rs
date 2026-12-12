@@ -82,6 +82,10 @@ pub struct NetworkEnv {
     pub default_interface: Option<String>,
     pub local_interfaces: Vec<LocalInterface>,
     pub tailscale_up: bool,
+    /// True when this process runs under the launchd-managed cuttle daemon
+    /// (macOS). Local Network Privacy applies to that context, not terminals.
+    #[serde(default)]
+    pub launchd_managed: bool,
 }
 
 impl NetworkEnv {
@@ -183,6 +187,7 @@ pub enum VerdictKind {
     FirewallRefusingPort,
     TailscaleDown,
     DnsFailure,
+    LocalNetworkPrivacy,
 }
 
 /// Single diagnostic result with a named cause and at most one concrete fix.
@@ -208,6 +213,48 @@ pub struct NetcheckReport {
     pub ok: bool,
     pub network: NetworkEnv,
     pub results: Vec<NetcheckResult>,
+}
+
+/// True when the current process runs under the launchd-managed cuttle daemon.
+/// The launchd plist sets CUTTLE_LAUNCH_CONTEXT=launchd; XPC_SERVICE_NAME is the
+/// fallback for daemons started before the marker existed.
+pub fn detect_launchd_managed() -> bool {
+    launchd_managed_from_env(|k| std::env::var(k).ok())
+}
+
+/// Pure form of [`detect_launchd_managed`] for tests.
+pub fn launchd_managed_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
+    if get("CUTTLE_LAUNCH_CONTEXT").as_deref() == Some("launchd") {
+        return true;
+    }
+    get("XPC_SERVICE_NAME").as_deref() == Some(crate::daemon::SERVICE_ID)
+}
+
+/// Hint for controller backend probe failures that match the macOS Local
+/// Network Privacy signature (issue #78): launchd context, private LAN target,
+/// connection-level error (the request never got an HTTP answer).
+pub fn lan_privacy_hint(control_url: &str, err: &str, launchd_managed: bool) -> Option<String> {
+    if !launchd_managed {
+        return None;
+    }
+    let parsed = parse_target(control_url, None, None).ok()?;
+    let ip: IpAddr = parsed.host.parse().ok()?;
+    if !is_private_lan_ip(ip) || ip.is_loopback() || is_tailscale_ip(ip) {
+        return None;
+    }
+    let e = err.to_ascii_lowercase();
+    let connect_level = e.contains("error sending request")
+        || e.contains("timed out")
+        || e.contains("timeout")
+        || e.contains("unreachable")
+        || e.contains("connect error");
+    if !connect_level {
+        return None;
+    }
+    Some(
+        "possible macOS Local Network Privacy block: enable cuttle in System Settings \u{2192} Privacy & Security \u{2192} Local Network, then `cuttle down && cuttle up`"
+            .to_string(),
+    )
 }
 
 /// Returns true if `ip` is in the Tailscale CGNAT (`100.64.0.0/10`) or ULA (`fd7a:115c:a1e0::/48`) range.
@@ -522,6 +569,30 @@ pub fn classify_probe(
                     fix: Some(format!(
                         "Open inbound TCP port {port} in the target machine's firewall (macOS Firewall, ufw, or firewalld) so packets to :{port} are not dropped."
                     )),
+                };
+            }
+
+            // 7a. launchd-managed daemon + same-subnet LAN peer failing before ARP
+            // -> macOS Local Network Privacy is blocking the daemon (issue #78).
+            // The same binary from a terminal connects fine; only the launchd
+            // context is denied. Name the exact remedy instead of AP isolation.
+            if env.launchd_managed && same_subnet.is_some() && !is_ts && is_private {
+                return NetcheckResult {
+                    label: target.label.clone(),
+                    target: target.host.clone(),
+                    resolved_ip: Some(ip_str.clone()),
+                    port: Some(port),
+                    ok: false,
+                    verdict: VerdictKind::LocalNetworkPrivacy,
+                    cause: "macOS Local Network Privacy blocking the daemon".to_string(),
+                    detail: format!(
+                        "target {ip_str} is on the local LAN, but this launchd-managed cuttle daemon cannot reach it ({}); the same probe from a terminal typically works",
+                        tcp.short_desc()
+                    ),
+                    fix: Some(
+                        "Enable cuttle in System Settings \u{2192} Privacy & Security \u{2192} Local Network (add the cuttle binary if missing), then restart with `cuttle down && cuttle up`."
+                            .to_string(),
+                    ),
                 };
             }
 
@@ -1136,6 +1207,7 @@ pub async fn detect_network_env() -> NetworkEnv {
         default_interface: default_route.and_then(|r| r.interface),
         local_interfaces,
         tailscale_up,
+        launchd_managed: detect_launchd_managed(),
     }
 }
 
@@ -1318,6 +1390,7 @@ mod tests {
                 prefix_len: 24,
             }],
             tailscale_up: false,
+            launchd_managed: false,
         }
     }
 
@@ -1328,6 +1401,7 @@ mod tests {
             default_interface: None,
             local_interfaces: vec![],
             tailscale_up: false,
+            launchd_managed: false,
         }
     }
 
@@ -1367,6 +1441,91 @@ mod tests {
         assert!(rendered.contains(&res.cause));
         assert!(rendered.contains("fix:"));
         assert!(rendered.contains(fix));
+    }
+
+    fn launchd_lan_env() -> NetworkEnv {
+        let mut env = lan_env();
+        env.launchd_managed = true;
+        env
+    }
+
+    #[test]
+    fn verdict_local_network_privacy_blocks_launchd_daemon() {
+        // Issue #78: launchd-run daemon blocked by macOS Local Network Privacy.
+        // Signature: same-subnet LAN peer, TCP fails before ARP resolves, no ping.
+        let target = parse_target("10.0.0.50:8099", None, None).unwrap();
+        let obs = ProbeObservation::Probed {
+            resolved_ip: "10.0.0.50".parse().unwrap(),
+            tcp: TcpOutcome::HostUnreachable,
+            ping_ok: Some(false),
+            arp: ArpStatus::Incomplete,
+        };
+        let res = classify_probe(&target, &launchd_lan_env(), &obs);
+        assert_clean_failure(&res, VerdictKind::LocalNetworkPrivacy, "local network privacy");
+        let fix = res.fix.as_deref().unwrap();
+        assert!(fix.contains("Privacy & Security"), "fix must name the settings pane: {fix}");
+        assert!(fix.contains("Local Network"), "fix must name the permission: {fix}");
+        assert!(fix.contains("cuttle down && cuttle up"), "fix must name the restart: {fix}");
+    }
+
+    #[test]
+    fn terminal_context_never_claims_privacy_blocking() {
+        // Same evidence from a terminal-run probe stays AP isolation (issue #78).
+        let target = parse_target("10.0.0.50:8099", None, None).unwrap();
+        let obs = ProbeObservation::Probed {
+            resolved_ip: "10.0.0.50".parse().unwrap(),
+            tcp: TcpOutcome::HostUnreachable,
+            ping_ok: Some(false),
+            arp: ArpStatus::Incomplete,
+        };
+        let res = classify_probe(&target, &lan_env(), &obs);
+        assert_eq!(res.verdict, VerdictKind::ApIsolation);
+    }
+
+    #[test]
+    fn privacy_verdict_not_claimed_when_host_answers_ping() {
+        // Ping works -> not the pre-ARP privacy block; keep firewall diagnosis.
+        let target = parse_target("10.0.0.50:8099", None, None).unwrap();
+        let obs = ProbeObservation::Probed {
+            resolved_ip: "10.0.0.50".parse().unwrap(),
+            tcp: TcpOutcome::TimedOut,
+            ping_ok: Some(true),
+            arp: ArpStatus::Resolved,
+        };
+        let res = classify_probe(&target, &launchd_lan_env(), &obs);
+        assert_eq!(res.verdict, VerdictKind::FirewallRefusingPort);
+    }
+
+    #[test]
+    fn lan_privacy_hint_flags_lan_connect_errors_only() {
+        let err = "error sending request for url (http://10.0.0.50:8080/v1/models)";
+        let hint = lan_privacy_hint("http://10.0.0.50:8080", err, true);
+        assert!(hint.is_some(), "launchd + LAN connect failure must hint privacy");
+        let hint = hint.unwrap();
+        assert!(hint.contains("Local Network"), "hint must name the permission: {hint}");
+        // Terminal context: never claim privacy.
+        assert!(lan_privacy_hint("http://10.0.0.50:8080", err, false).is_none());
+        // Loopback engine down is not a LAN privacy issue.
+        assert!(lan_privacy_hint("http://127.0.0.1:1235", err, true).is_none());
+        // HTTP-level errors mean the connection worked.
+        assert!(lan_privacy_hint("http://10.0.0.50:8080", "HTTP 404 Not Found", true).is_none());
+    }
+
+    #[test]
+    fn launchd_managed_from_env_reads_marker_or_xpc_label() {
+        assert!(launchd_managed_from_env(|k| match k {
+            "CUTTLE_LAUNCH_CONTEXT" => Some("launchd".to_string()),
+            _ => None,
+        }));
+        assert!(launchd_managed_from_env(|k| match k {
+            "XPC_SERVICE_NAME" => Some("com.cuttle.daemon".to_string()),
+            _ => None,
+        }));
+        assert!(!launchd_managed_from_env(|_| None));
+        assert!(!launchd_managed_from_env(|k| match k {
+            "XPC_SERVICE_NAME" => Some("application.com.apple.Terminal".to_string()),
+            _ => None,
+        }));
     }
 
     #[test]

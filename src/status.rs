@@ -629,6 +629,9 @@ pub fn render_status_human(snapshot: &StatusSnapshot) -> String {
                         } else {
                             lines.push(format!("    {k}: unreachable ({e})"));
                         }
+                        if let Some(hint) = b.get("hint").and_then(|v| v.as_str()) {
+                            lines.push(format!("      hint: {hint}"));
+                        }
                     } else {
                         let n = b
                             .get("models")

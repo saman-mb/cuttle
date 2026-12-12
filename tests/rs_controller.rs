@@ -1790,3 +1790,38 @@ async fn unload_reaches_later_placement_when_first_is_not_loaded() {
         "llama_swap placement must actually be unloaded: {body}"
     );
 }
+
+#[tokio::test]
+async fn state_flags_local_network_privacy_for_blocked_lan_backend() {
+    // Issue #78: launchd context + LAN backend connect failure must carry the
+    // Local Network Privacy hint, not just a bare transport error.
+    std::env::set_var("CUTTLE_LAUNCH_CONTEXT", "launchd");
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": "http://10.255.255.1:9",
+                    "manual": false,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 50},
+    }));
+    let state = tokio::time::timeout(Duration::from_secs(8), ctl.state())
+        .await
+        .expect("state() hung");
+    std::env::remove_var("CUTTLE_LAUNCH_CONTEXT");
+    let entry = &state["backends"]["h/llama_swap"];
+    assert!(!entry["error"].is_null(), "expected probe error: {state}");
+    let hint = entry["hint"].as_str().unwrap_or("");
+    assert!(
+        hint.contains("Local Network"),
+        "expected Local Network Privacy hint, got entry: {entry}"
+    );
+}

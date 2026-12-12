@@ -340,3 +340,14 @@ fn foreign_listener_on_the_port_is_still_refused() {    let (_g, _dir) = setup_e
     assert!(!proc::owned("stub-foreign"));
     drop(listener);
 }
+
+#[test]
+fn launchd_plist_marks_launch_context_for_local_network_privacy() {
+    // Issue #78: the daemon context must be detectable so LAN probe failures
+    // can be diagnosed as macOS Local Network Privacy instead of AP isolation.
+    let plist = cuttle::daemon::render_launchd_plist("/tmp/cluster", "/usr/local/bin/cuttle");
+    assert!(
+        plist.contains("<key>CUTTLE_LAUNCH_CONTEXT</key><string>launchd</string>"),
+        "plist must set CUTTLE_LAUNCH_CONTEXT=launchd:\n{plist}"
+    );
+}
