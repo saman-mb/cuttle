@@ -74,9 +74,13 @@ In harnesses without it, follow the same phases manually and say so.
    across different hosts or engines. **Never a worker:** a cloud model, a solo model
    (needs more than 60% of its host's memory), or any model on a host serving a solo model.
    The planner is the strongest cloud model from `cuttle model list` unless this session
-   already runs on a cloud model outside cuttle. If local-only mode is on, or no cloud model
-   is configured, tell the user and offer the strongest local model as planner — never
-   switch silently. Defaults: `max_parallel` 2, `max_self_checks` 2, `max_fix_rounds` 2.
+   already runs on a cloud model outside cuttle. **Local-only mode does not block a cloud
+   coordinator:** it removes cloud models from the *gateway*, while the coordinator and
+   reviewer run on the harness provider (`xai/…`, `opencode-go/…`), which never touches the
+   gateway. With local-only on, bind the planner and reviewer to a **provider-qualified**
+   model, never a `gateway/cloud-*` name — the gateway rejects it. Only when the harness has
+   no cloud provider configured should you offer the strongest local model as planner.
+   Defaults: `max_parallel` 2, `max_self_checks` 2, `max_fix_rounds` 2.
 
 ## Light path — bounded tasks, no gate
 
