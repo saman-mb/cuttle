@@ -1480,3 +1480,73 @@ fn browser_refusal_banner_wraps_cleanly_without_clipping_at_140_cols() {
         "help footer clipped or overwritten by error banner:\n{txt}"
     );
 }
+
+#[test]
+fn browser_download_progress_survives_esc_and_resumes_on_reopen() {
+    let state = BrowserState::with_hosts_and_catalog(sample_hosts(), sample_catalog(), None);
+
+    let mut app = CuttleApp::new("test-cluster", true);
+    app.modal = Some(Modal::Browser(Box::new(state)));
+
+    app.handle_key(key(KeyCode::Tab)); // focus Overrides
+    app.handle_key(key(KeyCode::Char('1'))); // toggle fast tier on
+    app.handle_key(key(KeyCode::Enter));
+
+    let confirm_act = app.handle_key(key(KeyCode::Char('y')));
+    assert!(matches!(confirm_act, Some(AppAction::BrowserInstall(_))));
+    assert!(app.active_download.is_some());
+
+    let work_id = app.ribbon.push("installing qwen3-coder-30b-a3b-instruct");
+    if let Some(dl) = &mut app.active_download {
+        dl.work_id = Some(work_id);
+    }
+
+    // Esc closes the modal while keeping the active download alive
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert!(app.active_download.is_some());
+
+    // Progress arrives while modal is closed: updates stored progress and ribbon label
+    app.handle_browser_progress(
+        work_id,
+        DownloadProgress {
+            downloaded_bytes: 9 * 1024 * 1024 * 1024,
+            total_bytes: 18 * 1024 * 1024 * 1024,
+            bytes_per_sec: 125.0 * 1024.0 * 1024.0,
+            status: "Downloading weights...".into(),
+            phase_step: 0,
+        },
+    );
+    assert!(
+        app.ribbon.active_label().unwrap_or("").contains("50%"),
+        "expected ribbon label to include 50%, got {:?}",
+        app.ribbon.active_label()
+    );
+
+    // Reopening via 'f' resumes the Downloading stage with live progress instead of Search
+    let reopen_act = app.handle_key(key(KeyCode::Char('f')));
+    assert!(reopen_act.is_none());
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Browser(ref st)) if matches!(st.stage, BrowserStage::Downloading { .. })
+    ));
+
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    term.draw(|f| app.render(f, Duration::from_millis(33)))
+        .unwrap();
+    let dl_txt = buffer_text(&term);
+    assert!(dl_txt.contains("50.0%"), "{dl_txt}");
+    assert!(dl_txt.contains("125.0 MB/s"), "{dl_txt}");
+    assert!(dl_txt.contains("Downloading weights..."), "{dl_txt}");
+
+    // Clearing active download returns 'f' to normal Search behavior
+    app.handle_key(key(KeyCode::Esc));
+    app.clear_active_download(work_id);
+    assert!(app.active_download.is_none());
+    let fresh_act = app.handle_key(key(KeyCode::Char('f')));
+    assert!(matches!(fresh_act, Some(AppAction::BrowserSearch(_))));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Browser(ref st)) if matches!(st.stage, BrowserStage::Search)
+    ));
+}

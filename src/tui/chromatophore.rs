@@ -61,6 +61,12 @@ impl ChromatophoreRibbon {
         self.active.retain(|w| w.id != id);
     }
 
+    pub fn update_label(&mut self, id: u64, label: impl Into<String>) {
+        if let Some(item) = self.active.iter_mut().find(|w| w.id == id) {
+            item.label = label.into();
+        }
+    }
+
     pub fn is_working(&self) -> bool {
         !self.active.is_empty()
     }

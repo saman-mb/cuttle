@@ -193,6 +193,12 @@ pub enum AppEvent {
     },
 }
 
+pub struct ActiveDownload {
+    pub work_id: Option<u64>,
+    pub plan: Box<InstallPlan>,
+    pub progress: DownloadProgress,
+}
+
 pub struct CuttleApp {
     pub cluster_name: String,
     pub depth: ColorDepth,
@@ -219,6 +225,7 @@ pub struct CuttleApp {
     pub ribbon: ChromatophoreRibbon,
     pub effects: EffectsEngine,
     pub modal: Option<Modal>,
+    pub active_download: Option<ActiveDownload>,
     pub toast: Option<Toast>,
     pub last_unloaded: Option<(String, Instant)>,
     pub last_click: Option<(usize, Instant)>,
@@ -262,6 +269,7 @@ impl CuttleApp {
             ribbon: ChromatophoreRibbon::new(reduced_motion),
             effects: EffectsEngine::new(reduced_motion),
             modal: None,
+            active_download: None,
             toast: None,
             last_unloaded: None,
             last_click: None,
@@ -310,6 +318,19 @@ impl CuttleApp {
     }
 
     pub fn open_browser_modal(&mut self) -> Option<AppAction> {
+        if let Some(dl) = &self.active_download {
+            let state = BrowserState::resume_download(
+                self.cluster_path.clone(),
+                &self.view,
+                self.controller_port,
+                self.router_port,
+                self.gateway_key.clone(),
+                dl.plan.clone(),
+                dl.progress.clone(),
+            );
+            self.modal = Some(Modal::Browser(Box::new(state)));
+            return None;
+        }
         let mut state = BrowserState::open(
             self.cluster_path.clone(),
             &self.view,
@@ -320,6 +341,37 @@ impl CuttleApp {
         state.searching = true;
         self.modal = Some(Modal::Browser(Box::new(state)));
         Some(AppAction::BrowserSearch(String::new()))
+    }
+
+    pub fn handle_browser_progress(&mut self, work_id: u64, progress: DownloadProgress) {
+        if let Some(dl) = &mut self.active_download {
+            if dl.work_id.is_none() || dl.work_id == Some(work_id) {
+                dl.progress = progress.clone();
+                let label = match progress.phase_step {
+                    0 if progress.total_bytes > 0 => {
+                        let pct = ((progress.downloaded_bytes as f64 / progress.total_bytes as f64)
+                            * 100.0)
+                            .clamp(0.0, 100.0);
+                        format!("installing {} ({pct:.0}%)", dl.plan.model_alias)
+                    }
+                    1 => format!("placing {}", dl.plan.model_alias),
+                    2 => format!("verifying {}", dl.plan.model_alias),
+                    _ => format!("installing {}", dl.plan.model_alias),
+                };
+                self.ribbon.update_label(work_id, label);
+            }
+        }
+        if let Some(Modal::Browser(state)) = &mut self.modal {
+            state.update_progress(progress);
+        }
+    }
+
+    pub fn clear_active_download(&mut self, work_id: u64) {
+        if let Some(dl) = &self.active_download {
+            if dl.work_id.is_none() || dl.work_id == Some(work_id) {
+                self.active_download = None;
+            }
+        }
     }
 
     fn toggle_metrics(&mut self) {
@@ -809,6 +861,17 @@ impl CuttleApp {
                             return Some(AppAction::BrowserSearch(q));
                         }
                         Some(BrowserCommand::ConfirmInstall(plan)) => {
+                            self.active_download = Some(ActiveDownload {
+                                work_id: None,
+                                plan: plan.clone(),
+                                progress: DownloadProgress {
+                                    downloaded_bytes: 0,
+                                    total_bytes: plan.download_bytes,
+                                    bytes_per_sec: 0.0,
+                                    status: "Preparing download & engine check...".into(),
+                                    phase_step: 0,
+                                },
+                            });
                             self.modal = Some(Modal::Browser(state));
                             return Some(AppAction::BrowserInstall(plan));
                         }
@@ -4472,13 +4535,12 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                             }
                         }
                     }
-                    AppEvent::BrowserProgress { work_id: _, progress } => {
-                        if let Some(Modal::Browser(state)) = &mut app.modal {
-                            state.update_progress(progress);
-                        }
+                    AppEvent::BrowserProgress { work_id, progress } => {
+                        app.handle_browser_progress(work_id, progress);
                     }
                     AppEvent::BrowserInstallDone { work_id, result } => {
                         app.ribbon.remove(work_id);
+                        app.clear_active_download(work_id);
                         match result {
                             Ok(outcome) => {
                                 app.push_event(outcome.message.clone());
@@ -4540,6 +4602,11 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
                 };
                 if let Some(action) = dispatched {
                     let work_id = app.ribbon.push(action_label(&action));
+                    if matches!(action, AppAction::BrowserInstall(_)) {
+                        if let Some(dl) = &mut app.active_download {
+                            dl.work_id = Some(work_id);
+                        }
+                    }
                     let owned_ctx = OwnedActionContext {
                         client: client.clone(),
                         host: host.clone(),

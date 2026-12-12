@@ -1258,6 +1258,27 @@ impl BrowserState {
         })
     }
 
+    pub fn resume_download(
+        cluster_path: Option<PathBuf>,
+        view: &ViewState,
+        controller_port: u16,
+        router_port: u16,
+        gateway_key: Option<String>,
+        plan: Box<InstallPlan>,
+        progress: DownloadProgress,
+    ) -> Self {
+        let mut state = Self::open(
+            cluster_path,
+            view,
+            controller_port,
+            router_port,
+            gateway_key,
+        );
+        state.searching = false;
+        state.stage = BrowserStage::Downloading { plan, progress };
+        state
+    }
+
     pub fn update_progress(&mut self, progress: DownloadProgress) {
         if let BrowserStage::Downloading { plan, .. } = &self.stage {
             self.stage = BrowserStage::Downloading {
@@ -2356,6 +2377,11 @@ fn render_progress_stage(
             Line::from(Span::styled(
                 format!("  Status: {}", progress.status),
                 Style::default().fg(color_or_reset(Token::Gold, depth)),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  [Esc] Hide and continue in background (reopen with f / H)",
+                Style::default().fg(color_or_reset(Token::Muted, depth)),
             )),
         ]),
         chunks[2],
