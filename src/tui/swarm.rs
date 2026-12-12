@@ -1,13 +1,14 @@
 //! Colony — the radial swarm view (`s` in `cuttle top`, or `cuttle top --swarm`).
-
 //!
-//! Agents radiate from a central planner crown on a braille canvas, the same
-//! renderer family as the `m` cockpit tachometer. Active agents are spokes whose
-//! length grows with tokens and whose tip pulses with tok/s. An agent that goes
-//! quiet inks out (a Magma ring blooms outward) and desaturates toward the
-//! annulus; the annulus keeps one arc per finished agent, thick by tokens, so
-//! the session's history accretes as tree rings at the rim. A rotating Irid fin
-//! at the outer edge speeds with aggregate throughput.
+//! A full-bleed chromatophore field on a braille canvas, the same renderer
+//! family as the `m` cockpit tachometer. The planner is an equaliser burst at
+//! the core, its height the aggregate throughput. Each agent owns a concentric
+//! ring: hot lanes near the core with a bright crest orbiting at a speed set
+//! by its tok/s, its colour cycling the chromatophore spectrum. A quiet agent
+//! inks out — a Magma ring swells past its lane — then freezes and
+//! desaturates toward bone, drifting outward. Settled lanes remain as dim
+//! hairlines at the rim: the session's history accretes as tree rings, always
+//! concentric, never scattered.
 
 use std::f32::consts::TAU;
 use std::time::Duration;
@@ -37,10 +38,7 @@ const FADE_MIN_MS: u64 = 45_000;
 const FADE_MAX_MS: u64 = 180_000;
 
 // World geometry (braille dots are 2x4, so x span is scaled to keep them square).
-const R_CROWN: f64 = 10.0;
-const R_SPOKE_INNER: f64 = 16.0;
 const R_RIM: f64 = 92.0;
-const DEG_PER_SLOT: f64 = 360.0 / SLOTS as f64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -68,6 +66,9 @@ pub struct Agent {
     pub phase_since_ms: u64,
     /// Ghost fade budget, earned by tokens.
     pub fade_ms: u64,
+    /// Ring radius, normalized 0 (core) .. 1 (rim), eased toward its target
+    /// every tick so lanes glide when the colony reshuffles.
+    pub cur_r: f32,
 }
 
 impl Agent {
@@ -108,6 +109,34 @@ impl SwarmState {
     pub fn tick(&mut self, dt: Duration) {
         let ms = dt.as_millis().min(60_000) as u64;
         self.now_ms += ms;
+        // Ring order: hot lanes near the core, ghosts beyond them, settled
+        // lanes at the rim. Targets are normalized 0..1; each lane eases
+        // toward its target so reshuffles glide instead of jumping.
+        let mut order: Vec<usize> = (0..self.agents.len()).collect();
+        order.sort_by(|&x, &y| {
+            let rank = |a: &Agent| match a.phase {
+                Phase::Active | Phase::Bloom => 0u8,
+                Phase::Ghost => 1,
+                Phase::Sediment => 2,
+            };
+            let ax = &self.agents[x];
+            let ay = &self.agents[y];
+            rank(ax)
+                .cmp(&rank(ay))
+                // within a band: most recently active closest to the core
+                .then(ay.last_ms.cmp(&ax.last_ms))
+        });
+        let n = order.len();
+        let ease = ((ms as f32 / 1000.0) * 3.0).min(1.0);
+        for (rank, idx) in order.iter().enumerate() {
+            let target = if n <= 1 {
+                0.55
+            } else {
+                rank as f32 / (n - 1) as f32
+            };
+            let a = &mut self.agents[*idx];
+            a.cur_r += (target - a.cur_r) * ease;
+        }
         if !self.reduced_motion {
             let agg = self
                 .agents
@@ -173,6 +202,7 @@ impl SwarmState {
                     phase: Phase::Active,
                     phase_since_ms: now,
                     fade_ms: Agent::fade_budget(row.completion_tokens),
+                    cur_r: 0.0,
                 });
                 self.next_id += 1;
             }
@@ -305,166 +335,44 @@ const SKIN_WAVE: [Token; 5] = [
     Token::Violet,
 ];
 
-/// One cuttlefish, drawn top-down on the braille canvas: elongated mantle,
-/// undulating fin skirt down both sides, a fan of arms at the head, and
-/// travelling chromatophore bands across the body.
-#[allow(clippy::too_many_arguments)]
-fn draw_cuttle(
-    ctx: &mut ratatui::widgets::canvas::Context,
-    x: f64,
-    y: f64,
-    ang_deg: f64,
-    len: f64,
-    fin_phase: f64,
-    band_cols: &[Color],
-    outline: Color,
-    hunting: bool,
-    reduced: bool,
-) {
-    let rad = ang_deg.to_radians();
-    let (ux, uy) = (rad.sin(), rad.cos()); // forward
-    let (px, py) = (rad.cos(), -rad.sin()); // perpendicular
-    let girth = len * 0.16;
-    let head = len * 0.55;
-    let tail = -len * 0.55;
-    let width = |s: f64| {
-        let t = (s - tail) / (head - tail);
-        girth * (0.35 + 0.75 * (t * std::f64::consts::PI).sin()) * if t < 0.55 { 1.0 } else { 0.7 }
-    };
-
-    // Mantle outline: snout, right flank, tail, left flank.
-    let n = 7;
-    let mut pts: Vec<(f64, f64)> = vec![(x + ux * head * 1.15, y + uy * head * 1.15)];
-    for i in 0..=n {
-        let s = head - (head - tail) * i as f64 / n as f64;
-        let w = width(s);
-        pts.push((x + ux * s + px * w, y + uy * s + py * w));
-    }
-    pts.push((x + ux * tail, y + uy * tail));
-    for i in 0..=n {
-        let s = tail + (head - tail) * i as f64 / n as f64;
-        let w = width(s);
-        pts.push((x + ux * s - px * w, y + uy * s - py * w));
-    }
-    for w in pts.windows(2) {
-        ctx.draw(&CLine {
-            x1: w[0].0,
-            y1: w[0].1,
-            x2: w[1].0,
-            y2: w[1].1,
-            color: outline,
-        });
-    }
-
-    // Fin skirt: wavy lines flanking the mantle — the fin that never stops.
-    let fin_n = 8;
-    for side in [1.0, -1.0] {
-        let mut prev: Option<(f64, f64)> = None;
-        for i in 0..=fin_n {
-            let s = tail + len * 0.7 * i as f64 / fin_n as f64;
-            let amp = if reduced {
-                0.0
-            } else {
-                (fin_phase + i as f64 * 1.2).sin() * 0.9
-            };
-            let off = width(s) + 0.9 + amp;
-            let p = (x + ux * s + px * off * side, y + uy * s + py * off * side);
-            if let Some(q) = prev {
-                ctx.draw(&CLine {
-                    x1: q.0,
-                    y1: q.1,
-                    x2: p.0,
-                    y2: p.1,
-                    color: outline,
-                });
-            }
-            prev = Some(p);
-        }
-    }
-
-    // Arms: a short fan at the head; tentacles shoot forward when hunting.
-    for k in [-3, -2, -1, 1, 2, 3] {
-        let spread = k as f64 * 0.18;
-        ctx.draw(&CLine {
-            x1: x + ux * head,
-            y1: y + uy * head,
-            x2: x + ux * head * 1.15 + px * spread * len + ux * len * 0.16,
-            y2: y + uy * head * 1.15 + py * spread * len + uy * len * 0.16,
-            color: outline,
-        });
-    }
-    if hunting {
-        for side in [0.3, -0.3] {
-            ctx.draw(&CLine {
-                x1: x + ux * head * 1.1,
-                y1: y + uy * head * 1.1,
-                x2: x + ux * head * 1.1 + px * side * len * 2.2 + ux * len * 0.9,
-                y2: y + uy * head * 1.1 + py * side * len * 2.2 + uy * len * 0.9,
-                color: outline,
-            });
-        }
-    }
-
-    // Chromatophore bands travelling down the body.
-    for (i, col) in band_cols.iter().enumerate() {
-        let s = tail + len * 0.95 * (i as f64 + 0.5) / band_cols.len().max(1) as f64;
-        let w = width(s) * 0.85;
-        ctx.draw(&CLine {
-            x1: x + ux * s - px * w,
-            y1: y + uy * s - py * w,
-            x2: x + ux * s + px * w,
-            y2: y + uy * s + py * w,
-            color: *col,
-        });
-    }
-
-    // Eyes.
-    let eyes = [
-        (x + ux * head * 0.6 + px * girth * 0.9, y + uy * head * 0.6 + py * girth * 0.9),
-        (x + ux * head * 0.6 - px * girth * 0.9, y + uy * head * 0.6 - py * girth * 0.9),
-    ];
-    ctx.draw(&Points {
-        coords: &eyes,
-        color: outline,
-    });
+/// Crest colour at a point in the passing wave: the chromatophore spectrum,
+/// tinted toward the family hue so each species stays recognisable.
+fn crest_col(a: &Agent, wave: f64, depth: ColorDepth) -> Color {
+    let idx = wave.rem_euclid(SKIN_WAVE.len() as f64) as usize;
+    blend(SKIN_WAVE[idx], a.family, 0.45, depth)
 }
 
-/// Blend a live Color toward a target rgb (TrueColor only; other depths keep
-/// the token-snapped colour).
-fn blend_rgb(a: Color, target: (u8, u8, u8), f: f64) -> Color {
+/// Wash a live colour toward a Token's rgb (TrueColor only).
+fn wash(col: Color, toward: Token, f: f64) -> Color {
     let f = f.clamp(0.0, 1.0);
-    match a {
-        Color::Rgb(r, g, b) => Color::Rgb(
-            (r as f64 + (target.0 as f64 - r as f64) * f).round() as u8,
-            (g as f64 + (target.1 as f64 - g as f64) * f).round() as u8,
-            (b as f64 + (target.2 as f64 - b as f64) * f).round() as u8,
-        ),
+    match col {
+        Color::Rgb(r, g, b) => {
+            let (r2, g2, b2) = rgb(toward);
+            Color::Rgb(
+                (r as f64 + (r2 as f64 - r as f64) * f).round() as u8,
+                (g as f64 + (g2 as f64 - g as f64) * f).round() as u8,
+                (b as f64 + (b2 as f64 - b as f64) * f).round() as u8,
+            )
+        }
         other => other,
     }
 }
 
-/// Bands for one agent this frame: the skin wave, offset per agent, tinted
-/// toward the family hue so each species stays recognisable.
-fn skin_bands(a: &Agent, now_ms: u64, depth: ColorDepth, reduced: bool) -> Vec<Color> {
-    let wave = if reduced {
-        a.id as f64
-    } else {
-        now_ms as f64 * 0.001 * (0.6 + a.live_tps / 120.0) + a.id as f64 * 2.0
-    };
-    (0..4)
-        .map(|i| {
-            let idx = ((wave + i as f64).rem_euclid(SKIN_WAVE.len() as f64)) as usize;
-            blend(SKIN_WAVE[idx], a.family, 0.45, depth)
-        })
-        .collect()
+/// Brightness of a ring's base stroke, from how hot the lane is.
+fn ring_base_col(a: &Agent, depth: ColorDepth) -> Color {
+    let heat = (a.live_tps / 120.0).clamp(0.0, 1.0);
+    blend(Token::Sear, a.family, 0.25 + 0.5 * heat, depth)
 }
 
-fn fish_len(tokens: u64) -> f64 {
-    8.0 + ((tokens.max(2) as f64).log2() * 1.4).min(12.0)
-}
-
-fn arc_span(tokens: u64) -> f64 {
-    (3.0 + (tokens.max(2) as f64).log2() * 1.1).min(28.0)
+/// Full-circle stroke.
+fn circle(ctx: &mut ratatui::widgets::canvas::Context, r: f64, color: Color) {
+    let steps = 72;
+    for i in 0..steps {
+        let d0 = i as f64 * 360.0 / steps as f64;
+        let (x1, y1) = pol(d0, r);
+        let (x2, y2) = pol(d0 + 360.0 / steps as f64, r);
+        ctx.draw(&CLine { x1, y1, x2, y2, color });
+    }
 }
 
 #[cfg(test)]
@@ -560,8 +468,8 @@ fn draw_colony(
     let x_span = y_span * (canvas_area.width as f64 * 2.0) / (canvas_area.height as f64 * 4.0);
     let half_x = x_span / 2.0;
     let r_rim = R_RIM.min(half_x - 4.0);
+    let r_in = 20.0;
     let planner = state.planner_label.clone();
-    let fin_deg = state.fin_phase as f64;
     let pulse = state.crown_pulse as f64;
     let now = state.now_ms;
     let reduced = state.reduced_motion;
@@ -573,135 +481,117 @@ fn draw_colony(
         .y_bounds([-y_span / 2.0, y_span / 2.0])
         .background_color(color_or_reset(Token::Ink, d))
         .paint(move |ctx| {
-            // Sediment ring: one arc per finished agent, thick by tokens.
-            for a in state.agents.iter().filter(|a| a.phase == Phase::Sediment) {
-                let deg = a.slot as f64 * DEG_PER_SLOT;
-                let half = arc_span(a.tokens) / 2.0;
-                let col = color_or_reset(Token::Leuco, d);
-                seg(ctx, deg - half, deg + half, r_rim - 10.0, col);
-                seg(ctx, deg - half, deg + half, r_rim - 11.0, col);
+            // Vignette hairlines between lanes: quiet concentric depth.
+            for frac in [0.3, 0.55, 0.8] {
+                circle(ctx, r_in + frac * (r_rim - r_in), color_or_reset(Token::Sear, d));
             }
 
-            // Ghosts: desaturating toward Leuco as their budget runs out.
-            for a in state.agents.iter().filter(|a| a.phase == Phase::Ghost) {
-                let deg = a.slot as f64 * DEG_PER_SLOT;
-                let half = arc_span(a.tokens) / 2.0;
-                let f = (now.saturating_sub(a.phase_since_ms) as f64 / a.fade_ms as f64).clamp(0.0, 1.0);
-                let col = blend(a.family, Token::Leuco, f, d);
-                seg(ctx, deg - half, deg + half, r_rim - 4.0, col);
-            }
-
+            // One ring per agent. Active lanes run bright crests whose speed
+            // follows tok/s; ghosts freeze and desaturate; settled lanes stay
+            // as dim hairlines — the session's history, always concentric.
             for a in state.agents.iter() {
-                let deg = a.slot as f64 * DEG_PER_SLOT
-                    + if reduced {
-                        0.0
-                    } else {
-                        (now as f64 * 0.00008 + a.id as f64 * 1.7).sin() * 4.0
-                    };
-                let outline = if a.framework {
-                    blend(a.family, Token::Irid, 0.35, d)
-                } else {
-                    color_or_reset(a.family, d)
-                };
-                let bands = skin_bands(a, now, d, reduced);
-                let len = fish_len(a.tokens);
-                let fin_phase = pulse * 2.0 + a.id as f64 * 1.3;
+                let r = r_in + a.cur_r as f64 * (r_rim - r_in);
+                let heat = (a.live_tps / 120.0).clamp(0.0, 1.0);
                 match a.phase {
                     Phase::Active => {
-                        // Bigger fish swim further out; all face their work.
-                        let r = R_SPOKE_INNER + 8.0 + (len - 8.0) * 1.8;
-                        let (x, y) = pol(deg, r);
-                        draw_cuttle(
-                            ctx, x, y, deg, len, fin_phase, &bands, outline,
-                            a.live_tps > 40.0, reduced,
-                        );
+                        circle(ctx, r, ring_base_col(a, d));
+                        circle(ctx, r + 1.0, blend(Token::Sear, a.family, 0.25, d));
+                        // The passing wave: a bright crest orbiting the ring.
+                        let t = now as f64;
+                        let wave = t * 0.001 * (0.3 + a.live_tps / 90.0) + a.id as f64 * 2.4;
+                        let ang = wave * 57.0;
+                        let span = if reduced {
+                            (14.0 + a.live_tps / 6.0).min(46.0)
+                        } else {
+                            (14.0 + a.live_tps / 6.0).min(46.0)
+                                * (0.82 + 0.18 * (t * 0.004 + a.id as f64).sin())
+                        };
+                        let col = crest_col(a, wave, d);
+                        seg(ctx, ang - span, ang + span, r + 0.5, col);
+                        seg(ctx, ang - span * 0.6, ang + span * 0.6, r + 1.5, col);
+                        // Trailing chromatophore wash behind the crest.
+                        let trail = wash(col, Token::Sear, 0.55);
+                        seg(ctx, ang - span * 2.4, ang - span * 1.2, r + 0.5, trail);
+                        if heat > 0.15 {
+                            let tips: Vec<(f64, f64)> =
+                                vec![pol(ang + span, r + 3.0), pol(ang - span, r + 3.0)];
+                            ctx.draw(&Points {
+                                coords: &tips,
+                                color: blend(Token::Irid, a.family, 0.3, d),
+                            });
+                        }
                         if show_labels {
-                            let (lx, ly) = pol(deg, r + len * 0.9 + 4.0);
                             let txt = format!("W{} {} {:.0}t/s", a.id + 1, a.lane, a.live_tps);
-                            let off = txt.chars().count() as f64 * x_span / (canvas_area.width as f64) / 2.0;
+                            let off =
+                                txt.chars().count() as f64 * x_span / (canvas_area.width as f64) / 2.0;
+                            let (lx, ly) = pol(a.id as f64 * 47.0 % 360.0, r + 6.0);
                             ctx.print(
                                 lx - off,
                                 ly,
-                                Span::styled(txt, Style::default().fg(color_or_reset(Token::Muted, d))),
+                                Span::styled(
+                                    txt,
+                                    Style::default().fg(color_or_reset(Token::Muted, d)),
+                                ),
                             );
                         }
                     }
                     Phase::Bloom => {
-                        // Ink bloom: a Magma cloud swallowing the fish.
-                        let t = (now.saturating_sub(a.phase_since_ms) as f64 / BLOOM_MS as f64).clamp(0.0, 1.0);
-                        let r = R_SPOKE_INNER + 8.0 + (len - 8.0) * 1.8;
-                        let (x, y) = pol(deg, r);
-                        let cloud: Vec<(f64, f64)> = {
-                            let mut pts = Vec::new();
-                            let steps = 24;
-                            for i in 0..steps {
-                                let ang = i as f64 * 360.0 / steps as f64;
-                                for rr in [1.0 + t * 9.0, (1.0 + t * 9.0) * 0.6] {
-                                    let (dx, dy) = pol(ang, rr);
-                                    pts.push((x + dx, y + dy));
-                                }
-                            }
-                            pts
-                        };
-                        ctx.draw(&Points {
-                            coords: &cloud,
-                            color: blend(Token::Magma, Token::Ink, t, d),
-                        });
-                        draw_cuttle(
-                            ctx, x, y, deg, len, fin_phase, &bands,
-                            blend(a.family, Token::Magma, t, d), false, true,
-                        );
+                        // Ink bloom: a Magma ring swelling past the lane.
+                        let t = (now.saturating_sub(a.phase_since_ms) as f64
+                            / BLOOM_MS as f64)
+                            .clamp(0.0, 1.0);
+                        circle(ctx, r + t * 9.0, blend(Token::Magma, Token::Ink, t, d));
+                        circle(ctx, r, ring_base_col(a, d));
                     }
                     Phase::Ghost => {
-                        // The fish drifts out and desaturates toward bone.
-                        let f = (now.saturating_sub(a.phase_since_ms) as f64 / a.fade_ms as f64).clamp(0.0, 1.0);
-                        let r = R_SPOKE_INNER + 8.0 + f * (r_rim - R_SPOKE_INNER - 16.0);
-                        let (x, y) = pol(deg, r);
-                        let ghost_outline = blend(a.family, Token::Leuco, f, d);
-                        let ghost_bands: Vec<Color> = bands
-                            .iter()
-                            .map(|c| blend_rgb(*c, rgb(Token::Leuco), f))
-                            .collect();
-                        draw_cuttle(
-                            ctx, x, y, deg, len * (1.0 - 0.4 * f), fin_phase,
-                            &ghost_bands, ghost_outline, false, true,
-                        );
+                        let f = (now.saturating_sub(a.phase_since_ms) as f64
+                            / a.fade_ms as f64)
+                            .clamp(0.0, 1.0);
+                        circle(ctx, r, blend(a.family, Token::Leuco, f, d));
+                        // Frozen crest, shrinking as the ghost fades.
+                        let ang = (a.phase_since_ms as f64 * 0.057 + a.id as f64 * 2.4) * 57.0;
+                        let span = (14.0 + a.live_tps / 6.0).min(46.0) * (1.0 - f);
+                        if span > 1.0 {
+                            let col = wash(crest_col(a, a.id as f64, d), Token::Leuco, f);
+                            seg(ctx, ang - span, ang + span, r + 0.5, col);
+                        }
                     }
-                    Phase::Sediment => {}
+                    Phase::Sediment => {
+                        circle(ctx, r, color_or_reset(Token::Leuco, d));
+                    }
                 }
             }
 
-            // Crown: the planner is the largest fish, holding the centre.
-            let crown_dir = if reduced { 0.0 } else { (pulse * 0.5).sin() * 20.0 };
-            let crown_bands: Vec<Color> = (0..4)
-                .map(|i| blend(SKIN_WAVE[(i + 3) % SKIN_WAVE.len()], Token::Gold, 0.6, d))
-                .collect();
-            draw_cuttle(
-                ctx,
-                0.0,
-                0.0,
-                crown_dir,
-                R_CROWN + 6.0,
-                pulse * 1.2,
-                &crown_bands,
-                color_or_reset(Token::Gold, d),
-                false,
-                reduced,
-            );
+            // The crown: an equaliser burst at the core, height = aggregate
+            // throughput. One focal element, gold-capped, planner-named.
+            let agg_norm = (agg / 600.0).clamp(0.0, 1.0);
+            let burst = 3.0 + agg_norm * 11.0;
+            let spokes = 56;
+            for i in 0..spokes {
+                let deg = i as f64 * 360.0 / spokes as f64;
+                let wob = if reduced {
+                    1.0
+                } else {
+                    0.7 + 0.3 * (pulse * 3.0 + i as f64 * 0.7).sin()
+                };
+                let h = burst * wob;
+                let col = if i % 7 == 0 {
+                    color_or_reset(Token::Gold, d)
+                } else {
+                    color_or_reset(Token::Biolume, d)
+                };
+                let (x1, y1) = pol(deg, 3.0);
+                let (x2, y2) = pol(deg, 3.0 + h);
+                ctx.draw(&CLine { x1, y1, x2, y2, color: col });
+            }
             if show_labels {
                 let label = format!("◉ {planner}");
                 let off = label.chars().count() as f64 * x_span / (canvas_area.width as f64) / 2.0;
                 ctx.print(
                     -off,
-                    -(R_CROWN + 12.0),
+                    -(6.0 + burst),
                     Span::styled(label, Style::default().fg(color_or_reset(Token::Gold, d))),
                 );
-            }
-
-            // Fin: the rotating Irid shimmer at the rim, speed set by tick.
-            if active > 0 || fading > 0 {
-                seg(ctx, fin_deg, fin_deg + 18.0, r_rim, color_or_reset(Token::Irid, d));
-                seg(ctx, fin_deg + 2.0, fin_deg + 16.0, r_rim - 1.0, color_or_reset(Token::Irid, d));
             }
         });
     frame.render_widget(canvas, canvas_area);
