@@ -394,3 +394,30 @@ fn status_untracked_pid_is_none_when_port_is_free() {
     let st = d.status();
     assert_eq!(st.children.get("router").unwrap().untracked_pid, None);
 }
+
+#[test]
+fn stale_binary_is_true_when_disk_binary_is_newer_than_process_start() {
+    let started = 1_000.0;
+    assert!(
+        cuttle::daemon::binary_newer_than_ts(Some(started + 10.0), started),
+        "mtime 10s after process start must mark the child stale"
+    );
+}
+
+#[test]
+fn stale_binary_is_false_when_disk_binary_is_older_than_process_start() {
+    let started = 1_000.0;
+    assert!(
+        !cuttle::daemon::binary_newer_than_ts(Some(started - 60.0), started),
+        "binary built before the process started is not stale"
+    );
+}
+
+#[test]
+fn stale_binary_is_false_when_binary_mtime_is_unknown() {
+    let started = 1_000.0;
+    assert!(
+        !cuttle::daemon::binary_newer_than_ts(None, started),
+        "a missing binary must not be reported as stale"
+    );
+}

@@ -496,10 +496,14 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 fi
 "#;
 
+/// Collect vitals for a remote host. `allow_ssh` is the caller's hot-path
+/// policy: when false, SSH probing is skipped entirely even if the host
+/// config would allow it, so an unreachable node cannot block the caller.
 pub async fn collect_remote_vitals(
     client: &reqwest::Client,
     host: &str,
     cfg: &Value,
+    allow_ssh: bool,
 ) -> NodeVitals {
     let cfg_os = cfg
         .get("os")
@@ -546,9 +550,10 @@ pub async fn collect_remote_vitals(
         }
     }
 
-    let disable_ssh = std::env::var("CUTTLE_DISABLE_SSH_VITALS")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
+    let disable_ssh = !allow_ssh
+        || std::env::var("CUTTLE_DISABLE_SSH_VITALS")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
         || cfg.get("allow_ssh").and_then(|v| v.as_bool()) == Some(false)
         || cfg
             .get("address")
@@ -646,4 +651,32 @@ fn now_ts() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // A host whose config would allow SSH must still fall back to honest
+    // config-only vitals when the caller forbids SSH (ensure hot path).
+    #[tokio::test]
+    async fn remote_vitals_forbid_ssh_returns_config_source() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cfg = json!({
+            "address": "192.0.2.1",
+            "allow_ssh": true,
+            "memory_gb": 32.0
+        });
+        let v = tokio::time::timeout(
+            Duration::from_millis(2500),
+            collect_remote_vitals(&client, "deadbox", &cfg, false),
+        )
+        .await
+        .expect("forbidden-SSH collection must not fall through to ssh probing");
+        assert_eq!(v.source, "config");
+        assert!(!v.online);
+        assert_eq!(v.host, "deadbox");
+        assert_eq!(v.mem_total_gb, Some(32.0));
+    }
 }

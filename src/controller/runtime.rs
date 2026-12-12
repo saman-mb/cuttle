@@ -655,7 +655,7 @@ impl Controller {
             models_out.insert(name.clone(), Value::Object(m_entry));
         }
 
-        let node_map = self.collect_all_vitals(&cfg).await;
+        let node_map = self.collect_all_vitals(&cfg, false).await;
         let node_vec: Vec<NodeVitals> = node_map.values().cloned().collect();
         let cluster_vitals = aggregate_cluster_vitals(&node_vec);
         let mut nodes_out = Map::new();
@@ -704,7 +704,15 @@ impl Controller {
         })
     }
 
-    async fn collect_all_vitals(&self, cfg: &ControllerConfig) -> HashMap<String, NodeVitals> {
+    /// Collect vitals for every configured/placed host. `hot_path` forbids
+    /// SSH probing: the ensure path calls this per load, so an unreachable
+    /// node must not add seconds of `ssh ConnectTimeout` per host. Explicit
+    /// status/sweep paths may keep SSH.
+    async fn collect_all_vitals(
+        &self,
+        cfg: &ControllerConfig,
+        hot_path: bool,
+    ) -> HashMap<String, NodeVitals> {
         {
             let guard = self.vitals_cache.lock().await;
             if let Some((at, ref map)) = *guard {
@@ -773,7 +781,7 @@ impl Controller {
                     .await
                     .unwrap_or_default()
                 } else {
-                    collect_remote_vitals(&client, &host, &hcfg).await
+                    collect_remote_vitals(&client, &host, &hcfg, !hot_path).await
                 };
                 (host, v)
             }
@@ -844,7 +852,8 @@ impl Controller {
             let guard = self.vitals_cache.lock().await;
             guard.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
         } else {
-            self.collect_all_vitals(&cfg).await
+            // Ensure is latency-sensitive: never shell out to SSH here.
+            self.collect_all_vitals(&cfg, true).await
         };
 
         let (ranked, errors) = self
@@ -1780,7 +1789,7 @@ impl Controller {
             let guard = self.vitals_cache.lock().await;
             guard.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
         } else {
-            self.collect_all_vitals(&cfg).await
+            self.collect_all_vitals(&cfg, false).await
         };
 
         for model in cfg.models.values() {
@@ -2098,4 +2107,35 @@ fn evicted_bytes(models: &[BackendModel], evicted: &[String]) -> u64 {
         .filter(|m| evicted.contains(&m.id))
         .map(|m| m.size_bytes)
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ensure-path vitals collection must never shell out to SSH: with two
+    // dead TEST-NET-1 hosts (192.0.2.0/24, guaranteed non-answering) the
+    // hot-path call has to return honest config-only vitals quickly. The
+    // bounded agent-HTTP probe (1.2s) is the floor for an unreachable
+    // address; the pre-fix SSH fallthrough added ~2s ConnectTimeout per
+    // host on top (≈3.2s total here), so the 2.5s timeout fails on the old
+    // behavior and passes on the new one.
+    #[tokio::test]
+    async fn collect_all_vitals_hot_path_skips_ssh_for_dead_hosts() {
+        let ctl = Controller::new(json!({
+            "hosts": {
+                "dead-a": { "address": "192.0.2.1" },
+                "dead-b": { "address": "192.0.2.2" }
+            }
+        }));
+        let cfg = ctl.config_snapshot().await;
+        let map = tokio::time::timeout(Duration::from_millis(2500), ctl.collect_all_vitals(&cfg, true))
+            .await
+            .expect("hot-path vitals must not block on ssh probes");
+        for host in ["dead-a", "dead-b"] {
+            let v = map.get(host).unwrap_or_else(|| panic!("missing vitals for {host}"));
+            assert_eq!(v.source, "config", "{host} must fall back to config vitals");
+            assert!(!v.online, "{host} must not be claimed online");
+        }
+    }
 }

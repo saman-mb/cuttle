@@ -62,6 +62,10 @@ pub struct ChildStatus {
     /// after a crash, or another program that took the port (issue #36).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untracked_pid: Option<u32>,
+    /// True when the child is alive but was started from a binary older
+    /// than the one on disk — the fix is `cuttle apply`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale_binary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +77,30 @@ pub struct DaemonStatus {
 pub fn port_in_use(port: u16) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+}
+
+/// True when the on-disk binary is strictly newer than the process start
+/// time, with a 1s grace for filesystem timestamp granularity. An unknown
+/// mtime (missing or unreadable binary) is never stale.
+pub fn binary_newer_than_ts(mtime_secs: Option<f64>, started_ts: f64) -> bool {
+    mtime_secs.is_some_and(|mtime| mtime > started_ts + 1.0)
+}
+
+/// Stats `argv0` (expanding `~`, ignoring errors) and reports whether the
+/// binary on disk is newer than the child's start time.
+fn binary_newer_than(argv0: &str, started_ts: f64) -> bool {
+    binary_newer_than_ts(binary_mtime(argv0), started_ts)
+}
+
+fn binary_mtime(argv0: &str) -> Option<f64> {
+    let modified = fs::metadata(proc::expand_tilde(argv0))
+        .ok()?
+        .modified()
+        .ok()?;
+    modified
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64())
 }
 
 fn health_ok(port: u16, path: &str, timeout: Duration) -> bool {
@@ -467,7 +495,7 @@ impl Daemon {
             let info = proc::adopt(&child.name);
             let alive = proc::owned(&child.name);
             let pid = if alive {
-                info.map(|i| i.pid)
+                info.as_ref().map(|i| i.pid)
             } else {
                 // A stale record must not surface as a live pid.
                 None
@@ -477,6 +505,13 @@ impl Daemon {
             } else {
                 proc::pid_listening_on(child.port).filter(|_| !proc::owned(&child.name))
             };
+            // A running child built from an older binary than the one on disk
+            // needs a restart; only judge live children we have proc info for.
+            let stale_binary = alive && info.as_ref().is_some_and(|i| {
+                i.argv
+                    .first()
+                    .is_some_and(|argv0| binary_newer_than(argv0, i.started_ts))
+            });
             children.insert(
                 child.name.clone(),
                 ChildStatus {
@@ -485,6 +520,7 @@ impl Daemon {
                     port: child.port,
                     healthy: health_ok(child.port, &child.health_path, Duration::from_secs(2)),
                     untracked_pid,
+                    stale_binary,
                 },
             );
         }

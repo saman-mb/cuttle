@@ -85,6 +85,9 @@ pub enum Commands {
         doctor: bool,
         #[arg(long)]
         dry_run: bool,
+        /// Do not start supervised engines
+        #[arg(long)]
+        no_engines: bool,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -544,6 +547,17 @@ pub enum TierCmd {
 pub enum EngineCmd {
     /// Fetch the official llama.cpp llama-server binary for supervised backends
     Install,
+    /// Install (or remove) the login autostart for a non-supervised local engine
+    Autostart {
+        /// host/backend pair (e.g. studio/omlx), or a bare backend for the local host
+        target: String,
+        /// Remove the login item instead of installing it
+        #[arg(long)]
+        remove: bool,
+        /// Path to cluster.yaml
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -760,8 +774,9 @@ async fn dispatch(cmd: Commands) -> i32 {
             no_daemon,
             doctor,
             dry_run,
+            no_engines,
             cluster,
-        } => cmd_up(init, cloud, no_daemon, doctor, dry_run, cluster).await,
+        } => cmd_up(init, cloud, no_daemon, doctor, dry_run, no_engines, cluster).await,
         Commands::Down { cluster } => {
             let Some(cpath) = cluster.or_else(resolve_cluster_path) else {
                 eprintln!(
@@ -1016,6 +1031,11 @@ async fn dispatch(cmd: Commands) -> i32 {
                     1
                 }
             },
+            EngineCmd::Autostart {
+                target,
+                remove,
+                cluster,
+            } => crate::engine_autostart::run(&target, remove, cluster.as_deref()),
         },
         Commands::Node { cmd } => cmd_node(cmd).await,
         Commands::Join {
@@ -1864,6 +1884,7 @@ async fn cmd_up(
     no_daemon: bool,
     doctor: bool,
     dry_run: bool,
+    no_engines: bool,
     explicit: Option<PathBuf>,
 ) -> i32 {
     let cluster_path = explicit
@@ -2019,9 +2040,13 @@ async fn cmd_up(
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or(serde_json::json!({}));
     let ctl = crate::controller::runtime::Controller::new(rendered_config);
-    let engines = ctl.start_supervised_backends().await;
-    for line in &engines {
-        println!("  engine:   {line}");
+    if no_engines {
+        println!("  engines: skipped (--no-engines)");
+    } else {
+        let engines = ctl.start_supervised_backends().await;
+        for line in &engines {
+            println!("  engine:   {line}");
+        }
     }
 
     for c in crate::cache_guard::enforce_engine_cache_caps(&site, true).await {
@@ -2792,7 +2817,7 @@ async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32 {
     let daemon = Daemon::new(&cluster, None, "rendered");
     let _ = daemon.stop_children();
     println!("applying {}…", cluster.display());
-    cmd_up(false, false, no_daemon, true, false, Some(cluster)).await
+    cmd_up(false, false, no_daemon, true, false, false, Some(cluster)).await
 }
 
 async fn sync_enrolled_nodes_via_controller_or_local(
@@ -4153,3 +4178,64 @@ async fn cmd_model_get(
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn up_parses_no_engines_flag() {
+        match Cli::parse_from(["cuttle", "up", "--no-engines"]).command {
+            Some(Commands::Up { no_engines, .. }) => assert!(no_engines),
+            _ => panic!("expected Commands::Up"),
+        }
+        match Cli::parse_from(["cuttle", "up"]).command {
+            Some(Commands::Up { no_engines, .. }) => assert!(!no_engines),
+            _ => panic!("expected Commands::Up"),
+        }
+    }
+
+    #[test]
+    fn engine_autostart_parses_target_remove_and_cluster() {
+        match Cli::parse_from([
+            "cuttle",
+            "engine",
+            "autostart",
+            "studio/omlx",
+            "--remove",
+            "--cluster",
+            "/tmp/c.yaml",
+        ])
+        .command
+        {
+            Some(Commands::Engine {
+                cmd:
+                    EngineCmd::Autostart {
+                        target,
+                        remove,
+                        cluster,
+                    },
+            }) => {
+                assert_eq!(target, "studio/omlx");
+                assert!(remove);
+                assert_eq!(cluster, Some(PathBuf::from("/tmp/c.yaml")));
+            }
+            _ => panic!("expected EngineCmd::Autostart"),
+        }
+        match Cli::parse_from(["cuttle", "engine", "autostart", "omlx"]).command {
+            Some(Commands::Engine {
+                cmd:
+                    EngineCmd::Autostart {
+                        target,
+                        remove,
+                        cluster,
+                    },
+            }) => {
+                assert_eq!(target, "omlx");
+                assert!(!remove);
+                assert_eq!(cluster, None);
+            }
+            _ => panic!("expected EngineCmd::Autostart"),
+        }
+    }
+}

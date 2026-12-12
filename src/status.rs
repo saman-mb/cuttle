@@ -563,8 +563,13 @@ pub fn render_status_human(snapshot: &StatusSnapshot) -> String {
             .untracked_pid
             .map(|p| format!("  untracked pid {p}"))
             .unwrap_or_default();
+        let stale = if info.stale_binary {
+            "  stale binary (run: cuttle apply)"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "  {:<18} {:<9} pid {}  port {}{untracked}",
+            "  {:<18} {:<9} pid {}  port {}{untracked}{stale}",
             name, mark, pid, info.port
         ));
     }

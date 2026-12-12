@@ -139,6 +139,7 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
             port: 8099,
             healthy: true,
             untracked_pid: None,
+            stale_binary: false,
         },
     );
     children.insert(
@@ -149,6 +150,7 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
             port: 4000,
             healthy: true,
             untracked_pid: None,
+            stale_binary: false,
         },
     );
 
@@ -667,6 +669,7 @@ fn status_human_names_untracked_process_on_child_port() {
             port: 4000,
             healthy: false,
             untracked_pid: Some(4242),
+            stale_binary: false,
         },
     );
     let snap = StatusSnapshot {
@@ -683,4 +686,93 @@ fn status_human_names_untracked_process_on_child_port() {
         out.contains("untracked pid 4242"),
         "status must name the untracked pid:\n{out}"
     );
+}
+
+#[test]
+fn status_human_flags_stale_binary_and_recommends_cuttle_apply() {
+    // A child started from an older binary than the one on disk must say so
+    // and point at `cuttle apply`.
+    let mut children = BTreeMap::new();
+    children.insert(
+        "router".to_string(),
+        ChildStatus {
+            alive: true,
+            pid: Some(4242),
+            port: 4000,
+            healthy: true,
+            untracked_pid: None,
+            stale_binary: true,
+        },
+    );
+    let snap = StatusSnapshot {
+        cluster: "/srv/cuttle/cluster.yaml".to_string(),
+        cluster_name: None,
+        coordinator: None,
+        children,
+        hosts: vec![],
+        controller: None,
+        source: None,
+    };
+    let out = render_status_human(&snap);
+    let line = out
+        .lines()
+        .find(|l| l.contains("router"))
+        .expect("router line missing");
+    assert!(
+        line.contains("stale binary") && line.contains("cuttle apply"),
+        "stale child must suggest cuttle apply:\n{out}"
+    );
+    assert!(!line.contains('\n'), "child status stays single-line");
+}
+
+#[test]
+fn status_human_is_silent_about_fresh_binaries() {
+    let mut children = BTreeMap::new();
+    children.insert(
+        "router".to_string(),
+        ChildStatus {
+            alive: true,
+            pid: Some(4242),
+            port: 4000,
+            healthy: true,
+            untracked_pid: None,
+            stale_binary: false,
+        },
+    );
+    let snap = StatusSnapshot {
+        cluster: "/srv/cuttle/cluster.yaml".to_string(),
+        cluster_name: None,
+        coordinator: None,
+        children,
+        hosts: vec![],
+        controller: None,
+        source: None,
+    };
+    let out = render_status_human(&snap);
+    assert!(
+        !out.contains("stale binary"),
+        "fresh children must not print stale-binary noise:\n{out}"
+    );
+}
+
+#[test]
+fn child_status_json_omits_stale_binary_when_false() {
+    // serde round-trip: the coordinator wire format must not carry `false`
+    // noise for the common fresh-binary case.
+    let fresh = ChildStatus {
+        alive: true,
+        pid: Some(4242),
+        port: 4000,
+        healthy: true,
+        untracked_pid: None,
+        stale_binary: false,
+    };
+    let out = serde_json::to_string(&fresh).unwrap();
+    assert!(
+        !out.contains("stale_binary"),
+        "false stale_binary must not appear as JSON noise: {out}"
+    );
+    let stale = ChildStatus { stale_binary: true, ..fresh.clone() };
+    let out = serde_json::to_string(&stale).unwrap();
+    assert!(out.contains("stale_binary"), "true must survive the wire: {out}");
 }

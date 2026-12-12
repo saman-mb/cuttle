@@ -10,6 +10,7 @@ pub mod dashboard;
 pub mod discovery;
 pub mod doctor;
 pub mod engines;
+pub mod engine_autostart;
 pub mod fit;
 pub mod harness;
 pub mod model_get;
