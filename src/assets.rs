@@ -27,5 +27,6 @@ mod tests {
         assert!(HarnessAssets::get("pi_router.ts").is_some());
         assert!(SkillsAssets::get("cuttle-setup/SKILL.md").is_some());
         assert!(SkillsAssets::get("cuttle-swarm/SKILL.md").is_some());
+        assert!(SkillsAssets::get("cuttle-dream/SKILL.md").is_some());
     }
 }

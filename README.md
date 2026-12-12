@@ -122,6 +122,7 @@ agent to install, run, and repair the cluster:
 | `cuttle-admin` | day-2 operations: loads, unloads, sweeps, routing checks |
 | `cuttle-troubleshoot` | diagnosis and recovery |
 | `cuttle-swarm` | parallel local workers: light delegate pass, or multi-file feature delivery with spec lock and cross-family review |
+| `cuttle-dream` | local consolidation of recent swarm runs into PITFALLS and skill proposals; a draft pull request is opt-in |
 
 ```bash
 cuttle skills list                              # what ships

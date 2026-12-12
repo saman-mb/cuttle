@@ -11,6 +11,7 @@ JOB: <one sentence: the exclusive goal of this slice>
 INPUT & OWNED FILES:
 - Contract: .agents/specs/<slug>.md (read first, it is the acceptance yardstick)
 - Must-read: .agents/wiki/PITFALLS.md (if present)
+- WORKTREE: <absolute path of this slice's worktree, or shared cwd>
 - OWNED FILES (yours alone; no other agent may touch these):
   <explicit list of paths>
 
@@ -27,8 +28,17 @@ DONE WELL:
   Style/copy-only tweaks may skip tests — the reviewer gates those.
 
 HANDOFF:
-- When done: output a summary of changed files + the local test result, labeled
-  "Round 1" or "Round 2". The coordinator relays it to the reviewer.
+- Do all edits and the slice's domain tests inside WORKTREE.
+- When WORKTREE is an absolute path: commit only your OWNED FILES on the slice
+  branch (`git add` each owned path, then `git commit`). Do not commit any other
+  path. Do not modify the main working tree or the target branch. Then report
+  changed files, the local test result, and the commit sha, labeled "Round 1"
+  or "Round 2".
+- When WORKTREE is "shared cwd": do not commit. Report changed files and the
+  local test result, labeled "Round 1" or "Round 2".
+- If you changed a file outside OWNED FILES, report that path and stop. The
+  handoff has failed.
+- The coordinator relays the handoff to the reviewer.
 
 ESCALATE IF:
 - The contract contradicts itself, the architecture sketch cannot hold, or you have
@@ -41,6 +51,11 @@ ESCALATE IF:
 - The coordinator partitions files BEFORE dispatch; the partitions are disjoint, full stop.
 - A file appearing in two briefs is a coordinator bug — fix the partition, don't dispatch.
 - Authors may READ any file; they may only WRITE their owned list.
+- When WORKTREE is an absolute path, those writes happen only inside that
+  worktree, and the handoff commit contains only the owned paths. The
+  coordinator treats any other change as a failed handoff.
+- When WORKTREE is `shared cwd`, authors do not commit. The coordinator
+  integrates the shared tree.
 
 ## Sizing
 

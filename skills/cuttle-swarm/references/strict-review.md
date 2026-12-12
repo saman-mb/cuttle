@@ -7,9 +7,15 @@ self-review shares blind spots. Score the diff, not the effort.
 
 1. The acceptance contract `.agents/specs/<slug>.md` (the only yardstick).
 2. `.agents/wiki/PITFALLS.md` and any existing component/module index.
-3. The diff (`git diff` / `git status`) plus the authors' local test results.
+3. The integrated target branch: the diff after slice branches are merged
+   (`git diff` against the base commit, or the merge commits), not the authors'
+   unintegrated worktrees.
+4. The run file's `workers[].checks` (each slice's command, result, and
+   duration). When no run file exists, use the test results the authors reported.
 
 ## Verification (exactly once, bounded)
+
+Run this on the integrated target branch, after the coordinator has merged.
 
 - Typecheck the affected packages only, hard timeout.
 - Run affected-scope tests only (changed files and their direct dependents), hard
@@ -38,6 +44,21 @@ Severity:
 - `[Blocker]` — contract violated, data corruption risk, or red-line breach.
 - `[Major]` — contract state missing, duplication, or missing verification.
 - `[Nit]` — style, naming; never blocks.
+
+## Defects the coordinator stores
+
+The verdict line below is unchanged. Also emit one defect per finding so the
+coordinator can append `review_rounds[].defects[]` without guessing:
+
+- `severity`: `Blocker`, `Major`, or `Nit`
+- `file_line`: `path:line`
+- `code`: what failed, including the contract section when there is one
+- `action`: the repair, and which owner slice does it
+
+Example: severity `Major`, file_line `src/checkout/drawer.ts:41`, code
+`missing error state per contract §Four states`, action `render the error state with retry; owner author-core`.
+
+You do not write the run file. The coordinator does.
 
 ## Verdict format (fixed — the pipeline parses it)
 
