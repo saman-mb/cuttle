@@ -37,8 +37,11 @@ use crate::tui::chromatophore::ChromatophoreRibbon;
 use crate::tui::decisions::{default_log_path, read_recent_decisions, DecisionEntry};
 use crate::tui::effects::EffectsEngine;
 use crate::tui::metrics;
+use crate::tui::swarm;
 use crate::tui::palette;
-use crate::tui::state::{apply_telemetry, summarize, BackendRow, ModelRow, ViewState};
+use crate::tui::state::{
+    apply_telemetry, summarize, BackendRow, ModelRow, RecentRequestRow, ViewState,
+};
 use crate::tui::theme::{
     color_or_reset, detect_depth, state_glyph, state_token, ColorDepth, Token,
 };
@@ -235,6 +238,8 @@ pub struct CuttleApp {
     pub metrics_mode: bool,
     pub metrics_target_idx: usize,
     pub metrics_display_tps: f64,
+    pub swarm_mode: bool,
+    pub swarm: crate::tui::swarm::SwarmState,
 
     pub cluster_path: Option<PathBuf>,
     pub controller_port: u16,
@@ -278,6 +283,8 @@ impl CuttleApp {
             metrics_mode: false,
             metrics_target_idx: 0,
             metrics_display_tps: 0.0,
+            swarm_mode: false,
+            swarm: crate::tui::swarm::SwarmState::new(reduced_motion),
             cluster_path: None,
             controller_port: 8099,
             router_port: 4000,
@@ -378,6 +385,13 @@ impl CuttleApp {
         self.metrics_mode = !self.metrics_mode;
     }
 
+    fn toggle_swarm(&mut self) {
+        self.swarm_mode = !self.swarm_mode;
+        if self.swarm_mode {
+            self.metrics_mode = false;
+        }
+    }
+
     fn cycle_metrics_target(&mut self, delta: isize) {
         let n = metrics::target_count(self) as isize;
         let cur = (self.metrics_target_idx as isize).min(n - 1);
@@ -402,6 +416,13 @@ impl CuttleApp {
 
     pub fn tick(&mut self, dt: Duration) {
         self.ribbon.tick(dt.as_secs_f32());
+        self.swarm.tick(dt);
+        let ms = dt.as_secs_f64() * 1000.0;
+        self.swarm.frame_ms_ema = if self.swarm.frame_ms_ema <= 0.0 {
+            ms
+        } else {
+            self.swarm.frame_ms_ema * 0.9 + ms * 0.1
+        };
         if !self.reduced_motion {
             self.pulse_phase =
                 (self.pulse_phase + dt.as_secs_f32() * 3.0) % std::f32::consts::TAU;
@@ -469,8 +490,10 @@ impl CuttleApp {
             ));
         }
 
+        let swarm_rows: Vec<RecentRequestRow> = new_view.telemetry.recent_requests.clone();
         self.view = new_view;
         self.restore_selections();
+        self.swarm.ingest(&swarm_rows);
     }
 
     fn restore_selections(&mut self) {
@@ -629,6 +652,13 @@ impl CuttleApp {
             "local-off" => Some(AppAction::ToggleLocalOnly(false)),
             "metrics" => {
                 self.toggle_metrics();
+                if self.metrics_mode {
+                    self.swarm_mode = false;
+                }
+                None
+            }
+            "swarm" => {
+                self.toggle_swarm();
                 None
             }
             "help" => {
@@ -886,6 +916,20 @@ impl CuttleApp {
 
         if key.code == KeyCode::Char('m') {
             self.toggle_metrics();
+            if self.metrics_mode {
+                self.swarm_mode = false;
+            }
+            return None;
+        }
+        if key.code == KeyCode::Char('s') && !self.modal.is_some() {
+            self.toggle_swarm();
+            return None;
+        }
+        if self.swarm_mode {
+            if key.code == KeyCode::Esc {
+                self.swarm_mode = false;
+                return None;
+            }
             return None;
         }
         if self.metrics_mode {
@@ -1090,7 +1134,7 @@ impl CuttleApp {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<AppAction> {
-        if self.modal.is_some() || self.metrics_mode {
+        if self.modal.is_some() || self.metrics_mode || self.swarm_mode {
             return None;
         }
         let col = mouse.column;
@@ -1192,6 +1236,17 @@ impl CuttleApp {
         let d = self.depth;
         let bg = color_or_reset(Token::Ink, d);
         frame.render_widget(Block::default().style(Style::default().bg(bg)), area);
+
+        if self.swarm_mode {
+            swarm::render_colony(self, frame, area);
+            if self.modal.is_some() {
+                self.render_modal(frame, area);
+            }
+            if let Some(toast) = &self.toast {
+                self.render_toast(frame, area, toast.clone());
+            }
+            return;
+        }
 
         if self.metrics_mode {
             metrics::render_cockpit(self, frame, area);
@@ -4345,10 +4400,14 @@ fn restore_terminal() {
 }
 
 pub async fn run_top() -> Result<i32> {
-    run_top_with_options(false, None).await
+    run_top_with_options(false, false, None).await
 }
 
-pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>) -> Result<i32> {
+pub async fn run_top_with_options(
+    start_metrics: bool,
+    start_swarm: bool,
+    coordinator: Option<&str>,
+) -> Result<i32> {
     let target = match resolve_console_target(coordinator) {
         Ok(target) => target,
         Err(err) => {
@@ -4361,7 +4420,18 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     let mut app = CuttleApp::new(target.cluster_name.clone(), reduced);
-    app.metrics_mode = start_metrics;
+    app.metrics_mode = start_metrics && !start_swarm;
+    app.swarm_mode = start_swarm;
+    // Crown label: the bound planner from ~/.cuttle/swarm-roles.json, if set.
+    if let Ok(txt) = std::fs::read_to_string(
+        crate::proc::home_dir().join(".cuttle").join("swarm-roles.json"),
+    ) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(p) = v.get("planner").and_then(|p| p.as_str()) {
+                app.swarm.planner_label = p.to_string();
+            }
+        }
+    }
     app.set_cluster_context(
         target.cluster_path.clone(),
         target.controller_port,
@@ -4435,13 +4505,29 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
     let poll_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(250));
     let telemetry_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-    let mut frame_tick = tokio::time::interval(Duration::from_millis(33));
+    // The colony animates at ~60fps; every other screen at ~30. Ratatui's
+    // buffer diff makes a frame cost only the cells that changed.
+    let mut fast_frames = app.swarm_mode;
+    let mut frame_tick = tokio::time::interval(Duration::from_millis(if fast_frames {
+        16
+    } else {
+        33
+    }));
     let mut last_frame = Instant::now();
 
     loop {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(last_frame);
         last_frame = now;
+        app.tick(elapsed);
+        if app.swarm_mode != fast_frames {
+            fast_frames = app.swarm_mode;
+            frame_tick = tokio::time::interval(Duration::from_millis(if fast_frames {
+                16
+            } else {
+                33
+            }));
+        }
         terminal.draw(|f| app.render(f, elapsed))?;
 
         if app.should_quit {
@@ -4449,9 +4535,7 @@ pub async fn run_top_with_options(start_metrics: bool, coordinator: Option<&str>
         }
 
         tokio::select! {
-            _ = frame_tick.tick() => {
-                app.tick(Duration::from_millis(33));
-            }
+            _ = frame_tick.tick() => {}
             _ = poll_tick.tick() => {
                 if let Ok(permit) = poll_sem.clone().try_acquire_owned() {
                     let tx_p = tx.clone();

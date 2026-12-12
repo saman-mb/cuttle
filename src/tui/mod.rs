@@ -7,6 +7,7 @@ pub mod effects;
 pub mod metrics;
 pub mod palette;
 pub mod state;
+pub mod swarm;
 pub mod theme;
 
 pub use app::{print_plain, run_top, run_top_with_options, CuttleApp};

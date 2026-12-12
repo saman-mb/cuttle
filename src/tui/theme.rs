@@ -21,6 +21,9 @@ pub enum Token {
     Gold,
     Violet,
     Magma,
+    Irid,
+    Leuco,
+    Sear,
 }
 
 pub fn rgb(token: Token) -> (u8, u8, u8) {
@@ -37,6 +40,9 @@ pub fn rgb(token: Token) -> (u8, u8, u8) {
         Token::Gold => (0xD9, 0xA4, 0x41),
         Token::Violet => (0xA8, 0x55, 0xF7),
         Token::Magma => (0xE5, 0x48, 0x4D),
+        Token::Irid => (0x7F, 0xD9, 0xC7),
+        Token::Leuco => (0xD8, 0xCB, 0xA8),
+        Token::Sear => (0x0E, 0x4F, 0x52),
     }
 }
 
@@ -54,6 +60,9 @@ pub fn ansi_256(token: Token) -> u8 {
         Token::Gold => 172,
         Token::Violet => 135,
         Token::Magma => 196,
+        Token::Irid => 80,
+        Token::Leuco => 222,
+        Token::Sear => 23,
     }
 }
 
