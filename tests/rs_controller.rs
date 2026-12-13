@@ -2611,3 +2611,50 @@ async fn quota_watch_stays_inert_without_signal() {
     // No flip, no marker, no decision line anywhere.
     assert!(!run.join("local_only_auto.json").exists());
 }
+
+/// A backend that accepts TCP and never answers must not stall `/state`.
+/// The dashboard polls `/state` every 2s with an 8s budget: one unreachable
+/// host with an unbounded probe makes the whole cluster read as
+/// "reconnecting" with empty tables, even though every other host is fine.
+#[tokio::test]
+async fn state_bounds_a_hanging_backend_probe() {
+    use tokio::io::AsyncReadExt;
+    let port = free_port();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+            });
+        }
+    });
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": format!("http://127.0.0.1:{port}"),
+                }],
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let state = tokio::time::timeout(Duration::from_secs(4), ctl.state())
+        .await
+        .expect("state() must not block on a hanging backend probe");
+    let entry = &state["backends"]["h/llama_swap"];
+    assert!(
+        entry["error"].is_string(),
+        "a timed-out probe must surface as an error, got {entry}"
+    );
+}

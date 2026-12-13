@@ -164,10 +164,15 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // `cuttle up` detaches controller/router/litellm on purpose, so the test
+    // owns the teardown: without it every run leaks a stack that outlives the
+    // test binary (and keeps advertising itself over mDNS).
+    let _down = DownOnDrop(cluster.clone(), tmp.path().to_path_buf());
     let out = Command::new(cuttle_bin())
         .args(["up", "--no-daemon", "--no-doctor", "--cluster", cluster.to_str().unwrap()])
         .env("HOME", tmp.path())
         .env("CUTTLE_RUN_DIR", tmp.path().join("run"))
+        .env("CUTTLE_NO_DISCOVERY", "1")
         .env("CUTTLE_LITELLM_BIN", &stub)
         .output()
         .unwrap();
@@ -176,4 +181,18 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
         "cuttle up must start the supervised engine:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Stops the detached stack a test started, even when the test panics.
+struct DownOnDrop(PathBuf, PathBuf);
+
+impl Drop for DownOnDrop {
+    fn drop(&mut self) {
+        let _ = Command::new(cuttle_bin())
+            .args(["down", "--cluster", self.0.to_str().unwrap()])
+            .env("HOME", &self.1)
+            .env("CUTTLE_RUN_DIR", self.1.join("run"))
+            .env("CUTTLE_NO_DISCOVERY", "1")
+            .output();
+    }
 }

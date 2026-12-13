@@ -419,6 +419,11 @@ impl Controller {
     pub fn new(config: Value) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
+            // One host off the network (ARP blackhole) otherwise holds every
+            // `/state` snapshot for the OS connect timeout (~6s here), which
+            // reads as a dead cluster in the dashboard. Bounding the connect
+            // keeps the snapshot fast; per-probe read timeouts stay as they are.
+            .connect_timeout(Duration::from_millis(800))
             .build()
             .expect("reqwest client");
         Self {
