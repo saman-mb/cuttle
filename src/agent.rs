@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::daemon::{port_in_use, shutdown_signal};
 use crate::errors::CuttleError;
+use crate::upgrade;
 use crate::probe::{
     detect_backends_excluding, detect_chip, detect_memory_gb, detect_models, detect_os,
 };
@@ -639,6 +640,157 @@ pub async fn join(
     Ok((status, payload))
 }
 
+// Issue #56 enrollment-time binary bootstrap, deliberately narrower than the
+// issue's gap 1: `cuttle --host only` / `model get` still downloads models into
+// the coordinator's ~/.cuttle/models and never onto the worker — delivering
+// models to a worker is #47/#61 territory and must not be smuggled in here.
+
+/// What the join-time binary bootstrap decided to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapAction {
+    /// Nothing to do: versions match, or the coordinator reported no version.
+    UpToDate,
+    /// Coordinator runs a different version. Warn (never refuse the join) and
+    /// let the operator decide; a newer coordinator is offered via `upgrade`.
+    WarnMismatch {
+        local: String,
+        coordinator: String,
+    },
+    /// `CUTTLE_NO_BOOTSTRAP=1` (or a cargo-installed binary): skip the
+    /// download with this message instead.
+    Skip {
+        message: String,
+    },
+    /// Local binary is older than the coordinator's: download that pinned
+    /// release with checksum verification via `upgrade`.
+    UpgradeTo {
+        from: String,
+        to: String,
+    },
+}
+
+/// Pure enrollment-time bootstrap decision (issue #56 gap 3: mixed versions
+/// were never checked). Compares the worker's binary version against the
+/// coordinator's `cuttle_version` from the join response:
+///
+/// - `CUTTLE_NO_BOOTSTRAP=1` or a cargo-installed binary → `Skip` (no network);
+/// - no coordinator version reported → `UpToDate`;
+/// - local newer or equal → `UpToDate` / `WarnMismatch` (warn, never refuse);
+/// - local older → `UpgradeTo` the coordinator's pinned version.
+pub fn bootstrap_decision(
+    local_version: &str,
+    coordinator_version: Option<&str>,
+    no_bootstrap: bool,
+    cargo_install: bool,
+) -> BootstrapAction {
+    if no_bootstrap {
+        return BootstrapAction::Skip {
+            message: "CUTTLE_NO_BOOTSTRAP=1 set — skipping binary bootstrap; \
+                      mixed-version clusters are not checked automatically"
+                .to_string(),
+        };
+    }
+    if cargo_install {
+        return BootstrapAction::Skip {
+            message: "cuttle is a cargo install — upgrade with \
+                      `cargo install cuttle-local-llm --force` instead of bootstrap download"
+                .to_string(),
+        };
+    }
+    let Some(coord) = coordinator_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BootstrapAction::UpToDate;
+    };
+    match upgrade::compare_versions(coord, local_version) {
+        std::cmp::Ordering::Greater => BootstrapAction::UpgradeTo {
+            from: local_version.to_string(),
+            to: coord.to_string(),
+        },
+        std::cmp::Ordering::Less => BootstrapAction::WarnMismatch {
+            local: local_version.to_string(),
+            coordinator: coord.to_string(),
+        },
+        std::cmp::Ordering::Equal => BootstrapAction::UpToDate,
+    }
+}
+
+/// Render a `BootstrapAction` for the CLI (one `println!` per line, no color).
+pub fn render_bootstrap_action(action: &BootstrapAction) -> Vec<String> {
+    match action {
+        BootstrapAction::UpToDate => Vec::new(),
+        BootstrapAction::Skip { message } => vec![format!("bin bootstrap skipped: {message}")],
+        BootstrapAction::WarnMismatch { local, coordinator } => vec![
+            format!("warning: version mismatch — worker is {local}, coordinator is {coordinator}"),
+            "mixed-version clusters are not supported; align them with `cuttle upgrade` \
+             (or pin the coordinator)"
+                .to_string(),
+        ],
+        BootstrapAction::UpgradeTo { from, to } => vec![format!(
+            "worker cuttle {from} is older than the coordinator's {to} — upgrading binary"
+        )],
+    }
+}
+
+/// Version handshake for the join response (issue #56 gap 3): the coordinator
+/// puts its `cuttle_version` in the 200 join payload; compare it with this
+/// binary and warn (never refuse) on mismatch. Prints both versions. Returns
+/// the coordinator version when one was reported.
+pub fn version_handshake(payload: &Value, local_version: &str) -> Option<String> {
+    let coord = payload
+        .get("cuttle_version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let coord = coord?;
+    match upgrade::compare_versions(coord, local_version) {
+        std::cmp::Ordering::Equal => None,
+        _ => {
+            eprintln!(
+                "warning: version mismatch — worker is {local_version}, coordinator is {coord} \
+                 (join succeeded; mixed-version clusters are not supported)"
+            );
+            Some(coord.to_string())
+        }
+    }
+}
+
+/// Enrollment-time bootstrap entry point the CLI calls after a successful
+/// join (issue #56). Reads `CUTTLE_NO_BOOTSTRAP`, skips cargo installs, and
+/// when the worker binary is older than the coordinator's pinned version,
+/// downloads that release through `upgrade::run` — the same SHA256SUMS-
+/// verified, rollback-capable machinery `cuttle upgrade` uses.
+pub async fn bootstrap_worker_binary(
+    exe: &Path,
+    coordinator_version: Option<&str>,
+) -> Result<BootstrapAction> {
+    let no_bootstrap = std::env::var("CUTTLE_NO_BOOTSTRAP")
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    let action = bootstrap_decision(
+        upgrade::VERSION,
+        coordinator_version,
+        no_bootstrap,
+        upgrade::is_cargo_install(exe),
+    );
+    if let BootstrapAction::UpgradeTo { to, .. } = &action {
+        let settings = upgrade::Settings::from_env();
+        let report = upgrade::run(
+            &upgrade::Options {
+                version: Some(to.clone()),
+                check: false,
+                rollback: false,
+            },
+            exe,
+            upgrade::VERSION,
+            &settings,
+        )
+        .await?;
+        if matches!(report, upgrade::Report::UpToDate { .. }) {
+            return Ok(BootstrapAction::UpToDate);
+        }
+    }
+    Ok(action)
+}
+
 pub fn agent_service_paths() -> (PathBuf, PathBuf) {
     let home = proc::home_dir();
     let logs = home.join(".cuttle").join("logs");
@@ -939,7 +1091,115 @@ pub fn agent_service_status(check_supervisor: bool) -> AgentServiceStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{advertise_url_from, coordinator_unreachable, enrollment_write_failed};
+    use super::{
+        advertise_url_from, bootstrap_decision, coordinator_unreachable, enrollment_write_failed,
+        render_bootstrap_action, version_handshake, BootstrapAction,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn bootstrap_decision_warns_with_both_versions_on_mismatch() {
+        // Worker ahead of the coordinator: warn with both versions, never refuse.
+        let action = bootstrap_decision("0.9.0", Some("0.8.20"), false, false);
+        assert_eq!(
+            action,
+            BootstrapAction::WarnMismatch {
+                local: "0.9.0".to_string(),
+                coordinator: "0.8.20".to_string(),
+            }
+        );
+        let lines = render_bootstrap_action(&action);
+        assert!(lines.iter().any(|l| l.contains("0.9.0") && l.contains("0.8.20")));
+
+        // Worker behind the coordinator: the decision is to fetch the pinned version.
+        let action = bootstrap_decision("0.8.19", Some("0.8.20"), false, false);
+        assert_eq!(
+            action,
+            BootstrapAction::UpgradeTo {
+                from: "0.8.19".to_string(),
+                to: "0.8.20".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn bootstrap_decision_skips_without_network_when_opted_out_or_cargo_install() {
+        let action = bootstrap_decision("0.8.19", Some("0.8.20"), true, false);
+        assert!(matches!(action, BootstrapAction::Skip { .. }), "{action:?}");
+        let text = render_bootstrap_action(&action).join("\n");
+        assert!(text.contains("CUTTLE_NO_BOOTSTRAP"), "{text}");
+
+        let action = bootstrap_decision("0.8.19", Some("0.8.20"), false, true);
+        assert!(matches!(action, BootstrapAction::Skip { .. }), "{action:?}");
+    }
+
+    #[test]
+    fn bootstrap_decision_is_up_to_date_when_versions_match_or_unreported() {
+        assert_eq!(
+            bootstrap_decision("0.8.20", Some("0.8.20"), false, false),
+            BootstrapAction::UpToDate
+        );
+        assert_eq!(
+            bootstrap_decision("0.8.20", None, false, false),
+            BootstrapAction::UpToDate
+        );
+    }
+
+    #[test]
+    fn version_handshake_prints_both_versions_on_mismatch_and_none_on_match() {
+        let payload = json!({ "ok": true, "cuttle_version": "0.8.20" });
+        assert_eq!(version_handshake(&payload, "0.8.20"), None);
+        assert_eq!(version_handshake(&payload, "0.8.19"), Some("0.8.20".to_string()));
+        // A coordinator that reports no version must not warn.
+        assert_eq!(version_handshake(&json!({ "ok": true }), "0.8.20"), None);
+    }
+
+    #[tokio::test]
+    async fn join_flow_uses_the_bootstrap_decision_against_a_mock_coordinator() {
+        // Seam: a mock coordinator answers POST /node/join with the same shape
+        // as handle_join (including cuttle_version), mirroring rs_agent_probe's
+        // mock server without touching that file.
+        let app = axum::Router::new().route(
+            "/node/join",
+            axum::routing::post(|| async move {
+                axum::Json(json!({
+                    "ok": true,
+                    "node": "worker",
+                    "slice": {"node": "worker"},
+                    "backends_found": [],
+                    "cuttle_version": "99.0.0",
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, payload) =
+            super::join(&format!("http://127.0.0.1:{port}"), "tok", "worker", port).await.unwrap();
+        assert_eq!(status, 200);
+        let coord = payload
+            .get("cuttle_version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        // The join flow's decision helper sees the stale local version against
+        // the coordinator's pinned 99.0.0 and decides to upgrade.
+        let action = bootstrap_decision("0.1.0", coord.as_deref(), false, false);
+        assert_eq!(
+            action,
+            BootstrapAction::UpgradeTo {
+                from: "0.1.0".to_string(),
+                to: "99.0.0".to_string(),
+            }
+        );
+        // And the opt-out short-circuits the same decision with no network call.
+        assert!(matches!(
+            bootstrap_decision("0.1.0", coord.as_deref(), true, false),
+            BootstrapAction::Skip { .. }
+        ));
+    }
 
     #[test]
     fn advertise_prefers_a_routable_ip_and_falls_back_to_loopback() {

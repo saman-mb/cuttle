@@ -19,8 +19,7 @@ natively under the `cuttled` daemon — no Docker required, no root.
 - **From crates.io (Rust):**
   ```bash
   cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
-  uv tool install 'litellm[proxy]'                 # the only Python component; cuttled supervises it
-  cuttle up --init                                 # probe + auto-config + start
+  cuttle up --init                                 # probe + auto-config + start; litellm installs automatically on first up (`uv tool install 'litellm[proxy]'`, or set CUTTLE_NO_AUTO_INSTALL=1 to require it up front)
   cuttle harness install                           # wire Claude Code, Codex, OpenCode & Pi
   ```
 - **Unreleased (git):** `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.

@@ -3008,3 +3008,215 @@ async fn mtplx_serve_on_loaded_model_does_not_restart() {
     assert_eq!(log.lines().count(), 1, "Serve must not relaunch: {log}");
     proc::stop(name, Duration::from_secs(5));
 }
+
+// ---- Issue #89: wedged-deployment auto-recovery in the controller sweep ----
+
+/// Stub supervised litellm child: a tracked shell process that stays alive.
+/// Returns the pid recorded for `cuttle-litellm`.
+fn spawn_stub_litellm(dir: &std::path::Path) -> u32 {
+    let script = dir.join("litellm-stub.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nsleep 300\n",
+    )
+    .unwrap();
+    let argv: Vec<String> = vec!["/bin/sh".into(), script.to_string_lossy().into_owned()];
+    let info = proc::spawn("cuttle-litellm", &argv, None).unwrap();
+    info.pid
+}
+
+/// Mock router `/telemetry`: the wedged list plus cluster-wide active_count,
+/// the two fields the controller's recovery pass reads.
+async fn start_telemetry_server(active_count: u64, wedged: Vec<Value>) -> String {
+    type TelemetryState = Arc<Mutex<(u64, Vec<Value>)>>;
+    let state: TelemetryState = Arc::new(Mutex::new((active_count, wedged)));
+    async fn handler(State(st): State<TelemetryState>) -> impl IntoResponse {
+        let g = st.lock().unwrap();
+        Json(json!({ "active_count": g.0, "wedged": g.1.clone() }))
+    }
+    let app = Router::new()
+        .route("/telemetry", axum::routing::get(handler))
+        .with_state(state);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    format!("http://127.0.0.1:{port}/telemetry")
+}
+
+fn wedged_entry(deployment: &str) -> Value {
+    let (model, host) = deployment.split_once('@').unwrap();
+    json!({
+        "model": model,
+        "host": host,
+        "deployment": deployment,
+        "slots_exhausted_errors": 3,
+        "seconds_since_last_error": 1.0,
+    })
+}
+
+fn wedged_recovery_limits() -> cuttle::controller::runtime::WedgedRecoveryLimits {
+    cuttle::controller::runtime::WedgedRecoveryLimits {
+        sustained_secs: 0.0,
+        cooldown_secs: 900.0,
+    }
+}
+
+fn decision_lines(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn wedged_recovery_restarts_stub_litellm_once_and_logs_decision() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let log_path = dir.path().join("decisions.jsonl");
+    let ctl = Controller::new(json!({}));
+    let old_pid = spawn_stub_litellm(dir.path());
+    let url = start_telemetry_server(0, vec![wedged_entry("qwen4-35b@framework")]).await;
+    let limits = wedged_recovery_limits();
+
+    // First observation seeds the tracker; a single sighting never acts.
+    let first = ctl
+        .wedged_recovery(&url, &log_path, limits)
+        .await;
+    assert!(first.is_empty(), "one sighting must not act: {first:?}");
+
+    // Second consecutive sighting past the sustained window: ONE restart.
+    let second = ctl
+        .wedged_recovery(&url, &log_path, limits)
+        .await;
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(second[0]["deployment"], json!("qwen4-35b@framework"));
+    assert_eq!(second[0]["outcome"], json!("restarted"));
+
+    // The stub litellm child was really restarted: new pid, still alive.
+    let new_pid = proc::recorded_pid("cuttle-litellm").expect("child must be tracked");
+    assert_ne!(new_pid, old_pid, "litellm child must have a new pid");
+    assert!(proc::running_pid(new_pid));
+
+    // Every attempt lands in the decision log.
+    let lines = decision_lines(&log_path);
+    let recs: Vec<&Value> = lines
+        .iter()
+        .filter(|l| l["event"] == json!("wedged_recovery"))
+        .collect();
+    assert_eq!(recs.len(), 1, "{lines:?}");
+    assert_eq!(recs[0]["deployment"], json!("qwen4-35b@framework"));
+    assert_eq!(recs[0]["outcome"], json!("restarted"));
+
+    proc::stop("cuttle-litellm", Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn wedged_recovery_does_not_retry_within_cooldown() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let log_path = dir.path().join("decisions.jsonl");
+    let ctl = Controller::new(json!({}));
+    let _old_pid = spawn_stub_litellm(dir.path());
+    let url = start_telemetry_server(0, vec![wedged_entry("qwen4-35b@framework")]).await;
+    let limits = wedged_recovery_limits();
+
+    ctl.wedged_recovery(&url, &log_path, limits).await;
+    let acted = ctl.wedged_recovery(&url, &log_path, limits).await;
+    assert_eq!(acted[0]["outcome"], json!("restarted"));
+    let pid_after_restart = proc::recorded_pid("cuttle-litellm").unwrap();
+
+    // The deployment is still wedged: further sweeps inside the 15-minute
+    // cooldown must be inert, and no extra restart may happen.
+    let third = ctl.wedged_recovery(&url, &log_path, limits).await;
+    let fourth = ctl.wedged_recovery(&url, &log_path, limits).await;
+    assert!(third.is_empty(), "{third:?}");
+    assert!(fourth.is_empty(), "{fourth:?}");
+    assert_eq!(proc::recorded_pid("cuttle-litellm"), Some(pid_after_restart));
+    assert_eq!(
+        decision_lines(&log_path)
+            .iter()
+            .filter(|l| l["event"] == json!("wedged_recovery"))
+            .count(),
+        1,
+        "exactly one attempt in the log"
+    );
+
+    proc::stop("cuttle-litellm", Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn wedged_recovery_never_acts_with_inflight_streams() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let log_path = dir.path().join("decisions.jsonl");
+    let ctl = Controller::new(json!({}));
+    let pid = spawn_stub_litellm(dir.path());
+    // active_count > 0: live streams exist cluster-wide (#68 rule) — the
+    // restart would kill them, so no action even past the sustained window.
+    let url = start_telemetry_server(2, vec![wedged_entry("qwen4-35b@framework")]).await;
+    let limits = wedged_recovery_limits();
+
+    for _ in 0..3 {
+        let res = ctl.wedged_recovery(&url, &log_path, limits).await;
+        assert!(res.is_empty(), "in-flight streams must block recovery: {res:?}");
+    }
+    assert_eq!(proc::recorded_pid("cuttle-litellm"), Some(pid));
+    assert!(!log_path.exists(), "no attempt, no decision-log line");
+
+    proc::stop("cuttle-litellm", Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn wedged_recovery_with_unreachable_router_is_inert() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let log_path = dir.path().join("decisions.jsonl");
+    let ctl = Controller::new(json!({}));
+    let url = format!("http://127.0.0.1:{}/telemetry", free_port());
+
+    for _ in 0..3 {
+        let res = ctl
+            .wedged_recovery(&url, &log_path, wedged_recovery_limits())
+            .await;
+        assert!(res.is_empty());
+    }
+    assert!(!log_path.exists());
+}
+
+#[tokio::test]
+async fn wedged_recovery_untracked_litellm_flags_manual_restart() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let log_path = dir.path().join("decisions.jsonl");
+    let ctl = Controller::new(json!({}));
+    // No tracked cuttle-litellm child: recovery cannot restart anything.
+    let url = start_telemetry_server(0, vec![wedged_entry("qwen4-35b@framework")]).await;
+    let limits = wedged_recovery_limits();
+
+    ctl.wedged_recovery(&url, &log_path, limits).await;
+    let acted = ctl.wedged_recovery(&url, &log_path, limits).await;
+    assert_eq!(acted[0]["outcome"], json!("manual_restart_needed"), "{acted:?}");
+
+    let lines = decision_lines(&log_path);
+    assert!(
+        lines.iter().any(|l| l["event"] == json!("wedged_recovery")
+            && l["outcome"] == json!("manual_restart_needed")),
+        "{lines:?}"
+    );
+
+    // `cuttle status` reads the controller state: the manual-restart flag
+    // must be surfaced instead of reporting green.
+    let state = ctl.state().await;
+    assert_eq!(state["wedged_manual_restart"], json!(true));
+    let deps = state["wedged_manual_deployments"].as_array().unwrap();
+    assert!(deps.iter().any(|d| d["deployment"] == json!("qwen4-35b@framework")));
+}

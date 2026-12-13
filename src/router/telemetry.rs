@@ -1378,7 +1378,8 @@ mod tests {
 
     #[test]
     fn log_cap_bytes_defaults_to_50mb_and_reads_env_override() {
-        std::env::remove_var("CUTTLE_LOG_CAP_MB");
+
+                std::env::remove_var("CUTTLE_LOG_CAP_MB");
         assert_eq!(log_cap_bytes(), 50 * 1024 * 1024);
         std::env::set_var("CUTTLE_LOG_CAP_MB", "2");
         assert_eq!(log_cap_bytes(), 2 * 1024 * 1024);

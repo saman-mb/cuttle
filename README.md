@@ -75,8 +75,7 @@ container-first users; it is not the runtime.
 
 ```bash
 cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
-uv tool install 'litellm[proxy]'                 # litellm is the only Python piece; cuttled supervises it
-cuttle up --init                                 # probe + auto-config + start
+cuttle up --init                                 # probe + auto-config + start; litellm installs automatically on first up (`uv tool install 'litellm[proxy]'`, or set CUTTLE_NO_AUTO_INSTALL=1 to require it up front)
 cuttle harness install                           # wire Claude Code, Codex, OpenCode, and Pi
 ```
 

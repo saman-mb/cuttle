@@ -29,3 +29,4 @@ pub mod status;
 pub mod tui;
 pub mod upgrade;
 pub mod vitals;
+

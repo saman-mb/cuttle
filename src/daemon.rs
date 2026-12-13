@@ -142,6 +142,75 @@ pub fn load_env_file(path: impl AsRef<Path>) -> HashMap<String, String> {
     env
 }
 
+/// The exact install command `ensure_litellm_installed` runs — and prints
+/// before running it. Never install silently (issue #58).
+pub const LITELLM_INSTALL_CMD: &str = "uv tool install 'litellm[proxy]'";
+const LITELLM_INSTALL_URL: &str = "https://docs.litellm.ai/docs/proxy/quick_start";
+
+/// `CUTTLE_NO_AUTO_INSTALL=1` (or `true`) keeps the hard error instead of
+/// installing litellm on first run. CI sets this.
+pub fn litellm_auto_install_enabled() -> bool {
+    !std::env::var("CUTTLE_NO_AUTO_INSTALL")
+        .ok()
+        .is_some_and(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Issue #58: make `resolve_litellm_bin()` resolve to a real binary before
+/// the stack is built, so a fresh machine needs no separate LiteLLM step.
+///
+/// Returns `Ok(None)` when litellm was already resolvable, `Ok(Some(cmd))`
+/// when it ran the install (the command is printed first — no silent network
+/// installs). With `uv` on PATH it runs `uv tool install 'litellm[proxy]'`,
+/// re-resolves, and verifies. `CUTTLE_LITELLM_BIN` is a pinned path: a pin
+/// that does not exist is an error, never something auto-install "fixes"
+/// somewhere else. `CUTTLE_NO_AUTO_INSTALL=1` keeps the old hard error.
+pub fn ensure_litellm_installed() -> Result<Option<String>> {
+    if proc::check_binary_exists(&resolve_litellm_bin()) {
+        return Ok(None);
+    }
+    if let Ok(pinned) = std::env::var("CUTTLE_LITELLM_BIN") {
+        if !pinned.trim().is_empty() {
+            return Err(anyhow!(
+                "CUTTLE_LITELLM_BIN points at '{pinned}' which does not exist"
+            ));
+        }
+    }
+    if !litellm_auto_install_enabled() {
+        return Err(anyhow!(
+            "litellm is not installed — cuttle-litellm cannot start. Install it with: \
+             {LITELLM_INSTALL_CMD} (see {LITELLM_INSTALL_URL}). \
+             Auto-install is disabled by CUTTLE_NO_AUTO_INSTALL."
+        ));
+    }
+    let uv = which::which("uv").map_err(|_| anyhow!(
+        "litellm is not installed and `uv` is not on PATH. Install litellm with: \
+         {LITELLM_INSTALL_CMD} — uv itself: https://docs.astral.sh/uv/getting-started/installation/ \
+         (litellm is also documented standalone: {LITELLM_INSTALL_URL})"
+    ))?;
+    println!("litellm is not installed — running: {LITELLM_INSTALL_CMD}");
+    let out = Command::new(&uv)
+        .args(["tool", "install", "litellm[proxy]"])
+        .output()
+        .map_err(|e| anyhow!("could not run `{LITELLM_INSTALL_CMD}`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut lines: Vec<&str> = stderr.lines().collect();
+        let tail = lines.split_off(lines.len().saturating_sub(5)).join("\n");
+        return Err(anyhow!(
+            "`{LITELLM_INSTALL_CMD}` failed ({}). Last lines:\n{tail}",
+            out.status
+        ));
+    }
+    let bin = resolve_litellm_bin();
+    anyhow::ensure!(
+        proc::check_binary_exists(&bin),
+        "`{LITELLM_INSTALL_CMD}` finished but litellm still does not resolve — \
+         check that `~/.local/bin` is on PATH, or set CUTTLE_LITELLM_BIN"
+    );
+    println!("litellm installed: {bin}");
+    Ok(Some(LITELLM_INSTALL_CMD.to_string()))
+}
+
 pub fn resolve_litellm_bin() -> String {
     if let Ok(v) = std::env::var("CUTTLE_LITELLM_BIN") {
         let trimmed = v.trim();
@@ -303,6 +372,127 @@ pub fn default_children(
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Issue #96: foreign controller/router stacks (orphan accumulation)
+// ---------------------------------------------------------------------------
+
+/// A live `cuttle controller`/`cuttle router` process that belongs to a
+/// *different* cluster path than the stack we are starting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignStack {
+    pub pid: u32,
+    /// "controller" or "router".
+    pub role: String,
+    /// The `--site` value from its command line.
+    pub site: String,
+}
+
+/// Is this command line one of our stack child processes? Returns the role.
+pub fn is_cuttle_stack_role(argv: &[String]) -> Option<String> {
+    match argv.get(1)?.as_str() {
+        "controller" | "router" => Some(argv[1].clone()),
+        _ => None,
+    }
+}
+
+/// The `--site` argument of a stack command line, if present.
+pub fn cuttle_stack_site(argv: &[String]) -> Option<String> {
+    argv.iter()
+        .position(|a| a == "--site")
+        .and_then(|i| argv.get(i + 1))
+        .cloned()
+}
+
+/// If this stack command line belongs to a cluster path other than
+/// `our_cluster`, describe it as a foreign stack.
+pub fn foreign_stack_for(argv: &[String], pid: u32, our_cluster: &Path) -> Option<ForeignStack> {
+    let role = is_cuttle_stack_role(argv)?;
+    let site = cuttle_stack_site(argv)?;
+    let site_path = PathBuf::from(&site);
+    let site = fs::canonicalize(&site_path).unwrap_or(site_path);
+    let ours = fs::canonicalize(our_cluster).unwrap_or_else(|_| our_cluster.to_path_buf());
+    if site == ours {
+        return None;
+    }
+    Some(ForeignStack {
+        pid,
+        role,
+        site: site.to_string_lossy().into_owned(),
+    })
+}
+
+/// Which of the given live command lines are cuttle controller/router stacks
+/// foreign to us: a different cluster path, and not one of `our_children`
+/// (those are handled by the track/adopt logic in `start_children`).
+///
+/// Refuse, never adopt: a stack from another cluster path was rendered from
+/// a different config (ports, master key, models). Adopting it would have
+/// this daemon stop/start processes whose argv and config it cannot
+/// reconcile, and both sites' supervisors would fight over the same pids.
+/// Reporting the pid + site and refusing cannot make the machine worse.
+pub fn classify_foreign_stacks(
+    our_cluster: &Path,
+    our_children: &[Child],
+    candidates: impl IntoIterator<Item = (u32, Vec<String>)>,
+) -> Vec<ForeignStack> {
+    let mut out = Vec::new();
+    for (pid, argv) in candidates {
+        if our_children.iter().any(|c| c.argv == argv) {
+            continue;
+        }
+        if let Some(stack) = foreign_stack_for(&argv, pid, our_cluster) {
+            out.push(stack);
+        }
+    }
+    out
+}
+
+/// Snapshot of live cuttle controller/router command lines machine-wide
+/// (sysinfo is already a dependency; no new proc helper needed).
+pub fn cuttle_stack_processes() -> Vec<(u32, Vec<String>)> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    sys.processes()
+        .iter()
+        .filter_map(|(pid, p)| {
+            let argv: Vec<String> = p
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            is_cuttle_stack_role(&argv).map(|_| (pid.as_u32(), argv))
+        })
+        .collect()
+}
+
+/// Error when a child's port is held by a cuttle stack from a different
+/// cluster path. Refuse, never adopt — see `classify_foreign_stacks`.
+pub fn foreign_stack_port_error(port: u16, child_name: &str, stack: &ForeignStack) -> String {
+    format!(
+        "port {} is held by pid {} — a cuttle {} from another cluster path ({}). \
+         cuttle will not run a second stack next to it; stop it (`kill {}`) or move \
+         {} to its own ports",
+        port, stack.pid, stack.role, stack.site, stack.pid, child_name
+    )
+}
+
+/// Issue #96: drop run-dir records whose process identity does not match —
+/// the pid was recycled by an unrelated process, the child crashed, or the
+/// machine rebooted. Without this a stale record can be adopted (or shown
+/// live by `status`) as if the child were still tracked.
+pub fn forget_stale_records(children: &[Child]) {
+    for child in children {
+        if proc::recorded_pid(&child.name).is_some() && !proc::owned(&child.name) {
+            proc::forget(&child.name);
+        }
+    }
+}
+
 pub struct Daemon {
     pub cluster_path: PathBuf,
     pub children: Vec<Child>,
@@ -328,7 +518,40 @@ impl Daemon {
         }
     }
 
+    /// Issue #96, non-blocking half: report live cuttle controller/router
+    /// stacks from other cluster paths. Collision cases refuse inside
+    /// `start_children` (`foreign_stack_port_error`); non-colliding ones only
+    /// warn — a hard machine-wide refuse would make `up` unusable on any
+    /// machine that already accumulated orphans (the issue #96 state).
+    fn warn_foreign_stacks(&self, machine: &[(u32, Vec<String>)]) {
+        let foreign = classify_foreign_stacks(
+            &self.cluster_path,
+            &self.children,
+            machine.iter().cloned(),
+        );
+        if foreign.is_empty() {
+            return;
+        }
+        let listed: Vec<String> = foreign
+            .iter()
+            .map(|s| format!("pid {} ({} --site {})", s.pid, s.role, s.site))
+            .collect();
+        eprintln!(
+            "warning: other cuttle stacks are running on this machine: {}. \
+             They belong to different cluster paths — reap them if they are stale (`kill <pid>`).",
+            listed.join(", ")
+        );
+    }
+
     pub fn start_children(&self, wait_s: f64) -> StartResult {
+        // One machine-wide snapshot of cuttle stack command lines: used to
+        // refuse a stranger holding our port (issue #96) and to warn about
+        // the rest.
+        let machine = cuttle_stack_processes();
+        self.warn_foreign_stacks(&machine);
+        // Issue #96: pidfiles from previous boots whose pid was recycled or
+        // whose process died are dropped before anything can adopt them.
+        forget_stale_records(&self.children);
         for child in &self.children {
             let bin = &child.argv[0];
             if !proc::check_binary_exists(bin) {
@@ -337,7 +560,7 @@ impl Daemon {
                     adopted: vec![],
                     unhealthy: vec![],
                     error: Some(format!(
-                        "{bin} is not installed — {} cannot start. Install native litellm: uv tool install 'litellm[proxy]'",
+                        "{bin} is not installed — {} cannot start. Install it with: {LITELLM_INSTALL_CMD} ({LITELLM_INSTALL_URL}); `cuttle up` installs it automatically unless CUTTLE_NO_AUTO_INSTALL=1",
                         child.name
                     )),
                 };
@@ -351,12 +574,6 @@ impl Daemon {
             if proc::owned(&child.name) {
                 adopted.push(child.name.clone());
                 continue;
-            }
-            if proc::recorded_pid(&child.name).is_some() {
-                // The record survived but the process it names did not (reboot,
-                // crash, pid reuse). Drop it before spawning so nothing can
-                // adopt the stale number.
-                proc::forget(&child.name);
             }
             if port_in_use(child.port) {
                 // The port is held but the child is not tracked: if the
@@ -388,6 +605,27 @@ impl Daemon {
                         };
                     }
                 } else {
+                    // Issue #96: a cuttle stack from another cluster path
+                    // holding our port refuses by name — never run (or adopt)
+                    // a second stack next to it.
+                    if let Some(pid) = owner {
+                        if let Some((_, argv)) = machine.iter().find(|(p, _)| *p == pid) {
+                            if let Some(stack) =
+                                foreign_stack_for(argv, pid, &self.cluster_path)
+                            {
+                                return StartResult {
+                                    started,
+                                    adopted,
+                                    unhealthy: vec![],
+                                    error: Some(foreign_stack_port_error(
+                                        child.port,
+                                        &child.name,
+                                        &stack,
+                                    )),
+                                };
+                            }
+                        }
+                    }
                     let who = owner
                         .map(|pid| format!("pid {pid}"))
                         .unwrap_or_else(|| "an unidentified process".to_string());
@@ -918,7 +1156,8 @@ pub(crate) mod master_key_tests {
 
     impl Drop for EnvRestore {
         fn drop(&mut self) {
-            match self.0.take() {
+
+                    match self.0.take() {
                 Some(h) => std::env::set_var("HOME", h),
                 None => std::env::remove_var("HOME"),
             }
@@ -964,7 +1203,8 @@ pub(crate) mod master_key_tests {
 
     #[test]
     fn env_key_wins_over_file_and_yaml_for_litellm() {
-        let (_r, _g, dir) = setup_env();
+
+                let (_r, _g, dir) = setup_env();
         let path = cluster_yaml(dir.path(), Some("sk-yaml"));
         write_key_file(dir.path(), "sk-file");
         std::env::set_var("CUTTLE_MASTER_KEY", "sk-env");
@@ -1020,5 +1260,240 @@ pub(crate) mod master_key_tests {
         assert_eq!(ensure_master_key(&path).unwrap(), "sk-yaml");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         assert!(!dir.path().join(".cuttle").join("master.key").exists());
+    }
+}
+
+#[cfg(test)]
+mod orphan_and_first_run_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    /// Serialises HOME / PATH / CUTTLE_RUN_DIR / CUTTLE_NO_AUTO_INSTALL
+    /// mutation: these are process-wide and cargo runs lib tests in parallel.
+    /// Shares the master-key lock — `master_key_tests` also mutates HOME.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvRestore {
+        home: Option<std::ffi::OsString>,
+        path: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+
+                    match self.home.take() {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.path.take() {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+            std::env::remove_var("CUTTLE_RUN_DIR");
+            std::env::remove_var("CUTTLE_LITELLM_BIN");
+            std::env::remove_var("CUTTLE_NO_AUTO_INSTALL");
+        }
+    }
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        // Take both locks: master_key_tests holds its own while it mutates
+        // HOME, and both modules run under the same `daemon` test filter.
+        let _mk = super::master_key_tests::MASTER_KEY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn exe() -> String {
+        std::env::current_exe().unwrap().to_string_lossy().into_owned()
+    }
+
+    // -- issue #96: foreign stack detection -------------------------------
+
+    #[test]
+    fn foreign_stack_from_other_cluster_path_is_detected_with_pid_and_site() {
+        let dir = TempDir::new().unwrap();
+        let our_cluster = dir.path().join("cluster.yaml");
+        fs::write(&our_cluster, "version: 2\n").unwrap();
+        let other = dir.path().join("other").join("cluster.yaml");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "version: 2\n").unwrap();
+        let other_canonical = fs::canonicalize(&other).unwrap();
+        let our_child = Child::new(
+            "cuttle-controller",
+            vec![
+                exe(),
+                "controller".into(),
+                "--site".into(),
+                our_cluster.to_string_lossy().into_owned(),
+            ],
+            8099,
+        );
+        let candidates = vec![
+            // our own child with lost metadata: not foreign (adopt path)
+            (111, our_child.argv.clone()),
+            // a controller from a different cluster path: foreign
+            (
+                222,
+                vec![
+                    exe(),
+                    "controller".into(),
+                    "--site".into(),
+                    other.to_string_lossy().into_owned(),
+                ],
+            ),
+            // unrelated process that happens to carry --site: not a stack
+            (333, vec!["nginx".into(), "--site".into(), "/nowhere".into()]),
+        ];
+        let stacks = classify_foreign_stacks(&our_cluster, &[our_child], candidates);
+        assert_eq!(
+            stacks,
+            vec![ForeignStack {
+                pid: 222,
+                role: "controller".into(),
+                site: other_canonical.to_string_lossy().into_owned(),
+            }]
+        );
+        let msg = foreign_stack_port_error(8099, "cuttle-controller", &stacks[0]);
+        assert!(msg.contains("222"), "{msg}");
+        assert!(msg.contains("8099"), "{msg}");
+        assert!(
+            msg.contains(&other_canonical.to_string_lossy().to_string()),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn same_cluster_path_is_not_foreign_even_when_metadata_is_lost() {
+        let dir = TempDir::new().unwrap();
+        let our_cluster = dir.path().join("cluster.yaml");
+        fs::write(&our_cluster, "version: 2\n").unwrap();
+        let candidates = vec![(
+            444,
+            vec![
+                "/some/other/cuttle/build".into(),
+                "router".into(),
+                "--site".into(),
+                fs::canonicalize(&our_cluster).unwrap().to_string_lossy().into_owned(),
+                "--litellm".into(),
+                "http://127.0.0.1:4001".into(),
+            ],
+        )];
+        assert!(classify_foreign_stacks(&our_cluster, &[], candidates).is_empty());
+    }
+
+    #[test]
+    fn stale_pidfile_recycled_by_unrelated_process_is_forgotten() {
+        let _g = lock_env();
+        let _restore = EnvRestore {
+            home: std::env::var_os("HOME"),
+            path: std::env::var_os("PATH"),
+        };
+        let dir = TempDir::new().unwrap();
+        let run = dir.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        
+        std::env::set_var("CUTTLE_RUN_DIR", &run);
+        // Record names *this test process* with a start time it cannot have:
+        // exactly the pid-reuse case from the issue.
+        let meta = serde_json::json!({
+            "pid": std::process::id(),
+            "argv": ["cuttle", "controller", "--site", "/nowhere/cluster.yaml"],
+            "started_ts": 0.0,
+            "pgid": std::process::id() as i32,
+            "start_time": 1,
+        });
+        fs::write(run.join("cuttle-controller.json"), meta.to_string()).unwrap();
+        let children = vec![Child::new(
+            "cuttle-controller",
+            vec!["cuttle".into(), "controller".into()],
+            8099,
+        )];
+        forget_stale_records(&children);
+        assert!(
+            !run.join("cuttle-controller.json").exists(),
+            "stale record must be dropped"
+        );
+    }
+
+    // -- issue #58: litellm first-run --------------------------------------
+
+    #[test]
+    fn no_auto_install_env_keeps_the_hard_error() {
+
+                let _g = lock_env();
+        let _restore = EnvRestore {
+            home: std::env::var_os("HOME"),
+            path: std::env::var_os("PATH"),
+        };
+        let dir = TempDir::new().unwrap();
+        // PATH without any litellm; HOME without ~/.local/bin/litellm.
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("PATH", dir.path());
+        std::env::set_var("CUTTLE_NO_AUTO_INSTALL", "1");
+        let err = ensure_litellm_installed().unwrap_err().to_string();
+        assert!(err.contains(LITELLM_INSTALL_CMD), "{err}");
+        assert!(err.contains("CUTTLE_NO_AUTO_INSTALL"), "{err}");
+    }
+
+    #[test]
+    fn missing_litellm_is_installed_via_stub_uv_and_re_resolved() {
+
+                let _g = lock_env();
+        let _restore = EnvRestore {
+            home: std::env::var_os("HOME"),
+            path: std::env::var_os("PATH"),
+        };
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("PATH", &bin);
+        std::env::remove_var("CUTTLE_NO_AUTO_INSTALL");
+        // litellm is missing right now:
+        assert!(!proc::check_binary_exists(&resolve_litellm_bin()));
+        // Stub `uv`: writes the litellm binary where the real uv would.
+        let uv = bin.join("uv");
+        fs::write(
+            &uv,
+            "#!/bin/sh\n/bin/mkdir -p \"$HOME/.local/bin\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$HOME/.local/bin/litellm\"\n/bin/chmod +x \"$HOME/.local/bin/litellm\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ran = ensure_litellm_installed().unwrap();
+        assert_eq!(ran.as_deref(), Some(LITELLM_INSTALL_CMD));
+        assert!(proc::check_binary_exists(&resolve_litellm_bin()));
+        assert!(dir.path().join(".local/bin/litellm").exists());
+    }
+
+    #[test]
+    fn disabled_auto_install_errors_even_with_uv_on_path() {
+
+                let _g = lock_env();
+        let _restore = EnvRestore {
+            home: std::env::var_os("HOME"),
+            path: std::env::var_os("PATH"),
+        };
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("PATH", &bin);
+        // `uv` on PATH but no litellm installed and auto-install disabled:
+        // still an error, no install attempted.
+        fs::write(bin.join("uv"), "#!/bin/sh\necho should-not-run\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("CUTTLE_NO_AUTO_INSTALL", "1");
+        assert!(ensure_litellm_installed().is_err());
+        assert!(!dir.path().join(".local/bin/litellm").exists());
     }
 }

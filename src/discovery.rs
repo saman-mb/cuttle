@@ -1412,6 +1412,45 @@ pub async fn resolve_coordinator(cfg: &DiscoveryConfig) -> Result<Vec<Discovered
 // Coordinator-side discovery advertiser bundle (started by controller server)
 // ---------------------------------------------------------------------------
 
+/// Issue #96: one `_cuttle._tcp` registration per (instance, port) per
+/// process. The OS advertisers (`dns-sd -R`, `avahi-publish-service`) offer
+/// no API to list the registrations they already hold on the network, so
+/// records published by *other* processes cannot be seen or retired from
+/// here — this only guarantees a single process never registers the same
+/// coordinator twice (in-process restart of discovery).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsRegistration {
+    pub instance: String,
+    pub port: u16,
+}
+
+/// Pure decision helper: should `candidate` be registered given what is
+/// already active? False when the same (instance, port) is already there.
+pub fn should_register(existing: &[MdnsRegistration], candidate: &MdnsRegistration) -> bool {
+    !existing.iter().any(|r| r == candidate)
+}
+
+fn active_mdns_registrations() -> std::sync::MutexGuard<'static, Vec<MdnsRegistration>> {
+    static ACTIVE: std::sync::Mutex<Vec<MdnsRegistration>> = std::sync::Mutex::new(Vec::new());
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test-and-set gate used by `start_coordinator_discovery`: returns true and
+/// records the registration when (instance, port) was not yet active in this
+/// process; false when it already is (caller must not advertise again).
+pub fn claim_mdns_registration(instance: &str, port: u16) -> bool {
+    let mut active = active_mdns_registrations();
+    let candidate = MdnsRegistration {
+        instance: instance.to_string(),
+        port,
+    };
+    if !should_register(&active, &candidate) {
+        return false;
+    }
+    active.push(candidate);
+    true
+}
+
 pub struct CoordinatorDiscoveryHandle {
     _udp: Option<UdpResponderHandle>,
     _mdns_os: Option<MdnsAdvertiserHandle>,
@@ -1451,6 +1490,19 @@ pub async fn start_coordinator_discovery(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "cuttle".to_string());
+
+    // Issue #96: one registration per (instance, port) per process. Repeated
+    // discovery starts in one process must not stack duplicate `dns-sd -R`
+    // advertisers for the same coordinator. Cross-process duplicates are a
+    // process-lifetime/reaping problem, not visible from here (no listing
+    // API on the OS advertisers) — see MdnsRegistration.
+    if !claim_mdns_registration(&instance, controller_port) {
+        return CoordinatorDiscoveryHandle {
+            _udp: None,
+            _mdns_os: None,
+            _mdns_udp: None,
+        };
+    }
 
     let udp = spawn_udp_responder(&format!("0.0.0.0:{udp_port}"), controller_port, cluster_name)
         .await
@@ -1529,5 +1581,34 @@ mod tests {
         );
         assert!(normalize_coordinator_url("", 8099).is_err());
         assert!(normalize_coordinator_url("ftp://10.0.0.30", 8099).is_err());
+    }
+
+    #[test]
+    fn two_registrations_in_one_process_produce_one_record() {
+        // Pure decision: same (instance, port) twice -> only one record.
+        let candidate = MdnsRegistration {
+            instance: "cuttle".to_string(),
+            port: 8099,
+        };
+        assert!(should_register(&[], &candidate));
+        let active = vec![candidate.clone()];
+        assert!(!should_register(&active, &candidate));
+        // A different port or instance is a different record.
+        assert!(should_register(
+            &active,
+            &MdnsRegistration {
+                instance: "cuttle".to_string(),
+                port: 9099,
+            }
+        ));
+
+        // The process-wide gate behind start_coordinator_discovery: the
+        // second claim for the same (instance, port) is refused.
+        assert!(claim_mdns_registration("dedupe-test-instance", 8099));
+        assert!(!claim_mdns_registration("dedupe-test-instance", 8099));
+        assert!(claim_mdns_registration(
+            "dedupe-test-instance",
+            9099
+        ));
     }
 }

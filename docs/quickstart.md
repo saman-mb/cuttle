@@ -7,8 +7,9 @@ install, day-2 operations, upgrades, uninstall, and troubleshooting.
 
 ```bash
 cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`; ~/.local/bin must be on PATH
-uv tool install 'litellm[proxy]'                 # the only Python component; cuttled supervises it
 ```
+
+LiteLLM runs automatically on first `cuttle up` (`uv tool install 'litellm[proxy]'` is executed for you; set `CUTTLE_NO_AUTO_INSTALL=1` to require it installed up front instead).
 
 No Rust toolchain? Use the checksum-verified bootstrap — it installs the
 binary (and litellm when `uv` is present) in one line:

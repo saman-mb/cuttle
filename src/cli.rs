@@ -18,8 +18,8 @@ use crate::cluster_edit::{
     add_host, add_model, remove_model, set_host_hardware, set_local_only, set_tier, Change,
 };
 use crate::daemon::{
-    cluster_ports, default_children, default_cluster_path, ensure_master_key, install_service,
-    port_in_use,
+    cluster_ports, default_children, default_cluster_path, ensure_litellm_installed, ensure_master_key,
+    install_service, port_in_use,
     record_cluster_path, resolve_cluster_path, service_is_current, service_loaded, stop_service,
     uninstall_service, Daemon,
 };
@@ -2154,6 +2154,13 @@ async fn cmd_up(
         }
     };
 
+    // Issue #58: first-run LiteLLM. Print the exact install command, run it
+    // via uv when litellm is missing, then build the children against the
+    // freshly resolved binary. CUTTLE_NO_AUTO_INSTALL=1 keeps the hard error.
+    if let Err(e) = ensure_litellm_installed() {
+        eprintln!("error: {e}");
+        return 1;
+    }
     let children = default_children(&cluster_path, &out, router_port, controller_port, litellm_port);
     let names: Vec<String> = children.iter().map(|c| c.name.clone()).collect();
     let daemon = Daemon::new(&cluster_path, Some(children), &out);

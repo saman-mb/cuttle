@@ -23,6 +23,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
+        # Env-mutating tests (HOME/CUTTLE_RUN_DIR/MASTER_KEY) race under
+        # parallel threads; one thread keeps them deterministic.
+        env:
+          RUST_TEST_THREADS: 1
       - run: cargo clippy --all-targets -- -D warnings
       - run: sh -n scripts/install.sh
       - run: cargo build --release

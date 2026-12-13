@@ -875,7 +875,8 @@ mod master_key_tests {
 
     #[test]
     fn env_sourced_key_produces_no_row() {
-        let (_r, _g, dir) = setup_env();
+
+                let (_r, _g, dir) = setup_env();
         let site = site_with_key(dir.path(), Some("sk-yaml"));
         write_key_file(dir.path(), "sk-file");
         std::env::set_var("CUTTLE_MASTER_KEY", "sk-env");

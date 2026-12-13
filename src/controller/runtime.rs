@@ -416,6 +416,75 @@ fn supervised_name(placement: &Value) -> String {
     format!("{host}-{backend}")
 }
 
+/// Issue #89: the litellm gateway child the controller may restart to clear
+/// a wedged deployment — never the router, never the engines.
+const LITELLM_CHILD_NAME: &str = "cuttle-litellm";
+
+/// Issue #89: tuning for the controller's wedged auto-recovery pass.
+/// Defaults are production values; tests inject shorter windows.
+#[derive(Debug, Clone, Copy)]
+pub struct WedgedRecoveryLimits {
+    /// Seconds a deployment must stay continuously wedged before a restart.
+    pub sustained_secs: f64,
+    /// Minimum seconds between recovery attempts for one deployment.
+    pub cooldown_secs: f64,
+}
+
+impl Default for WedgedRecoveryLimits {
+    fn default() -> Self {
+        Self {
+            sustained_secs: 120.0,
+            cooldown_secs: 15.0 * 60.0,
+        }
+    }
+}
+
+/// Issue #89: cross-sweep memory for wedged recovery. `first_seen` only
+/// holds deployments wedged in the latest observation (consecutive-sighting
+/// rule); `manual` is surfaced by `state()` so `cuttle status` never reports
+/// green for a deployment the controller could not recover.
+#[derive(Default)]
+struct WedgedRecoveryState {
+    first_seen: HashMap<String, (Instant, u32)>,
+    last_attempt: HashMap<String, Instant>,
+    manual: Vec<Value>,
+}
+
+/// Issue #89: env for a restarted litellm child — the same recipe as
+/// `daemon::default_children` (cluster `.env` plus the resolved master key).
+/// Without it the fresh process loses the backend credentials litellm.yaml
+/// interpolates and the router's auth.
+fn litellm_restart_env(cluster: Option<&Path>) -> HashMap<String, String> {
+    let Some(cluster) = cluster else {
+        return HashMap::new();
+    };
+    let cluster_dir = cluster.parent().unwrap_or(Path::new("."));
+    let mut env = crate::daemon::load_env_file(cluster_dir.join(".env"));
+    if let Ok(resolved) = crate::schema::resolve_master_key(Some(cluster)) {
+        env.insert("LITELLM_MASTER_KEY".into(), resolved.key);
+    }
+    env
+}
+
+/// Issue #89: one decision-log line per recovery attempt — the same
+/// append + rotation pattern as `cloud_budget::append_flip_decision`.
+fn append_wedged_recovery_decision(path: &Path, ts: f64, deployment: &str, outcome: &str) {
+    use std::io::Write;
+    let entry = json!({
+        "ts": ts,
+        "event": "wedged_recovery",
+        "deployment": deployment,
+        "outcome": outcome,
+    });
+    let _ = crate::router::telemetry::rotate_log_if_over_cap(
+        path,
+        crate::router::telemetry::log_cap_bytes(),
+    );
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(fh, "{entry}");
+    }
+}
+
 pub struct Controller {
     config: RwLock<ControllerConfig>,
     client: reqwest::Client,
@@ -424,6 +493,7 @@ pub struct Controller {
     vitals_cache: Mutex<Option<(Instant, HashMap<String, NodeVitals>)>>,
     host_health: Mutex<HashMap<String, HostHealthState>>,
     last_touched: Mutex<HashMap<(String, String, String), Instant>>,
+    wedged_recovery_state: Mutex<WedgedRecoveryState>,
 }
 
 impl Controller {
@@ -445,6 +515,7 @@ impl Controller {
             vitals_cache: Mutex::new(None),
             host_health: Mutex::new(HashMap::new()),
             last_touched: Mutex::new(HashMap::new()),
+            wedged_recovery_state: Mutex::new(WedgedRecoveryState::default()),
         }
     }
 
@@ -903,6 +974,13 @@ impl Controller {
             None => {
                 out["local_only_auto"] = json!(false);
             }
+        }
+        // Issue #89: deployments the controller could not auto-recover must
+        // surface instead of reporting green.
+        let wedged_manual = self.wedged_recovery_state.lock().await.manual.clone();
+        out["wedged_manual_restart"] = json!(!wedged_manual.is_empty());
+        if !wedged_manual.is_empty() {
+            out["wedged_manual_deployments"] = json!(wedged_manual);
         }
         out
     }
@@ -2346,11 +2424,149 @@ impl Controller {
         }
 
         let quota = self.quota_watch().await;
+        let wedged_recovery = self.wedged_auto_recovery().await;
         let mut out = json!({ "unloaded": unloaded, "idle_minutes": idle });
         if let Some(q) = quota {
             out["quota"] = q;
         }
+        if !wedged_recovery.is_empty() {
+            out["wedged_recovery"] = json!(wedged_recovery);
+        }
         out
+    }
+
+    /// Issue #89: production path — derive the local router's `/telemetry`
+    /// URL from the resolved cluster and run one auto-recovery pass.
+    async fn wedged_auto_recovery(&self) -> Vec<Value> {
+        let Some(cluster) = crate::daemon::resolve_cluster_path() else {
+            return Vec::new();
+        };
+        let (router_port, _, _) = crate::daemon::cluster_ports(Some(&cluster));
+        let url = format!("http://127.0.0.1:{router_port}/telemetry");
+        self.wedged_recovery(
+            &url,
+            &crate::cloud_budget::flip_decision_log_path(),
+            WedgedRecoveryLimits::default(),
+        )
+        .await
+    }
+
+    /// Issue #89: wedged-deployment auto-recovery — the closing piece of #89
+    /// after detection/surfacing (router `wedged[]`, status/doctor). A
+    /// deployment is wedged when litellm reports all concurrency slots in use
+    /// while cuttle shows zero in-flight streams for it. The one bounded
+    /// recovery is restarting the pidfile-tracked `cuttle-litellm` child with
+    /// its recorded argv: the issue's evidence shows a gateway restart clears
+    /// stuck slot accounting without touching the router or the engines.
+    /// Guards, in order: no action on a single sighting (two consecutive
+    /// observations required), no action while anything is in-flight anywhere
+    /// in the cluster (#68 rule — the restart would kill live streams), and
+    /// one attempt per deployment per cooldown (default 15 min). An
+    /// unreachable router is inert, never an error. An untracked litellm
+    /// child records a `manual_restart_needed` decision and a state flag
+    /// `state()` surfaces.
+    pub async fn wedged_recovery(
+        &self,
+        telemetry_url: &str,
+        decision_log_path: &Path,
+        limits: WedgedRecoveryLimits,
+    ) -> Vec<Value> {
+        // Short timeout, tolerate unreachable: a dead router must not wedge the sweep.
+        let Ok(snap) = get_json(&self.client, telemetry_url, Duration::from_millis(1500)).await
+        else {
+            return Vec::new();
+        };
+        let observed: Vec<String> = snap
+            .get("wedged")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.get("deployment").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let now = Instant::now();
+        let candidates: Vec<String> = {
+            let mut st = self.wedged_recovery_state.lock().await;
+            // Consecutive-sighting rule: a deployment not wedged in the
+            // latest observation loses its streak.
+            st.first_seen.retain(|dep, _| observed.contains(dep));
+            st.manual.retain(|e| {
+                e.get("deployment")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|d| observed.iter().any(|o| o == d))
+            });
+            for dep in &observed {
+                let entry = st.first_seen.entry(dep.clone()).or_insert((now, 0));
+                entry.1 = entry.1.saturating_add(1);
+            }
+            observed
+                .iter()
+                .filter(|dep| {
+                    let Some((first, sightings)) = st.first_seen.get(dep.as_str()) else {
+                        return false;
+                    };
+                    if *sightings < 2 || first.elapsed().as_secs_f64() < limits.sustained_secs {
+                        return false;
+                    }
+                    !st
+                        .last_attempt
+                        .get(dep.as_str())
+                        .is_some_and(|t| t.elapsed().as_secs_f64() < limits.cooldown_secs)
+                })
+                .cloned()
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        // #68 rule: the restart kills every live stream, so act only when
+        // nothing is in flight cluster-wide.
+        if snap.get("active_count").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+            return Vec::new();
+        }
+
+        // One bounded recovery: restart the tracked litellm child with its
+        // recorded argv and the daemon's env recipe.
+        let cluster = crate::daemon::resolve_cluster_path();
+        let outcome = match proc::adopt(LITELLM_CHILD_NAME) {
+            Some(info) => {
+                proc::stop(LITELLM_CHILD_NAME, Duration::from_secs(10));
+                let env = litellm_restart_env(cluster.as_deref());
+                match proc::spawn(LITELLM_CHILD_NAME, &info.argv, Some(&env)) {
+                    Ok(info2) if proc::running_pid(info2.pid) => "restarted".to_string(),
+                    Ok(_) => "spawn_failed".to_string(),
+                    Err(e) => format!("spawn_failed: {e}"),
+                }
+            }
+            None => "manual_restart_needed".to_string(),
+        };
+
+        let ts = now_ts();
+        {
+            let mut st = self.wedged_recovery_state.lock().await;
+            for dep in &candidates {
+                st.last_attempt.insert(dep.clone(), now);
+                st.first_seen.remove(dep);
+                if outcome == "manual_restart_needed" {
+                    st.manual.push(json!({
+                        "deployment": dep,
+                        "ts": ts,
+                        "reason": "litellm child untracked — restart manually",
+                    }));
+                } else {
+                    // The shared gateway restart cleared the wedge for all of them.
+                    st.manual.retain(|e| e["deployment"] != json!(dep));
+                }
+                append_wedged_recovery_decision(decision_log_path, ts, dep, &outcome);
+            }
+        }
+        candidates
+            .into_iter()
+            .map(|dep| json!({ "deployment": dep, "outcome": outcome }))
+            .collect()
     }
 
     /// Issue #26: quota-aware auto local-only flip against the default

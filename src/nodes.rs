@@ -718,6 +718,9 @@ where
             "node": name,
             "slice": slice,
             "backends_found": backends_found,
+            // Issue #56 mixed-version check: the worker compares this against
+            // its own version (see agent::version_handshake) and warns on mismatch.
+            "cuttle_version": crate::upgrade::VERSION,
         }),
     )
 }
@@ -941,7 +944,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::apply_node;
+    use super::{apply_node, handle_join};
+    use crate::nodes::issue_join_token;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -992,6 +996,31 @@ routing:
             std::fs::read(&path).unwrap(),
             before,
             "a corrupt cluster.yaml must be left byte-identical, never replaced by an empty config"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_join_reports_the_coordinator_version_for_the_mixed_version_check() {
+
+                let dir = TempDir::new().unwrap();
+        std::env::set_var("HOME", dir.path());
+        let cluster = dir.path().join("cluster.yaml");
+        std::fs::write(&cluster, VALID_CLUSTER).unwrap();
+
+        let body = json!({
+            "token": issue_join_token(600).unwrap(),
+            "name": "worker",
+            "advertise_url": "http://10.0.0.99:8100",
+            "entry": {"os": "linux", "memory_gb": 16, "backend": {}},
+        });
+        let (code, payload) = handle_join(&cluster, &body, |_| async { true }).await;
+        assert_eq!(code, 200, "{payload}");
+        // The worker-side join compares this against its own version and warns
+        // (never refuses) when the cluster runs mixed versions (issue #56).
+        assert_eq!(
+            payload["cuttle_version"].as_str(),
+            Some(crate::upgrade::VERSION),
+            "join response must carry the coordinator version: {payload}"
         );
     }
 
