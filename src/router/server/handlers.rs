@@ -1,0 +1,691 @@
+//! HTTP handlers and app wiring: route/healthz/telemetry/schedule/reload
+//! endpoints, the model-request forward path, passthrough proxying, and
+//! `create_app`/`run_router`. Split out of `server.rs` (issue #63); pure
+//! move, behavior unchanged.
+
+use anyhow::Result;
+use axum::extract::{OriginalUri, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router as AxumRouter};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+
+use super::classify::{classify_prompt, conversation_need_tokens, estimate_tokens, message_text};
+use super::forward::{forward_upstream, inject_cuttle_metadata, stream_upstream_response, SlotWatch};
+use super::sticky::{affinity_session_key, resolve_sticky_path, ClassifyHit};
+use super::RouterService;
+use crate::daemon::shutdown_signal;
+use crate::router::config::routing_config;
+use crate::router::scheduler::ScheduleRequest;
+use crate::schema::load_and_validate;
+
+#[derive(Clone)]
+pub(crate) struct AppState {
+    pub(crate) router: Arc<RouterService>,
+    pub(crate) site_path: Option<PathBuf>,
+}
+
+async fn handle_route(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let tier_hdr = {
+        let header_name = st.router.config.read().await.tier_header.clone();
+        headers
+            .get(header_name.as_str())
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let res = st.router.route_payload(&body, tier_hdr.as_deref()).await;
+    (StatusCode::OK, Json(res))
+}
+
+async fn handle_healthz(State(st): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(st.router.health().await))
+}
+
+async fn handle_telemetry(State(st): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(st.router.telemetry.snapshot()))
+}
+
+async fn handle_schedule(State(st): State<AppState>) -> impl IntoResponse {
+    let measured = st.router.telemetry.measured_tps_map();
+    let wedged = st.router.telemetry.wedged_set();
+    (
+        StatusCode::OK,
+        Json(st.router.scheduler.debug_snapshot(&measured, &wedged)),
+    )
+}
+
+async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
+    let Some(site_path) = &st.site_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "router started without --site" })),
+        );
+    };
+    let site = match load_and_validate(site_path) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.0 }))),
+    };
+    st.router.apply_config(routing_config(&site)).await;
+    let tiers = st.router.config.read().await.tier_order.clone();
+    (StatusCode::OK, Json(json!({ "ok": true, "tiers": tiers })))
+}
+
+pub fn extract_responses_prompt(body: &Value) -> String {
+    match body.get("input") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => {
+            for item in items.iter().rev() {
+                if let Some(s) = item.as_str() {
+                    return s.to_string();
+                }
+                if item.get("role").and_then(|v| v.as_str()) == Some("user") {
+                    match item.get("content") {
+                        Some(Value::String(s)) => return s.clone(),
+                        Some(Value::Array(arr)) => {
+                            let parts: Vec<&str> = arr
+                                .iter()
+                                .filter(|b| {
+                                    matches!(
+                                        b.get("type").and_then(|v| v.as_str()),
+                                        Some("text" | "input_text")
+                                    )
+                                })
+                                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                                .collect();
+                            return parts.join(" ");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+pub(crate) async fn handle_model_request(
+    st: AppState,
+    headers: HeaderMap,
+    mut body: Value,
+    upstream_path: &str,
+    prompt: String,
+) -> Response {
+    st.router.counters.lock().unwrap().requests_total += 1;
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // Issue #79: the context guard measures the whole conversation payload
+    // (the same sum `/route` reports) — not the bounded classification
+    // transcript (capped, would under-count) and not just the last user turn
+    // (a 200k-token transcript ending in "ok" is still a 200k-token request).
+    let empty_msgs: Vec<Value> = Vec::new();
+    let body_msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_msgs);
+    let need_tokens = if body_msgs.is_empty() {
+        estimate_tokens(&prompt)
+    } else {
+        conversation_need_tokens(body_msgs)
+    };
+
+    let pool_header = headers
+        .get("x-cuttle-pool")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pool_name = model
+        .strip_prefix("pool/")
+        .map(ToString::to_string)
+        .or(pool_header);
+    if let Some(pool) = pool_name {
+        let exclude_families: Vec<String> = headers
+            .get("x-cuttle-exclude-family")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let aff_key = affinity_session_key(&headers, body_msgs);
+        let measured = st.router.telemetry.measured_tps_map();
+        let wedged = st.router.telemetry.wedged_set();
+        let sched_req = ScheduleRequest {
+            pool: pool.clone(),
+            session_key: aff_key.clone(),
+            need_tokens,
+            exclude_families,
+        };
+        let Some((decision, lease_guard)) =
+            st.router.scheduler.acquire_lease(&sched_req, &measured, &wedged)
+        else {
+            st.router.log_forward_failure(
+                &model,
+                "pool_unavailable",
+                &format!("no eligible placement in pool '{pool}' for ~{need_tokens} tokens"),
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": format!("no eligible placement in pool '{pool}'"),
+                        "type": "pool_unavailable",
+                        "pool": pool,
+                    }
+                })),
+            )
+                .into_response();
+        };
+        if !decision.loaded {
+            let cfg = st.router.config.read().await.clone();
+            if let Err(refusal) = st
+                .router
+                .guard_explicit(&cfg, &decision.model, Some(&decision.host))
+                .await
+            {
+                drop(lease_guard);
+                return refusal;
+            }
+        }
+        let forwarded = {
+            let cfg = st.router.config.read().await;
+            RouterService::pinned_name(&cfg, &decision.model, Some(&decision.host))
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("model".into(), json!(forwarded));
+        }
+        let watch = SlotWatch {
+            model: decision.model.clone(),
+            node: decision.host.clone(),
+            telemetry: Arc::clone(&st.router.telemetry),
+        };
+        let tracker = Some(st.router.telemetry.begin_stream(
+            decision.model.clone(),
+            decision.host.clone(),
+            None,
+        ));
+        let etc_str = decision.etc_ms.to_string();
+        let resp_headers = [
+            ("x-served-model", decision.model.as_str()),
+            ("x-cuttle-host", decision.host.as_str()),
+            ("x-cuttle-backend", decision.backend.as_str()),
+            ("x-cuttle-pool", decision.pool.as_str()),
+            ("x-cuttle-etc-ms", etc_str.as_str()),
+        ];
+        inject_cuttle_metadata(
+            &mut body,
+            upstream_path,
+            &decision.host,
+            Some(&decision.backend),
+        );
+        if upstream_path != "/v1/messages" {
+            if let Some(meta_obj) = body.get_mut("metadata").and_then(|v| v.as_object_mut()) {
+                meta_obj.insert("cuttle_pool".into(), json!(decision.pool));
+                meta_obj.insert("cuttle_model".into(), json!(decision.model));
+                meta_obj.insert("cuttle_etc_ms".into(), json!(decision.etc_ms));
+            }
+        }
+        return forward_upstream(
+            upstream_path,
+            &headers,
+            &body,
+            &st.router,
+            Some(&resp_headers),
+            tracker,
+            Some(&watch),
+            Some(lease_guard),
+        )
+        .await;
+    }
+
+    if model != "auto" {
+        {
+            let cfg = st.router.config.read().await;
+            if cfg.local_only && cfg.cloud_models.contains(&model) {
+                // Issue #39: pre-forward guard refusal — record before answering.
+                st.router.log_forward_failure(
+                    &model,
+                    "guard_refusal",
+                    &format!("local-only mode is on; {model} is a cloud model"),
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "message": format!(
+                                "local-only mode is on: {model} is a cloud model and no cloud endpoint is configured; use a local model or `cuttle local off`"
+                            ),
+                            "type": "local_only",
+                            "model": model,
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            if let Some(context) = cfg.contexts.get(&model) {
+                if need_tokens > *context {
+                    let fits = st.router.models_that_fit(&cfg, need_tokens);
+                    let advice = if fits.is_empty() {
+                        "no configured model can hold this prompt; raise a model's context or shorten it"
+                            .to_string()
+                    } else {
+                        format!("use {}", fits.join(", "))
+                    };
+                    // Issue #39: pre-forward guard refusal — record before answering.
+                    st.router.log_forward_failure(
+                        &model,
+                        "guard_refusal",
+                        &format!("prompt is ~{need_tokens} tokens but {model} has a {context}-token context window"),
+                    );
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "message": format!(
+                                    "prompt is ~{need_tokens} tokens but {model} has a {context}-token context window; {advice}"
+                                ),
+                                "type": "context_length_error",
+                                "model": model,
+                                "needed_tokens": need_tokens,
+                                "context_window": context,
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        let aff_key = affinity_session_key(&headers, body_msgs);
+        let pref_host = aff_key
+            .as_deref()
+            .and_then(|k| st.router.preferred_host(k, &model));
+        let model_lock = st.router.ensure_lock(&model);
+        let ensure_guard = model_lock.lock().await;
+        let (pinned, actual_host, actual_backend) = {
+            // Clone and drop the config guard before awaiting the controller:
+            // the guard may sleep through busy-retry budget (issue #16) and
+            // must not hold the lock across that wait (issue #82).
+            let cfg = st.router.config.read().await.clone();
+            match st
+                .router
+                .guard_explicit(&cfg, &model, pref_host.as_deref())
+                .await
+            {
+                Ok(outcome) => {
+                    if let (Some(k), Some(h)) = (aff_key.as_deref(), outcome.host.as_deref()) {
+                        st.router.remember_host(k, &model, h);
+                    }
+                    let pinned =
+                        RouterService::pinned_name(&cfg, &model, outcome.host.as_deref());
+                    ((pinned != model).then_some(pinned), outcome.host, outcome.backend)
+                }
+                Err(refusal) => {
+                    st.router.counters.lock().unwrap().guard_refusals += 1;
+                    // Issue #39: the controller /ensure guard refused; record
+                    // before answering with the refusal.
+                    st.router.log_forward_failure(
+                        &model,
+                        "guard_refusal",
+                        "controller /ensure guard refused the request",
+                    );
+                    return refusal;
+                }
+            }
+        };
+        if let Some(pinned) = pinned {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), json!(pinned));
+            }
+        }
+        st.router.counters.lock().unwrap().passthrough += 1;
+        let node = match actual_host {
+            Some(h) => h,
+            None => st.router.config.read().await.node_for(&model),
+        };
+        let watch = SlotWatch {
+            model: model.clone(),
+            node: node.clone(),
+            telemetry: Arc::clone(&st.router.telemetry),
+        };
+        let tracker = if model.is_empty() {
+            None
+        } else {
+            Some(
+                st.router
+                    .telemetry
+                    .begin_stream(model, node.clone(), None),
+            )
+        };
+        drop(ensure_guard);
+        let mut resp_headers: Vec<(&str, &str)> = Vec::new();
+        if !node.is_empty() {
+            resp_headers.push(("x-cuttle-host", node.as_str()));
+        }
+        if let Some(b) = actual_backend.as_deref().filter(|b| !b.is_empty()) {
+            resp_headers.push(("x-cuttle-backend", b));
+        }
+        inject_cuttle_metadata(
+            &mut body,
+            upstream_path,
+            &node,
+            actual_backend.as_deref(),
+        );
+        let extra = (!resp_headers.is_empty()).then_some(resp_headers.as_slice());
+        return forward_upstream(
+            upstream_path,
+            &headers,
+            &body,
+            &st.router,
+            extra,
+            tracker,
+            Some(&watch),
+            None,
+        )
+        .await;
+    }
+
+    st.router.counters.lock().unwrap().auto_routed += 1;
+    // Issue #40: classify the conversation with sticky-tier reuse; the bounded
+    // transcript is the fallback for prompt-only callers.
+    let empty_msgs: Vec<Value> = Vec::new();
+    let body_msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_msgs);
+    let tier_header = st.router.config.read().await.tier_header.clone();
+    let header_tier = headers
+        .get(&tier_header)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let has_body_tools = body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let hit = if body_msgs.is_empty() {
+        match header_tier {
+            Some(h) => st.router.classify_for_with_header(&[], Some(&h)).await,
+            None => {
+                let (tier, _conf) = st.router.classify(&prompt).await;
+                ClassifyHit {
+                    tier,
+                    reason: "classified".to_string(),
+                }
+            }
+        }
+    } else {
+        st.router
+            .classify_for_request(body_msgs, has_body_tools, header_tier.as_deref())
+            .await
+    };
+    let tier = hit.tier;
+    let aff_key = affinity_session_key(&headers, body_msgs);
+    let tier_lock = st.router.ensure_lock(&format!("tier:{tier}"));
+    let ensure_guard = tier_lock.lock().await;
+    let Some((resolved, host)) = st
+        .router
+        .pick_model_fit_with_host_for_session(&tier, need_tokens, aff_key.as_deref())
+        .await
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "message": "no model available from auto-routing",
+                    "type": "routing_error",
+                }
+            })),
+        )
+            .into_response();
+    };
+    let forwarded = {
+        let cfg = st.router.config.read().await;
+        RouterService::pinned_name(&cfg, &resolved, host.as_deref())
+    };
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("model".into(), json!(forwarded));
+    }
+    st.router.log_decision_with_reason(
+        &prompt,
+        &tier,
+        &resolved,
+        "ensure",
+        &[],
+        Some(&hit.reason),
+    );
+    let node = match host {
+        Some(h) => h,
+        None => st.router.config.read().await.node_for(&resolved),
+    };
+    let watch = SlotWatch {
+        model: resolved.clone(),
+        node: node.clone(),
+        telemetry: Arc::clone(&st.router.telemetry),
+    };
+    let tracker = Some(
+        st.router
+            .telemetry
+            .begin_stream(resolved.clone(), node.clone(), Some(tier)),
+    );
+    drop(ensure_guard);
+    let mut resp_headers: Vec<(&str, &str)> = vec![("x-served-model", &resolved)];
+    if !node.is_empty() {
+        resp_headers.push(("x-cuttle-host", node.as_str()));
+    }
+    inject_cuttle_metadata(&mut body, upstream_path, &node, None);
+    forward_upstream(
+        upstream_path,
+        &headers,
+        &body,
+        &st.router,
+        Some(resp_headers.as_slice()),
+        tracker,
+        Some(&watch),
+        None,
+    )
+    .await
+}
+
+async fn handle_chat_completions(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let empty = Vec::new();
+    let msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    let prompt = classify_prompt(msgs);
+    handle_model_request(st, headers, body, "/v1/chat/completions", prompt).await
+}
+
+async fn handle_messages(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let empty = Vec::new();
+    let msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    let prompt = classify_prompt(msgs);
+    handle_model_request(st, headers, body, "/v1/messages", prompt).await
+}
+
+/// Issue #75: `POST /v1/messages/count_tokens` is pure local arithmetic.
+/// It estimates input tokens with the same extraction the classifier uses
+/// (`message_text` per message) plus the Anthropic top-level `system` field
+/// and tool definitions, then answers `{"input_tokens": n}`. It never
+/// resolves `model: auto`, never ensures/loads a model, and never forwards
+/// upstream or to the cloud. The response carries `x-cuttle-estimate: true`
+/// so consumers can tell the estimate from an engine tokenizer.
+async fn handle_count_tokens(Json(body): Json<Value>) -> Response {
+    let invalid = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": message},
+            })),
+        )
+            .into_response()
+    };
+    let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) else {
+        return invalid("messages: field is required and must be an array");
+    };
+    if msgs.is_empty() {
+        return invalid("messages: at least one message is required");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    // Anthropic carries `system` outside `messages`; message_text flattens
+    // both the string and the text-block-array forms.
+    if let Some(sys) = body.get("system") {
+        let text = message_text(Some(sys));
+        if !text.trim().is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.extend(msgs.iter().map(|m| message_text(m.get("content"))));
+    // Tool definitions count as prompt text: name, description, schema.
+    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
+        for tool in tools {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = tool.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let schema = tool
+                .get("input_schema")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            parts.push(format!("{name} {desc} {schema}"));
+        }
+    }
+    // `model` is deliberately ignored: any string, including "auto" or a
+    // deployment alias, counts identically.
+    let input_tokens = estimate_tokens(&parts.join("\n"));
+    let mut resp = (StatusCode::OK, Json(json!({"input_tokens": input_tokens}))).into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-cuttle-estimate"),
+        HeaderValue::from_static("true"),
+    );
+    resp
+}
+
+async fn handle_responses(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let prompt = extract_responses_prompt(&body);
+    handle_model_request(st, headers, body, "/v1/responses", prompt).await
+}
+
+async fn handle_passthrough(
+    State(st): State<AppState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let url = format!("{}{}", st.router.litellm_url, pq);
+    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+    let mut req = st.router.proxy_client.request(req_method, &url);
+    for h in [
+        "authorization",
+        "x-api-key",
+        "anthropic-version",
+        "anthropic-beta",
+        "content-type",
+        "accept",
+    ] {
+        if let Some(val) = headers.get(h) {
+            req = req.header(h, val);
+        }
+    }
+    if matches!(method, Method::POST | Method::PUT | Method::PATCH) && !body.is_empty() {
+        req = req.body(body.to_vec());
+    }
+    // Known gap (issue #33): passthrough responses are not alias-rewritten;
+    // only the model-routed forward path canonicalizes echoed `model` names.
+    stream_upstream_response(req.send().await, None, None, None, None, None).await
+}
+
+pub fn create_app(
+    config: Value,
+    litellm_url: impl Into<String>,
+    port: u16,
+    site_path: Option<PathBuf>,
+) -> (AxumRouter, Arc<RouterService>) {
+    let router = Arc::new(RouterService::with_sticky_path(
+        config,
+        litellm_url,
+        port,
+        resolve_sticky_path(),
+    ));
+    let state = AppState {
+        router: router.clone(),
+        site_path,
+    };
+    let app = AxumRouter::new()
+        .route("/route", post(handle_route))
+        .route("/healthz", get(handle_healthz))
+        .route("/telemetry", get(handle_telemetry))
+        .route("/schedule", get(handle_schedule))
+        .route("/reload", post(handle_reload))
+        .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/messages", post(handle_messages))
+        .route("/v1/messages/count_tokens", post(handle_count_tokens))
+        .route("/v1/responses", post(handle_responses))
+        .route("/{*tail}", any(handle_passthrough))
+        .with_state(state);
+    (app, router)
+}
+
+pub async fn run_router(
+    config: Value,
+    litellm_url: &str,
+    host: &str,
+    port: u16,
+    site_path: Option<PathBuf>,
+) -> Result<()> {
+    let (app, router) = create_app(config, litellm_url, port, site_path);
+    let sched_router = Arc::clone(&router);
+    tokio::spawn(async move {
+        loop {
+            let ctrl_url = sched_router.config.read().await.controller_url.clone();
+            sched_router
+                .scheduler
+                .refresh_from_controller(&sched_router.api_client, &ctrl_url)
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    let listener = TcpListener::bind(format!("{host}:{port}")).await?;
+    println!("cuttle router on {host}:{port} → {litellm_url}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
