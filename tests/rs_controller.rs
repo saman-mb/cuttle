@@ -352,7 +352,7 @@ async fn supervised_ensure_busy_guard_unload_and_http_routes() {
     .unwrap();
     let port = free_port();
     let command = format!(
-        "python3 -m http.server {{port}} --directory {:?}",
+        "python3 -m http.server {{port}} --bind 127.0.0.1 --directory {:?}",
         srv.to_string_lossy()
     );
 
@@ -388,16 +388,26 @@ async fn supervised_ensure_busy_guard_unload_and_http_routes() {
     });
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let resp = client
-        .post(format!(
-            "http://127.0.0.1:{ctl_port}/ensure?model=sup-model&wait_ms=15000"
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["status"], "loaded");
+    // Cold python startup on a loaded CI runner can outlast one ensure wait;
+    // 202 is the contract for that, so poll like a real client until loaded.
+    let mut body = Value::Null;
+    for _ in 0..40 {
+        let resp = client
+            .post(format!(
+                "http://127.0.0.1:{ctl_port}/ensure?model=sup-model&wait_ms=15000"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        body = resp.json().await.unwrap();
+        if status == reqwest::StatusCode::OK {
+            break;
+        }
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(body["status"], "loaded", "{body}");
     assert!(proc::alive("studio-llama_cpp"));
 
     // Open a live TCP connection -> unload refuses with 409
@@ -2075,7 +2085,7 @@ async fn supervised_swap_refuses_while_host_has_inflight_streams() {
     .unwrap();
     let port = free_port();
     let command = format!(
-        "python3 -m http.server {{port}} --directory {:?}",
+        "python3 -m http.server {{port}} --bind 127.0.0.1 --directory {:?}",
         srv.to_string_lossy()
     );
 
@@ -2822,7 +2832,7 @@ printf '{{"data":[{{"id":"%s"}}]}}' "$model" > "$srv/v1/models"
 if [ ! -f "$srv/v1/mtplx/flight" ]; then
   printf '{{"active":[]}}' > "$srv/v1/mtplx/flight"
 fi
-exec python3 -m http.server {port} --directory "$srv"
+exec python3 -m http.server {port} --bind 127.0.0.1 --directory "$srv"
 "#,
             log = log.display(),
             srv = srv.display(),
@@ -2904,7 +2914,17 @@ async fn mtplx_needs_swap_restarts_engine_with_requested_model() {
     wait_mtplx_ready(port, "modelA").await;
 
     let ctl = mtplx_stub_ctl(port, &script, "mtplxsweep-a", "modelB");
-    let (code, body) = ctl.ensure("modelB", Some(6000), false).await;
+    // Cold python startup on a loaded CI runner can outlast one ensure wait;
+    // 202 is the contract for that, so poll like a real client until loaded.
+    let (mut code, mut body) = (0u16, Value::Null);
+    for _ in 0..40 {
+        (code, body) = ctl.ensure("modelB", Some(6000), false).await;
+        if code == 200 {
+            break;
+        }
+        assert_eq!(code, 202, "{body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["status"], "loaded", "{body}");
 
