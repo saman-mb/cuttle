@@ -1087,7 +1087,21 @@ impl RouterService {
                     .and_then(|v| v.get("host").and_then(|h| h.as_str()).map(ToString::to_string));
                 (true, "loading".to_string(), host)
             }
-            Ok(r) => (false, format!("status_{}", r.status().as_u16()), None),
+            Ok(r) => {
+                // Issue #23: a busy 409 is named `busy` so route/skip reasons
+                // read as causes, not status codes.
+                let reason = if r.status() == reqwest::StatusCode::CONFLICT {
+                    let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                    if ensure_refusal_is_busy(&payload) {
+                        "busy".to_string()
+                    } else {
+                        "refused".to_string()
+                    }
+                } else {
+                    format!("status_{}", r.status().as_u16())
+                };
+                (false, reason, None)
+            }
             Err(_) => {
                 if cfg.fail_open {
                     (true, "fail_open".to_string(), None)
@@ -1148,7 +1162,7 @@ impl RouterService {
         let refuse = |status: reqwest::StatusCode, payload: Value| {
             Err((
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::CONFLICT),
-                Json(payload),
+                Json(with_refusal_reason(payload)),
             )
                 .into_response())
         };
@@ -1232,14 +1246,31 @@ impl RouterService {
         need_tokens: u64,
         dry_run: bool,
     ) -> Option<(String, Option<String>)> {
+        self.pick_model_fit_with_host_mode_and_skips(tier, need_tokens, dry_run)
+            .await
+            .0
+    }
+
+    /// Issue #23: like [`Self::pick_model_fit_with_host_mode`], but also
+    /// reports why each candidate tried before the chosen one was skipped
+    /// (model, preflight reason). Candidates filtered out for context fit
+    /// never enter the candidate loop, so they are not in this list.
+    pub async fn pick_model_fit_with_host_mode_and_skips(
+        &self,
+        tier: &str,
+        need_tokens: u64,
+        dry_run: bool,
+    ) -> (Option<(String, Option<String>)>, Vec<(String, String)>) {
         let cfg = self.config.read().await.clone();
+        let mut skipped = Vec::new();
         for model in tier_candidates(&cfg, tier, need_tokens) {
-            let (ok, _reason, host) = self.preflight(&cfg, &model, dry_run).await;
+            let (ok, reason, host) = self.preflight(&cfg, &model, dry_run).await;
             if ok {
-                return Some((model, host));
+                return (Some((model, host)), skipped);
             }
+            skipped.push((model, reason));
         }
-        None
+        (None, skipped)
     }
 
     /// Models whose declared window can hold `need_tokens`, in tier order.
@@ -1443,15 +1474,8 @@ impl RouterService {
                 let hit = self
                     .classify_for_request(msgs, has_tools, explicit_tier)
                     .await;
-                let need_tokens = estimate_tokens(
-                    &msgs
-                        .iter()
-                        .map(|m| message_text(m.get("content")))
-                        .collect::<Vec<String>>()
-                        .join("\n"),
-                );
                 return self
-                    .finish_route(hit.tier, 1.0, Some(hit.reason), need_tokens)
+                    .finish_route(hit.tier, 1.0, Some(hit.reason), conversation_need_tokens(msgs))
                     .await;
             }
         }
@@ -1467,8 +1491,8 @@ impl RouterService {
         need_tokens: u64,
     ) -> Value {
         let cfg = self.config.read().await.clone();
-        let mut picked = self
-            .pick_model_fit_with_host_mode(&tier, need_tokens, true)
+        let (mut picked, tried_skips) = self
+            .pick_model_fit_with_host_mode_and_skips(&tier, need_tokens, true)
             .await;
         if picked.is_none() {
             if let Some(last_tier) = cfg.tier_order.last() {
@@ -1494,6 +1518,23 @@ impl RouterService {
                     .collect()
             })
             .unwrap_or_default();
+        // Issue #23: name every fallback candidate the client did not get,
+        // with the cause it was skipped for — the preflight reason when it
+        // was tried and failed, `no_context` when its window cannot hold
+        // `need_tokens`.
+        let mut fallbacks_skipped: Vec<String> = Vec::new();
+        for m in &fallbacks {
+            let cause = tried_skips
+                .iter()
+                .find(|(tm, _)| tm == m)
+                .map(|(_, r)| r.clone())
+                .or_else(|| {
+                    (!model_fits(&cfg.contexts, m, need_tokens)).then(|| "no_context".to_string())
+                });
+            if let Some(cause) = cause {
+                fallbacks_skipped.push(format!("fallback: {m} skipped ({cause})"));
+            }
+        }
         let conf_rounded = (confidence * 1000.0).round() / 1000.0;
         json!({
             "tier": tier,
@@ -1504,6 +1545,7 @@ impl RouterService {
             "preflight": if model.is_some() { "ensure" } else { "unavailable" },
             "wait_ms": wait_ms,
             "fallbacks": fallbacks,
+            "fallbacks_skipped": fallbacks_skipped,
         })
     }
 
@@ -1554,6 +1596,28 @@ impl RouterService {
 /// `busy_models` list. Permanent 409s (`insufficient memory`,
 /// `no_controllable_placement`, `unavailable`, `host_memory_cap`) never clear
 /// by waiting and must not be retried.
+/// Issue #23: a refusal payload must carry a `reason` beside the error
+/// string so clients never reconstruct why a request was refused. Derived
+/// from `error.message` (object form) or the top-level `error` string;
+/// an existing `reason` is never overwritten.
+fn with_refusal_reason(mut payload: Value) -> Value {
+    if payload.get("reason").and_then(|r| r.as_str()).is_some() {
+        return payload;
+    }
+    let reason = match payload.get("error") {
+        Some(Value::Object(err)) => err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string),
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        payload["reason"] = json!(reason);
+    }
+    payload
+}
+
 fn ensure_refusal_is_busy(payload: &Value) -> bool {
     if payload.get("status").and_then(|v| v.as_str()) == Some("busy") {
         return true;
@@ -1676,6 +1740,20 @@ pub fn tier_candidates(cfg: &RouterConfig, tier: &str, need_tokens: u64) -> Vec<
 /// away from a 32k model.
 pub fn estimate_tokens(text: &str) -> u64 {
     ((text.chars().count() as u64).saturating_add(3)) / 4 + 16
+}
+
+/// Issue #79: token estimate for a whole conversation — the sum of
+/// `message_text` over every message, joined with newlines. Shared by
+/// `/route` (route_payload) and the context guard in handle_model_request
+/// so the dry-run and the forwarded request always agree on `need_tokens`.
+pub fn conversation_need_tokens(msgs: &[Value]) -> u64 {
+    estimate_tokens(
+        &msgs
+            .iter()
+            .map(|m| message_text(m.get("content")))
+            .collect::<Vec<String>>()
+            .join("\n"),
+    )
 }
 
 /// A model with an unknown context window is never rejected on size.
@@ -2640,19 +2718,20 @@ async fn handle_model_request(
         .unwrap_or("")
         .to_string();
 
-    // The context guard measures the actual request payload, not the bounded
-    // classification transcript (which is capped and would under-count).
+    // Issue #79: the context guard measures the whole conversation payload
+    // (the same sum `/route` reports) — not the bounded classification
+    // transcript (capped, would under-count) and not just the last user turn
+    // (a 200k-token transcript ending in "ok" is still a 200k-token request).
     let empty_msgs: Vec<Value> = Vec::new();
     let body_msgs = body
         .get("messages")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty_msgs);
-    let guard_text = if body_msgs.is_empty() {
-        prompt.clone()
+    let need_tokens = if body_msgs.is_empty() {
+        estimate_tokens(&prompt)
     } else {
-        extract_last_user(body_msgs)
+        conversation_need_tokens(body_msgs)
     };
-    let need_tokens = estimate_tokens(&guard_text);
 
     if model != "auto" {
         {
@@ -4096,5 +4175,208 @@ mod issue88_tests {
             hit2.reason
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod issue79_guard_tests {
+    //! Issue #79: the context guard must measure the whole conversation
+    //! payload — the same sum `/route` reports — not just the last user
+    //! turn. A 200k-token transcript ending in "ok" must not slip past a
+    //! small context model.
+    use super::*;
+
+    fn guard_state(context_limit: u64) -> AppState {
+        let cfg_value = json!({
+            "controller_url": "http://127.0.0.1:1",
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+            "contexts": {"mid": context_limit},
+            "wait_ms": {"mid": 0},
+        });
+        let router = RouterService::new(cfg_value, "http://127.0.0.1:1/v1", 0);
+        AppState {
+            router: Arc::new(router),
+            site_path: None,
+        }
+    }
+
+    async fn body_of(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn long_conversation_with_short_last_turn_is_refused() {
+        // 2000 chars ≈ 516 tokens against a 200-token window; the last turn
+        // is "ok", which the old last-user-turn-only guard measured.
+        let st = guard_state(200);
+        let body = json!({
+            "model": "mid",
+            "messages": [
+                {"role": "user", "content": "x".repeat(2_000)},
+                {"role": "assistant", "content": "sure"},
+                {"role": "user", "content": "ok"},
+            ],
+        });
+        let resp = handle_model_request(
+            st,
+            HeaderMap::new(),
+            body,
+            "/v1/chat/completions",
+            "ok".to_string(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "the full transcript overflows the 200-token window; the guard must refuse before forwarding"
+        );
+        let parsed = body_of(resp).await;
+        assert_eq!(parsed["error"]["type"], "context_length_error");
+        assert!(
+            parsed["error"]["needed_tokens"].as_u64().unwrap() > 200,
+            "needed_tokens must reflect the whole conversation: {parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_conversation_still_passes_the_guard() {
+        let st = guard_state(200);
+        let body = json!({
+            "model": "mid",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "ok"},
+            ],
+        });
+        let resp = handle_model_request(
+            st,
+            HeaderMap::new(),
+            body,
+            "/v1/chat/completions",
+            "ok".to_string(),
+        )
+        .await;
+        // The guard passes; the forward to the unreachable litellm (port 1)
+        // proves the request left the guard intact.
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn prompt_only_path_is_unchanged() {
+        // No messages: the guard still measures the prompt string alone.
+        let st = guard_state(200);
+        let body = json!({"model": "mid", "messages": []});
+        let resp = handle_model_request(
+            st,
+            HeaderMap::new(),
+            body,
+            "/v1/chat/completions",
+            "x".repeat(2_000),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod issue23_reason_tests {
+    //! Issue #23: the router says why. `/route` names the cause of every
+    //! skipped fallback candidate, and guard 409s carry a `reason`
+    //! alongside the controller's error string.
+    use super::*;
+    use axum::{routing::post, Json, Router};
+
+    /// Mock controller whose `/ensure` always answers the oMLX busy 409.
+    async fn busy_ensure_controller() -> String {
+        let app = Router::new().route(
+            "/ensure",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "model": "mid",
+                        "status": "busy",
+                        "error": "busy: solo model requires all memory; other models have active requests",
+                        "busy_models": ["glm-5.3"],
+                    })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn route_names_the_cause_of_skipped_fallback_candidates() {
+        let url = busy_ensure_controller().await;
+        let cfg_value = json!({
+            "controller_url": url,
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["small", "mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+            "wait_ms": {"default": 0},
+            "busy_retry_ms": 0,
+        });
+        let router = RouterService::new(cfg_value, "http://127.0.0.1:1/v1", 0);
+        let res = router
+            .route_payload(
+                &json!({"messages": [{"role": "user", "content": "fix the typo in readme"}]}),
+                None,
+            )
+            .await;
+        // Both candidates dry-run to the busy 409; the last tier member is
+        // picked, and the skipped candidate must be named with its cause.
+        assert_eq!(res["model"], "mid");
+        let skips = res["fallbacks_skipped"]
+            .as_array()
+            .unwrap_or_else(|| panic!("route must report skipped candidates: {res}"));
+        assert!(
+            skips
+                .iter()
+                .any(|s| s.as_str() == Some("fallback: small skipped (busy)")),
+            "skipped candidates must be named with their cause: {skips:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_409_carries_a_reason_beside_the_error_string() {
+        let url = busy_ensure_controller().await;
+        let cfg_value = json!({
+            "controller_url": url,
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+            "wait_ms": {"mid": 6000},
+            "busy_retry_ms": 0,
+        });
+        let router = RouterService::new(cfg_value.clone(), "http://127.0.0.1:1/v1", 0);
+        let cfg = RouterConfig::from_value(&cfg_value);
+        let refusal = router
+            .guard_explicit(&cfg, "mid")
+            .await
+            .expect_err("a busy slot with zero budget must refuse");
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(refusal.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed["reason"].as_str(),
+            Some("busy: solo model requires all memory; other models have active requests"),
+            "the refusal must carry a reason beside the controller error: {parsed}"
+        );
     }
 }

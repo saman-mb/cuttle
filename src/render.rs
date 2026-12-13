@@ -645,6 +645,47 @@ fn yaml_scalar_to_flag_str(v: &YamlValue) -> Option<String> {
     }
 }
 
+/// Issue #35: MTP speculative decoding is opt-in by presence — when the
+/// placement's model_file has a sibling `mtp-*.gguf` (same dir, or the
+/// unsloth `MTP/` subdir), the repo ships an MTP head and llama-server takes
+/// it via `--model-draft`. The match is a case-insensitive base-name prefix:
+/// `mtp-<stem>` where either the stem or the model's base name (extension
+/// stripped) is a prefix of the other, so a sharded base model still finds
+/// the unsharded head. Unreadable dirs and no match render nothing (the cmd
+/// stays byte-identical to a site without MTP heads).
+fn mtp_draft_sibling(model_file: &str) -> Option<String> {
+    let path = Path::new(model_file);
+    let dir = path.parent()?;
+    let model_stem = path.file_stem()?.to_string_lossy().to_lowercase();
+
+    let mut best: Option<(usize, String)> = None;
+    for candidate_dir in [dir.to_path_buf(), dir.join("MTP")] {
+        let Ok(entries) = fs::read_dir(candidate_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let Some(rest) = name.strip_prefix("mtp-") else {
+                continue;
+            };
+            let Some(stem) = rest.strip_suffix(".gguf") else {
+                continue;
+            };
+            let matched = model_stem.starts_with(stem) || stem.starts_with(&model_stem);
+            if !matched {
+                continue;
+            }
+            let path = entry.path().to_string_lossy().into_owned();
+            // Longest base-name match wins; ties go to the first name seen
+            // so the render is deterministic.
+            if best.as_ref().is_none_or(|(best_len, _)| stem.len() > *best_len) {
+                best = Some((stem.len(), path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 fn cmd_for_placement(
     backend: &serde_yaml_ng::Mapping,
     placement: &serde_yaml_ng::Mapping,
@@ -653,7 +694,7 @@ fn cmd_for_placement(
         .ok_or_else(|| anyhow!("backend needs a launcher to render llama-swap"))?;
     let model_file = opt_yaml_str(placement, "model_file")
         .ok_or_else(|| anyhow!("llama_swap placement missing model_file"))?;
-    let mut parts = vec![launcher, "-m".to_string(), model_file];
+    let mut parts = vec![launcher, "-m".to_string(), model_file.clone()];
     if let Some(ctx) = placement.get(YamlValue::from("context")) {
         if let Some(s) = yaml_scalar_to_flag_str(ctx) {
             parts.push("-c".to_string());
@@ -679,6 +720,22 @@ fn cmd_for_placement(
                     parts.push(s);
                 }
             }
+        }
+    }
+    // Issue #35: an explicit model-draft/md flag above is the user's call and
+    // wins; detection only fills in when they declared nothing.
+    let explicit_draft = placement
+        .get(YamlValue::from("flags"))
+        .and_then(|v| v.as_mapping())
+        .is_some_and(|m| {
+            m.keys().filter_map(|k| k.as_str()).any(|k| {
+                matches!(k.to_lowercase().trim_start_matches('-'), "model-draft" | "md")
+            })
+        });
+    if !explicit_draft {
+        if let Some(draft) = mtp_draft_sibling(&model_file) {
+            parts.push("--model-draft".to_string());
+            parts.push(draft);
         }
     }
     Ok(parts.join(" "))
@@ -1187,4 +1244,147 @@ pub fn render_all(site: &Site, outdir: impl AsRef<Path>) -> Result<Vec<PathBuf>>
     write_json("harness-pi.json", &render_pi(site), &mut written)?;
 
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn llama_swap_site(model_file: &str, extra_placement_yaml: &str) -> Site {
+        let yaml = format!(
+            r#"
+hosts:
+  testhost:
+    backend:
+      llama_swap:
+        launcher: /opt/llama.cpp/llama-server
+models:
+  qwen:
+    placements:
+      - host: testhost
+        backend: llama_swap
+        model_file: {model_file}
+{extra}"#,
+            model_file = model_file,
+            extra = extra_placement_yaml
+        );
+        let raw: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        Site::from_value("test-cluster.yaml", raw).unwrap()
+    }
+
+    fn rendered_cmd(site: &Site) -> String {
+        let doc = render_llama_swap(site, "testhost").unwrap().unwrap();
+        doc["models"]["qwen"]["cmd"].as_str().unwrap().to_string()
+    }
+
+    // Issue #35: a sibling mtp-<model>.gguf means the repo ships an MTP head;
+    // the rendered cmd must pass it to llama-server as --model-draft.
+    #[test]
+    fn sibling_mtp_gguf_renders_model_draft_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Qwen4-35B-A3B-Q8_0.gguf");
+        fs::write(&model, b"x").unwrap();
+        let draft = dir.path().join("mtp-Qwen4-35B-A3B-Q8_0.gguf");
+        fs::write(&draft, b"x").unwrap();
+        let site = llama_swap_site(&model.to_string_lossy(), "");
+        let cmd = rendered_cmd(&site);
+        assert!(
+            cmd.ends_with(&format!(" --model-draft {}", draft.display())),
+            "{cmd}"
+        );
+    }
+
+    // Sharded base model: the MTP head drops the shard suffix, so the match is
+    // a case-insensitive base-name prefix, not an exact stem equality.
+    #[test]
+    fn sharded_model_matches_unsharded_mtp_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+        fs::write(&model, b"x").unwrap();
+        let draft = dir.path().join("mtp-Qwen4-35B-A3B.gguf");
+        fs::write(&draft, b"x").unwrap();
+        let site = llama_swap_site(&model.to_string_lossy(), "");
+        let cmd = rendered_cmd(&site);
+        assert!(
+            cmd.ends_with(&format!(" --model-draft {}", draft.display())),
+            "{cmd}"
+        );
+    }
+
+    #[test]
+    fn mtp_detection_is_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("q8_0.gguf");
+        fs::write(&model, b"x").unwrap();
+        let draft = dir.path().join("MTP-Q8_0.GGUF");
+        fs::write(&draft, b"x").unwrap();
+        let site = llama_swap_site(&model.to_string_lossy(), "");
+        let cmd = rendered_cmd(&site);
+        assert!(
+            cmd.ends_with(&format!(" --model-draft {}", draft.display())),
+            "{cmd}"
+        );
+    }
+
+    // Byte-identical regression guard: no sibling means no draft flag.
+    #[test]
+    fn no_mtp_sibling_renders_byte_identical_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Q8_0.gguf");
+        fs::write(&model, b"x").unwrap();
+        fs::write(dir.path().join("unrelated.gguf"), b"x").unwrap();
+        let site = llama_swap_site(&model.to_string_lossy(), "");
+        assert_eq!(
+            rendered_cmd(&site),
+            format!("/opt/llama.cpp/llama-server -m {}", model.display())
+        );
+    }
+
+    #[test]
+    fn mtp_sibling_for_a_different_model_is_not_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Q8_0.gguf");
+        fs::write(&model, b"x").unwrap();
+        fs::write(dir.path().join("mtp-other-model.gguf"), b"x").unwrap();
+        let site = llama_swap_site(&model.to_string_lossy(), "");
+        assert_eq!(
+            rendered_cmd(&site),
+            format!("/opt/llama.cpp/llama-server -m {}", model.display())
+        );
+    }
+
+    // Unsloth layout: MTP/mtp-<model>.gguf in a sibling MTP/ subdir.
+    #[test]
+    fn mtp_subdir_sibling_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Qwen4-35B-A3B-Q8_0.gguf");
+        fs::write(&model, b"x").unwrap();
+        let mtp_dir = dir.path().join("MTP");
+        fs::create_dir(&mtp_dir).unwrap();
+        let draft = mtp_dir.join("mtp-Qwen4-35B-A3B-Q8_0.gguf");
+        fs::write(&draft, b"x").unwrap();
+        let site = llama_swap_site(&model.to_string_lossy(), "");
+        let cmd = rendered_cmd(&site);
+        assert!(
+            cmd.ends_with(&format!(" --model-draft {}", draft.display())),
+            "{cmd}"
+        );
+    }
+
+    // Explicit flags win: opt-in-by-presence never duplicates or overrides a
+    // user-declared draft flag.
+    #[test]
+    fn explicit_model_draft_flag_wins_over_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Q8_0.gguf");
+        fs::write(&model, b"x").unwrap();
+        fs::write(dir.path().join("mtp-Q8_0.gguf"), b"x").unwrap();
+        let site = llama_swap_site(
+            &model.to_string_lossy(),
+            "        flags:\n          model-draft: /custom/draft.gguf\n",
+        );
+        let cmd = rendered_cmd(&site);
+        assert!(cmd.contains("--model-draft /custom/draft.gguf"), "{cmd}");
+        assert!(!cmd.contains("mtp-Q8_0.gguf"), "{cmd}");
+    }
 }

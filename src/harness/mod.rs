@@ -10,11 +10,13 @@ pub use pi::{install_pi, pi_config, uninstall_pi, PiInstallResult, PiUninstallRe
 
 use anyhow::Result;
 use chrono::Local;
+
 use serde_yaml_ng::Value as YamlValue;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::model_families::{classify_family, family_defaults, merge_defaults, ModelDecl};
 use crate::schema::Site;
 
 /// Result of checking whether a Cuttle gateway answers on `/v1/models`.
@@ -106,6 +108,64 @@ pub async fn verify_gateway(base_url: &str, api_key: Option<&str>) -> GatewayChe
             url,
             error: e.to_string(),
         },
+    }
+}
+
+// ---- capability derivation (issue #73, on #74's family table) ----
+
+/// Capability facts derived for one served model: site-declared fields
+/// merged over #74's family defaults. `None` means still unknown and must
+/// never be read as a negative claim.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct ModelCapabilities {
+    pub context: Option<u64>,
+    pub vision: Option<bool>,
+}
+
+/// The context `site` declares for `name`: the widest placement-level
+/// `context`, else the model-level `context` (the same rule the rendered
+/// harness cards use).
+fn declared_context(site: &Site, name: &str) -> Option<u64> {
+    let placement_widest = site
+        .placements(name)
+        .iter()
+        .filter_map(|p| p.get(YamlValue::from("context")).and_then(|v| v.as_u64()))
+        .max();
+    let model_level = site
+        .models_map()?
+        .get(YamlValue::from(name))
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get(YamlValue::from("context")))
+        .and_then(|v| v.as_u64());
+    placement_widest.or(model_level)
+}
+
+/// The `vision` boolean `site` declares on the model, if any. A declared
+/// `false` is a claim too -- it is what makes text-only cards differ.
+fn declared_vision(site: &Site, name: &str) -> Option<bool> {
+    site.models_map()?
+        .get(YamlValue::from(name))
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get(YamlValue::from("vision")))
+        .and_then(|v| v.as_bool())
+}
+
+/// Declared site facts merged over #74's family defaults: declared wins,
+/// family defaults fill the gaps, still-unknown stays `None`.
+pub(crate) fn model_capabilities(site: &Site, name: &str) -> ModelCapabilities {
+    let declared = ModelDecl {
+        model_id: name.to_string(),
+        context: declared_context(site, name),
+        vision: declared_vision(site, name),
+    };
+    let defaults = family_defaults(classify_family(name));
+    let merged = merge_defaults(&declared, &defaults);
+    ModelCapabilities {
+        // merge_defaults passes declared facts through; the `.or` fills the
+        // `None` gaps from the family defaults (idempotent if #74 later
+        // folds the gap-fill into merge_defaults itself).
+        context: merged.context.or(defaults.context),
+        vision: merged.vision.or(defaults.vision),
     }
 }
 

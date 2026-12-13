@@ -2905,14 +2905,22 @@ pub struct FleetAuditReport {
 /// memory/tok-s envelope.
 pub fn audit_fleet(site: &Site) -> FleetAuditReport {
     let cat = hardware_profile_catalog();
-    audit_fleet_with_catalog(site, cached_model_catalog(), &cat.profiles)
+    audit_fleet_with_catalog(
+        site,
+        cached_model_catalog(),
+        &cat.profiles,
+        crate::router::telemetry::load_persisted_stats().as_ref(),
+    )
 }
 
-/// Deterministic `audit_fleet` variant taking an explicit catalog and profiles.
+/// Deterministic `audit_fleet` variant taking an explicit catalog, profiles,
+/// and persisted telemetry (issue #91: measured samples replace roofline
+/// figures for the current model wherever they exist).
 pub fn audit_fleet_with_catalog(
     site: &Site,
     catalog: &[LlmModel],
     profiles: &[LoadedProfile],
+    telemetry: Option<&PersistedStats>,
 ) -> FleetAuditReport {
     let mut suggestions = Vec::new();
     let mut skipped_hosts = Vec::new();
@@ -3133,10 +3141,27 @@ pub fn audit_fleet_with_catalog(
                         reasons.push(format!("MoE ({:.1}B active of {})", c_active_b, cand.parameter_count));
                     }
                     if c_fit.estimated_tps > cur_fit_tps * 1.05 {
-                        reasons.push(format!(
-                            "~{:.0} vs ~{:.0} tok/s",
-                            c_fit.estimated_tps, cur_fit_tps
-                        ));
+                        // Issue #91: roofline figures must be labelled as
+                        // estimates, and measured samples for the current
+                        // model/host win — each figure carries its own
+                        // source label, never a blended one.
+                        let candidate_fig = format!("est ~{:.0} t/s (roofline)", c_fit.estimated_tps);
+                        match telemetry_tps_for_placement(
+                            telemetry,
+                            mname,
+                            &host_name,
+                            backend,
+                            DEFAULT_MIN_MEASURED_SAMPLES,
+                        ) {
+                            Some((tps_m, n, _)) => reasons.push(format!(
+                                "{candidate_fig} vs ~{:.0} t/s (measured, n={n})",
+                                (tps_m * 10.0).round() / 10.0
+                            )),
+                            None => reasons.push(format!(
+                                "{candidate_fig} vs est ~{:.0} t/s (roofline)",
+                                cur_fit_tps
+                            )),
+                        };
                     }
                     if let Some(ref rd) = cand.release_date {
                         reasons.push(format!("released {rd}"));
@@ -4204,7 +4229,7 @@ routing:
   tiers: {normal: [legacy-14b]}
 "#;
         let site = Site::from_value("cluster.yaml", serde_yaml_ng::from_str(yaml).unwrap()).unwrap();
-        let report = audit_fleet_with_catalog(&site, &catalog, &[]);
+        let report = audit_fleet_with_catalog(&site, &catalog, &[], None);
 
         assert!(
             report
@@ -4223,6 +4248,77 @@ routing:
             }),
             "expected MoE upgrade suggestion, got {:?}",
             report.suggestions
+        );
+    }
+
+    // Issue #91: audit upgrade suggestions must never present roofline
+    // tok/s as measured. Without samples every figure carries the roofline
+    // label; with >= DEFAULT_MIN_MEASURED_SAMPLES the current model's figure
+    // is the measured one, labelled separately — never blended.
+    #[test]
+    fn fleet_audit_labels_roofline_tps_and_prefers_measured_samples() {
+        let catalog = vec![test_dense_14b(), test_new_moe_2026()];
+        let yaml = r#"
+version: 2
+name: audit
+hosts:
+  studio:
+    os: macos
+    chip: Apple M5 Ultra
+    memory_gb: 256
+    memory_bandwidth_gbps: 992
+    backend:
+      omlx: {gateway_url: "http://127.0.0.1:8000/v1"}
+models:
+  legacy-14b:
+    memory_gb: 12.0
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: Qwen2.5-14B-Instruct
+routing:
+  tiers: {normal: [legacy-14b]}
+"#;
+        let site = Site::from_value("cluster.yaml", serde_yaml_ng::from_str(yaml).unwrap()).unwrap();
+
+        // No samples: every tok/s figure is labelled as a roofline estimate.
+        let report = audit_fleet_with_catalog(&site, &catalog, &[], None);
+        let s = report
+            .suggestions
+            .iter()
+            .find(|s| s.host == "studio")
+            .expect("expected an upgrade suggestion");
+        assert!(s.reason.contains("(roofline)"), "reason: {}", s.reason);
+        assert!(!s.reason.contains("measured"), "reason: {}", s.reason);
+
+        // >= 3 samples for the current model/host: measured wins and is
+        // labelled '(measured, n=4)'; the candidate stays roofline-labelled.
+        let mut stats = PersistedStats::default();
+        let mut ns = crate::router::telemetry::NodeHistoricStats::default();
+        for _ in 0..4 {
+            ns.record_completion(1000.0, 134, Some(1.0), Some(40.0), Some(100), Some(0));
+        }
+        stats
+            .models
+            .entry("legacy-14b".to_string())
+            .or_default()
+            .insert("studio".to_string(), ns);
+        let report2 = audit_fleet_with_catalog(&site, &catalog, &[], Some(&stats));
+        let s2 = report2
+            .suggestions
+            .iter()
+            .find(|s| s.host == "studio")
+            .expect("expected an upgrade suggestion");
+        assert!(
+            s2.reason.contains("(measured, n=4)"),
+            "reason: {}",
+            s2.reason
+        );
+        assert!(s2.reason.contains("(roofline)"), "reason: {}", s2.reason);
+        assert!(
+            s2.reason.contains("134"),
+            "measured figure must appear: {}",
+            s2.reason
         );
     }
 

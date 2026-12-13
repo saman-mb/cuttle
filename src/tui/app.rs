@@ -1611,6 +1611,35 @@ impl CuttleApp {
         frame.render_stateful_widget(table, area, &mut self.fleet_state);
     }
 
+    /// Issue #19: measured tok/s window for one model placement, read from
+    /// the `/telemetry` snapshot's `measured` array (node keys are
+    /// `host/backend` or bare `host`, mirroring fit.rs's placement keys).
+    /// Returns `(tps_mean, samples, last_ts)`; None when the placement has
+    /// no samples so callers never present a zero as a measurement.
+    fn measured_window_for(
+        &self,
+        model: &str,
+        host: &str,
+        backend: &str,
+    ) -> Option<(f64, usize, f64)> {
+        let entries = self.last_telemetry.get("measured")?.as_array()?;
+        entries
+            .iter()
+            .filter(|e| e.get("model").and_then(Value::as_str) == Some(model))
+            .filter(|e| {
+                e.get("node")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n == host || n == format!("{host}/{backend}"))
+            })
+            .filter_map(|e| {
+                let mean = e.get("tps_mean")?.as_f64()?;
+                let samples = e.get("samples")?.as_array()?.len();
+                let last_ts = e.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0);
+                (samples > 0).then_some((mean, samples, last_ts))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+    }
+
     fn render_models(&mut self, frame: &mut Frame, area: Rect) {
         let d = self.depth;
         let title = format!(" Models ({}) ", self.view.models.len());
@@ -1711,6 +1740,16 @@ impl CuttleApp {
                                 .add_modifier(Modifier::BOLD),
                         )
                     }
+                } else if let Some((mean, samples, _)) =
+                    self.measured_window_for(&m.name, &m.host, &m.backend)
+                {
+                    // Issue #19: rolling measured window, labelled with its
+                    // sample count; historic averages keep the plain `~` form.
+                    let tok = if m.is_loaded { Token::Biolume } else { Token::Muted };
+                    (
+                        format!("⚡{mean:.0}·{samples}"),
+                        Style::default().fg(color_or_reset(tok, d)),
+                    )
                 } else if let Some(avg) = m.telemetry.avg_tps {
                     let tok = if m.is_loaded { Token::Biolume } else { Token::Muted };
                     (
@@ -2160,6 +2199,23 @@ impl CuttleApp {
                         Style::default()
                             .fg(color_or_reset(Token::Chroma, d))
                             .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+
+            // Issue #19: measured tok/s window from the stats store, only
+            // when samples exist — never presented as a zero or as live.
+            if let Some((mean, samples, _)) =
+                self.measured_window_for(&m.name, &m.host, &m.backend)
+            {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "Measured:  ",
+                        Style::default().fg(color_or_reset(Token::Muted, d)),
+                    ),
+                    Span::styled(
+                        format!("~{mean:.1} t/s (measured, n={samples})"),
+                        Style::default().fg(color_or_reset(Token::Biolume, d)),
                     ),
                 ]));
             }
@@ -5206,5 +5262,50 @@ mod poll_age_tests {
         assert!(poll_stale(None, 100.0, 2.0));
         assert!(poll_stale(Some(95.0), 100.0, 2.0));
         assert!(!poll_stale(Some(99.0), 100.0, 2.0));
+    }
+}
+
+#[cfg(test)]
+mod measured_window_tests {
+    use super::*;
+
+    /// Issue #19: the measured window lookup reads the `/telemetry`
+    /// snapshot's `measured` array, matches (model, host, backend) via the
+    /// `host/backend` or bare `host` node key, and never yields a zero.
+    #[test]
+    fn measured_window_for_reads_snapshot_measured_array() {
+        let mut app = CuttleApp::new("t", true);
+        app.apply_telemetry_json(json!({
+            "measured": [
+                {"model": "qwen3:14b", "node": "studio/omlx", "samples": [42.0, 48.0],
+                 "tps_mean": 45.0, "tps_p50": 45.0, "last_ts": 100.0},
+                {"model": "qwen3:14b", "node": "mini/omlx", "samples": [10.0],
+                 "tps_mean": 10.0, "tps_p50": 10.0, "last_ts": 90.0},
+                {"model": "ghost:7b", "node": "studio/omlx", "samples": [],
+                 "tps_mean": 0.0, "tps_p50": 0.0, "last_ts": 0.0},
+            ]
+        }));
+        assert_eq!(
+            app.measured_window_for("qwen3:14b", "studio", "omlx"),
+            Some((45.0, 2, 100.0))
+        );
+        assert_eq!(
+            app.measured_window_for("qwen3:14b", "mini", "omlx"),
+            Some((10.0, 1, 90.0))
+        );
+        // Unmeasured: unknown model, or an empty sample window.
+        assert!(app.measured_window_for("ghost:7b", "studio", "omlx").is_none());
+        assert!(app.measured_window_for("unmeasured:7b", "studio", "omlx").is_none());
+        // A bare-host node key matches too.
+        app.apply_telemetry_json(json!({
+            "measured": [
+                {"model": "llama", "node": "mini", "samples": [20.0],
+                 "tps_mean": 20.0, "tps_p50": 20.0, "last_ts": 80.0},
+            ]
+        }));
+        assert_eq!(
+            app.measured_window_for("llama", "mini", "omlx"),
+            Some((20.0, 1, 80.0))
+        );
     }
 }

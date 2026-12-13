@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::assets::HarnessAssets;
+use crate::harness::model_capabilities;
 use crate::proc;
 use crate::schema::Site;
 
@@ -93,20 +94,34 @@ fn gateway_models(site: &Site) -> Vec<Value> {
         .filter_map(|(k, v)| {
             let name = k.as_str()?;
             let m = v.as_mapping();
-            let cw = m
-                .and_then(|mm| mm.get(YamlValue::from("context_window")))
-                .and_then(|x| x.as_i64())
-                .unwrap_or(1048576);
             let mt = m
                 .and_then(|mm| mm.get(YamlValue::from("max_tokens")))
                 .and_then(|x| x.as_i64())
                 .unwrap_or(32768);
+            // #73: context window and input modalities are derived from the
+            // site's declared facts merged over #74's family defaults, never
+            // hardcoded per model.
+            let caps = model_capabilities(site, name);
+            // Pi needs a numeric window; a model with no declared and no
+            // family context keeps the pre-#73 fallback.
+            let cw = caps.context.unwrap_or(1_048_576);
+            let input = match caps.vision {
+                // A declared (or family-derived) text-only model is the one
+                // case where image input may be honestly withheld.
+                Some(false) => json!(["text"]),
+                // Vision or no claim at all: preserve the pre-#73 card.
+                _ => json!(["text", "image"]),
+            };
+            // reasoning: #74's family table carries reasoning claims as
+            // `reasoning_efforts` and declares none yet; a missing claim is
+            // never a false one, so the card keeps today's `true` until the
+            // table can claim otherwise.
             Some(json!({
                 "id": name,
                 "name": name,
                 "contextWindow": cw,
                 "maxTokens": mt,
-                "input": ["text", "image"],
+                "input": input,
                 "reasoning": true,
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             }))
@@ -369,4 +384,77 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
         actions,
         agent_dir: agent_dir.to_string_lossy().into_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::Site;
+
+    fn site_with(models_yaml: &str) -> Site {
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(&format!(
+            "version: 2\nname: test-cluster\nhosts: {{}}\nmodels:\n{models_yaml}\nrouting:\n  tiers:\n    normal: []\n"
+        ))
+        .unwrap();
+        Site::from_value("cluster.yaml", raw).unwrap()
+    }
+
+    fn card(site: &Site, id: &str) -> Value {
+        gateway_models(site)
+            .into_iter()
+            .find(|m| m["id"] == json!(id))
+            .unwrap_or_else(|| panic!("no pi card for {id}"))
+    }
+
+    // (a) A vision-declaring model and a text-only model produce different
+    // cards; an undeclared Gemma gets image input from its #74 family
+    // defaults.
+    #[test]
+    fn vision_and_text_only_models_get_different_pi_cards() {
+        let site = site_with(
+            "  see-anything:\n    vision: true\n    placements:\n    - host: h\n      backend: b\n      model_id: see-anything\n\
+             \x20 text-only:\n    vision: false\n    placements:\n    - host: h\n      backend: b\n      model_id: text-only\n",
+        );
+        assert_eq!(card(&site, "see-anything")["input"], json!(["text", "image"]));
+        assert_eq!(card(&site, "text-only")["input"], json!(["text"]));
+        assert_ne!(card(&site, "see-anything"), card(&site, "text-only"));
+
+        let gemma = site_with(
+            "  gemma-3-27b:\n    memory_gb: 20\n    placements:\n    - host: h\n      backend: b\n      model_id: gemma-3-27b\n",
+        );
+        assert_eq!(card(&gemma, "gemma-3-27b")["input"], json!(["text", "image"]));
+    }
+
+    // (b) An unknown-family model with nothing declared keeps the card it
+    // has today: `reasoning: true`, the legacy context fallback, and
+    // text+image input ("no claim" is never a negative claim, #74).
+    #[test]
+    fn unknown_family_model_keeps_today_card() {
+        let site = site_with(
+            "  totally-unnamed-gguf:\n    placements:\n    - host: h\n      backend: b\n      model_id: totally-unnamed-gguf\n",
+        );
+        let c = card(&site, "totally-unnamed-gguf");
+        assert_eq!(c["reasoning"], json!(true));
+        assert_eq!(c["contextWindow"], json!(1_048_576));
+        assert_eq!(c["input"], json!(["text", "image"]));
+    }
+
+    // (c) Declared context wins over the family default (Qwen defaults to
+    // 262144 in #74; the placement declares 131072).
+    #[test]
+    fn declared_context_beats_family_default() {
+        let site = site_with(
+            "  qwen4-35b:\n    memory_gb: 34\n    placements:\n    - host: studio\n      backend: llama_swap\n      model_id: qwen4-35b\n      context: 131072\n",
+        );
+        assert_eq!(card(&site, "qwen4-35b")["contextWindow"], json!(131072));
+    }
+
+    // (c') With nothing declared, the family default fills the gap.
+    #[test]
+    fn family_default_fills_undeclared_context() {
+        let site = site_with(
+            "  qwen4-35b:\n    memory_gb: 34\n    placements:\n    - host: studio\n      backend: omlx\n      model_id: Qwen4-35B-A3B-oQ4e-mtp\n",
+        );
+        assert_eq!(card(&site, "qwen4-35b")["contextWindow"], json!(262144));
+    }
 }

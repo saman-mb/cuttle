@@ -2,6 +2,7 @@ use serde_yaml_ng::Value as YamlValue;
 use std::fs;
 use std::time::Duration;
 
+use crate::model_families::{classify_family, family_defaults, Family};
 use crate::schema::{MasterKeySource, ResolvedMasterKey, Site};
 
 /// One doctor check result. `fix` (remedy) and `consequence` (what breaks)
@@ -462,40 +463,91 @@ fn entry_matches_model(entry: &serde_json::Value, model_id: &str) -> bool {
         .any(|k| entry.get(*k).and_then(|v| v.as_str()) == Some(model_id))
 }
 
+/// Lowercase display name for a `Family` variant, used in the served-context
+/// row's source label (issue #74).
+fn family_name(family: Family) -> &'static str {
+    match family {
+        Family::Qwen => "qwen",
+        Family::Glm => "glm",
+        Family::Inkling => "inkling",
+        Family::Muse => "muse",
+        Family::Bonsai => "bonsai",
+        Family::Deepseek => "deepseek",
+        Family::Llama => "llama",
+        Family::Nemotron => "nemotron",
+        Family::Gemma => "gemma",
+        Family::Kimi => "kimi",
+        Family::Grok => "grok",
+        Family::Minimax => "minimax",
+        Family::Iceman => "iceman",
+        Family::Unknown => "unknown",
+    }
+}
+
 /// Issue #90: compare a placement's declared `context` with what the engine
 /// actually serves. oMLX defaults to a 32k window and llama-swap can launch
 /// llama-server with a smaller `-c` than declared, so a declared large-context
-/// model can silently be served smaller and reject real prompts. Three states:
-/// loaded with a figure → compare; loaded but silent → FAIL (cannot verify);
-/// not loaded at all (`loaded == false`) → OK, nothing to verify. An
-/// unreachable endpoint produces no rows at all, as before.
-fn context_row(host: &str, model_id: &str, declared: u64, observed: Option<u64>, loaded: bool) -> DoctorRow {
+/// model can silently be served smaller and reject real prompts. Issue #74:
+/// when the placement declares no `context`, the family default for the model
+/// id is the reference and the row names that source; a model whose family
+/// makes no claim reports it cannot verify. Three states: loaded with a
+/// figure → compare; loaded but silent → FAIL (cannot verify); not loaded at
+/// all (`loaded == false`) → OK, nothing to verify. An unreachable endpoint
+/// produces no rows at all, as before.
+fn context_row(
+    host: &str,
+    model_id: &str,
+    declared: Option<u64>,
+    observed: Option<u64>,
+    loaded: bool,
+) -> DoctorRow {
     let name = format!("{host}/{model_id} context");
+    let family = classify_family(model_id);
+    let Some(reference) = declared.or_else(|| family_defaults(family).context) else {
+        return DoctorRow::new(name, true, "no declared or known context; cannot verify");
+    };
+    // Source label: what the served figure is being compared against.
+    let source = match declared {
+        Some(_) => format!("declared {reference}"),
+        None => format!("family default for {}", family_name(family)),
+    };
     if !loaded {
         return DoctorRow::new(
             name,
             true,
-            format!("not loaded; nothing to verify (declared {declared})"),
+            format!("not loaded; nothing to verify ({source})"),
         );
     }
     match observed {
-        Some(obs) if obs < declared => DoctorRow {
+        Some(obs) if obs < reference => DoctorRow {
             consequence: Some("long prompts will be rejected".into()),
             ..DoctorRow::new(
                 name,
                 false,
-                format!("engine serves {obs} tokens but cluster.yaml declares {declared}"),
+                if declared.is_some() {
+                    format!("engine serves {obs} tokens but cluster.yaml declares {reference}")
+                } else {
+                    format!("engine serves {obs} tokens but {source} is {reference}")
+                },
             )
         },
         Some(obs) => DoctorRow::new(
             name,
             true,
-            format!("engine serves {obs} tokens (declared {declared})"),
+            if declared.is_some() {
+                format!("engine serves {obs} tokens (declared {reference})")
+            } else {
+                format!("engine serves {obs} tokens ({source}: {reference})")
+            },
         ),
         None => DoctorRow::new(
             name,
             false,
-            format!("engine reports no context figure; declared {declared} — cannot verify"),
+            if declared.is_some() {
+                format!("engine reports no context figure; declared {reference} — cannot verify")
+            } else {
+                format!("engine reports no context figure; {source} is {reference} — cannot verify")
+            },
         ),
     }
 }
@@ -591,12 +643,12 @@ async fn served_context_rows(
             if placement.get(YamlValue::from("host")).and_then(|v| v.as_str()) != Some(host) {
                 continue;
             }
-            let Some(declared) = placement
+            // Issue #74: an absent `context` is no longer skipped — the
+            // family default (when the family makes one) becomes the
+            // reference and the row names the source.
+            let declared = placement
                 .get(YamlValue::from("context"))
-                .and_then(|v| v.as_u64())
-            else {
-                continue;
-            };
+                .and_then(|v| v.as_u64());
             let model_id = placement
                 .get(YamlValue::from("model_id"))
                 .and_then(|v| v.as_str())
@@ -897,7 +949,7 @@ mod context_tests {
 
     #[test]
     fn observed_below_declared_fails_naming_both_figures() {
-        let row = context_row("framework", "qwen4-35b", 262144, Some(131072), true);
+        let row = context_row("framework", "qwen4-35b", Some(262144), Some(131072), true);
         assert!(!row.ok, "{row:?}");
         assert_eq!(row.name, "framework/qwen4-35b context");
         assert!(row.detail.contains("131072") && row.detail.contains("262144"), "{row:?}");
@@ -905,21 +957,21 @@ mod context_tests {
 
     #[test]
     fn observed_equal_to_declared_is_ok() {
-        let row = context_row("framework", "qwen4-35b", 262144, Some(262144), true);
+        let row = context_row("framework", "qwen4-35b", Some(262144), Some(262144), true);
         assert!(row.ok, "{row:?}");
         assert!(row.detail.contains("262144"), "{row:?}");
     }
 
     #[test]
     fn observed_above_declared_is_ok_and_reports_the_real_figure() {
-        let row = context_row("framework", "qwen4-35b", 131072, Some(262144), true);
+        let row = context_row("framework", "qwen4-35b", Some(131072), Some(262144), true);
         assert!(row.ok, "{row:?}");
         assert!(row.detail.contains("262144"), "{row:?}");
     }
 
     #[test]
     fn observed_unknown_is_a_clear_fail_row_not_a_silent_pass() {
-        let row = context_row("framework", "qwen4-35b", 262144, None, true);
+        let row = context_row("framework", "qwen4-35b", Some(262144), None, true);
         assert!(!row.ok, "{row:?}");
         assert!(
             row.detail.contains("no context figure") && row.detail.contains("262144"),
@@ -931,10 +983,54 @@ mod context_tests {
     fn not_loaded_is_an_ok_row_with_nothing_to_verify() {
         // Issue #90 round 2: a model absent from the engine's loaded list is
         // not a defect — doctor must not go red for it.
-        let row = context_row("framework", "inkling-2-mini", 262144, None, false);
+        let row = context_row("framework", "inkling-2-mini", Some(262144), None, false);
         assert!(row.ok, "{row:?}");
         assert!(
             row.detail.contains("not loaded") && row.detail.contains("262144"),
+            "{row:?}"
+        );
+    }
+
+    // Issue #74: a placement that declares no context falls back to the
+    // family default for its model id, and the row names that source.
+    #[test]
+    fn undeclared_context_verifies_against_family_default_and_names_the_source() {
+        let row = context_row("studio", "qwen4-35b", None, Some(262144), true);
+        assert!(row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("family default for qwen") && row.detail.contains("262144"),
+            "{row:?}"
+        );
+
+        let short = context_row("studio", "qwen4-35b", None, Some(131072), true);
+        assert!(!short.ok, "{short:?}");
+        assert!(
+            short.detail.contains("family default for qwen") && short.detail.contains("131072"),
+            "{short:?}"
+        );
+        assert!(
+            short.consequence.as_deref() == Some("long prompts will be rejected"),
+            "{short:?}"
+        );
+    }
+
+    #[test]
+    fn undeclared_context_from_a_family_with_no_claim_cannot_verify() {
+        // Inkling is a known family but makes no context claim.
+        let row = context_row("studio", "inkling-2-mini", None, Some(32768), true);
+        assert!(row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("no declared or known context") && row.detail.contains("cannot verify"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_family_without_declaration_stays_honest() {
+        let row = context_row("studio", "tenet-125b-a6b", None, Some(32768), true);
+        assert!(row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("no declared or known context") && row.detail.contains("cannot verify"),
             "{row:?}"
         );
     }

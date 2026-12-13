@@ -383,6 +383,123 @@ fn backups_are_pruned_to_the_newest_five() {
 }
 
 #[test]
+fn model_add_keeps_model_level_memory_when_the_model_already_exists() {
+    let (_dir, path) = fixture();
+    // llama3.2 exists in the ollama-only fixture with model-level memory_gb: 3.
+    add_model(
+        &path,
+        "llama3.2",
+        "primary",
+        "ollama",
+        "llama3.2:latest",
+        Some(24.0),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let site = load_and_validate(&path).unwrap();
+    let model = site
+        .models_map()
+        .unwrap()
+        .get("llama3.2")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        model.get("memory_gb").unwrap().as_f64(),
+        Some(3.0),
+        "re-adding a placement must not clobber the model-level memory_gb"
+    );
+    let placement = site.placements("llama3.2")[0].clone();
+    assert_eq!(
+        placement.get("memory_gb").unwrap().as_f64(),
+        Some(24.0),
+        "the requested memory must land on the placement being added"
+    );
+}
+
+#[test]
+fn model_add_refuses_a_nonexistent_local_model_file() {
+    let (_dir, path) = fixture();
+    let before = std::fs::read(&path).unwrap();
+    let err = add_model(
+        &path,
+        "ghost",
+        "primary",
+        "ollama",
+        "ghost:latest",
+        Some(4.0),
+        None,
+        Some("/nonexistent/ghost.gguf"),
+        false,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("ghost"), "error must name the model: {msg}");
+    assert!(
+        msg.contains("/nonexistent/ghost.gguf"),
+        "error must name the full path: {msg}"
+    );
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(before, after, "a refused edit must not write");
+}
+
+#[test]
+fn model_add_accepts_an_existing_local_model_file() {
+    let (dir, path) = fixture();
+    let gguf = dir.path().join("real.gguf");
+    std::fs::write(&gguf, b"not really a gguf").unwrap();
+    let change = add_model(
+        &path,
+        "localgguf",
+        "primary",
+        "ollama",
+        "localgguf:latest",
+        Some(4.0),
+        None,
+        Some(gguf.to_str().unwrap()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        change.model_file_note, None,
+        "a verified local file carries no note"
+    );
+    let site = load_and_validate(&path).unwrap();
+    let placement = site.placements("localgguf")[0].clone();
+    assert_eq!(
+        placement.get("model_file").unwrap().as_str(),
+        gguf.to_str()
+    );
+}
+
+#[test]
+fn model_add_returns_a_not_verified_note_for_a_remote_model_file() {
+    let (_dir, path) = rich_cluster();
+    let change = add_model(
+        &path,
+        "farmodel",
+        "worker",
+        "llama_swap",
+        "farmodel",
+        Some(2.0),
+        None,
+        Some("/models/farmodel.gguf"),
+        false,
+    )
+    .unwrap();
+    let note = change
+        .model_file_note
+        .expect("remote hosts must yield a not-verified note");
+    assert!(note.contains("/models/farmodel.gguf"), "{note}");
+    assert!(note.contains("worker"), "{note}");
+    assert!(
+        note.to_lowercase().contains("not verified"),
+        "{note}"
+    );
+}
+
+#[test]
 fn local_only_toggle_round_trips_and_refuses_an_all_cloud_cluster() {
     let (_dir, path) = rich_cluster();
     let change = set_local_only(&path, true).unwrap();

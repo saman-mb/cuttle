@@ -7,7 +7,10 @@ use anyhow::{anyhow, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::harness::{backup_before_write, gateway_master_key, gateway_v1_url, write_atomic_text};
+use crate::harness::{
+    backup_before_write, gateway_master_key, gateway_v1_url, model_capabilities,
+    write_atomic_text,
+};
 use crate::proc;
 use crate::schema::Site;
 
@@ -59,21 +62,65 @@ fn toml_escape(s: &str) -> String {
     out
 }
 
+/// The Codex `auto` card: config.toml is the one harness format here that
+/// can carry comments, so the gateway advertisement is comment lines inside
+/// the provider table (issue #73). Only facts the site derives are stated
+/// -- the widest context across served models and the vision-capable
+/// models -- never an invented capability.
+fn gateway_capability_comments(site: &Site) -> Vec<String> {
+    let mut widest: Option<u64> = None;
+    let mut vision_models = Vec::new();
+    if let Some(models) = site.models_map() {
+        for (k, _) in models {
+            let Some(name) = k.as_str() else { continue };
+            let caps = model_capabilities(site, name);
+            if let Some(c) = caps.context {
+                widest = Some(widest.map_or(c, |w| w.max(c)));
+            }
+            if caps.vision == Some(true) {
+                vision_models.push(name.to_string());
+            }
+        }
+    }
+    let mut facts = Vec::new();
+    if let Some(w) = widest {
+        facts.push(format!("context up to {w} tokens"));
+    }
+    if !vision_models.is_empty() {
+        facts.push(format!("vision: {}", vision_models.join(", ")));
+    }
+    let mut lines = vec![
+        "# Cuttle Gateway serves \"auto\" plus every cluster model id; capabilities vary per model:".to_string(),
+    ];
+    if !facts.is_empty() {
+        lines.push(format!("#   {}.", facts.join("; ")));
+    }
+    lines
+}
+
 /// Render the `[model_providers.cuttle]` TOML section for `site`.
 pub fn render_provider_block(site: &Site) -> String {
     let url = gateway_v1_url(site);
     let key = gateway_master_key(site);
     let auth = format!("Bearer {key}");
-    format!(
-        "[model_providers.{PROVIDER_NAME}]\n\
-         name = \"Cuttle Gateway\"\n\
-         base_url = {}\n\
+    // The capability comments sit inside the table (after `name`, before
+    // the endpoints) so an in-place replace rewrites them with the section
+    // instead of stacking duplicates, while the header stays glued to the
+    // `name` line that existing installs and tests match on.
+    let mut out = format!("[model_providers.{PROVIDER_NAME}]\nname = \"Cuttle Gateway\"\n");
+    for line in gateway_capability_comments(site) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "base_url = {}\n\
          wire_api = \"responses\"\n\
          requires_openai_auth = false\n\
          http_headers = {{ \"Authorization\" = {} }}",
         toml_escape(&url),
         toml_escape(&auth),
-    )
+    ));
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -613,4 +660,55 @@ pub fn uninstall(path: Option<&Path>) -> Result<bool> {
         write_atomic_text(&path, &updated)?;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::Site;
+
+    fn site_with(models_yaml: &str) -> Site {
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(&format!(
+            "version: 2\nname: test-cluster\nhosts: {{}}\nmodels:\n{models_yaml}\nrouting:\n  tiers:\n    normal: []\n"
+        ))
+        .unwrap();
+        Site::from_value("cluster.yaml", raw).unwrap()
+    }
+
+    // (d) The `auto` card for Codex is a TOML comment (the only harness
+    // format here that can carry one): it must name the gateway and state
+    // only capabilities the site actually derives -- widest context and
+    // the vision-capable models.
+    #[test]
+    fn auto_comment_names_gateway_and_advertises_capabilities() {
+        let site = site_with(
+            "  gemma-3-27b:\n    memory_gb: 20\n    placements:\n    - host: studio\n      backend: omlx\n      model_id: gemma-3-27b\n      context: 131072\n\
+             \x20 text-only:\n    memory_gb: 8\n    placements:\n    - host: studio\n      backend: omlx\n      model_id: text-only\n",
+        );
+        let block = render_provider_block(&site);
+        assert!(block.contains("Cuttle Gateway"), "{block}");
+        assert!(block.contains("auto"), "{block}");
+        assert!(block.contains("context up to 131072"), "{block}");
+        assert!(block.contains("vision: gemma-3-27b"), "{block}");
+        // Every added line must be a TOML comment or provider key.
+        for line in block.lines() {
+            assert!(
+                line.is_empty() || line.starts_with('#') || line.starts_with('[') || line.contains('='),
+                "non-comment line in capability header: {line}"
+            );
+        }
+    }
+
+    // With nothing derivable the block still names the gateway but claims
+    // no capabilities.
+    #[test]
+    fn auto_comment_claims_nothing_undeclared() {
+        let site = site_with(
+            "  totally-unnamed-gguf:\n    placements:\n    - host: h\n      backend: b\n      model_id: totally-unnamed-gguf\n",
+        );
+        let block = render_provider_block(&site);
+        assert!(block.contains("Cuttle Gateway"), "{block}");
+        assert!(!block.contains("context up to"), "{block}");
+        assert!(!block.contains("vision:"), "{block}");
+    }
 }

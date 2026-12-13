@@ -2880,7 +2880,20 @@ fn cmd_model_add(
     let req = EngineSelectionRequest {
         model_query: model_id.to_string(),
         explicit_model: None,
-        gguf_path: model_file.map(PathBuf::from).filter(|p| p.exists()),
+        gguf_path: match model_file {
+            Some(raw) => {
+                let p = PathBuf::from(raw);
+                if !p.exists() {
+                    eprintln!(
+                        "error: --model-file {} does not exist on this machine",
+                        p.display()
+                    );
+                    return 1;
+                }
+                Some(p)
+            }
+            None => None,
+        },
         model_override: None,
         available_engines: Vec::new(),
         engine_override: engine_override.clone(),
@@ -3000,6 +3013,9 @@ fn cmd_model_add(
         embedding,
     ) {
         Ok(change) => {
+            if let Some(note) = &change.model_file_note {
+                println!("note: {note}");
+            }
             print_change(change, Apply::Restart);
             let target_tier = tier.map(ToString::to_string).or_else(|| {
                 if host.is_none() && !embedding {
@@ -3175,6 +3191,56 @@ async fn sync_enrolled_nodes_via_controller_or_local(
     probe_enrolled_nodes(cluster, target_node).await.ok()
 }
 
+/// Issue #19: measured tok/s window for one (model, host, backend) placement
+/// from the persisted stats store. Node keys mirror fit.rs's placement
+/// candidates (`host/backend` first, then bare `host`). Returns
+/// `(tps_mean, samples, last_ts)`; None when the placement has no samples so
+/// callers never surface a zero as a measurement.
+fn measured_tps_window(
+    stats: Option<&PersistedStats>,
+    model: &str,
+    host: &str,
+    backend: Option<&str>,
+) -> Option<(f64, usize, f64)> {
+    let stats = stats?;
+    let candidates: [Option<String>; 2] = [
+        backend.map(|b| format!("{host}/{b}")),
+        Some(host.to_string()),
+    ];
+    stats
+        .measured
+        .iter()
+        .filter(|r| r.model == model && !r.samples.is_empty())
+        .filter(|r| candidates.iter().flatten().any(|c| *c == r.node))
+        .max_by(|a, b| a.last_ts.total_cmp(&b.last_ts))
+        .map(|r| (r.tps_mean, r.samples.len(), r.last_ts))
+}
+
+/// Issue #19: human label for a measured window, matching the prior-line
+/// style used elsewhere (`~N t/s (measured, n=X)`).
+fn measured_tps_label(tps_mean: f64, samples: usize) -> String {
+    format!("~{tps_mean:.0} t/s (measured, n={samples})")
+}
+
+/// Issue #19: merge the measured tok/s window into a model-list placement
+/// object. Adds measured_tps_mean / measured_samples / measured_last_ts only
+/// when samples exist; unmeasured placements keep the keys absent.
+fn merge_measured_tps(
+    placement: &mut serde_json::Map<String, Value>,
+    stats: Option<&PersistedStats>,
+    model: &str,
+    host: Option<&str>,
+    backend: Option<&str>,
+) {
+    let Some(host) = host else { return };
+    let Some((mean, samples, last_ts)) = measured_tps_window(stats, model, host, backend) else {
+        return;
+    };
+    placement.insert("measured_tps_mean".into(), json!(mean));
+    placement.insert("measured_samples".into(), json!(samples));
+    placement.insert("measured_last_ts".into(), json!(last_ts));
+}
+
 async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
     let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
@@ -3267,15 +3333,25 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
                     ),
                     None => (None, None, None),
                 };
-                placements.push(serde_json::json!({
-                    "host": host,
-                    "backend": backend,
-                    "model_id": model_id,
-                    "context": p.get(serde_yaml_ng::Value::from("context")).and_then(|v| v.as_u64()),
-                    "estimated_tps": estimated_tps,
-                    "tps_source": tps_source,
-                    "tps_summary": tps_summary,
-                }));
+                let mut placement_obj = serde_json::Map::new();
+                placement_obj.insert("host".into(), json!(host));
+                placement_obj.insert("backend".into(), json!(backend));
+                placement_obj.insert("model_id".into(), json!(model_id));
+                placement_obj.insert(
+                    "context".into(),
+                    json!(p.get(serde_yaml_ng::Value::from("context")).and_then(|v| v.as_u64())),
+                );
+                placement_obj.insert("estimated_tps".into(), json!(estimated_tps));
+                placement_obj.insert("tps_source".into(), json!(tps_source));
+                placement_obj.insert("tps_summary".into(), json!(tps_summary));
+                merge_measured_tps(
+                    &mut placement_obj,
+                    stats.as_ref(),
+                    name,
+                    host,
+                    backend,
+                );
+                placements.push(Value::Object(placement_obj));
             }
             out.push(serde_json::json!({
                 "name": name,
@@ -3442,7 +3518,14 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
                                 format!("{base} [discovered]")
                             };
                         }
-                        if let Some(summary) = p["tps_summary"].as_str() {
+                        // Issue #19: the measured store wins over priors —
+                        // an llmfit estimate must not shadow a measurement.
+                        if let (Some(samples), Some(mean)) = (
+                            p["measured_samples"].as_u64(),
+                            p["measured_tps_mean"].as_f64(),
+                        ) {
+                            label = format!("{label} [{}]", measured_tps_label(mean, samples as usize));
+                        } else if let Some(summary) = p["tps_summary"].as_str() {
                             label = format!("{label} [{summary}]");
                         }
                         Some(label)
@@ -4524,6 +4607,7 @@ async fn cmd_model_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router::telemetry::MeasuredRecord;
 
     #[test]
     fn model_load_summary_is_human_not_raw_json() {
@@ -4627,5 +4711,94 @@ mod tests {
             }
             _ => panic!("expected EngineCmd::Autostart"),
         }
+    }
+
+    // Issue #19: measured tok/s store surfaced by `cuttle model list`.
+
+    fn fabricated_stats() -> PersistedStats {
+        PersistedStats {
+            version: 1,
+            models: std::collections::HashMap::new(),
+            measured: vec![
+                MeasuredRecord {
+                    model: "qwen3:14b".to_string(),
+                    node: "studio/omlx".to_string(),
+                    samples: [42.0, 48.0].into(),
+                    tps_mean: 45.0,
+                    tps_p50: 45.0,
+                    last_ts: 1_734_100_000.0,
+                },
+                MeasuredRecord {
+                    model: "ghost:7b".to_string(),
+                    node: "mini/omlx".to_string(),
+                    samples: std::collections::VecDeque::new(),
+                    tps_mean: 0.0,
+                    tps_p50: 0.0,
+                    last_ts: 0.0,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn model_list_json_reports_measured_window_for_served_model() {
+        let stats = fabricated_stats();
+        let mut placement = serde_json::Map::new();
+        placement.insert("host".into(), json!("studio"));
+        placement.insert("backend".into(), json!("omlx"));
+        merge_measured_tps(
+            &mut placement,
+            Some(&stats),
+            "qwen3:14b",
+            Some("studio"),
+            Some("omlx"),
+        );
+        assert_eq!(placement["measured_tps_mean"], json!(45.0));
+        assert_eq!(placement["measured_samples"], json!(2));
+        assert_eq!(placement["measured_last_ts"], json!(1_734_100_000.0));
+    }
+
+    #[test]
+    fn model_list_json_omits_measured_when_no_samples() {
+        let stats = fabricated_stats();
+        // Model never served: no measured keys at all.
+        let mut unmeasured = serde_json::Map::new();
+        merge_measured_tps(
+            &mut unmeasured,
+            Some(&stats),
+            "unmeasured:7b",
+            Some("studio"),
+            Some("omlx"),
+        );
+        assert!(unmeasured.get("measured_tps_mean").is_none());
+        assert!(unmeasured.get("measured_samples").is_none());
+        // Record exists but its sample window is empty: never a zero.
+        let mut rolled_off = serde_json::Map::new();
+        merge_measured_tps(
+            &mut rolled_off,
+            Some(&stats),
+            "ghost:7b",
+            Some("mini"),
+            Some("omlx"),
+        );
+        assert!(rolled_off.get("measured_samples").is_none());
+        // No stats file at all: still absent, not zero.
+        let mut no_stats = serde_json::Map::new();
+        merge_measured_tps(
+            &mut no_stats,
+            None,
+            "qwen3:14b",
+            Some("studio"),
+            Some("omlx"),
+        );
+        assert!(no_stats.get("measured_tps_mean").is_none());
+    }
+
+    #[test]
+    fn measured_label_matches_prior_line_style() {
+        let label = measured_tps_label(45.0, 7);
+        assert!(label.starts_with('~'));
+        assert!(label.contains("(measured"));
+        assert!(label.contains("n=7"));
     }
 }

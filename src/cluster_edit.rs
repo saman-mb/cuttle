@@ -23,6 +23,9 @@ pub struct Change {
     pub path: PathBuf,
     pub summary: String,
     pub backup: Option<PathBuf>,
+    /// Set by `add_model` when a placement's `model_file` lives on a remote
+    /// host and its existence could not be verified locally. The CLI prints it.
+    pub model_file_note: Option<String>,
 }
 
 /// Serialise edits to one cluster file. Two concurrent invocations would
@@ -192,6 +195,7 @@ fn commit_with_preflight(
         path: path.to_path_buf(),
         summary,
         backup,
+        model_file_note: None,
     })
 }
 
@@ -205,6 +209,39 @@ fn is_embedding(raw: &Value, name: &str) -> bool {
         .and_then(|m| m.get("embedding"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+}
+
+/// Mirror of model_get's locality decision: a host counts as local when any of
+/// its backends points at a loopback or host-gateway URL. Used to decide
+/// whether a placement's `model_file` can be checked on this machine.
+fn host_is_local(raw: &Value, host: &str) -> bool {
+    let Some(hmap) = raw
+        .get("hosts")
+        .and_then(|h| h.get(host))
+        .and_then(|v| v.as_mapping())
+    else {
+        return true;
+    };
+    let Some(backends) = hmap
+        .get(Value::from("backend"))
+        .and_then(|v| v.as_mapping())
+    else {
+        return true;
+    };
+    for bv in backends.values() {
+        let Some(bm) = bv.as_mapping() else { continue };
+        for key in ["control_url", "gateway_url"] {
+            if let Some(u) = bm.get(Value::from(key)).and_then(|v| v.as_str()) {
+                if u.contains("127.0.0.1")
+                    || u.contains("localhost")
+                    || u.contains("host.docker.internal")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn host_backend_exists(raw: &Value, host: &str, backend: &str) -> bool {
@@ -347,16 +384,42 @@ pub fn add_model(
         ));
     }
     let exists = model_exists(&raw, name);
+
+    // model_file acceptance: local hosts must have the file on disk; remote
+    // hosts get a note the CLI prints (existence is not verifiable from here).
+    let mut model_file_note = None;
+    if let Some(file) = model_file {
+        if host_is_local(&raw, host) {
+            if !Path::new(file).exists() {
+                return Err(anyhow!(
+                    "model {name}: model_file '{file}' does not exist on local host '{host}'"
+                ));
+            }
+        } else {
+            model_file_note = Some(format!(
+                "model {name}: model_file '{file}' is on remote host '{host}' \
+                 — existence not verified remotely"
+            ));
+        }
+    }
+
     let root = raw
         .as_mapping_mut()
         .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
     let models = map_entry(root, "models")?;
     let model = map_entry(models, name)?;
 
+    // An existing model's memory_gb is model-level truth: a re-add only records
+    // memory on the placement being added, never clobbering the model-level value.
+    let mut placement_memory_gb = None;
     if let Some(mem) = memory_gb {
-        model.insert(Value::from("memory_gb"), Value::from(mem));
+        if exists {
+            placement_memory_gb = Some(mem);
+        } else {
+            model.insert(Value::from("memory_gb"), Value::from(mem));
+        }
     } else if !exists {
-        return Err(anyhow!("memory_gb is required for a new model"));
+        return Err(anyhow!("model {name}: memory_gb is required for a new model"));
     }
     if embedding {
         model.insert(Value::from("embedding"), Value::Bool(true));
@@ -375,7 +438,8 @@ pub fn add_model(
             .unwrap_or(false);
         if !has_file {
             return Err(anyhow!(
-                "llama_swap needs --model-file (the GGUF path on {host})"
+                "model {name}: placement on {host}/{backend} needs model_file — \
+                 pass --model-file (the GGUF path on {host})"
             ));
         }
     }
@@ -391,6 +455,9 @@ pub fn add_model(
     if let Some(existing) = existing {
         if let Some(map) = existing.as_mapping_mut() {
             map.insert(Value::from("model_id"), Value::from(model_id));
+            if let Some(mem) = placement_memory_gb {
+                map.insert(Value::from("memory_gb"), Value::from(mem));
+            }
             if let Some(ctx) = context {
                 map.insert(Value::from("context"), Value::from(ctx));
             }
@@ -403,6 +470,9 @@ pub fn add_model(
         placement.insert(Value::from("host"), Value::from(host));
         placement.insert(Value::from("backend"), Value::from(backend));
         placement.insert(Value::from("model_id"), Value::from(model_id));
+        if let Some(mem) = placement_memory_gb {
+            placement.insert(Value::from("memory_gb"), Value::from(mem));
+        }
         if let Some(ctx) = context {
             placement.insert(Value::from("context"), Value::from(ctx));
         }
@@ -412,11 +482,13 @@ pub fn add_model(
         placements.push(Value::Mapping(placement));
     }
 
-    commit(
+    let mut change = commit(
         path,
         raw,
         format!("model {name} → {host}/{backend}:{model_id}"),
-    )
+    )?;
+    change.model_file_note = model_file_note;
+    Ok(change)
 }
 
 fn prune_model_from_lists(map: &mut Mapping, name: &str) {
