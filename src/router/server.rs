@@ -360,7 +360,15 @@ pub struct RouterService {
     /// Issue #40: sticky tier store (24h TTL, LRU-bounded). Cleared on reload
     /// when the tier/criteria hash changes.
     pub sticky: StickyTiers,
+    /// Issue #26: last quota-event write per (model, status), epoch seconds.
+    /// A burst of the same cloud 402/429 must not spam the events file; the
+    /// controller sweep counts two 429s in its window anyway.
+    quota_last_written: Mutex<HashMap<(String, u16), f64>>,
 }
+
+/// Issue #26: throttle window for quota-event emission — at most one JSONL
+/// line per (model, status) per this many seconds.
+const QUOTA_EVENT_THROTTLE_SECS: f64 = 60.0;
 
 impl RouterService {
     pub fn new(config: Value, litellm_url: impl Into<String>, port: u16) -> Self {
@@ -437,6 +445,7 @@ impl RouterService {
             ),
             decision_log_path: log_path,
             telemetry,
+            quota_last_written: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1323,6 +1332,64 @@ impl RouterService {
         {
             let _ = writeln!(fh, "{entry}");
         }
+    }
+
+    /// Issue #26: append one quota event (cloud 402/429) to the run-dir
+    /// quota-events JSONL that the controller's `cloud_budget` sweep tails
+    /// (`cloud_budget::default_quota_events_path`, `CUTTLE_RUN_DIR`-aware).
+    /// Strictly best-effort like `log_forward_failure`: every failure is
+    /// ignored so the record can never delay or replace the response.
+    /// Throttled to one line per (model, status) per
+    /// [`QUOTA_EVENT_THROTTLE_SECS`]; the cloud-model check happens before
+    /// this is called, so only cloud quota trouble ever reaches the file.
+    pub fn log_quota_event(&self, model: &str, provider: &str, status: u16) {
+        if status != 402 && status != 429 {
+            return;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        {
+            let mut guard = self.quota_last_written.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&(model.to_string(), status))
+                .is_some_and(|last| ts - last < QUOTA_EVENT_THROTTLE_SECS)
+            {
+                return;
+            }
+            guard.insert((model.to_string(), status), ts);
+        }
+        let entry = json!({
+            "ts": ts,
+            "model": model,
+            "provider": provider,
+            "status": status,
+        });
+        let path = crate::cloud_budget::default_quota_events_path();
+        if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(fh, "{entry}");
+        }
+    }
+
+    /// Issue #26: quota-event classification for an upstream response.
+    /// Only models the router config declares cloud (`RouterConfig::
+    /// cloud_models`, from `models.<name>.cloud: true`) produce events; the
+    /// `@host` pin on a requested model is stripped before the check, and
+    /// the node from `model_nodes` is recorded as the provider.
+    pub async fn note_upstream_quota(&self, requested_model: &str, status: u16) {
+        let model = requested_model
+            .split('@')
+            .next()
+            .filter(|m| !m.is_empty())
+            .unwrap_or(requested_model);
+        let cfg = self.config.read().await;
+        if !cfg.cloud_models.contains(model) {
+            return;
+        }
+        let provider = cfg.node_for(model);
+        drop(cfg);
+        self.log_quota_event(model, &provider, status);
     }
 
     /// Test/CLI convenience: log with a ClassifyHit's tier+reason.
@@ -2318,6 +2385,17 @@ async fn stream_upstream_response(
         }
     };
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Issue #26: a cloud 402 is quota trouble on every response path; record
+    // it before any body handling. The 429 case is classified below, after
+    // the litellm slot-exhaustion check (a wedged gateway is not a quota
+    // death).
+    if status == StatusCode::PAYMENT_REQUIRED {
+        if let Some(fwd) = &fwd {
+            fwd.router
+                .note_upstream_quota(fwd.requested_model, status.as_u16())
+                .await;
+        }
+    }
     let is_sse = upstream
         .headers()
         .get("content-type")
@@ -2350,6 +2428,12 @@ async fn stream_upstream_response(
                     .telemetry
                     .record_slot_exhausted(&watch.model, &watch.node);
             }
+        } else if let Some(fwd) = &fwd {
+            // Issue #26: a 429 without the slot-exhaustion marker is a real
+            // upstream rate limit — a quota event for cloud models only.
+            fwd.router
+                .note_upstream_quota(fwd.requested_model, status.as_u16())
+                .await;
         }
         let mut resp = Response::new(Body::from(buf));
         *resp.status_mut() = status;
@@ -3473,5 +3557,150 @@ mod issue39_tests {
         assert_eq!(entry["phase"], "upstream_connect");
         assert!(entry["error"].as_str().is_some_and(|e| !e.is_empty()));
         assert!(entry["ts"].as_f64().is_some());
+    }
+}
+
+#[cfg(test)]
+mod issue26_tests {
+    //! Issue #26: the router emits quota events (cloud 402/429) as JSONL to
+    //! the run-dir quota-events file the controller's cloud_budget sweep
+    //! tails. Local engines never produce quota events, and a burst of the
+    //! same (model, status) is throttled to one line per 60 s.
+    use super::*;
+    use axum::{routing::post, Router};
+    use std::path::Path;
+
+    /// Serializes tests that mutate CUTTLE_RUN_DIR (process-global env).
+    static RUN_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Mock upstream that answers every chat completion with `status`.
+    async fn mock_status_upstream(status: u16) -> String {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                let mut resp = Response::new(Body::from(
+                    json!({ "error": { "message": "mock upstream" } }).to_string(),
+                ));
+                *resp.status_mut() =
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                resp
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn cloud_service(upstream: &str) -> RouterService {
+        RouterService::new(
+            json!({
+                "controller_url": "http://127.0.0.1:1",
+                "tier_order": ["normal"],
+                "tiers": {"normal": ["cloudy"]},
+                "criteria": {"normal": "routine coding"},
+                "default_tier": "normal",
+                "cloud_models": ["cloudy"],
+                "model_nodes": {"cloudy": "provider-x"},
+            }),
+            upstream,
+            0,
+        )
+    }
+
+    fn quota_lines(run_dir: &Path) -> Vec<Value> {
+        let path = run_dir.join("quota-events.jsonl");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_402_writes_one_quota_line_under_the_run_dir() {
+        let _guard = RUN_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("CUTTLE_RUN_DIR", dir.path());
+        drop(_guard);
+        let url = mock_status_upstream(402).await;
+        let service = cloud_service(&url);
+        let body = json!({"model": "cloudy", "messages": []});
+        let resp = forward_upstream(
+            "/v1/chat/completions",
+            &HeaderMap::new(),
+            &body,
+            &service,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // (d) The file lands under the CUTTLE_RUN_DIR the test set.
+        let events = quota_lines(dir.path());
+        assert_eq!(events.len(), 1, "exactly one quota line expected");
+        assert_eq!(events[0]["model"], "cloudy");
+        assert_eq!(events[0]["provider"], "provider-x");
+        assert_eq!(events[0]["status"], 402);
+        assert!(events[0]["ts"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn second_402_within_throttle_window_writes_nothing() {
+        let _guard = RUN_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("CUTTLE_RUN_DIR", dir.path());
+        drop(_guard);
+        let url = mock_status_upstream(402).await;
+        let service = cloud_service(&url);
+        let body = json!({"model": "cloudy", "messages": []});
+        for _ in 0..3 {
+            let _ = forward_upstream(
+                "/v1/chat/completions",
+                &HeaderMap::new(),
+                &body,
+                &service,
+                None,
+                None,
+                None,
+            )
+            .await;
+        }
+        // One line for the burst; the throttle drops the rest.
+        assert_eq!(quota_lines(dir.path()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn local_429_is_not_a_quota_event() {
+        let _guard = RUN_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("CUTTLE_RUN_DIR", dir.path());
+        drop(_guard);
+        let url = mock_status_upstream(429).await;
+        let service = cloud_service(&url);
+        // "localm" is absent from cloud_models: a local engine, not a quota
+        // event, even on 429.
+        let body = json!({"model": "localm", "messages": []});
+        let resp = forward_upstream(
+            "/v1/chat/completions",
+            &HeaderMap::new(),
+            &body,
+            &service,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            quota_lines(dir.path()).is_empty(),
+            "local 429 must never reach the quota-events file"
+        );
     }
 }

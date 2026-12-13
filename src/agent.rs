@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::daemon::{port_in_use, shutdown_signal};
+use crate::errors::CuttleError;
 use crate::probe::{
     detect_backends_excluding, detect_chip, detect_memory_gb, detect_models, detect_os,
 };
@@ -198,15 +199,31 @@ pub fn load_node_enrollment() -> Option<NodeEnrollment> {
     serde_json::from_str(&text).ok()
 }
 
-pub fn save_node_enrollment(enrollment: &NodeEnrollment) -> Result<()> {
+pub fn save_node_enrollment(enrollment: &NodeEnrollment) -> Result<(), CuttleError> {
     let p = node_state_path();
     if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|e| enrollment_write_failed(&p, e))?;
         set_mode(parent, 0o700);
     }
-    fs::write(&p, serde_json::to_string_pretty(enrollment)?)?;
+    let text =
+        serde_json::to_string_pretty(enrollment).map_err(|e| enrollment_write_failed(&p, e))?;
+    fs::write(&p, text).map_err(|e| enrollment_write_failed(&p, e))?;
     set_mode(&p, 0o600);
     Ok(())
+}
+
+/// Enrollment state write failed during `cuttle join` / agent service install.
+/// The coordinator already accepted the join, so this surfaces as `join_failed`
+/// with the path that could not be written.
+fn enrollment_write_failed(path: &Path, cause: impl std::fmt::Display) -> CuttleError {
+    CuttleError::new(
+        "join_failed",
+        format!(
+            "enrollment state could not be written to {}: {cause}",
+            path.display()
+        ),
+        "check that ~/.cuttle is writable, then rerun `cuttle join`",
+    )
 }
 
 pub fn load_slice() -> Value {
@@ -564,7 +581,7 @@ pub async fn join_with_agent_token(
     name: &str,
     port: u16,
     agent_token: Option<&str>,
-) -> Result<(u16, Value, String)> {
+) -> Result<(u16, Value, String), CuttleError> {
     let advertise = advertise_url_for_coordinator(coordinator_url, port);
     let fp = default_fingerprint_excluding(&[port]).await;
     let mut body = json!({
@@ -582,19 +599,33 @@ pub async fn join_with_agent_token(
     if let Some(at) = agent_token {
         body["agent_token"] = json!(at);
     }
+    let trimmed_coord = coordinator_url.trim_end_matches('/');
+    let url = format!("{trimmed_coord}/node/join");
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(20))
-        .build()?;
-    let trimmed_coord = coordinator_url.trim_end_matches('/');
-    let url = format!("{trimmed_coord}/node/join");
-    let resp = client.post(url).json(&body).send().await?;
+        .build()
+        .map_err(|e| coordinator_unreachable(&url, e))?;
+    let resp = client.post(&url).json(&body).send().await.map_err(|e| {
+        coordinator_unreachable(&url, e)
+    })?;
     let status = resp.status().as_u16();
     let payload = resp
         .json::<Value>()
         .await
         .unwrap_or_else(|_| json!({ "error": "invalid coordinator response" }));
     Ok((status, payload, advertise))
+}
+
+/// Transport failure talking to the coordinator during join — wrong URL,
+/// controller down, or firewall. Kept pure (cause as `Display`) so the
+/// mapping is testable without a network.
+fn coordinator_unreachable(target: &str, cause: impl std::fmt::Display) -> CuttleError {
+    CuttleError::new(
+        "controller_unreachable",
+        format!("could not reach coordinator at {target}: {cause}"),
+        "check the coordinator URL and that the controller is running, then rerun `cuttle join`",
+    )
 }
 
 pub async fn join(
@@ -908,12 +939,42 @@ pub fn agent_service_status(check_supervisor: bool) -> AgentServiceStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::advertise_url_from;
+    use super::{advertise_url_from, coordinator_unreachable, enrollment_write_failed};
 
     #[test]
     fn advertise_prefers_a_routable_ip_and_falls_back_to_loopback() {
         let lan: std::net::IpAddr = "10.0.0.50".parse().unwrap();
         assert_eq!(advertise_url_from(Some(lan), 8100), "http://10.0.0.50:8100");
         assert_eq!(advertise_url_from(None, 8100), "http://127.0.0.1:8100");
+    }
+
+    #[test]
+    fn transport_failure_maps_to_controller_unreachable_with_a_fix() {
+        let cause = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
+        let err = coordinator_unreachable("http://10.0.0.9:8110/node/join", &cause);
+        assert_eq!(err.kind, "controller_unreachable");
+        assert!(
+            err.cause
+                .contains("http://10.0.0.9:8110/node/join")
+                && err.cause.contains("connection refused"),
+            "{}",
+            err.cause
+        );
+        let text = err.render_human();
+        assert!(text.starts_with("controller_unreachable:"), "{text}");
+        assert!(text.contains("\nfix: "), "{text}");
+    }
+
+    #[test]
+    fn enrollment_write_failure_maps_to_join_failed_naming_the_path() {
+        let cause = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        );
+        let err = enrollment_write_failed(std::path::Path::new("/home/u/.cuttle/agent/node.json"), &cause);
+        assert_eq!(err.kind, "join_failed");
+        assert!(err.cause.contains("node.json"), "{}", err.cause);
+        assert!(err.cause.contains("permission denied"), "{}", err.cause);
+        assert!(err.fix.is_some());
     }
 }

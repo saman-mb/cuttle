@@ -219,7 +219,12 @@ pub enum Commands {
         out: Option<PathBuf>,
     },
     /// Check gateway and backend health
-    Doctor { site: Option<PathBuf> },
+    Doctor {
+        site: Option<PathBuf>,
+        /// Machine-readable JSON output ({all_ok, rows}) for agents and scripts
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagnose why a cluster peer or port is unreachable in plain language
     Netcheck {
         /// Target host, IP, host:port, or URL (omit to check configured cluster hosts or enrolled coordinator)
@@ -1335,7 +1340,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
             }
         }
-        Commands::Doctor { site } => {
+        Commands::Doctor { site, json } => {
             let site = match site_or_default(site) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1351,7 +1356,11 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
             };
             let (rows, ok) = run_doctor(&s).await;
-            print_report(&rows);
+            if json {
+                println!("{}", crate::doctor::format_rows_json(&rows, ok));
+            } else {
+                print_report(&rows);
+            }
             if ok { 0 } else { 1 }
         }
         Commands::Netcheck {

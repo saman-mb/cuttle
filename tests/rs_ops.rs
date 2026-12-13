@@ -1,5 +1,5 @@
 use axum::{http::StatusCode, routing::get, Router};
-use cuttle::doctor::run_doctor;
+use cuttle::doctor::{format_report, format_rows_json, run_doctor, DoctorRow};
 use cuttle::engines::{
     install_llama_cpp_from_release, pick_asset, EngineFetchError, Release, ReleaseAsset,
 };
@@ -180,6 +180,117 @@ routing:
     let sup = rows.iter().find(|r| r.name == "studio/llama_cpp").unwrap();
     assert!(sup.ok);
     assert!(sup.detail.contains("supervised"));
+}
+
+fn row(name: &str, ok: bool, detail: &str) -> DoctorRow {
+    DoctorRow {
+        name: name.into(),
+        ok,
+        detail: detail.into(),
+        fix: None,
+        consequence: None,
+    }
+}
+
+#[test]
+fn doctor_json_schema_omits_absent_fields_and_keeps_present_ones() {
+    // Issue #86: stable JSON schema — name/ok/detail always, fix/consequence
+    // only when populated (serde skip-if-none).
+    let plain = row("gateway :4000", false, "connection refused");
+    let v: Value = serde_json::from_str(&format_rows_json(&[plain], false)).unwrap();
+    assert_eq!(v["all_ok"], json!(false));
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    let r = &v["rows"][0];
+    assert_eq!(r["name"], json!("gateway :4000"));
+    assert_eq!(r["ok"], json!(false));
+    assert_eq!(r["detail"], json!("connection refused"));
+    assert!(r.get("fix").is_none(), "{r}");
+    assert!(r.get("consequence").is_none(), "{r}");
+
+    let fixed = DoctorRow {
+        fix: Some("`cuttle up` adopts it".into()),
+        consequence: Some("the daemon cannot track it".into()),
+        ..row("cuttle-router untracked", false, "pid 7 holds port 4000")
+    };
+    let v: Value = serde_json::from_str(&format_rows_json(&[fixed], false)).unwrap();
+    assert_eq!(v["all_ok"], json!(false));
+    let r = &v["rows"][0];
+    assert_eq!(r["fix"], json!("`cuttle up` adopts it"));
+    assert_eq!(r["consequence"], json!("the daemon cannot track it"));
+    assert_eq!(r["detail"], json!("pid 7 holds port 4000"));
+}
+
+#[tokio::test]
+async fn doctor_json_rows_carry_name_ok_detail_for_every_row() {
+    let dir = TempDir::new().unwrap();
+    let cluster = dir.path().join("cluster.yaml");
+    std::fs::write(
+        &cluster,
+        r#"
+version: 2
+gateway:
+  port: 1
+hosts:
+  studio:
+    os: macos
+    memory_gb: 256
+    backend:
+      llama_cpp:
+        kind: supervised
+        gateway_url: http://127.0.0.1:1/v1
+        command: llama-server --model {model_id} --port {port}
+        port: 1
+models:
+  m:
+    memory_gb: 4
+    placements: [{host: studio, backend: llama_cpp, model_id: m}]
+routing:
+  tiers: {normal: [m]}
+"#,
+    )
+    .unwrap();
+    let site = load_and_validate(&cluster).unwrap();
+    let (rows, all_ok) = run_doctor(&site).await;
+    let v: Value = serde_json::from_str(&format_rows_json(&rows, all_ok)).unwrap();
+    assert_eq!(v["all_ok"], json!(all_ok));
+    let arr = v["rows"].as_array().expect("rows array");
+    assert_eq!(arr.len(), rows.len());
+    assert!(arr.iter().any(|r| r["name"] == json!("studio/llama_cpp")));
+    for r in arr {
+        for field in ["name", "ok", "detail"] {
+            assert!(r.get(field).is_some(), "missing {field} in {r}");
+        }
+        assert!(
+            r.get("fix").is_none() || r["fix"].is_string(),
+            "fix must be a string when present: {r}"
+        );
+    }
+}
+
+#[test]
+fn doctor_text_rows_without_fix_render_byte_compatibly() {
+    // Issue #86: text format unchanged where fix is absent — `OK/FAIL name detail`.
+    let text = format_report(&[
+        row("gateway :4000", true, "HTTP 200 (12 bytes)"),
+        row("studio/llama_cpp", true, "supervised, starts on demand"),
+    ]);
+    assert_eq!(
+        text,
+        "OK   gateway :4000      HTTP 200 (12 bytes)\n\
+         OK   studio/llama_cpp   supervised, starts on demand\n"
+    );
+}
+
+#[test]
+fn doctor_text_row_with_fix_appends_fix_line_only_when_present() {
+    let text = format_report(&[DoctorRow {
+        fix: Some("`cuttle up` adopts it".into()),
+        ..row("cuttle-router untracked", false, "pid 7 holds port 4000")
+    }]);
+    assert_eq!(
+        text,
+        "FAIL cuttle-router untracked   pid 7 holds port 4000\n  fix: `cuttle up` adopts it\n"
+    );
 }
 
 #[test]

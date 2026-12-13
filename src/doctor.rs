@@ -4,11 +4,32 @@ use std::time::Duration;
 
 use crate::schema::{MasterKeySource, ResolvedMasterKey, Site};
 
-#[derive(Debug, Clone)]
+/// One doctor check result. `fix` (remedy) and `consequence` (what breaks)
+/// are optional: absent is honest when no remedy or consequence is known.
+/// Serialize skips them when None, so the JSON schema only carries the
+/// fields a row actually has (issue #86).
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DoctorRow {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consequence: Option<String>,
+}
+
+impl DoctorRow {
+    /// Row with no remedy and no consequence — the common case.
+    pub fn new(name: impl Into<String>, ok: bool, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ok,
+            detail: detail.into(),
+            fix: None,
+            consequence: None,
+        }
+    }
 }
 
 async fn check_status(
@@ -38,10 +59,12 @@ async fn check_status(
 /// failure: an ok row naming the two better sources (issue #22).
 fn master_key_row(resolved: Option<&ResolvedMasterKey>) -> Option<DoctorRow> {
     let resolved = resolved?;
-    (resolved.source == MasterKeySource::ClusterYaml).then(|| DoctorRow {
-        name: "master key source".into(),
-        ok: true,
-        detail: "gateway key still in cluster.yaml; prefer CUTTLE_MASTER_KEY env or ~/.cuttle/master.key (`cuttle key rotate`)".into(),
+    (resolved.source == MasterKeySource::ClusterYaml).then(|| {
+        DoctorRow::new(
+            "master key source",
+            true,
+            "gateway key still in cluster.yaml; prefer CUTTLE_MASTER_KEY env or ~/.cuttle/master.key (`cuttle key rotate`)",
+        )
     })
 }
 
@@ -86,11 +109,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
             break;
         }
     }
-    rows.push(DoctorRow {
-        name: format!("gateway :{port}"),
-        ok,
-        detail,
-    });
+    rows.push(DoctorRow::new(format!("gateway :{port}"), ok, detail));
 
     if let Some(hosts) = site.hosts_map() {
         for (h_key, h_val) in hosts {
@@ -131,18 +150,14 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                 let is_sup = params.get(YamlValue::from("kind")).and_then(|v| v.as_str())
                     == Some("supervised");
                 if !b_ok && is_sup {
-                    rows.push(DoctorRow {
-                        name: format!("{host}/{backend}"),
-                        ok: true,
-                        detail: "supervised, starts on demand".to_string(),
-                    });
+                    rows.push(DoctorRow::new(
+                        format!("{host}/{backend}"),
+                        true,
+                        "supervised, starts on demand",
+                    ));
                     continue;
                 }
-                rows.push(DoctorRow {
-                    name: format!("{host}/{backend}"),
-                    ok: b_ok,
-                    detail: b_detail,
-                });
+                rows.push(DoctorRow::new(format!("{host}/{backend}"), b_ok, b_detail));
                 if b_ok && supports_context_check(backend) {
                     rows.extend(served_context_rows(&client, site, host, backend, url).await);
                 }
@@ -152,11 +167,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
 
     rows.extend(local_only_rows(site, &client).await);
     for c in crate::cache_guard::enforce_engine_cache_caps(site, false).await {
-        rows.push(DoctorRow {
-            name: c.name,
-            ok: c.ok,
-            detail: c.detail,
-        });
+        rows.push(DoctorRow::new(c.name, c.ok, c.detail));
     }
     rows.extend(fit_guard_and_audit_rows(site));
     rows.extend(untracked_child_rows(site));
@@ -174,11 +185,11 @@ fn fit_guard_and_audit_rows(site: &Site) -> Vec<DoctorRow> {
     let hosts = crate::fit::cluster_hosts_from_site(site);
     for host in &hosts {
         let bw = crate::fit::resolve_host_bandwidth(host);
-        out.push(DoctorRow {
-            name: format!("{} bandwidth", host.name),
-            ok: bw.verified && !bw.is_fallback,
-            detail: bw.summary(),
-        });
+        out.push(DoctorRow::new(
+            format!("{} bandwidth", host.name),
+            bw.verified && !bw.is_fallback,
+            bw.summary(),
+        ));
     }
 
     if !hosts.is_empty() {
@@ -192,49 +203,41 @@ fn fit_guard_and_audit_rows(site: &Site) -> Vec<DoctorRow> {
             } else {
                 preflight.warnings.join("; ")
             };
-            out.push(DoctorRow {
-                name: "preflight memory/KV".to_string(),
-                ok: true,
-                detail,
-            });
+            out.push(DoctorRow::new("preflight memory/KV", true, detail));
         } else {
             for err in &preflight.errors {
-                out.push(DoctorRow {
-                    name: "preflight memory/KV".to_string(),
-                    ok: false,
-                    detail: err.clone(),
-                });
+                out.push(DoctorRow::new("preflight memory/KV", false, err.clone()));
             }
         }
         for sb in &preflight.standby_budgets {
             if sb.ok {
-                out.push(DoctorRow {
-                    name: format!("{} warm-standby", sb.host),
-                    ok: true,
-                    detail: sb.reason.clone(),
-                });
+                out.push(DoctorRow::new(
+                    format!("{} warm-standby", sb.host),
+                    true,
+                    sb.reason.clone(),
+                ));
             }
         }
 
         let audit = crate::fit::audit_fleet(site);
         for skip in &audit.skipped_hosts {
             if skip.is_fallback_bandwidth {
-                out.push(DoctorRow {
-                    name: format!("{} fleet audit", skip.host),
-                    ok: true,
-                    detail: format!("skipped (fallback bandwidth): {}", skip.reason),
-                });
+                out.push(DoctorRow::new(
+                    format!("{} fleet audit", skip.host),
+                    true,
+                    format!("skipped (fallback bandwidth): {}", skip.reason),
+                ));
             }
         }
         for s in &audit.suggestions {
-            out.push(DoctorRow {
-                name: format!("{}/{} upgrade", s.host, s.current_model),
-                ok: true,
-                detail: format!(
+            out.push(DoctorRow::new(
+                format!("{}/{} upgrade", s.host, s.current_model),
+                true,
+                format!(
                     "consider {} ({}) — {}",
                     s.candidate_name, s.candidate_params, s.reason
                 ),
-            });
+            ));
         }
     }
 
@@ -270,15 +273,15 @@ async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow
                 .collect()
         })
         .unwrap_or_default();
-    out.push(DoctorRow {
-        name: "local-only models".to_string(),
-        ok: true,
-        detail: if cloud.is_empty() {
+    out.push(DoctorRow::new(
+        "local-only models",
+        true,
+        if cloud.is_empty() {
             "no cloud models configured".to_string()
         } else {
             format!("{} excluded at render", cloud.join(", "))
         },
-    });
+    ));
 
     let rendered = site
         .path
@@ -306,30 +309,30 @@ async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow
                             .collect()
                     })
                     .unwrap_or_default();
-                out.push(DoctorRow {
-                    name: "local-only rendered".to_string(),
-                    ok: offenders.is_empty(),
-                    detail: if offenders.is_empty() {
+                out.push(DoctorRow::new(
+                    "local-only rendered",
+                    offenders.is_empty(),
+                    if offenders.is_empty() {
                         "no cloud endpoints in rendered config".to_string()
                     } else {
                         format!("off-box api_base: {}", offenders.join(", "))
                     },
-                });
+                ));
             }
-            Err(e) => out.push(DoctorRow {
-                name: "local-only rendered".to_string(),
-                ok: false,
-                detail: format!("cannot parse {}: {e}", rendered.display()),
-            }),
+            Err(e) => out.push(DoctorRow::new(
+                "local-only rendered",
+                false,
+                format!("cannot parse {}: {e}", rendered.display()),
+            )),
         },
-        Err(_) => out.push(DoctorRow {
-            name: "local-only rendered".to_string(),
-            ok: false,
-            detail: format!(
+        Err(_) => out.push(DoctorRow::new(
+            "local-only rendered",
+            false,
+            format!(
                 "{} missing — run `cuttle apply` to render",
                 rendered.display()
             ),
-        }),
+        )),
     }
 
     let decisioning = site
@@ -338,15 +341,15 @@ async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow
         .and_then(|d| d.get(YamlValue::from("base_url")))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    out.push(DoctorRow {
-        name: "local-only decisioning".to_string(),
-        ok: true,
-        detail: if decisioning.is_empty() || crate::render::host_is_local(decisioning) {
-            "local".to_string()
+    out.push(DoctorRow::new(
+        "local-only decisioning",
+        true,
+        if decisioning.is_empty() || crate::render::host_is_local(decisioning) {
+            "local"
         } else {
-            "off-box — the router degrades to the heuristic".to_string()
+            "off-box — the router degrades to the heuristic"
         },
-    });
+    ));
 
     let _ = client;
     out
@@ -436,30 +439,31 @@ fn entry_matches_model(entry: &serde_json::Value, model_id: &str) -> bool {
 fn context_row(host: &str, model_id: &str, declared: u64, observed: Option<u64>, loaded: bool) -> DoctorRow {
     let name = format!("{host}/{model_id} context");
     if !loaded {
-        return DoctorRow {
+        return DoctorRow::new(
             name,
-            ok: true,
-            detail: format!("not loaded; nothing to verify (declared {declared})"),
-        };
+            true,
+            format!("not loaded; nothing to verify (declared {declared})"),
+        );
     }
     match observed {
         Some(obs) if obs < declared => DoctorRow {
-            name,
-            ok: false,
-            detail: format!(
-                "engine serves {obs} tokens but cluster.yaml declares {declared}; long prompts will be rejected"
-            ),
+            consequence: Some("long prompts will be rejected".into()),
+            ..DoctorRow::new(
+                name,
+                false,
+                format!("engine serves {obs} tokens but cluster.yaml declares {declared}"),
+            )
         },
-        Some(obs) => DoctorRow {
+        Some(obs) => DoctorRow::new(
             name,
-            ok: true,
-            detail: format!("engine serves {obs} tokens (declared {declared})"),
-        },
-        None => DoctorRow {
+            true,
+            format!("engine serves {obs} tokens (declared {declared})"),
+        ),
+        None => DoctorRow::new(
             name,
-            ok: false,
-            detail: format!("engine reports no context figure; declared {declared} — cannot verify"),
-        },
+            false,
+            format!("engine reports no context figure; declared {declared} — cannot verify"),
+        ),
     }
 }
 
@@ -571,11 +575,35 @@ async fn served_context_rows(
     out
 }
 
-pub fn print_report(rows: &[DoctorRow]) {    let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0) + 2;
+/// Human report: `OK/FAIL name detail` per row, plus a `  fix: <...>` line
+/// only when the row carries a remedy. Rows without fix render byte-compatibly
+/// with the pre-#86 format.
+pub fn format_report(rows: &[DoctorRow]) -> String {
+    let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0) + 2;
+    let mut out = String::new();
     for r in rows {
         let mark = if r.ok { "OK" } else { "FAIL" };
-        println!("{mark:<4} {:<width$} {}", r.name, r.detail);
+        out.push_str(&format!("{mark:<4} {:<width$} {}\n", r.name, r.detail));
+        if let Some(fix) = &r.fix {
+            out.push_str(&format!("  fix: {fix}\n"));
+        }
     }
+    out
+}
+
+pub fn print_report(rows: &[DoctorRow]) {
+    print!("{}", format_report(rows));
+}
+
+/// Issue #86: stable JSON schema for `cuttle doctor --json` — a top-level
+/// `{all_ok, rows}` wrapper; each row carries name/ok/detail plus fix and
+/// consequence only when present (serde skip-if-none).
+pub fn format_rows_json(rows: &[DoctorRow], all_ok: bool) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "all_ok": all_ok,
+        "rows": rows,
+    }))
+    .unwrap_or_else(|_| "{\"all_ok\": false, \"rows\": []}".into())
 }
 
 /// Issue #36: a supervised child's port held by a process the daemon does not
@@ -597,11 +625,12 @@ fn untracked_child_rows(site: &Site) -> Vec<DoctorRow> {
     {
         if !crate::proc::owned("cuttle-router") {
             out.push(DoctorRow {
-                name: "cuttle-router untracked".to_string(),
-                ok: false,
-                detail: format!(
-                    "pid {pid} holds gateway port {gw} but the daemon does not track it; `cuttle up` adopts it or `cuttle down` stops it"
-                ),
+                fix: Some("`cuttle up` adopts it or `cuttle down` stops it".into()),
+                ..DoctorRow::new(
+                    "cuttle-router untracked",
+                    false,
+                    format!("pid {pid} holds gateway port {gw} but the daemon does not track it"),
+                )
             });
         }
     }
@@ -616,12 +645,15 @@ fn untracked_child_rows(site: &Site) -> Vec<DoctorRow> {
             .or_else(|| crate::daemon::port_in_use(child.port).then(std::process::id))
         {
             out.push(DoctorRow {
-                name: format!("{} untracked", child.name),
-                ok: false,
-                detail: format!(
-                    "pid {pid} holds port {} but the daemon does not track it; `cuttle up` adopts it or `cuttle down` stops it",
-                    child.port
-                ),
+                fix: Some("`cuttle up` adopts it or `cuttle down` stops it".into()),
+                ..DoctorRow::new(
+                    format!("{} untracked", child.name),
+                    false,
+                    format!(
+                        "pid {pid} holds port {} but the daemon does not track it",
+                        child.port
+                    ),
+                )
             });
         }
     }
@@ -665,11 +697,13 @@ fn autostart_rows(site: &Site, installed: &dyn Fn(&str) -> bool) -> Vec<DoctorRo
                 continue;
             }
             out.push(DoctorRow {
-                name: format!("{host}/{backend} autostart"),
-                ok: false,
-                detail: format!(
-                    "{backend} has no login autostart; it will not survive a reboot. Install a login item or LaunchAgent for it."
-                ),
+                fix: Some("Install a login item or LaunchAgent for it.".into()),
+                consequence: Some("it will not survive a reboot".into()),
+                ..DoctorRow::new(
+                    format!("{host}/{backend} autostart"),
+                    false,
+                    format!("{backend} has no login autostart"),
+                )
             });
         }
     }
@@ -804,7 +838,14 @@ routing:
             .expect("engine without autostart must produce a row");
         assert!(!row.ok);
         assert!(row.detail.contains("omlx"), "{row:?}");
-        assert!(row.detail.contains("reboot"), "{row:?}");
+        assert_eq!(
+            row.consequence.as_deref(),
+            Some("it will not survive a reboot")
+        );
+        assert_eq!(
+            row.fix.as_deref(),
+            Some("Install a login item or LaunchAgent for it.")
+        );
     }
 
     #[test]

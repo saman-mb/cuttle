@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod doctor;
 pub mod engines;
 pub mod engine_autostart;
+pub mod errors;
 pub mod fit;
 pub mod harness;
 pub mod model_get;
