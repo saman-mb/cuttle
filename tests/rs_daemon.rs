@@ -35,8 +35,30 @@ fn child_diag(name: &str) -> String {
                 .unwrap_or_default()
         })
         .unwrap_or_default();
+    let port = pid.and_then(|_| {
+        // Best-effort: derive from the live argv's trailing port token.
+        std::process::Command::new("ps")
+            .args(["-o", "command=", "-p", &pid.unwrap().to_string()])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<u16>().ok())
+                    .next_back()
+            })
+    });
+    let lsof = port
+        .map(|p| {
+            std::process::Command::new("lsof")
+                .args(["-nP", &format!("-iTCP:{p}"), "-sTCP:LISTEN"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     format!(
-        "pid={pid:?} running={} ps=[{ps}] log:\n{}",
+        "pid={pid:?} running={} ps=[{ps}] lsof=[{lsof}] log:\n{}",
         proc::running(name),
         proc::log_tail(name, 2000)
     )
@@ -89,7 +111,9 @@ fn start_adopt_status_stop_children() {
     let b = stub_child("stub-b");
     let d = Daemon::new("/nonexistent", Some(vec![a.clone(), b.clone()]), "rendered");
 
-    let res = d.start_children(15.0);
+    // 60s: python http.server blocks in getfqdn() (reverse DNS in
+    // server_bind, before listen) for >15s on macos CI runners.
+    let res = d.start_children(60.0);
     assert!(
         res.error.is_none(),
         "{:?}\nstub-a: {}\nstub-b: {}",
@@ -101,7 +125,7 @@ fn start_adopt_status_stop_children() {
     assert!(proc::alive("stub-a") && proc::alive("stub-b"));
 
     let pid_before = proc::adopt("stub-a").unwrap().pid;
-    let res2 = d.start_children(15.0);
+    let res2 = d.start_children(60.0);
     assert_eq!(res2.adopted, vec!["stub-a", "stub-b"]);
     assert_eq!(proc::adopt("stub-a").unwrap().pid, pid_before);
 
@@ -129,7 +153,7 @@ fn children_survive_exec_rewrites() {
     );
     c.health_path = "/".into();
     let d = Daemon::new("/nonexistent", Some(vec![c]), "rendered");
-    let res = d.start_children(15.0);
+    let res = d.start_children(60.0);
     assert!(
         res.error.is_none(),
         "{:?}\nstub-shim: {}",
@@ -304,7 +328,7 @@ fn untracked_child_holding_its_port_is_still_stopped_and_restarted() {
     let child = stub_child("stub-orphan");
     let d = Daemon::new("/nonexistent", Some(vec![child.clone()]), "rendered");
 
-    let res = d.start_children(15.0);
+    let res = d.start_children(60.0);
     assert!(
         res.error.is_none(),
         "{:?}\nstub-orphan: {}",
@@ -339,7 +363,7 @@ fn untracked_child_holding_its_port_is_still_stopped_and_restarted() {
     assert!(!port_in_use(child.port), "the port must be released");
 
     // up must recover: restart in place without a port collision error.
-    let res2 = d.start_children(15.0);
+    let res2 = d.start_children(60.0);
     assert!(res2.error.is_none(), "{:?}", res2.error);
     assert_eq!(res2.started, vec!["stub-orphan".to_string()]);
     assert!(proc::owned("stub-orphan"));
@@ -388,7 +412,7 @@ fn start_children_replaces_recycled_pid_instead_of_adopting_a_stranger() {
     .unwrap();
 
     let d = Daemon::new("/nonexistent", Some(vec![child.clone()]), "rendered");
-    let res = d.start_children(15.0);
+    let res = d.start_children(60.0);
     assert!(
         res.error.is_none(),
         "{:?}\nstub-recycled: {}",
