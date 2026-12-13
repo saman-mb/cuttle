@@ -34,6 +34,16 @@ jobs:
       # build of the packaged crate. No registry token required.
       - run: cargo publish --dry-run
 
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Compile gate only: the test suite is unix-only (lsof/proc paths, shell
+      # scripts, POSIX env assumptions), so Windows just verifies `cargo build`.
+      - run: cargo build
+
   publish:
     if: github.event_name == 'workflow_dispatch'
     needs: test

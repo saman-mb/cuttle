@@ -285,6 +285,118 @@ async fn omlx_unload_all_and_fail_closed_busy_and_sweep() {
     assert_eq!(sw["unloaded"][0]["id"], "B");
 }
 
+// Issue #17: pressure-aware preemption. Mock oMLX host with a big idle model
+// and a small model with active streams; `soft_bytes` drives the pressure
+// verdict (None = backend reports no pressure data at all).
+async fn pressure_sweep_env(used_gib: u64, soft_bytes: Option<u64>) -> (Arc<Mutex<MockEngine>>, String) {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [
+                    {"id": "big", "loaded": true, "actual_size": 90 * 1024u64.pow(3)},
+                    {"id": "small", "loaded": true, "actual_size": 10 * 1024u64.pow(3)}
+                ]}),
+            ),
+        );
+        let mut active = json!({
+            "model_memory_used": used_gib * 1024u64.pow(3),
+            "model_memory_max": 200 * 1024u64.pow(3),
+            "total_active_requests": 1,
+            "models": [{"id": "small", "active_requests": 1}]
+        });
+        if let Some(soft) = soft_bytes {
+            active["memory_pressure"] =
+                json!({"soft_bytes": soft, "pressure_level": "warning"});
+        }
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (StatusCode::OK, json!({"active_models": active})),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    (st, base)
+}
+
+fn pressure_sweep_controller(base: &str) -> Controller {
+    let make = |mid: &str, gb: u64| {
+        json!({
+            "memory_gb": gb,
+            "placements": [{"host": "h", "backend": "omlx", "model_id": mid, "control_url": base}]
+        })
+    };
+    Controller::new(json!({
+        "models": {"big-model": make("big", 90), "small-model": make("small", 10)},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }))
+}
+
+#[tokio::test]
+async fn pressure_preempt_unloads_largest_idle_model_and_logs_decision() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    let decisions = dir.path().join("decisions.jsonl");
+    std::env::set_var("CUTTLE_DECISION_LOG", &decisions);
+
+    // 90 GiB used of a 100 GiB soft ceiling: above the 85% preempt ratio.
+    let (st, base) = pressure_sweep_env(90, Some(100 * 1024u64.pow(3))).await;
+    let ctl = pressure_sweep_controller(&base);
+    let res = ctl.sweep(None).await;
+
+    // The big IDLE model is the victim; the active small model is untouched.
+    assert_eq!(st.lock().unwrap().unloads, vec!["big".to_string()], "{res}");
+    assert_eq!(res["unloaded"][0]["id"], "big");
+    assert_eq!(res["unloaded"][0]["reason"], "pressure_preempt");
+    assert_eq!(res["unloaded"][0]["model"], "big-model");
+
+    // One decision-log line: {event, host, model, pressure}.
+    let log = std::fs::read_to_string(&decisions).unwrap();
+    let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(line["event"], "pressure_preempt");
+    assert_eq!(line["host"], "h");
+    assert_eq!(line["model"], "big-model");
+    assert_eq!(line["pressure"], "warning");
+}
+
+#[tokio::test]
+async fn pressure_preempt_silent_below_soft_threshold() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    let decisions = dir.path().join("decisions.jsonl");
+    std::env::set_var("CUTTLE_DECISION_LOG", &decisions);
+
+    // 90 GiB used of a 200 GiB soft ceiling: below the ratio, no action.
+    let (st, base) = pressure_sweep_env(90, Some(200 * 1024u64.pow(3))).await;
+    let ctl = pressure_sweep_controller(&base);
+    let res = ctl.sweep(None).await;
+
+    assert!(st.lock().unwrap().unloads.is_empty(), "{res}");
+    assert!(res["unloaded"].as_array().unwrap().is_empty(), "{res}");
+    assert!(!decisions.exists(), "no decision line below the soft threshold");
+}
+
+#[tokio::test]
+async fn pressure_preempt_silent_without_pressure_data() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    let decisions = dir.path().join("decisions.jsonl");
+    std::env::set_var("CUTTLE_DECISION_LOG", &decisions);
+
+    // Backend reports no memory_pressure at all: never guess.
+    let (st, base) = pressure_sweep_env(90, None).await;
+    let ctl = pressure_sweep_controller(&base);
+    let res = ctl.sweep(None).await;
+
+    assert!(st.lock().unwrap().unloads.is_empty(), "{res}");
+    assert!(res["unloaded"].as_array().unwrap().is_empty(), "{res}");
+    assert!(!decisions.exists(), "no decision line without pressure data");
+}
+
 #[tokio::test]
 async fn omlx_ensure_solo_model_evicts_and_loads() {
     let st = Arc::new(Mutex::new(MockEngine::default()));

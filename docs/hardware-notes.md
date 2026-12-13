@@ -36,6 +36,14 @@ record sources and dates when adding rows.
   model would otherwise not fit, and expect degradation.
 - Speculative decoding (MTP/DSpark) changes the speed math; measure it.
 
+## Windows hosts
+
+- Backends that work natively on Windows: Ollama, LM Studio, and
+  llama.cpp / llama-swap (builds and prebuilt binaries both run on Windows).
+  vLLM does not run natively — use it inside WSL2 with GPU passthrough.
+- oMLX and MTPLX are macOS-only. Do not schedule them on a Windows host;
+  `probe` will still list Windows-local backends and RAM/CPU normally.
+
 ## Known traps
 
 - `llama.cpp` router mode has open race-condition issues around `--models-max`.

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value as YamlValue;
 use thiserror::Error;
 
+use crate::model_families::{classify_family, family_defaults};
 use crate::nodes::match_hosts;
 use crate::router::telemetry::PersistedStats;
 use crate::schema::Site;
@@ -2312,6 +2313,110 @@ pub fn recommend_placement_with_catalog(
 }
 
 // ---------------------------------------------------------------------------
+// Fleet Catalog Fit Lines (#64)
+// ---------------------------------------------------------------------------
+
+/// One host's fit verdict for a catalog model, shown inline in the TUI's
+/// model list. Produced by [`recommend_fleet_fits`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetFitRecommendation {
+    pub host: String,
+    /// Cluster routing tier this host's models already serve (cluster tier
+    /// order); empty when the host serves no tier yet.
+    pub tier: String,
+    pub fits: bool,
+    pub reason: String,
+}
+
+/// Capability suffix for a fleet-fit reason: the llmfit catalog row's context
+/// when one exists, else `model_families` family defaults (#74). Unknown ids
+/// with no catalog row get an empty suffix — never an invented claim.
+fn fleet_fit_capability_note(model_id: &str) -> String {
+    if let Some(m) = resolve_model_in_catalog(cached_model_catalog(), model_id) {
+        return format!(" (llmfit catalog: {} ctx)", m.context_length);
+    }
+    let defaults = family_defaults(classify_family(model_id));
+    let mut parts = Vec::new();
+    if let Some(ctx) = defaults.context {
+        parts.push(format!("{ctx} ctx"));
+    }
+    if defaults.vision == Some(true) {
+        parts.push("vision".to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" (family default: {})", parts.join(", "))
+    }
+}
+
+/// Rank `model_id` across the whole fleet for the guided catalog view (#64):
+/// one [`FleetFitRecommendation`] per host, sorted by usable memory
+/// (descending), hosts without room marked `fits: false` with a reason naming
+/// the GB shortfall.
+///
+/// Distinct from [`recommend_placement`], which resolves exactly one
+/// `(host, engine, quant, tier)` placement decision through the full engine
+/// ranking and bandwidth gate: this function ranks *every* host by memory
+/// headroom alone (no engine ranking, no bandwidth gate) so the TUI can show
+/// a fit line per host inline.
+///
+/// `tiers` maps a host name to the cluster routing tiers that host's models
+/// already serve, in cluster tier order; the first entry becomes the
+/// recommendation. `size_gb` is the model's declared footprint; the fit gate
+/// reserves [`DEFAULT_HEADROOM_GB`] on top of it.
+pub fn recommend_fleet_fits(
+    model_id: &str,
+    size_gb: f64,
+    hosts: &[HostHardwareSpec],
+    tiers: &HashMap<String, Vec<String>>,
+) -> Vec<FleetFitRecommendation> {
+    let note = fleet_fit_capability_note(model_id);
+    let mut ordered: Vec<&HostHardwareSpec> = hosts.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.effective_ceiling_gb()
+            .partial_cmp(&a.effective_ceiling_gb())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    ordered
+        .into_iter()
+        .map(|host| {
+            let free_gb = host.effective_ceiling_gb();
+            let need_gb = size_gb + DEFAULT_HEADROOM_GB;
+            let (fits, reason) = if need_gb <= free_gb {
+                (
+                    true,
+                    format!(
+                        "fits: {size_gb:.1} GB + {:.0} GB headroom <= {free_gb:.1} GB usable{note}",
+                        DEFAULT_HEADROOM_GB
+                    ),
+                )
+            } else {
+                (
+                    false,
+                    format!(
+                        "needs {need_gb:.1} GB ({size_gb:.1} GB model + {:.0} GB headroom) but only {free_gb:.1} GB usable — short by {:.1} GB{note}",
+                        DEFAULT_HEADROOM_GB,
+                        need_gb - free_gb
+                    ),
+                )
+            };
+            FleetFitRecommendation {
+                host: host.name.clone(),
+                tier: tiers
+                    .get(&host.name)
+                    .and_then(|t| t.first())
+                    .cloned()
+                    .unwrap_or_default(),
+                fits,
+                reason,
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Pre-Flight Memory + KV-Cache + Warm-Standby Guard (#28 item 2)
 // ---------------------------------------------------------------------------
 
@@ -4422,5 +4527,84 @@ routing:
         // 11 DSA layers * 512 * 2 bytes = 11264 B/tok -> at 262144 ctx = 2.75 GB
         let kv_256k = estimate_kv_cache_gb_from_config(&cfg_path, 262_144).unwrap();
         assert!(kv_256k > 2.5 && kv_256k < 3.0, "got {kv_256k}");
+    }
+
+    // ------------------------------------------------------------------
+    // Fleet catalog fit recommendations (#64)
+    // ------------------------------------------------------------------
+
+    fn fleet_fit_host(name: &str, memory_gb: f64, ceiling_gb: Option<f64>) -> HostHardwareSpec {
+        HostHardwareSpec {
+            name: name.to_string(),
+            os: "macos".to_string(),
+            chip: None,
+            gpu: None,
+            memory_gb,
+            ceiling_gb,
+            memory_bandwidth_gbps: None,
+            hardware_profile: None,
+            backends: vec!["omlx".to_string()],
+            unified_memory: Some(true),
+            gpu_backend: None,
+        }
+    }
+
+    #[test]
+    fn fleet_fits_rank_hosts_by_free_memory_and_name_gb_shortfall() {
+        // studio (256 GB) has room; mini (12 GB) cannot hold 8 GB + 8 GB headroom.
+        let hosts = vec![
+            fleet_fit_host("mini", 12.0, None),
+            fleet_fit_host("studio", 256.0, None),
+        ];
+        let recs = recommend_fleet_fits("glm-test-model", 8.0, &hosts, &HashMap::new());
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].host, "studio", "free memory descending puts studio first");
+        assert!(recs[0].fits);
+        assert_eq!(recs[1].host, "mini");
+        assert!(!recs[1].fits);
+        // Skip reason must name the GB numbers: 8 GB model + 8 GB headroom,
+        // 12 GB usable, short by 4 GB.
+        assert!(recs[1].reason.contains("short by 4.0 GB"), "got: {}", recs[1].reason);
+        assert!(recs[1].reason.contains("12.0 GB"), "got: {}", recs[1].reason);
+    }
+
+    #[test]
+    fn fleet_fits_use_first_tier_the_host_models_already_serve() {
+        let hosts = vec![fleet_fit_host("studio", 256.0, None)];
+        let mut tiers = HashMap::new();
+        tiers.insert("studio".to_string(), vec!["mid".to_string(), "heavy".to_string()]);
+        let recs = recommend_fleet_fits("glm-test-model", 8.0, &hosts, &tiers);
+        assert_eq!(recs[0].tier, "mid");
+        // Host with no tier entry keeps an empty tier rather than an invented one.
+        let mut tiers2 = HashMap::new();
+        tiers2.insert("other".to_string(), vec!["fast".to_string()]);
+        let recs2 = recommend_fleet_fits("glm-test-model", 8.0, &hosts, &tiers2);
+        assert_eq!(recs2[0].tier, "");
+    }
+
+    #[test]
+    fn fleet_fits_fill_context_from_family_defaults_when_llmfit_has_no_row() {
+        // `qwen9-999b-fictional` is not in llmfit's catalog but classifies as
+        // the Qwen family, whose defaults claim a 262144 context floor.
+        let hosts = vec![fleet_fit_host("studio", 256.0, None)];
+        let recs = recommend_fleet_fits("qwen9-999b-fictional", 8.0, &hosts, &HashMap::new());
+        assert!(
+            recs[0].reason.contains("262144"),
+            "family context missing from reason: {}",
+            recs[0].reason
+        );
+        assert!(recs[0].reason.contains("family default"));
+    }
+
+    #[test]
+    fn fleet_fits_invent_no_context_for_unknown_ids() {
+        let hosts = vec![fleet_fit_host("studio", 256.0, None)];
+        let recs = recommend_fleet_fits("totally-unnamed-gguf", 8.0, &hosts, &HashMap::new());
+        assert!(recs[0].fits);
+        assert!(
+            !recs[0].reason.contains("ctx") && !recs[0].reason.contains("family"),
+            "invented capability claim: {}",
+            recs[0].reason
+        );
     }
 }

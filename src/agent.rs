@@ -1,10 +1,11 @@
 use anyhow::{anyhow, Result};
 use axum::{
+    body::Body,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
     Json, Router,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -442,6 +443,124 @@ async fn handle_status() -> impl IntoResponse {
     }
 }
 
+/// Issue #60 data-plane proxy target resolution. Closed set: only the slice's
+/// own node and its `backends` entries resolve, so the route can never be
+/// turned into an open relay. An entry's `gateway_url` wins (it is the
+/// OpenAI-compatible data plane and what the cluster schema requires);
+/// `control_url` is the fallback; a bare string entry is used as-is.
+/// Only http(s) URLs resolve — anything else 404s like an unknown pair.
+fn resolve_proxy_target(slice: &Value, host: &str, backend: &str) -> Option<String> {
+    if slice.get("node").and_then(Value::as_str)? != host {
+        return None;
+    }
+    let entry = slice.get("backends")?.get(backend)?;
+    let url = match entry.as_str() {
+        Some(s) => s,
+        None => entry
+            .get("gateway_url")
+            .or_else(|| entry.get("control_url"))
+            .and_then(Value::as_str)?,
+    };
+    let trimmed = url.trim_end_matches('/');
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Forwards `GET|POST|... /proxy/<host>/<backend>/<tail>` to the matching
+/// engine on this worker. Engines bound to the worker's loopback are
+/// unreachable by direct URL, so the coordinator dials the enrolled agent at
+/// `http://<worker>:8100/proxy/<host>/<backend>/<tail>` instead (issue #60).
+/// Unknown pairs 404; the token gate covers this route like every route
+/// except /healthz and /vitals.
+async fn handle_proxy(
+    uri: Uri,
+    method: Method,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown host/backend — the proxy only resolves this node's slice backends" })),
+        )
+            .into_response()
+    };
+    let rest = uri.path().strip_prefix("/proxy/").unwrap_or("");
+    let mut parts = rest.splitn(3, '/');
+    let host = parts.next().unwrap_or("");
+    let backend = parts.next().unwrap_or("");
+    let tail = parts.next().unwrap_or("");
+    if host.is_empty() || backend.is_empty() {
+        return not_found();
+    }
+    let Some(base) = resolve_proxy_target(&load_slice(), host, backend) else {
+        return not_found();
+    };
+    let mut target = if tail.is_empty() {
+        base
+    } else {
+        format!("{base}/{tail}")
+    };
+    if let Some(q) = uri.query() {
+        target.push('?');
+        target.push_str(q);
+    }
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+    let mut req = client.request(req_method, &target);
+    // Forward content-type only: relaying arbitrary coordinator headers would
+    // leak the X-Cuttle-Token to local engines.
+    if let Some(ct) = headers.get("content-type") {
+        req = req.header("content-type", ct);
+    }
+    if !body.is_empty() {
+        req = req.body(body.to_vec());
+    }
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("engine at {target} unreachable: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    let status = upstream.status();
+    let mut out_headers = HeaderMap::new();
+    for (k, v) in upstream.headers() {
+        // Connection-framing headers belong to the upstream hop, not the
+        // proxied response (same skip list the router's passthrough uses).
+        if matches!(
+            k.as_str(),
+            "connection" | "transfer-encoding" | "keep-alive" | "content-length"
+        ) {
+            continue;
+        }
+        out_headers.append(k.clone(), v.clone());
+    }
+    let mut resp = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = out_headers;
+    resp
+}
+
 pub fn make_agent_app_with_port(
     token: impl Into<String>,
     fingerprint: Option<FingerprintFn>,
@@ -459,6 +578,7 @@ pub fn make_agent_app_with_port(
         .route("/probe", get(handle_fingerprint).post(handle_fingerprint))
         .route("/slice", get(handle_get_slice).post(handle_put_slice))
         .route("/status", get(handle_status))
+        .route("/proxy/{*rest}", any(handle_proxy))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate))
         .with_state(state)
 }
@@ -1093,9 +1213,16 @@ pub fn agent_service_status(check_supervisor: bool) -> AgentServiceStatus {
 mod tests {
     use super::{
         advertise_url_from, bootstrap_decision, coordinator_unreachable, enrollment_write_failed,
-        render_bootstrap_action, version_handshake, BootstrapAction,
+        make_agent_app, render_bootstrap_action, slice_path, version_handshake, BootstrapAction,
     };
     use serde_json::json;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::Response;
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn bootstrap_decision_warns_with_both_versions_on_mismatch() {
@@ -1199,6 +1326,195 @@ mod tests {
             bootstrap_decision("0.1.0", coord.as_deref(), true, false),
             BootstrapAction::Skip { .. }
         ));
+    }
+
+    // ---- Issue #60: agent data-plane proxy (/proxy/<host>/<backend>/<tail>) ----
+
+    // Tests mutate process-wide HOME, so serialize them (same discipline as tests/rs_proc.rs).
+    static PROXY_HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn lock_proxy_home() -> tokio::sync::MutexGuard<'static, ()> {
+        PROXY_HOME_LOCK.lock().await
+    }
+
+    /// Point HOME at `home` and write it a slice.json with the given content.
+    /// Must be called while holding PROXY_HOME_LOCK; slice_path() is resolved
+    /// after HOME is set.
+    fn install_fake_slice(home: &Path, slice: &Value) {
+        std::env::set_var("HOME", home);
+        let dir = home.join(".cuttle").join("agent");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(slice_path(), slice.to_string()).unwrap();
+    }
+
+    /// A loopback-only "engine": /v1/models lists models, /v1/chat/completions
+    /// echoes the request body and content-type back, and every hit is counted.
+    async fn spawn_mock_engine(hits: Arc<AtomicUsize>) -> u16 {
+        let get_hits = hits.clone();
+        let post_hits = hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(move || {
+                    let hits = get_hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({ "object": "list", "data": [] }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(
+                    move |headers: HeaderMap, body: axum::body::Bytes| {
+                        let hits = post_hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let mut resp = Response::new(axum::body::Body::from(body));
+                            *resp.status_mut() = StatusCode::OK;
+                            if let Some(ct) = headers.get("content-type") {
+                                if let Ok(v) = ct.to_str() {
+                                    if let Ok(hv) = v.parse() {
+                                        resp.headers_mut().insert("content-type", hv);
+                                    }
+                                }
+                            }
+                            resp
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    /// Serve make_agent_app on a loopback port; returns the port.
+    async fn spawn_agent(token: &str) -> u16 {
+        let app = make_agent_app(token, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    fn worker_slice(gateway_port: u16) -> Value {
+        json!({
+            "node": "worker",
+            "backends": {
+                "omlx": {
+                    "control_url": format!("http://127.0.0.1:{gateway_port}"),
+                    "gateway_url": format!("http://127.0.0.1:{gateway_port}/v1")
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn proxy_reaches_a_loopback_engine_through_the_agent_with_the_token() {
+        let _guard = lock_proxy_home().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let engine_port = spawn_mock_engine(hits.clone()).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        install_fake_slice(dir.path(), &worker_slice(engine_port));
+        let agent_port = spawn_agent("tok").await;
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{agent_port}/proxy/worker/omlx/models"))
+            .header("X-Cuttle-Token", "tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().await.unwrap());
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["object"], json!("list"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn proxy_without_the_token_is_401_and_never_reaches_the_engine() {
+        let _guard = lock_proxy_home().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let engine_port = spawn_mock_engine(hits.clone()).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        install_fake_slice(dir.path(), &worker_slice(engine_port));
+        let agent_port = spawn_agent("tok").await;
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{agent_port}/proxy/worker/omlx/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_unknown_host_or_backend_pair_is_404_no_open_relay() {
+        let _guard = lock_proxy_home().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let engine_port = spawn_mock_engine(hits.clone()).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        install_fake_slice(dir.path(), &worker_slice(engine_port));
+        let agent_port = spawn_agent("tok").await;
+        let client = reqwest::Client::new();
+
+        // Host is not this node.
+        let resp = client
+            .get(format!("http://127.0.0.1:{agent_port}/proxy/other/omlx/models"))
+            .header("X-Cuttle-Token", "tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        // Backend is unknown on this node.
+        let resp = client
+            .get(format!("http://127.0.0.1:{agent_port}/proxy/worker/nosuch/models"))
+            .header("X-Cuttle-Token", "tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_post_body_and_content_type_verbatim() {
+        let _guard = lock_proxy_home().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let engine_port = spawn_mock_engine(hits.clone()).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        install_fake_slice(dir.path(), &worker_slice(engine_port));
+        let agent_port = spawn_agent("tok").await;
+
+        let payload = json!({
+            "model": "bonsai",
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{agent_port}/proxy/worker/omlx/chat/completions"
+            ))
+            .header("X-Cuttle-Token", "tok")
+            .header("content-type", "application/json")
+            .body(payload.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let echoed: Value = resp.json().await.unwrap();
+        assert_eq!(echoed, payload);
+        assert_eq!(ct.as_deref(), Some("application/json"));
     }
 
     #[test]

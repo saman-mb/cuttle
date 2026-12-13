@@ -254,6 +254,10 @@ pub struct CuttleApp {
     pub swarm: crate::tui::swarm::SwarmState,
 
     pub cluster_path: Option<PathBuf>,
+    /// Cached host -> routing-tiers map for the fleet fit catalog (#64).
+    /// Loaded lazily from cluster.yaml so the render path never does file
+    /// I/O; cleared on cluster-context change and after author saves.
+    pub fleet_tier_cache: Option<HashMap<String, Vec<String>>>,
     pub controller_port: u16,
     pub router_port: u16,
     pub gateway_key: Option<String>,
@@ -301,6 +305,7 @@ impl CuttleApp {
             swarm_mode: false,
             swarm: crate::tui::swarm::SwarmState::new(reduced_motion),
             cluster_path: None,
+            fleet_tier_cache: None,
             controller_port: 8099,
             router_port: 4000,
             gateway_key: None,
@@ -317,6 +322,7 @@ impl CuttleApp {
         gateway_key: Option<String>,
     ) {
         self.cluster_path = cluster_path;
+        self.fleet_tier_cache = None;
         self.controller_port = controller_port;
         self.router_port = router_port;
         self.gateway_key = gateway_key;
@@ -572,6 +578,155 @@ impl CuttleApp {
     pub fn selected_backend(&self) -> Option<&BackendRow> {
         let idx = self.fleet_state.selected()?;
         self.view.backends.get(idx)
+    }
+
+    /// One `HostHardwareSpec` per live fleet host, from controller backend
+    /// rows plus node vitals (#64). `memory_gb` is the host's usable budget:
+    /// node RAM total when known, else the largest backend `max_gb`. Hosts
+    /// only appear when the controller reports backends for them.
+    fn fleet_host_specs(&self) -> Vec<crate::fit::HostHardwareSpec> {
+        let mut names: Vec<String> = Vec::new();
+        for b in &self.view.backends {
+            if b.host != "cloud" && !names.iter().any(|n| n == &b.host) {
+                names.push(b.host.clone());
+            }
+        }
+        names
+            .into_iter()
+            .map(|host| {
+                let backends: Vec<String> = self
+                    .view
+                    .backends
+                    .iter()
+                    .filter(|b| b.host == host)
+                    .map(|b| b.backend.clone())
+                    .collect();
+                let budget_gb = self
+                    .view
+                    .backends
+                    .iter()
+                    .filter(|b| b.host == host)
+                    .filter_map(|b| b.max_gb)
+                    .fold(0.0f64, f64::max);
+                let node = self.view.nodes.iter().find(|n| n.host == host);
+                crate::fit::HostHardwareSpec {
+                    name: host,
+                    os: node.map(|n| n.os.clone()).unwrap_or_default(),
+                    chip: node.and_then(|n| n.chip.clone().or_else(|| n.gpu_name.clone())),
+                    gpu: node.and_then(|n| n.gpu_name.clone()),
+                    memory_gb: node
+                        .and_then(|n| n.mem_total_gb)
+                        .filter(|v| *v > 0.0)
+                        .unwrap_or(budget_gb),
+                    ceiling_gb: None,
+                    memory_bandwidth_gbps: None,
+                    hardware_profile: None,
+                    backends,
+                    unified_memory: None,
+                    gpu_backend: None,
+                }
+            })
+            .collect()
+    }
+
+    /// host -> routing tiers that host's models already serve, in cluster
+    /// tier order (#64). Derived from cluster.yaml `routing.tiers` crossed
+    /// with live model placements; empty without a cluster file.
+    fn load_fleet_tier_map(&self) -> HashMap<String, Vec<String>> {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        let Some(path) = self.cluster_path.as_deref() else {
+            return map;
+        };
+        let Ok(site) = crate::schema::load_site(path) else {
+            return map;
+        };
+        let Some(tiers) = site
+            .routing_map()
+            .and_then(|r| r.get(serde_yaml_ng::Value::from("tiers")))
+            .and_then(|v| v.as_mapping())
+        else {
+            return map;
+        };
+        // (model name, tier) pairs in cluster tier order.
+        let mut tiered_models: Vec<(String, String)> = Vec::new();
+        for (tier_key, models) in tiers {
+            let Some(tier_name) = tier_key.as_str() else { continue };
+            let Some(seq) = models.as_sequence() else { continue };
+            for m in seq {
+                if let Some(name) = m.as_str() {
+                    tiered_models.push((name.to_string(), tier_name.to_string()));
+                }
+            }
+        }
+        for row in &self.view.models {
+            for (model_name, tier_name) in &tiered_models {
+                if row.name == *model_name || row.model_id == *model_name {
+                    let entry = map.entry(row.host.clone()).or_default();
+                    if !entry.iter().any(|t| t == tier_name) {
+                        entry.push(tier_name.clone());
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// Fleet fit recommendations for the selected model (#64): one entry per
+    /// host, ranked by usable memory. Empty when no model is selected, its
+    /// size is unknown, no hosts are live, or a modal covers the list.
+    fn fleet_fit_recommendations(&mut self) -> Vec<crate::fit::FleetFitRecommendation> {
+        if self.modal.is_some() {
+            return Vec::new();
+        }
+        let (model_id, size_gb) = match self.selected_model() {
+            Some(m) => (m.model_id.clone(), m.memory_gb),
+            None => return Vec::new(),
+        };
+        let Some(size_gb) = size_gb else {
+            return Vec::new();
+        };
+        let hosts = self.fleet_host_specs();
+        if hosts.is_empty() {
+            return Vec::new();
+        }
+        let tiers = if let Some(cached) = &self.fleet_tier_cache {
+            cached.clone()
+        } else {
+            let map = self.load_fleet_tier_map();
+            self.fleet_tier_cache = Some(map.clone());
+            map
+        };
+        crate::fit::recommend_fleet_fits(&model_id, size_gb, &hosts, &tiers)
+    }
+
+    /// Render fleet fit recommendations as one truncated line per host for
+    /// the models pane footer (#64).
+    fn fleet_fit_lines(&mut self, width: u16) -> Vec<Line<'static>> {
+        let recs = self.fleet_fit_recommendations();
+        if recs.is_empty() || width < 8 {
+            return Vec::new();
+        }
+        let d = self.depth;
+        recs.iter()
+            .map(|r| {
+                let tier_txt = if r.tier.is_empty() { "—" } else { r.tier.as_str() };
+                let glyph = if r.fits { "✓" } else { "✗" };
+                let mut line = format!("fit ▸ {} [{}] {} {}", r.host, tier_txt, glyph, r.reason);
+                if line.chars().count() > width as usize {
+                    line = format!(
+                        "{}…",
+                        line.chars().take(width.saturating_sub(1) as usize).collect::<String>()
+                    );
+                }
+                Line::from(Span::styled(
+                    line,
+                    Style::default().fg(color_or_reset(
+                        if r.fits { Token::Text } else { Token::Gold },
+                        d,
+                    )),
+                ))
+            })
+            .collect()
     }
 
     fn move_models(&mut self, delta: isize) {
@@ -1663,6 +1818,15 @@ impl CuttleApp {
         let inner = block.inner(area);
         self.layout.models_body = inner;
 
+        // Fleet fit lines (#64) for the selected model, inline under the table.
+        let fit_lines = self.fleet_fit_lines(inner.width);
+        let footer_h = (fit_lines.len() as u16).min(inner.height.saturating_sub(4));
+        let body = if footer_h > 0 {
+            Rect::new(inner.x, inner.y, inner.width, inner.height - footer_h)
+        } else {
+            inner
+        };
+
         let w = inner.width;
         let show_node = w >= 76;
         let show_peak = w >= 65;
@@ -1861,9 +2025,9 @@ impl CuttleApp {
         }
         constraints.push(Constraint::Length(11));
 
+        frame.render_widget(block, area);
         let table = Table::new(rows, constraints)
         .header(header)
-        .block(block)
         .row_highlight_style(
             Style::default()
                 .bg(color_or_reset(Token::RowHighlightBg, d))
@@ -1871,7 +2035,11 @@ impl CuttleApp {
         )
         .highlight_symbol("›");
 
-        frame.render_stateful_widget(table, area, &mut self.models_state);
+        frame.render_stateful_widget(table, body, &mut self.models_state);
+        if footer_h > 0 {
+            let footer_area = Rect::new(inner.x, body.y + body.height, inner.width, footer_h);
+            frame.render_widget(Paragraph::new(fit_lines), footer_area);
+        }
     }
 
     fn render_drawer(&mut self, frame: &mut Frame, area: Rect) {
@@ -4859,6 +5027,9 @@ pub async fn run_top_with_options(
                                         format!("saved & applied {}", outcome.summary),
                                     );
                                 }
+                                // cluster.yaml may have changed: refresh the
+                                // fleet fit tier cache on next render (#64).
+                                app.fleet_tier_cache = None;
                                 if let Some(Modal::Author(state)) = &mut app.modal {
                                     state.original_yaml = state.draft_yaml();
                                     state.apply_outcome = Some(outcome);
@@ -5307,5 +5478,79 @@ mod measured_window_tests {
             app.measured_window_for("llama", "mini", "omlx"),
             Some((20.0, 1, 80.0))
         );
+    }
+}
+
+#[cfg(test)]
+mod fleet_fit_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn render_text(app: &mut CuttleApp, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| app.render(f, Duration::from_millis(16))).unwrap();
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Two hosts: studio (240 GB budget) has room for an 8 GB model,
+    /// mini (12 GB) does not (8 + 8 headroom = 16 GB needed).
+    fn two_host_poll(ts: f64) -> Value {
+        json!({
+            "ts": ts,
+            "backends": {
+                "studio/omlx": {
+                    "host": "studio", "backend": "omlx", "models": [],
+                    "used_gb": 0.0, "max_gb": 240.0,
+                    "active_requests": 0, "error": null,
+                    "capabilities": {"load": true, "unload": true},
+                },
+                "mini/ollama": {
+                    "host": "mini", "backend": "ollama", "models": [],
+                    "used_gb": 0.0, "max_gb": 12.0,
+                    "active_requests": 0, "error": null,
+                    "capabilities": {"load": true, "unload": true},
+                }
+            },
+            "models": {
+                "qwen9-999b-fictional": {
+                    "memory_gb": 8.0,
+                    "placements": [{"host": "studio", "backend": "omlx"}],
+                }
+            },
+        })
+    }
+
+    #[test]
+    fn selected_model_gets_one_fit_line_per_host_ranked_by_memory() {
+        let mut app = CuttleApp::new("t", true);
+        app.apply_poll(two_host_poll(now_epoch_secs()), json!({}), vec![]);
+        let text = render_text(&mut app, 240, 30);
+        assert!(text.contains("fit ▸"), "no fleet fit footer rendered");
+        // Usable memory descending: studio before mini.
+        let studio_pos = text.find("fit ▸ studio").expect("studio fit line");
+        let mini_pos = text.find("fit ▸ mini").expect("mini fit line");
+        assert!(studio_pos < mini_pos, "studio must rank above mini");
+        // mini cannot hold 8 GB + 8 GB headroom in 12 GB: reason names the GB gap.
+        assert!(text.contains("short by 4.0 GB"), "text: {text}");
+        // Known-family id with no llmfit row carries the family context floor.
+        assert!(text.contains("262144"), "text: {text}");
+    }
+
+    #[test]
+    fn no_fit_lines_without_a_selected_model() {
+        let mut app = CuttleApp::new("t", true);
+        app.apply_poll(two_host_poll(now_epoch_secs()), json!({}), vec![]);
+        app.models_state.select(None);
+        app.selected_model_key = None;
+        let text = render_text(&mut app, 240, 30);
+        assert!(!text.contains("fit ▸"), "text: {text}");
     }
 }

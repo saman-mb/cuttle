@@ -43,23 +43,35 @@ pub fn detect_os() -> String {
     std::env::consts::OS.to_string()
 }
 
+/// Convert a byte count to whole GiB rounded to one decimal — the shared
+/// rounding rule for every platform's total-memory reading.
+fn memory_gb_from_bytes(bytes: u64) -> f64 {
+    ((bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0
+}
+
 pub fn detect_memory_gb() -> f64 {
     let os = std::env::consts::OS;
     if os == "macos" {
         let raw = run_cmd("sysctl", &["-n", "hw.memsize"]);
         if let Ok(bytes) = raw.parse::<u64>() {
-            return ((bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
+            return memory_gb_from_bytes(bytes);
         }
     } else if os == "linux" {
         if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
             for line in text.lines() {
                 if line.starts_with("MemTotal:") {
                     if let Some(kb) = line.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
-                        return ((kb as f64 / 1024_f64.powi(2)) * 10.0).round() / 10.0;
+                        return memory_gb_from_bytes(kb * 1024);
                     }
                 }
             }
         }
+    }
+    #[cfg(windows)]
+    {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        return memory_gb_from_bytes(sys.total_memory());
     }
     0.0
 }
@@ -83,7 +95,46 @@ pub fn detect_chip() -> String {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        let mut sys = sysinfo::System::new();
+        if let Some(cpu) = sys.cpus().first() {
+            let brand = clean_cpu_brand(&cpu.brand());
+            if !brand.is_empty() {
+                return brand;
+            }
+        }
+    }
     std::env::consts::ARCH.to_string()
+}
+
+/// Normalize a sysinfo CPU brand string (Windows often pads or double-spaces).
+/// Only the Windows probe calls this; the unit test exercises it everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clean_cpu_brand(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod probe_hardware_tests {
+    use super::*;
+
+    #[test]
+    fn memory_gb_from_bytes_rounds_to_one_decimal() {
+        assert_eq!(memory_gb_from_bytes(16 * 1024 * 1024 * 1024), 16.0);
+        // 24.5 GiB
+        assert_eq!(
+            memory_gb_from_bytes((24.5 * 1024_f64.powi(3)) as u64),
+            24.5
+        );
+        assert_eq!(memory_gb_from_bytes(0), 0.0);
+    }
+
+    #[test]
+    fn clean_cpu_brand_collapses_whitespace() {
+        assert_eq!(clean_cpu_brand("  Intel(R)  Core(TM)  i9-13900K  "), "Intel(R) Core(TM) i9-13900K");
+        assert_eq!(clean_cpu_brand(""), "");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

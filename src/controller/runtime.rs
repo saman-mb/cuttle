@@ -149,6 +149,14 @@ pub struct HostHealth {
 const HEALTH_UP_WINDOW_S: f64 = 30.0;
 const HEALTH_DOWN_AFTER_S: f64 = 300.0;
 
+/// Issue #17: pressure-aware preemption ratio. oMLX starts evicting models
+/// — possibly the hot, actively-streaming one — the moment used memory
+/// crosses `memory_pressure.soft_bytes`, so cuttle acts first: once usage
+/// reaches this fraction of the soft ceiling, the sweep unloads the largest
+/// idle model on that host and lets the engine stay out of the victim
+/// selection.
+const PRESSURE_PREEMPT_SOFT_RATIO: f64 = 0.85;
+
 /// Derive per-host health from the fresh `backends` payload (#92 `probed_at`
 /// stamps + `error` markers) and persist down-transition memory in `health`.
 /// Hosts with no backend probe entries get no health — absence of signal is
@@ -475,6 +483,26 @@ fn append_wedged_recovery_decision(path: &Path, ts: f64, deployment: &str, outco
         "event": "wedged_recovery",
         "deployment": deployment,
         "outcome": outcome,
+    });
+    let _ = crate::router::telemetry::rotate_log_if_over_cap(
+        path,
+        crate::router::telemetry::log_cap_bytes(),
+    );
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(fh, "{entry}");
+    }
+}
+
+/// Issue #17: one decision-log line per pressure preempt — the same
+/// append + rotation pattern as `append_wedged_recovery_decision`.
+fn append_pressure_preempt_decision(path: &Path, ts: f64, host: &str, model: &str, pressure: &str) {
+    use std::io::Write;
+    let entry = json!({
+        "ts": ts,
+        "event": "pressure_preempt",
+        "host": host,
+        "model": model,
+        "pressure": pressure,
     });
     let _ = crate::router::telemetry::rotate_log_if_over_cap(
         path,
@@ -2385,6 +2413,50 @@ impl Controller {
                     }
                 };
                 let busy_ids = active_model_ids(&act);
+
+                // Issue #17: pressure-aware preemption — beat the engine to
+                // the victim pick. When used memory is above the soft
+                // ceiling ratio, unload the largest idle model on this host
+                // (never one with active streams, never pinned) and skip
+                // the regular idle sweep: one victim per sweep per host.
+                // No pressure data (soft_bytes == 0) means no action.
+                if act.soft_bytes > 0
+                    && (act.used_bytes as f64) >= PRESSURE_PREEMPT_SOFT_RATIO * act.soft_bytes as f64
+                {
+                    if let Ok(ms) = adapter.models(&self.client, base).await {
+                        let victim = ms
+                            .iter()
+                            .filter(|m| m.loaded && !m.pinned)
+                            .filter(|m| !busy_ids.iter().any(|b| b == &m.id))
+                            .max_by_key(|m| m.size_bytes);
+                        if let Some(v) = victim {
+                            match adapter.unload(&self.client, base, &v.id).await {
+                                Ok(()) => {
+                                    let (name, mem) = id_map
+                                        .get(&(backend.to_string(), v.id.clone()))
+                                        .cloned()
+                                        .unwrap_or_else(|| (v.id.clone(), Value::Null));
+                                    unloaded.push(json!({
+                                        "id": v.id,
+                                        "model": name,
+                                        "memory_gb": mem,
+                                        "reason": "pressure_preempt",
+                                    }));
+                                    append_pressure_preempt_decision(
+                                        &crate::cloud_budget::flip_decision_log_path(),
+                                        now,
+                                        host,
+                                        &name,
+                                        &act.pressure,
+                                    );
+                                }
+                                Err(e) => unloaded.push(json!({ "id": v.id, "error": e.to_string() })),
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 if !busy_ids.is_empty() {
                     continue;
                 }

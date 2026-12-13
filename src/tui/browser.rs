@@ -835,6 +835,29 @@ pub struct BrowserState {
     pub error_banner: Option<String>,
     pub disk_free_override: Option<u64>,
     pub hub_config: Option<crate::model_get::HubConfig>,
+    /// Cached on-disk scan result (#76), set by `d`/`r`; rendered in the
+    /// candidates pane while `Some`.
+    pub disk_scan: Option<Vec<crate::model_get::DiskScanCandidate>>,
+    /// Selected index into the cached `disk_scan` list.
+    pub disk_scan_selected: usize,
+    /// Number of disk scans executed; lets tests assert refresh behaviour.
+    pub(crate) disk_scan_scans: u32,
+    /// Test-only injection point: when set, `d`/`r` call this instead of
+    /// scanning the real cache roots.
+    pub(crate) disk_scan_hook: Option<DiskScanHook>,
+}
+
+/// Test-only scan injection for the on-disk model browser (#76). `Clone`
+/// shares the same underlying closure so tests can observe call counts.
+#[derive(Clone)]
+pub(crate) struct DiskScanHook(
+    std::rc::Rc<std::cell::RefCell<dyn FnMut() -> Vec<crate::model_get::DiskScanCandidate>>>,
+);
+
+impl std::fmt::Debug for DiskScanHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DiskScanHook(<closure>)")
+    }
 }
 
 pub const ENGINE_OPTIONS: &[&str] = &[
@@ -897,6 +920,10 @@ impl BrowserState {
             error_banner: None,
             disk_free_override: None,
             hub_config: None,
+            disk_scan: None,
+            disk_scan_selected: 0,
+            disk_scan_scans: 0,
+            disk_scan_hook: None,
         };
         state.recompute_candidates(&DefaultLlmfitScorer);
         state
@@ -933,6 +960,10 @@ impl BrowserState {
             error_banner: None,
             disk_free_override: None,
             hub_config: None,
+            disk_scan: None,
+            disk_scan_selected: 0,
+            disk_scan_scans: 0,
+            disk_scan_hook: None,
         };
         state.recompute_candidates(&DefaultLlmfitScorer);
         state
@@ -1293,6 +1324,31 @@ impl BrowserState {
         self.stage = BrowserStage::Done(outcome);
     }
 
+    /// Run the on-disk model scan (#76) and cache the result. Both `d` and
+    /// `r` route here; the scan runs on keypress only, never per frame.
+    fn rescan_disk(&mut self) {
+        let scanned = if let Some(hook) = self.disk_scan_hook.as_ref() {
+            Some((hook.0.borrow_mut())())
+        } else {
+            self.cluster_path
+                .as_deref()
+                .and_then(|p| load_site(p).ok())
+                .map(|site| crate::model_get::scan_disk_models(&site))
+        };
+        match scanned {
+            Some(cands) => {
+                self.disk_scan = Some(cands);
+                self.disk_scan_selected = 0;
+                self.disk_scan_scans += 1;
+                self.error_banner = None;
+            }
+            None => {
+                self.error_banner =
+                    Some("disk scan: no cluster site loaded; cannot judge candidates".into());
+            }
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<BrowserCommand> {
         let stage = self.stage.clone();
         match stage {
@@ -1353,6 +1409,18 @@ impl BrowserState {
                     };
                     return None;
                 }
+                if key.code == KeyCode::Up || key.code == KeyCode::Down {
+                    if let Some(cands) = self.disk_scan.as_ref() {
+                        if !cands.is_empty() {
+                            self.disk_scan_selected = if key.code == KeyCode::Up {
+                                self.disk_scan_selected.saturating_sub(1)
+                            } else {
+                                (self.disk_scan_selected + 1).min(cands.len() - 1)
+                            };
+                        }
+                        return None;
+                    }
+                }
                 if key.code == KeyCode::Up {
                     self.candidate_selected = self.candidate_selected.saturating_sub(1);
                     self.quant_override_idx = 0;
@@ -1367,6 +1435,28 @@ impl BrowserState {
                     return None;
                 }
                 if key.code == KeyCode::Enter {
+                    if let Some(cands) = self.disk_scan.as_ref() {
+                        // Skip candidates are never acceptable for add (#76).
+                        // The existing install path requires an HF-backed
+                        // InstallPlan (no local-path ModelSource exists), so
+                        // an Add candidate emits a propose line into the
+                        // status banner instead of committing.
+                        if let Some(c) = cands.get(self.disk_scan_selected) {
+                            if matches!(c.verdict, crate::model_get::ScanVerdict::Add { .. }) {
+                                let ctx = c
+                                    .context
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "?".to_string());
+                                self.error_banner = Some(format!(
+                                    "propose: add {} from {} (ctx {})",
+                                    c.model_id,
+                                    c.path.display(),
+                                    ctx
+                                ));
+                            }
+                        }
+                        return None;
+                    }
                     match self.build_plan_for_selected() {
                         Ok(plan) => {
                             self.error_banner = None;
@@ -1456,6 +1546,14 @@ impl BrowserState {
                         }
                         KeyCode::Char('/') => {
                             self.focus = BrowserFocus::SearchInput;
+                            None
+                        }
+                        KeyCode::Char('d') => {
+                            self.rescan_disk();
+                            None
+                        }
+                        KeyCode::Char('r') => {
+                            self.rescan_disk();
                             None
                         }
                         _ => None,
@@ -1961,7 +2059,7 @@ fn render_search_stage(state: &BrowserState, frame: &mut Frame, area: Rect, dept
         ));
     }
     let focus_hint = if ovr_active {
-        " (Overrides active · [/] or Tab to search)"
+        " (Overrides active · [/] or Tab to search · [d] disk scan · [r] rescan)"
     } else {
         " (Tab for overrides · Ctrl+H/E/Q)"
     };
@@ -1986,11 +2084,51 @@ fn render_search_stage(state: &BrowserState, frame: &mut Frame, area: Rect, dept
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(color_or_reset(Token::BorderDim, depth)))
-        .title(format!(" Candidates ({}) ", state.candidates.len()));
+        .title(if state.disk_scan.is_some() {
+            format!(
+                " Disk scan ({}) ",
+                state.disk_scan.as_ref().map(|v| v.len()).unwrap_or(0)
+            )
+        } else {
+            format!(" Candidates ({}) ", state.candidates.len())
+        });
     let cand_inner = cand_block.inner(body[0]);
     frame.render_widget(cand_block, body[0]);
 
-    if state.candidates.is_empty() {
+    if let Some(cands) = state.disk_scan.as_ref() {
+        let items: Vec<ListItem> = disk_scan_lines(cands)
+            .into_iter()
+            .zip(cands.iter())
+            .map(|(line, c)| {
+                let (prefix, tok) = match &c.verdict {
+                    crate::model_get::ScanVerdict::Add { .. } => ("add  ", Token::Chroma),
+                    crate::model_get::ScanVerdict::Skip { .. } => ("skip", Token::Muted),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(color_or_reset(tok, depth))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        line.trim_start().to_string(),
+                        Style::default().fg(color_or_reset(Token::Text, depth)),
+                    ),
+                ]))
+            })
+            .collect();
+        let mut lstate = ListState::default();
+        lstate.select(Some(state.disk_scan_selected.min(cands.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(
+                Style::default()
+                    .bg(color_or_reset(Token::RowHighlightBg, depth))
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("›");
+        frame.render_stateful_widget(list, cand_inner, &mut lstate);
+    } else if state.candidates.is_empty() {
         let msg = if state.searching {
             "  Searching Hugging Face and the local llmfit cache…"
         } else if state.search_error.is_some() {
@@ -2215,6 +2353,26 @@ fn render_search_stage(state: &BrowserState, frame: &mut Frame, area: Rect, dept
         ))),
         chunks[4],
     );
+}
+
+/// One display line per on-disk scan candidate (#76). Shared by the browser
+/// list and tests so the rendered text matches `render_disk_scan`'s format.
+fn disk_scan_lines(cands: &[crate::model_get::DiskScanCandidate]) -> Vec<String> {
+    cands
+        .iter()
+        .map(|c| match &c.verdict {
+            crate::model_get::ScanVerdict::Add { .. } => {
+                let ctx = c
+                    .context
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                format!("add  {}  ({:?}, ctx {ctx})", c.model_id, c.family)
+            }
+            crate::model_get::ScanVerdict::Skip { reason } => {
+                format!("skip {}  ({reason})", c.model_id)
+            }
+        })
+        .collect()
 }
 
 fn render_plan_stage(
@@ -2456,5 +2614,103 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         let head: String = s.chars().take(max_chars - 1).collect();
         format!("{head}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model_get::{DiskScanCandidate, ScanVerdict};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn candidate(id: &str, verdict: ScanVerdict) -> DiskScanCandidate {
+        DiskScanCandidate {
+            path: PathBuf::from(format!("/models/{id}")),
+            model_id: id.to_string(),
+            family: crate::model_families::Family::Llama,
+            context: Some(32768),
+            verdict,
+        }
+    }
+
+    fn state_with(cands: Vec<DiskScanCandidate>) -> BrowserState {
+        let mut state = BrowserState::with_hosts_and_catalog(Vec::new(), Vec::new(), None);
+        state.disk_scan = Some(cands);
+        state
+    }
+
+    #[test]
+    fn disk_scan_list_renders_candidate_lines() {
+        let cands = vec![
+            candidate("acme/add-me", ScanVerdict::Add { reason: "fits".into() }),
+            candidate(
+                "acme/known",
+                ScanVerdict::Skip { reason: "already registered".into() },
+            ),
+        ];
+        let lines = disk_scan_lines(&cands);
+        assert_eq!(lines[0], "add  acme/add-me  (Llama, ctx 32768)");
+        assert_eq!(lines[1], "skip acme/known  (already registered)");
+    }
+
+    #[test]
+    fn accepting_skip_candidate_is_no_op() {
+        let mut state = state_with(vec![candidate(
+            "acme/big",
+            ScanVerdict::Skip { reason: "too big".into() },
+        )]);
+        let cmd = state.handle_key(key(KeyCode::Enter));
+        assert!(cmd.is_none());
+        assert!(state.error_banner.is_none());
+    }
+
+    #[test]
+    fn accepting_add_candidate_proposes_into_status_line() {
+        let mut state =
+            state_with(vec![candidate("acme/ok", ScanVerdict::Add { reason: "fits".into() })]);
+        let cmd = state.handle_key(key(KeyCode::Enter));
+        assert!(cmd.is_none());
+        let banner = state.error_banner.expect("propose line in status banner");
+        assert!(banner.starts_with("propose: add acme/ok"), "{banner}");
+        assert!(banner.contains("(ctx 32768)"), "{banner}");
+    }
+
+    #[test]
+    fn d_scans_once_and_r_refreshes() {
+        let mut state = BrowserState::with_hosts_and_catalog(Vec::new(), Vec::new(), None);
+        state.focus = BrowserFocus::Overrides;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        {
+            let calls2 = calls.clone();
+            state.disk_scan_hook = Some(DiskScanHook(std::rc::Rc::new(
+                std::cell::RefCell::new(move || {
+                    calls2.set(calls2.get() + 1);
+                    vec![candidate("acme/one", ScanVerdict::Add { reason: "fits".into() })]
+                }),
+            )));
+        }
+        assert!(state.handle_key(key(KeyCode::Char('d'))).is_none());
+        assert_eq!(state.disk_scan_scans, 1);
+        assert_eq!(state.disk_scan.as_ref().map(Vec::len), Some(1));
+        assert!(state.handle_key(key(KeyCode::Char('r'))).is_none());
+        assert_eq!(state.disk_scan_scans, 2);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn up_down_move_within_disk_list_when_scanned() {
+        let mut state = state_with(vec![
+            candidate("a", ScanVerdict::Add { reason: "fits".into() }),
+            candidate("b", ScanVerdict::Skip { reason: "no".into() }),
+        ]);
+        state.handle_key(key(KeyCode::Down));
+        assert_eq!(state.disk_scan_selected, 1);
+        state.handle_key(key(KeyCode::Down));
+        assert_eq!(state.disk_scan_selected, 1); // clamped
+        state.handle_key(key(KeyCode::Up));
+        assert_eq!(state.disk_scan_selected, 0);
     }
 }
