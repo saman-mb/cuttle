@@ -1818,14 +1818,7 @@ impl CuttleApp {
         let inner = block.inner(area);
         self.layout.models_body = inner;
 
-        // Fleet fit lines (#64) for the selected model, inline under the table.
-        let fit_lines = self.fleet_fit_lines(inner.width);
-        let footer_h = (fit_lines.len() as u16).min(inner.height.saturating_sub(4));
-        let body = if footer_h > 0 {
-            Rect::new(inner.x, inner.y, inner.width, inner.height - footer_h)
-        } else {
-            inner
-        };
+        let body = inner;
 
         let w = inner.width;
         let show_node = w >= 76;
@@ -2036,10 +2029,6 @@ impl CuttleApp {
         .highlight_symbol("›");
 
         frame.render_stateful_widget(table, body, &mut self.models_state);
-        if footer_h > 0 {
-            let footer_area = Rect::new(inner.x, body.y + body.height, inner.width, footer_h);
-            frame.render_widget(Paragraph::new(fit_lines), footer_area);
-        }
     }
 
     fn render_drawer(&mut self, frame: &mut Frame, area: Rect) {
@@ -5529,27 +5518,9 @@ mod fleet_fit_tests {
     }
 
     #[test]
-    fn selected_model_gets_one_fit_line_per_host_ranked_by_memory() {
+    fn no_fit_lines_clutter_models_panel() {
         let mut app = CuttleApp::new("t", true);
         app.apply_poll(two_host_poll(now_epoch_secs()), json!({}), vec![]);
-        let text = render_text(&mut app, 240, 30);
-        assert!(text.contains("fit ▸"), "no fleet fit footer rendered");
-        // Usable memory descending: studio before mini.
-        let studio_pos = text.find("fit ▸ studio").expect("studio fit line");
-        let mini_pos = text.find("fit ▸ mini").expect("mini fit line");
-        assert!(studio_pos < mini_pos, "studio must rank above mini");
-        // mini cannot hold 8 GB + 8 GB headroom in 12 GB: reason names the GB gap.
-        assert!(text.contains("short by 4.0 GB"), "text: {text}");
-        // Known-family id with no llmfit row carries the family context floor.
-        assert!(text.contains("262144"), "text: {text}");
-    }
-
-    #[test]
-    fn no_fit_lines_without_a_selected_model() {
-        let mut app = CuttleApp::new("t", true);
-        app.apply_poll(two_host_poll(now_epoch_secs()), json!({}), vec![]);
-        app.models_state.select(None);
-        app.selected_model_key = None;
         let text = render_text(&mut app, 240, 30);
         assert!(!text.contains("fit ▸"), "text: {text}");
     }
