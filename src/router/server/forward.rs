@@ -121,6 +121,128 @@ pub(crate) fn inject_cuttle_metadata(
     }
 }
 
+pub(super) fn request_has_vision(body: &Value) -> bool {
+    let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    msgs.iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p.get("type").and_then(|t| t.as_str()),
+                        Some("image_url" | "image" | "input_image")
+                    )
+                })
+            })
+    })
+}
+
+pub(super) fn request_has_tools(body: &Value, msgs: &[Value]) -> bool {
+    body.get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+        || msgs.iter().any(|m| {
+            m.get("tool_calls")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+                || m.get("content")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                    })
+        })
+}
+
+pub(super) fn apply_pool_thinking_controls(
+    body: &mut Value,
+    backend: &str,
+    thinking_budget: Option<u64>,
+    reasoning_effort: Option<&str>,
+) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if thinking_budget == Some(0) || reasoning_effort == Some("none") {
+        obj.insert("enable_thinking".into(), json!(false));
+        obj.insert("reasoning_effort".into(), json!("none"));
+        let ctk = obj
+            .entry("chat_template_kwargs")
+            .or_insert_with(|| json!({}));
+        if let Some(m) = ctk.as_object_mut() {
+            m.insert("enable_thinking".into(), json!(false));
+        }
+        return;
+    }
+    if let Some(budget) = thinking_budget {
+        match backend {
+            "llama_swap" | "llama_cpp" => {
+                obj.insert("reasoning_budget".into(), json!(budget));
+            }
+            _ => {
+                obj.insert("thinking_budget".into(), json!(budget));
+            }
+        }
+    }
+    if let Some(effort) = reasoning_effort {
+        obj.insert("reasoning_effort".into(), json!(effort));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn forward_direct_local(
+    gateway_url: &str,
+    api_key: &str,
+    upstream_path: &str,
+    req_headers: &HeaderMap,
+    body: &Value,
+    canonical_model: &str,
+    router: &RouterService,
+    extra_headers: Option<&[(&str, &str)]>,
+    tracker: Option<StreamTracker>,
+    slot_watch: Option<&SlotWatch>,
+    lease: Option<LeaseGuard>,
+) -> Response {
+    let base = gateway_url.trim_end_matches('/');
+    let suffix = upstream_path.strip_prefix("/v1").unwrap_or(upstream_path);
+    let url = if base.ends_with("/v1") {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}{upstream_path}")
+    };
+    let mut req = router
+        .proxy_client
+        .post(&url)
+        .header("Content-Type", "application/json");
+    if !api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {api_key}"));
+    }
+    if let Some(accept) = req_headers.get("accept").and_then(|v| v.to_str().ok()) {
+        req = req.header("accept", accept);
+    }
+    if let Some(extras) = extra_headers {
+        for (k, v) in extras {
+            req = req.header(*k, *v);
+        }
+    }
+    let fwd = ForwardCtx {
+        requested_model: canonical_model,
+        router,
+    };
+    stream_upstream_response(
+        req.json(body).send().await,
+        extra_headers,
+        tracker,
+        slot_watch,
+        Some(fwd),
+        lease,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_upstream(
     upstream_path: &str,

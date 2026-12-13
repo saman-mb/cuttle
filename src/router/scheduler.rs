@@ -1,16 +1,47 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
-const EXPECTED_OUT_TOKENS: f64 = 800.0;
-const CONCURRENCY_DECAY: f64 = 0.85;
+const DEFAULT_EXPECTED_OUT_TOKENS: f64 = 1200.0;
 const COLD_LOAD_PENALTY_MS: f64 = 25_000.0;
 const QUEUE_SLOT_PENALTY_MS: f64 = 35_000.0;
 const STRESSED_PENALTY_MS: f64 = 60_000.0;
 const SESSION_KV_TTL: Duration = Duration::from_secs(30 * 60);
 const SESSION_KV_CAP: usize = 512;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_decay(backend: &str) -> f64 {
+    match backend {
+        "omlx" => 0.15,
+        "mtplx" => 0.25,
+        "llama_swap" | "llama_cpp" => 0.30,
+        _ => 0.40,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Priority {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
+}
+
+impl Priority {
+    pub fn from_header(val: Option<&str>) -> Self {
+        match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("high") => Self::High,
+            Some("low") => Self::Low,
+            _ => Self::Normal,
+        }
+    }
+}
 
 fn default_prefill_tps(backend: &str) -> f64 {
     match backend {
@@ -42,6 +73,14 @@ pub struct PlacementSpec {
     pub context: u64,
     pub memory_gb: f64,
     pub family: String,
+    #[serde(default)]
+    pub gateway_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub exclusive_group: Option<String>,
+    #[serde(default = "default_true")]
+    pub supports_vision: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -49,6 +88,10 @@ pub struct PoolSpec {
     pub name: String,
     pub models: Vec<String>,
     pub local_only: bool,
+    #[serde(default)]
+    pub thinking_budget: Option<u64>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 pub type PlacementKey = (String, String, String);
@@ -66,14 +109,19 @@ pub struct SessionKv {
     pub key: PlacementKey,
     pub kv_tokens: u64,
     pub last_seen: Instant,
+    pub last_migrated_at: Option<Instant>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ScheduleRequest {
     pub pool: String,
+    pub explicit_model: Option<String>,
     pub session_key: Option<String>,
     pub need_tokens: u64,
     pub exclude_families: Vec<String>,
+    pub requires_vision: bool,
+    pub has_tools: bool,
+    pub priority: Priority,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,17 +129,49 @@ pub struct LeaseDecision {
     pub lease_id: u64,
     pub pool: String,
     pub model: String,
+    pub model_id: String,
     pub host: String,
     pub backend: String,
+    pub gateway_url: String,
+    pub api_key: String,
     pub loaded: bool,
     pub etc_ms: u64,
     pub active_before: u64,
     pub kv_hit: bool,
+    pub migrated_from: Option<String>,
+    pub queued_ms: u64,
+    pub thinking_budget: Option<u64>,
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TelemetrySnapshot {
+    pub measured_tps: HashMap<(String, String), f64>,
+    pub measured_tps_by_k: HashMap<(String, String, u64), f64>,
+    pub measured_prefill_tps: HashMap<(String, String), f64>,
+    pub avg_out_tokens: HashMap<(String, String), f64>,
+    pub wedged: HashSet<(String, String)>,
+    pub observed_duty_cycle: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcquireError {
+    NoEligiblePlacement,
+    QueueTimeout,
 }
 
 #[derive(Debug, Clone)]
 struct ActiveLease {
     key: PlacementKey,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedWaiter {
+    id: u64,
+    priority: Priority,
+    session_kv_key: Option<PlacementKey>,
+    enqueued_at: Instant,
+    woken: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -102,6 +182,13 @@ struct SchedulerState {
     active_leases: HashMap<u64, ActiveLease>,
     session_kv: HashMap<String, SessionKv>,
     next_lease_id: u64,
+    next_waiter_id: u64,
+    waiters: VecDeque<QueuedWaiter>,
+    queued_total: u64,
+    queue_wait_ms: VecDeque<u64>,
+    migration_hysteresis: f64,
+    migration_cooldown_s: u64,
+    migration_horizon_turns: u64,
 }
 
 pub struct LeaseGuard {
@@ -166,6 +253,11 @@ impl ClusterScheduler {
                     .get("local_only")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let thinking_budget = val.get("thinking_budget").and_then(|v| v.as_u64());
+                let reasoning_effort = val
+                    .get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
                 if !models.is_empty() {
                     pools.insert(
                         name.clone(),
@@ -173,6 +265,8 @@ impl ClusterScheduler {
                             name: name.clone(),
                             models,
                             local_only,
+                            thinking_budget,
+                            reasoning_effort,
                         },
                     );
                 }
@@ -180,6 +274,20 @@ impl ClusterScheduler {
         }
         st.placements = placements;
         st.pools = pools;
+        st.migration_hysteresis = cfg_json
+            .get("migration_hysteresis")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.85)
+            .clamp(0.1, 1.0);
+        st.migration_cooldown_s = cfg_json
+            .get("migration_cooldown_s")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60);
+        st.migration_horizon_turns = cfg_json
+            .get("migration_horizon_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5)
+            .max(1);
     }
 
     pub fn update_cluster_state(&self, state_json: &Value) {
@@ -252,6 +360,32 @@ impl ClusterScheduler {
         self.inner.lock().unwrap().pools.contains_key(name)
     }
 
+    pub fn has_placements_for(&self, model: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .placements
+            .iter()
+            .any(|p| p.model == model)
+    }
+
+    pub fn queue_stats(&self) -> (usize, u64, f64, f64) {
+        let st = self.inner.lock().unwrap();
+        let mut samples: Vec<u64> = st.queue_wait_ms.iter().copied().collect();
+        samples.sort_unstable();
+        let p50 = if samples.is_empty() {
+            0.0
+        } else {
+            samples[samples.len() / 2] as f64
+        };
+        let p95 = if samples.is_empty() {
+            0.0
+        } else {
+            samples[((samples.len() as f64 * 0.95).floor() as usize).min(samples.len() - 1)] as f64
+        };
+        (st.waiters.len(), st.queued_total, p50, p95)
+    }
+
     fn release_lease(
         &self,
         lease_id: u64,
@@ -262,12 +396,14 @@ impl ClusterScheduler {
         let mut st = self.inner.lock().unwrap();
         st.active_leases.remove(&lease_id);
         if let Some(sk) = session_key {
+            let prev_migrated = st.session_kv.get(sk).and_then(|kv| kv.last_migrated_at);
             st.session_kv.insert(
                 sk.to_string(),
                 SessionKv {
                     key: placement.clone(),
                     kv_tokens,
                     last_seen: Instant::now(),
+                    last_migrated_at: prev_migrated,
                 },
             );
             if st.session_kv.len() > SESSION_KV_CAP {
@@ -285,21 +421,52 @@ impl ClusterScheduler {
                 }
             }
         }
+        // Wake highest-priority waiter, breaking ties by KV-warm match on the
+        // newly freed placement, then FIFO.
+        if let Some((best_idx, _)) = st.waiters.iter().enumerate().max_by(|(_, a), (_, b)| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| {
+                    let a_warm = a.session_kv_key.as_ref() == Some(placement);
+                    let b_warm = b.session_kv_key.as_ref() == Some(placement);
+                    a_warm.cmp(&b_warm)
+                })
+                .then_with(|| b.enqueued_at.cmp(&a.enqueued_at))
+        }) {
+            if let Some(waiter) = st.waiters.remove(best_idx) {
+                waiter.woken.notify_one();
+            }
+        }
     }
 
     fn score_candidates(
         st: &SchedulerState,
         req: &ScheduleRequest,
-        measured_tps: &HashMap<(String, String), f64>,
-        wedged: &HashSet<(String, String)>,
+        snap: &TelemetrySnapshot,
     ) -> Vec<(u64, PlacementSpec, bool, u64, bool)> {
-        let Some(pool) = st.pools.get(&req.pool) else {
-            return Vec::new();
+        let pool_models: Option<&Vec<String>> = if !req.pool.is_empty() {
+            let Some(pool) = st.pools.get(&req.pool) else {
+                return Vec::new();
+            };
+            Some(&pool.models)
+        } else {
+            None
         };
 
         let mut active_counts: HashMap<PlacementKey, u64> = HashMap::new();
+        let mut active_excl: HashMap<(String, String, String), HashSet<String>> = HashMap::new();
         for lease in st.active_leases.values() {
             *active_counts.entry(lease.key.clone()).or_insert(0) += 1;
+            if let Some(pspec) = st.placements.iter().find(|p| {
+                p.model == lease.key.0 && p.host == lease.key.1 && p.backend == lease.key.2
+            }) {
+                if let Some(grp) = pspec.exclusive_group.as_deref() {
+                    active_excl
+                        .entry((pspec.host.clone(), pspec.backend.clone(), grp.to_string()))
+                        .or_default()
+                        .insert(pspec.model.clone());
+                }
+            }
         }
 
         let prev_kv = req.session_key.as_deref().and_then(|sk| {
@@ -308,12 +475,29 @@ impl ClusterScheduler {
                 .filter(|kv| kv.last_seen.elapsed() < SESSION_KV_TTL)
         });
 
+        let h = if req.has_tools {
+            st.migration_horizon_turns.max(1) as f64
+        } else {
+            1.0
+        };
+
         let mut scored = Vec::new();
         for p in &st.placements {
-            if !pool.models.iter().any(|m| m == &p.model) {
+            if let Some(models) = pool_models {
+                if !models.iter().any(|m| m == &p.model) {
+                    continue;
+                }
+            } else if let Some(exp) = req.explicit_model.as_deref() {
+                if p.model != exp {
+                    continue;
+                }
+            } else {
                 continue;
             }
             if p.context > 0 && req.need_tokens > p.context {
+                continue;
+            }
+            if req.requires_vision && !p.supports_vision {
                 continue;
             }
             if req
@@ -323,13 +507,22 @@ impl ClusterScheduler {
             {
                 continue;
             }
-            if wedged.contains(&(p.model.clone(), p.host.clone())) {
+            if snap.wedged.contains(&(p.model.clone(), p.host.clone())) {
                 continue;
             }
             let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
             if let Some(bs) = b_state {
                 if !bs.healthy {
                     continue;
+                }
+            }
+            if let Some(grp) = p.exclusive_group.as_deref() {
+                if let Some(active_models) =
+                    active_excl.get(&(p.host.clone(), p.backend.clone(), grp.to_string()))
+                {
+                    if active_models.iter().any(|m| m != &p.model) {
+                        continue;
+                    }
                 }
             }
 
@@ -359,28 +552,53 @@ impl ClusterScheduler {
                 Some(kv) if kv.key == key => (true, kv.kv_tokens),
                 _ => (false, 0),
             };
-            let uncached_tokens = if kv_hit {
-                req.need_tokens.saturating_sub(prev_kv_tokens).max(512)
-            } else {
-                req.need_tokens.max(512)
-            };
 
             let prefill_tps = b_state
                 .and_then(|bs| bs.prefill_tps_by_model.get(&p.model_id).copied())
                 .filter(|v| *v > 0.0)
+                .or_else(|| {
+                    snap.measured_prefill_tps
+                        .get(&(p.model.clone(), p.host.clone()))
+                        .copied()
+                        .filter(|v| *v > 0.0)
+                })
                 .unwrap_or_else(|| default_prefill_tps(&p.backend));
-            let t_prefill = (uncached_tokens as f64 / prefill_tps) * 1000.0;
 
-            let base_decode_tps = measured_tps
-                .get(&(p.model.clone(), p.host.clone()))
+            let eff_decode_tps = snap
+                .measured_tps_by_k
+                .get(&(p.model.clone(), p.host.clone(), k.min(16)))
                 .copied()
                 .filter(|v| *v > 0.0)
-                .unwrap_or_else(|| default_decode_tps(&p.backend));
-            let eff_decode_tps = (base_decode_tps / (1.0 + CONCURRENCY_DECAY * (k as f64))).max(1.0);
-            let t_decode = (EXPECTED_OUT_TOKENS / eff_decode_tps) * 1000.0;
+                .unwrap_or_else(|| {
+                    let base = snap
+                        .measured_tps
+                        .get(&(p.model.clone(), p.host.clone()))
+                        .copied()
+                        .filter(|v| *v > 0.0)
+                        .unwrap_or_else(|| default_decode_tps(&p.backend));
+                    (base / (1.0 + default_decay(&p.backend) * (k as f64))).max(1.0)
+                });
 
-            let etc_ms = (t_load + t_queue + t_stress + t_prefill + t_decode).round() as u64;
-            scored.push((etc_ms, p.clone(), loaded, k, kv_hit));
+            let expected_out = snap
+                .avg_out_tokens
+                .get(&(p.model.clone(), p.host.clone()))
+                .copied()
+                .unwrap_or(DEFAULT_EXPECTED_OUT_TOKENS)
+                .clamp(512.0, 4096.0);
+
+            let etc_h = if kv_hit {
+                let delta_tokens = req.need_tokens.saturating_sub(prev_kv_tokens).max(512);
+                let t_turn = ((delta_tokens as f64 / prefill_tps) + (expected_out / eff_decode_tps))
+                    * 1000.0;
+                t_load + t_queue + t_stress + h * t_turn
+            } else {
+                let t_cold_first = (req.need_tokens.max(512) as f64 / prefill_tps) * 1000.0;
+                let t_inc_rest = (((h - 1.0) * 1024.0) / prefill_tps) * 1000.0;
+                let t_dec_all = ((h * expected_out) / eff_decode_tps) * 1000.0;
+                t_load + t_queue + t_stress + t_cold_first + t_inc_rest + t_dec_all
+            };
+
+            scored.push((etc_h.round() as u64, p.clone(), loaded, k, kv_hit));
         }
 
         scored.sort_by(|a, b| {
@@ -389,18 +607,55 @@ impl ClusterScheduler {
                 .then_with(|| a.1.backend.cmp(&b.1.backend))
                 .then_with(|| a.1.model.cmp(&b.1.model))
         });
+
+        // Apply straggler-migration hysteresis & cooldown when prev_kv is still eligible.
+        if let Some(kv) = prev_kv {
+            if let Some(cur_idx) = scored.iter().position(|(_, p, _, _, _)| {
+                (p.model.as_str(), p.host.as_str(), p.backend.as_str())
+                    == (kv.key.0.as_str(), kv.key.1.as_str(), kv.key.2.as_str())
+            }) {
+                let cur_etc = scored[cur_idx].0;
+                let cur_k = scored[cur_idx].3;
+                let cur_m = scored[cur_idx].1.max_parallel.max(1);
+                let in_cooldown = kv
+                    .last_migrated_at
+                    .is_some_and(|t| t.elapsed().as_secs() < st.migration_cooldown_s);
+                if cur_idx > 0 && cur_k < cur_m {
+                    let best_etc = scored[0].0;
+                    let threshold = ((cur_etc as f64) * st.migration_hysteresis).round() as u64;
+                    if in_cooldown || best_etc > threshold {
+                        let cur_entry = scored.remove(cur_idx);
+                        scored.insert(0, cur_entry);
+                    }
+                }
+            }
+        }
+
         scored
     }
 
-    pub fn acquire_lease(
+    fn try_acquire_locked(
         self: &Arc<Self>,
+        st: &mut SchedulerState,
         req: &ScheduleRequest,
-        measured_tps: &HashMap<(String, String), f64>,
-        wedged: &HashSet<(String, String)>,
-    ) -> Option<(LeaseDecision, LeaseGuard)> {
-        let mut st = self.inner.lock().unwrap();
-        let scored = Self::score_candidates(&st, req, measured_tps, wedged);
-        let (etc_ms, winner, loaded, active_before, kv_hit) = scored.into_iter().next()?;
+        snap: &TelemetrySnapshot,
+        strict_capacity: bool,
+        queued_ms: u64,
+    ) -> Result<(LeaseDecision, LeaseGuard), bool> {
+        let scored = Self::score_candidates(st, req, snap);
+        if scored.is_empty() {
+            return Err(false);
+        }
+        let picked = if strict_capacity {
+            scored
+                .into_iter()
+                .find(|(_, p, _, k, _)| *k < p.max_parallel.max(1))
+        } else {
+            scored.into_iter().next()
+        };
+        let Some((etc_ms, winner, loaded, active_before, kv_hit)) = picked else {
+            return Err(true);
+        };
 
         st.next_lease_id += 1;
         let lease_id = st.next_lease_id;
@@ -409,10 +664,19 @@ impl ClusterScheduler {
             winner.host.clone(),
             winner.backend.clone(),
         );
-        st.active_leases.insert(
-            lease_id,
-            ActiveLease { key: key.clone() },
-        );
+        st.active_leases
+            .insert(lease_id, ActiveLease { key: key.clone() });
+
+        let prev_kv = req.session_key.as_deref().and_then(|sk| st.session_kv.get(sk));
+        let migrated_from = match prev_kv {
+            Some(kv) if kv.key != key => Some(kv.key.1.clone()),
+            _ => None,
+        };
+        let last_migrated_at = if migrated_from.is_some() {
+            Some(Instant::now())
+        } else {
+            prev_kv.and_then(|kv| kv.last_migrated_at)
+        };
         if let Some(sk) = req.session_key.as_deref() {
             st.session_kv.insert(
                 sk.to_string(),
@@ -420,20 +684,34 @@ impl ClusterScheduler {
                     key: key.clone(),
                     kv_tokens: req.need_tokens,
                     last_seen: Instant::now(),
+                    last_migrated_at,
                 },
             );
         }
+
+        let (thinking_budget, reasoning_effort) = st
+            .pools
+            .get(&req.pool)
+            .map(|p| (p.thinking_budget, p.reasoning_effort.clone()))
+            .unwrap_or((None, None));
 
         let decision = LeaseDecision {
             lease_id,
             pool: req.pool.clone(),
             model: winner.model,
+            model_id: winner.model_id,
             host: winner.host,
             backend: winner.backend,
+            gateway_url: winner.gateway_url,
+            api_key: winner.api_key,
             loaded,
             etc_ms,
             active_before,
             kv_hit,
+            migrated_from,
+            queued_ms,
+            thinking_budget,
+            reasoning_effort,
         };
         let guard = LeaseGuard {
             scheduler: Arc::clone(self),
@@ -442,7 +720,104 @@ impl ClusterScheduler {
             placement: key,
             kv_tokens: req.need_tokens,
         };
-        Some((decision, guard))
+        Ok((decision, guard))
+    }
+
+    pub fn acquire_lease(
+        self: &Arc<Self>,
+        req: &ScheduleRequest,
+        measured_tps: &HashMap<(String, String), f64>,
+        wedged: &HashSet<(String, String)>,
+    ) -> Option<(LeaseDecision, LeaseGuard)> {
+        let snap = TelemetrySnapshot {
+            measured_tps: measured_tps.clone(),
+            wedged: wedged.clone(),
+            ..Default::default()
+        };
+        let mut st = self.inner.lock().unwrap();
+        self.try_acquire_locked(&mut st, req, &snap, false, 0).ok()
+    }
+
+    pub async fn acquire_lease_queued(
+        self: &Arc<Self>,
+        req: &ScheduleRequest,
+        snap: &TelemetrySnapshot,
+        queue_timeout: Duration,
+    ) -> Result<(LeaseDecision, LeaseGuard), AcquireError> {
+        let start = Instant::now();
+        let notify = {
+            let mut st = self.inner.lock().unwrap();
+            match self.try_acquire_locked(&mut st, req, snap, true, 0) {
+                Ok(res) => return Ok(res),
+                Err(false) => return Err(AcquireError::NoEligiblePlacement),
+                Err(true) => {
+                    st.next_waiter_id += 1;
+                    let wid = st.next_waiter_id;
+                    let session_kv_key = req
+                        .session_key
+                        .as_deref()
+                        .and_then(|sk| st.session_kv.get(sk))
+                        .map(|kv| kv.key.clone());
+                    let woken = Arc::new(Notify::new());
+                    st.queued_total += 1;
+                    st.waiters.push_back(QueuedWaiter {
+                        id: wid,
+                        priority: req.priority,
+                        session_kv_key,
+                        enqueued_at: start,
+                        woken: Arc::clone(&woken),
+                    });
+                    (wid, woken)
+                }
+            }
+        };
+
+        let (wid, woken) = notify;
+        let deadline = start + queue_timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                let mut st = self.inner.lock().unwrap();
+                st.waiters.retain(|w| w.id != wid);
+                return Err(AcquireError::QueueTimeout);
+            }
+            let remaining = deadline - now;
+            let _ = tokio::time::timeout(remaining, woken.notified()).await;
+
+            let mut st = self.inner.lock().unwrap();
+            let waited_ms = start.elapsed().as_millis() as u64;
+            match self.try_acquire_locked(&mut st, req, snap, true, waited_ms) {
+                Ok(res) => {
+                    st.waiters.retain(|w| w.id != wid);
+                    st.queue_wait_ms.push_back(waited_ms);
+                    while st.queue_wait_ms.len() > 100 {
+                        st.queue_wait_ms.pop_front();
+                    }
+                    return Ok(res);
+                }
+                Err(false) => {
+                    st.waiters.retain(|w| w.id != wid);
+                    return Err(AcquireError::NoEligiblePlacement);
+                }
+                Err(true) => {
+                    // Another waiter grabbed the slot; re-queue if not present.
+                    if !st.waiters.iter().any(|w| w.id == wid) {
+                        let session_kv_key = req
+                            .session_key
+                            .as_deref()
+                            .and_then(|sk| st.session_kv.get(sk))
+                            .map(|kv| kv.key.clone());
+                        st.waiters.push_back(QueuedWaiter {
+                            id: wid,
+                            priority: req.priority,
+                            session_kv_key,
+                            enqueued_at: start,
+                            woken: Arc::clone(&woken),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub fn preview_pool(
@@ -451,19 +826,160 @@ impl ClusterScheduler {
         measured_tps: &HashMap<(String, String), f64>,
         wedged: &HashSet<(String, String)>,
     ) -> Option<LeaseDecision> {
+        let snap = TelemetrySnapshot {
+            measured_tps: measured_tps.clone(),
+            wedged: wedged.clone(),
+            ..Default::default()
+        };
         let st = self.inner.lock().unwrap();
-        let scored = Self::score_candidates(&st, req, measured_tps, wedged);
+        let scored = Self::score_candidates(&st, req, &snap);
         let (etc_ms, winner, loaded, active_before, kv_hit) = scored.into_iter().next()?;
+        let (thinking_budget, reasoning_effort) = st
+            .pools
+            .get(&req.pool)
+            .map(|p| (p.thinking_budget, p.reasoning_effort.clone()))
+            .unwrap_or((None, None));
         Some(LeaseDecision {
             lease_id: 0,
             pool: req.pool.clone(),
             model: winner.model,
+            model_id: winner.model_id,
             host: winner.host,
             backend: winner.backend,
+            gateway_url: winner.gateway_url,
+            api_key: winner.api_key,
             loaded,
             etc_ms,
             active_before,
             kv_hit,
+            migrated_from: None,
+            queued_ms: 0,
+            thinking_budget,
+            reasoning_effort,
+        })
+    }
+
+    pub fn warm_candidates_for_pool(&self, pool_name: &str) -> Vec<(String, String)> {
+        let st = self.inner.lock().unwrap();
+        let Some(pool) = st.pools.get(pool_name) else {
+            return Vec::new();
+        };
+        let mut seen_excl: HashSet<(String, String, String)> = HashSet::new();
+        let mut out = Vec::new();
+        for p in &st.placements {
+            if !pool.models.iter().any(|m| m == &p.model) {
+                continue;
+            }
+            let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
+            if b_state.is_some_and(|bs| !bs.healthy) {
+                continue;
+            }
+            if let Some(grp) = p.exclusive_group.as_deref() {
+                if !seen_excl.insert((p.host.clone(), p.backend.clone(), grp.to_string())) {
+                    continue;
+                }
+            }
+            out.push((p.model.clone(), p.host.clone()));
+        }
+        out
+    }
+
+    pub fn capacity_snapshot(&self, snap: &TelemetrySnapshot) -> Value {
+        let st = self.inner.lock().unwrap();
+        let mut active_counts: HashMap<PlacementKey, u64> = HashMap::new();
+        for lease in st.active_leases.values() {
+            *active_counts.entry(lease.key.clone()).or_insert(0) += 1;
+        }
+        let mut samples: Vec<u64> = st.queue_wait_ms.iter().copied().collect();
+        samples.sort_unstable();
+        let q_p50 = if samples.is_empty() {
+            0.0
+        } else {
+            samples[samples.len() / 2] as f64
+        };
+        let q_p95 = if samples.is_empty() {
+            0.0
+        } else {
+            samples[((samples.len() as f64 * 0.95).floor() as usize).min(samples.len() - 1)] as f64
+        };
+        let duty = if snap.observed_duty_cycle > 0.0 {
+            snap.observed_duty_cycle
+        } else {
+            0.60
+        };
+
+        let mut pools_out = serde_json::Map::new();
+        let mut pool_names: Vec<&String> = st.pools.keys().collect();
+        pool_names.sort();
+        for name in pool_names {
+            let pool = &st.pools[name];
+            let mut hardware_slots: u64 = 0;
+            let mut excl_max: HashMap<(String, String, String), u64> = HashMap::new();
+            let mut pool_active: u64 = 0;
+            let mut placements_json = Vec::new();
+            for p in &st.placements {
+                if !pool.models.iter().any(|m| m == &p.model) {
+                    continue;
+                }
+                let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
+                let healthy = b_state.is_none_or(|bs| bs.healthy);
+                let loaded = b_state.is_none_or(|bs| {
+                    bs.loaded_models.contains(&p.model_id) || bs.loaded_models.contains(&p.model)
+                });
+                let key = (p.model.clone(), p.host.clone(), p.backend.clone());
+                let active = active_counts.get(&key).copied().unwrap_or(0);
+                pool_active += active;
+                let mp = p.max_parallel.max(1);
+                if healthy {
+                    if let Some(grp) = p.exclusive_group.as_deref() {
+                        let e = excl_max
+                            .entry((p.host.clone(), p.backend.clone(), grp.to_string()))
+                            .or_insert(0);
+                        *e = (*e).max(mp);
+                    } else {
+                        hardware_slots += mp;
+                    }
+                }
+                placements_json.push(json!({
+                    "model": p.model,
+                    "host": p.host,
+                    "backend": p.backend,
+                    "loaded": loaded,
+                    "healthy": healthy,
+                    "active": active,
+                    "max_parallel": mp,
+                    "exclusive_group": p.exclusive_group,
+                    "supports_vision": p.supports_vision,
+                    "measured_tps": snap.measured_tps.get(&(p.model.clone(), p.host.clone())).copied(),
+                    "prefill_tps": snap.measured_prefill_tps.get(&(p.model.clone(), p.host.clone())).copied(),
+                }));
+            }
+            hardware_slots += excl_max.values().sum::<u64>();
+            let rec_workers = ((hardware_slots as f64) / duty).ceil() as u64;
+            let recommended_workers = rec_workers.clamp(hardware_slots.max(1), (hardware_slots * 2).max(2));
+            pools_out.insert(
+                name.clone(),
+                json!({
+                    "hardware_slots": hardware_slots,
+                    "active_leases": pool_active,
+                    "queued_requests": st.waiters.len(),
+                    "queue_wait_p50_ms": q_p50,
+                    "queue_wait_p95_ms": q_p95,
+                    "observed_duty_cycle": (duty * 100.0).round() / 100.0,
+                    "recommended_workers": recommended_workers,
+                    "placements": placements_json,
+                }),
+            );
+        }
+
+        json!({
+            "active_leases": st.active_leases.len(),
+            "queued_requests": st.waiters.len(),
+            "queued_total": st.queued_total,
+            "queue_wait_p50_ms": q_p50,
+            "queue_wait_p95_ms": q_p95,
+            "observed_duty_cycle": (duty * 100.0).round() / 100.0,
+            "pools": Value::Object(pools_out),
         })
     }
 
@@ -472,6 +988,11 @@ impl ClusterScheduler {
         measured_tps: &HashMap<(String, String), f64>,
         wedged: &HashSet<(String, String)>,
     ) -> Value {
+        let snap = TelemetrySnapshot {
+            measured_tps: measured_tps.clone(),
+            wedged: wedged.clone(),
+            ..Default::default()
+        };
         let st = self.inner.lock().unwrap();
         let mut active_by_placement: HashMap<String, u64> = HashMap::new();
         for l in st.active_leases.values() {
@@ -487,8 +1008,9 @@ impl ClusterScheduler {
                 session_key: None,
                 need_tokens: 8000,
                 exclude_families: Vec::new(),
+                ..Default::default()
             };
-            let candidates: Vec<Value> = Self::score_candidates(&st, &req, measured_tps, wedged)
+            let candidates: Vec<Value> = Self::score_candidates(&st, &req, &snap)
                 .into_iter()
                 .map(|(etc_ms, p, loaded, active, kv_hit)| {
                     json!({
@@ -514,6 +1036,7 @@ impl ClusterScheduler {
         }
         json!({
             "active_leases": st.active_leases.len(),
+            "queued_requests": st.waiters.len(),
             "active_by_placement": active_by_placement,
             "session_kv_count": st.session_kv.len(),
             "pools": Value::Object(pools_preview),
@@ -612,6 +1135,7 @@ mod tests {
                 session_key: Some(format!("worker-{i}")),
                 need_tokens: 8000,
                 exclude_families: Vec::new(),
+                ..Default::default()
             };
             let (dec, guard) = sched.acquire_lease(&req, &measured, &wedged).unwrap();
             picks.push((dec.host, dec.backend, dec.model));
@@ -630,9 +1154,23 @@ mod tests {
             .iter()
             .filter(|(h, b, _)| h == "framework" && b == "llama_swap")
             .count();
-        assert_eq!(studio_omlx, 4, "{picks:?}");
+        assert_eq!(studio_omlx, 5, "{picks:?}");
         assert_eq!(studio_mtplx, 1, "{picks:?}");
-        assert_eq!(fw_swap, 1, "{picks:?}");
+        assert_eq!(fw_swap, 0, "{picks:?}");
+        // 7th & 8th workers overflow onto framework/llama_swap.
+        for i in 6..8 {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some(format!("worker-{i}")),
+                need_tokens: 8000,
+                exclude_families: Vec::new(),
+                ..Default::default()
+            };
+            let (dec, guard) = sched.acquire_lease(&req, &measured, &wedged).unwrap();
+            picks.push((dec.host, dec.backend, dec.model));
+            guards.push(guard);
+        }
+        assert!(picks.iter().any(|(h, b, _)| h == "framework" && b == "llama_swap"), "{picks:?}");
     }
 
     #[test]
@@ -653,6 +1191,7 @@ mod tests {
                     key: ("qwen4-35b".into(), "studio".into(), "omlx".into()),
                     kv_tokens: 60_000,
                     last_seen: Instant::now(),
+                    last_migrated_at: None,
                 },
             );
         }
@@ -662,6 +1201,7 @@ mod tests {
             session_key: Some("sess-deep".into()),
             need_tokens: 61_000,
             exclude_families: Vec::new(),
+            ..Default::default()
         };
         let (dec, _g) = sched.acquire_lease(&req, &measured, &wedged).unwrap();
         assert_eq!(dec.host, "studio");
@@ -677,6 +1217,7 @@ mod tests {
             session_key: None,
             need_tokens: 8000,
             exclude_families: vec!["qwen".into()],
+            ..Default::default()
         };
         let (dec, _g) = sched
             .acquire_lease(&req, &HashMap::new(), &HashSet::new())
@@ -693,6 +1234,7 @@ mod tests {
             session_key: Some("s1".into()),
             need_tokens: 8000,
             exclude_families: Vec::new(),
+            ..Default::default()
         };
         let wedged = HashSet::from([
             ("qwen4-35b".into(), "studio".into()),
@@ -711,6 +1253,7 @@ mod tests {
             session_key: Some("s-drop".into()),
             need_tokens: 4000,
             exclude_families: Vec::new(),
+            ..Default::default()
         };
         let (_dec, guard) = sched
             .acquire_lease(&req, &HashMap::new(), &HashSet::new())
@@ -718,5 +1261,278 @@ mod tests {
         assert_eq!(sched.inner.lock().unwrap().active_leases.len(), 1);
         drop(guard);
         assert_eq!(sched.inner.lock().unwrap().active_leases.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn oversubscribed_workers_queue_and_wake_kv_warm_first() {
+        let sched = test_scheduler();
+        let snap = TelemetrySnapshot::default();
+        // Fill all 8 slots (6 studio/omlx + 1 studio/mtplx + 1 framework/llama_swap).
+        let mut guards = Vec::new();
+        for i in 0..8 {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some(format!("fill-{i}")),
+                need_tokens: 4000,
+                ..Default::default()
+            };
+            let (_d, g) = sched
+                .acquire_lease_queued(&req, &snap, Duration::from_secs(2))
+                .await
+                .unwrap();
+            guards.push(g);
+        }
+        assert_eq!(sched.inner.lock().unwrap().active_leases.len(), 8);
+
+        // Seed warm KV on studio/omlx for waiter-warm.
+        {
+            let mut st = sched.inner.lock().unwrap();
+            st.session_kv.insert(
+                "waiter-warm".into(),
+                SessionKv {
+                    key: ("qwen4-35b".into(), "studio".into(), "omlx".into()),
+                    kv_tokens: 20_000,
+                    last_seen: Instant::now(),
+                    last_migrated_at: None,
+                },
+            );
+        }
+
+        let s_cold = Arc::clone(&sched);
+        let snap_c = snap.clone();
+        let h_cold = tokio::spawn(async move {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some("waiter-cold".into()),
+                need_tokens: 4000,
+                priority: Priority::Normal,
+                ..Default::default()
+            };
+            s_cold
+                .acquire_lease_queued(&req, &snap_c, Duration::from_secs(5))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let s_warm = Arc::clone(&sched);
+        let snap_w = snap.clone();
+        let h_warm = tokio::spawn(async move {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some("waiter-warm".into()),
+                need_tokens: 21_000,
+                priority: Priority::Normal,
+                ..Default::default()
+            };
+            s_warm
+                .acquire_lease_queued(&req, &snap_w, Duration::from_secs(5))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Drop a studio/omlx guard -> waiter-warm should wake first and get studio/omlx!
+        let omlx_idx = guards
+            .iter()
+            .position(|g| g.placement == ("qwen4-35b".into(), "studio".into(), "omlx".into()))
+            .unwrap();
+        drop(guards.remove(omlx_idx));
+
+        let (dec_w, _gw) = h_warm.await.unwrap();
+        assert_eq!(dec_w.host, "studio");
+        assert_eq!(dec_w.backend, "omlx");
+        assert!(dec_w.kv_hit);
+
+        drop(guards.pop());
+        let (_dec_c, _gc) = h_cold.await.unwrap();
+    }
+
+    #[test]
+    fn straggler_migrates_to_idle_faster_node_over_multi_turn_horizon() {
+        let sched = test_scheduler();
+        let snap = TelemetrySnapshot {
+            measured_tps: HashMap::from([
+                (("qwen4-35b".into(), "studio".into()), 85.0),
+                (("qwen4-35b".into(), "framework".into()), 30.0),
+            ]),
+            measured_prefill_tps: HashMap::from([
+                (("qwen4-35b".into(), "studio".into()), 3500.0),
+                (("qwen4-35b".into(), "framework".into()), 500.0),
+            ]),
+            avg_out_tokens: HashMap::from([
+                (("qwen4-35b".into(), "studio".into()), 2000.0),
+                (("qwen4-35b".into(), "framework".into()), 2000.0),
+            ]),
+            ..Default::default()
+        };
+        {
+            let mut st = sched.inner.lock().unwrap();
+            st.session_kv.insert(
+                "straggler".into(),
+                SessionKv {
+                    key: ("qwen4-35b".into(), "framework".into(), "llama_swap".into()),
+                    kv_tokens: 20_000,
+                    last_seen: Instant::now(),
+                    last_migrated_at: None,
+                },
+            );
+        }
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            session_key: Some("straggler".into()),
+            need_tokens: 21_000,
+            has_tools: true,
+            ..Default::default()
+        };
+        let (dec, _g) = {
+            let mut st = sched.inner.lock().unwrap();
+            sched.try_acquire_locked(&mut st, &req, &snap, true, 0).unwrap()
+        };
+        assert_eq!(dec.host, "studio");
+        assert_eq!(dec.migrated_from.as_deref(), Some("framework"));
+    }
+
+    #[test]
+    fn straggler_stays_put_when_hysteresis_or_cooldown_blocks() {
+        let sched = test_scheduler();
+        let snap = TelemetrySnapshot {
+            measured_tps: HashMap::from([
+                (("qwen4-35b".into(), "studio".into()), 50.0),
+                (("qwen4-35b".into(), "framework".into()), 45.0),
+            ]),
+            ..Default::default()
+        };
+        {
+            let mut st = sched.inner.lock().unwrap();
+            st.session_kv.insert(
+                "straggler-stay".into(),
+                SessionKv {
+                    key: ("qwen4-35b".into(), "framework".into(), "llama_swap".into()),
+                    kv_tokens: 60_000,
+                    last_seen: Instant::now(),
+                    last_migrated_at: Some(Instant::now()),
+                },
+            );
+        }
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            session_key: Some("straggler-stay".into()),
+            need_tokens: 61_000,
+            has_tools: true,
+            ..Default::default()
+        };
+        let (dec, _g) = {
+            let mut st = sched.inner.lock().unwrap();
+            sched.try_acquire_locked(&mut st, &req, &snap, true, 0).unwrap()
+        };
+        assert_eq!(dec.host, "framework");
+        assert!(dec.migrated_from.is_none());
+    }
+
+    #[test]
+    fn exclusive_group_prevents_swap_thrash() {
+        let cfg = json!({
+            "placements": [
+                {
+                    "model": "qwen4-35b",
+                    "host": "framework",
+                    "backend": "llama_swap",
+                    "model_id": "qwen4-35b",
+                    "max_parallel": 2,
+                    "context": 131072,
+                    "memory_gb": 34.0,
+                    "family": "qwen",
+                    "exclusive_group": "chat"
+                },
+                {
+                    "model": "inkling-2-mini",
+                    "host": "framework",
+                    "backend": "llama_swap",
+                    "model_id": "inkling-2-mini",
+                    "max_parallel": 2,
+                    "context": 131072,
+                    "memory_gb": 21.3,
+                    "family": "inkling",
+                    "exclusive_group": "chat"
+                }
+            ],
+            "pools": {
+                "local-coder": {
+                    "models": ["qwen4-35b", "inkling-2-mini"],
+                    "local_only": true
+                }
+            }
+        });
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        let req1 = ScheduleRequest {
+            pool: "local-coder".into(),
+            ..Default::default()
+        };
+        let (dec1, _g1) = sched.acquire_lease(&req1, &HashMap::new(), &HashSet::new()).unwrap();
+        // Second request excluding qwen4-35b cannot schedule inkling-2-mini on occupied exclusive_group!
+        let req2 = ScheduleRequest {
+            pool: "local-coder".into(),
+            exclude_families: vec![dec1.model.split('-').next().unwrap().to_string()],
+            ..Default::default()
+        };
+        assert!(sched.acquire_lease(&req2, &HashMap::new(), &HashSet::new()).is_none());
+    }
+
+    #[test]
+    fn vision_request_skips_non_vision_placement() {
+        let cfg = json!({
+            "placements": [
+                {
+                    "model": "qwen4-35b",
+                    "host": "framework",
+                    "backend": "llama_swap",
+                    "model_id": "qwen4-35b",
+                    "max_parallel": 1,
+                    "context": 131072,
+                    "memory_gb": 34.0,
+                    "family": "qwen",
+                    "supports_vision": false
+                },
+                {
+                    "model": "qwen4-35b",
+                    "host": "studio",
+                    "backend": "omlx",
+                    "model_id": "Qwen4-35B-A3B-oQ4e-mtp",
+                    "max_parallel": 6,
+                    "context": 262144,
+                    "memory_gb": 34.0,
+                    "family": "qwen",
+                    "supports_vision": true
+                }
+            ],
+            "pools": {
+                "local-coder": { "models": ["qwen4-35b"], "local_only": true }
+            }
+        });
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            requires_vision: true,
+            ..Default::default()
+        };
+        let snap = TelemetrySnapshot::default();
+        let (dec, _g) = {
+            let mut st = sched.inner.lock().unwrap();
+            sched.try_acquire_locked(&mut st, &req, &snap, true, 0).unwrap()
+        };
+        assert_eq!(dec.host, "studio");
+    }
+
+    #[test]
+    fn capacity_endpoint_computes_slots_and_recommended_workers() {
+        let sched = test_scheduler();
+        let snap = TelemetrySnapshot {
+            observed_duty_cycle: 0.50,
+            ..Default::default()
+        };
+        let cap = sched.capacity_snapshot(&snap);
+        assert_eq!(cap["pools"]["local-coder"]["hardware_slots"], 8);
+        assert_eq!(cap["pools"]["local-coder"]["recommended_workers"], 16);
     }
 }

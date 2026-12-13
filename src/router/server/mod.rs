@@ -98,6 +98,8 @@ pub struct RouterConfig {
     pub context_floor_tokens: u64,
     /// Issue #40: request header that can pin a tier explicitly.
     pub tier_header: String,
+    pub direct_local_proxy: bool,
+    pub queue_timeout_ms: u64,
 }
 
 /// Canonical hash of the routing generation sticky tiers are bound to.
@@ -275,6 +277,14 @@ impl RouterConfig {
                 .and_then(|x| x.as_str())
                 .unwrap_or("x-cuttle-tier")
                 .to_string(),
+            direct_local_proxy: v
+                .get("direct_local_proxy")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+            queue_timeout_ms: v
+                .get("queue_timeout_ms")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(120_000),
             model_nodes,
             contexts,
             local_only: v
@@ -327,6 +337,8 @@ struct Counters {
     requests_total: u64,
     auto_routed: u64,
     passthrough: u64,
+    pool_routed: u64,
+    direct_local: u64,
     preflight_ensure: u64,
     preflight_skip: u64,
     guard_refusals: u64,
@@ -1688,12 +1700,18 @@ impl RouterService {
         } else {
             "heuristic"
         };
+        let (queued_requests, _queued_total, q_p50, q_p95) = self.scheduler.queue_stats();
         let c = self.counters.lock().unwrap();
         json!({
             "status": "ok",
             "requests_total": c.requests_total,
             "auto_routed": c.auto_routed,
             "passthrough": c.passthrough,
+            "pool_routed": c.pool_routed,
+            "direct_local": c.direct_local,
+            "queued_requests": queued_requests,
+            "queue_wait_p50_ms": (q_p50 * 10.0).round() / 10.0,
+            "queue_wait_p95_ms": (q_p95 * 10.0).round() / 10.0,
             "preflight_ensure": c.preflight_ensure,
             "preflight_skip": c.preflight_skip,
             "fallbacks_used": c.fallbacks_used,

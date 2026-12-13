@@ -205,6 +205,26 @@ pub fn routing_config(site: &Site) -> Value {
         .and_then(|p| p.get(YamlValue::from("hysteresis_confidence")))
         .and_then(|v| v.as_f64())
         .unwrap_or(0.6);
+    let direct_local_proxy = policy
+        .and_then(|p| p.get(YamlValue::from("direct_local_proxy")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let queue_timeout_ms = policy
+        .and_then(|p| p.get(YamlValue::from("queue_timeout_ms")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120_000);
+    let migration_hysteresis = policy
+        .and_then(|p| p.get(YamlValue::from("migration_hysteresis")))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.85);
+    let migration_cooldown_s = policy
+        .and_then(|p| p.get(YamlValue::from("migration_cooldown_s")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(60);
+    let migration_horizon_turns = policy
+        .and_then(|p| p.get(YamlValue::from("migration_horizon_turns")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5);
     let fail_open = policy
         .and_then(|p| p.get(YamlValue::from("fail_open")))
         .and_then(|v| v.as_bool())
@@ -324,7 +344,13 @@ pub fn routing_config(site: &Site) -> Value {
                         .to_ascii_lowercase(),
                     f => format!("{f:?}").to_ascii_lowercase(),
                 };
-                let cap_ctx = crate::harness::model_capabilities(site, model_name).context;
+                let cap = crate::harness::model_capabilities(site, model_name);
+                let cap_ctx = cap.context;
+                let model_vision = mv
+                    .get(YamlValue::from("vision"))
+                    .and_then(|v| v.as_bool())
+                    .or(cap.vision)
+                    .unwrap_or(true);
                 for p in site.placements(model_name) {
                     if p.get(YamlValue::from("manual"))
                         .and_then(|v| v.as_bool())
@@ -350,14 +376,34 @@ pub fn routing_config(site: &Site) -> Value {
                         .or(cap_ctx)
                         .unwrap_or(131_072);
                     let p_mp = p.get(YamlValue::from("max_parallel")).and_then(|v| v.as_u64());
+                    let p_vision = p
+                        .get(YamlValue::from("vision"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(model_vision);
                     for h in resolve_placement_hosts(site, p, backend) {
-                        let backend_mp = site
+                        let backend_map = site
                             .hosts_map()
                             .and_then(|hm| hm.get(YamlValue::from(h.as_str())))
                             .and_then(|hv| hv.get(YamlValue::from("backend")))
-                            .and_then(|bm| bm.get(YamlValue::from(backend)))
+                            .and_then(|bm| bm.get(YamlValue::from(backend)));
+                        let backend_mp = backend_map
                             .and_then(|b| b.get(YamlValue::from("max_parallel")))
                             .and_then(|v| v.as_u64());
+                        let gateway_url = backend_map
+                            .and_then(|b| b.get(YamlValue::from("gateway_url")))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim_end_matches('/')
+                            .to_string();
+                        let api_key = backend_map
+                            .and_then(|b| b.get(YamlValue::from("api_key")))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("local")
+                            .to_string();
+                        let exclusive_group = backend_map
+                            .and_then(|b| b.get(YamlValue::from("exclusive_group")))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
                         let max_parallel = p_mp.or(model_mp).or(backend_mp).unwrap_or(1).max(1);
                         placements_out.push(json!({
                             "model": model_name,
@@ -368,6 +414,10 @@ pub fn routing_config(site: &Site) -> Value {
                             "context": p_ctx,
                             "memory_gb": model_mem,
                             "family": family,
+                            "gateway_url": gateway_url,
+                            "api_key": api_key,
+                            "exclusive_group": exclusive_group,
+                            "supports_vision": p_vision,
                         }));
                     }
                 }
@@ -410,11 +460,22 @@ pub fn routing_config(site: &Site) -> Value {
                 .get(YamlValue::from("local_only"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let thinking_budget = pm
+                .get(YamlValue::from("thinking_budget"))
+                .and_then(|v| v.as_u64());
+            let reasoning_effort = pm
+                .get(YamlValue::from("reasoning_effort"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
             if !models.is_empty() {
-                pools_out.insert(
-                    pool_name.to_string(),
-                    json!({ "models": models, "local_only": pool_local_only }),
-                );
+                let mut pool_obj = json!({ "models": models, "local_only": pool_local_only });
+                if let Some(tb) = thinking_budget {
+                    pool_obj["thinking_budget"] = json!(tb);
+                }
+                if let Some(re) = reasoning_effort {
+                    pool_obj["reasoning_effort"] = json!(re);
+                }
+                pools_out.insert(pool_name.to_string(), pool_obj);
             }
         }
     }
@@ -462,6 +523,11 @@ pub fn routing_config(site: &Site) -> Value {
         "overflow": overflow,
         "hysteresis_confidence": hysteresis_confidence,
         "fail_open": fail_open,
+        "direct_local_proxy": direct_local_proxy,
+        "queue_timeout_ms": queue_timeout_ms,
+        "migration_hysteresis": migration_hysteresis,
+        "migration_cooldown_s": migration_cooldown_s,
+        "migration_horizon_turns": migration_horizon_turns,
         "wait_ms": Value::Object(wait_map),
         "controller_url": controller_url,
         "decisioning_url": decisioning_url,

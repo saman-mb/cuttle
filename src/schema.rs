@@ -616,6 +616,21 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                             ));
                         }
                     }
+                    if let Some(tb) = pmap.get(Value::from("thinking_budget")) {
+                        if tb.as_u64().is_none() {
+                            errors.push(format!(
+                                "routing.pools.{pname}.thinking_budget: must be a non-negative integer"
+                            ));
+                        }
+                    }
+                    if let Some(re) = pmap.get(Value::from("reasoning_effort")) {
+                        match re.as_str() {
+                            Some("none" | "low" | "medium" | "high") => {}
+                            _ => errors.push(format!(
+                                "routing.pools.{pname}.reasoning_effort: must be one of none, low, medium, high"
+                            )),
+                        }
+                    }
                 }
             }
         }

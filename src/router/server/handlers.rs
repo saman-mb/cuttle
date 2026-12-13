@@ -12,17 +12,21 @@ use axum::{Json, Router as AxumRouter};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
 
 use super::classify::{classify_prompt, conversation_need_tokens, estimate_tokens, message_text};
-use super::forward::{forward_upstream, inject_cuttle_metadata, stream_upstream_response, SlotWatch};
+use super::forward::{
+    apply_pool_thinking_controls, forward_direct_local, forward_upstream, inject_cuttle_metadata,
+    request_has_tools, request_has_vision, stream_upstream_response, SlotWatch,
+};
 use super::sticky::{affinity_session_key, resolve_sticky_path, ClassifyHit};
 use super::RouterService;
 use crate::daemon::shutdown_signal;
 use crate::router::config::routing_config;
-use crate::router::scheduler::ScheduleRequest;
+use crate::router::scheduler::{AcquireError, Priority, ScheduleRequest, TelemetrySnapshot};
+use crate::router::telemetry::TelemetryStore;
 use crate::schema::load_and_validate;
 
 #[derive(Clone)]
@@ -62,6 +66,56 @@ async fn handle_schedule(State(st): State<AppState>) -> impl IntoResponse {
         StatusCode::OK,
         Json(st.router.scheduler.debug_snapshot(&measured, &wedged)),
     )
+}
+
+fn telemetry_snapshot(t: &TelemetryStore) -> TelemetrySnapshot {
+    TelemetrySnapshot {
+        measured_tps: t.measured_tps_map(),
+        measured_tps_by_k: t.measured_tps_by_concurrency(),
+        measured_prefill_tps: t.measured_prefill_tps(),
+        avg_out_tokens: t.avg_output_tokens(),
+        wedged: t.wedged_set(),
+        observed_duty_cycle: t.observed_duty_cycle(),
+    }
+}
+
+async fn handle_capacity(State(st): State<AppState>) -> impl IntoResponse {
+    let snap = telemetry_snapshot(&st.router.telemetry);
+    (StatusCode::OK, Json(st.router.scheduler.capacity_snapshot(&snap)))
+}
+
+async fn handle_pool_warm(
+    State(st): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let targets = st.router.scheduler.warm_candidates_for_pool(&name);
+    if targets.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("pool '{name}' has no eligible placements") })),
+        );
+    }
+    let cfg = st.router.config.read().await.clone();
+    let mut futs = Vec::new();
+    for (model, host) in targets {
+        let router = Arc::clone(&st.router);
+        let cfg_c = cfg.clone();
+        futs.push(tokio::spawn(async move {
+            let res = router.guard_explicit(&cfg_c, &model, Some(&host)).await;
+            json!({
+                "model": model,
+                "host": host,
+                "ok": res.is_ok(),
+            })
+        }));
+    }
+    let mut results = Vec::new();
+    for f in futs {
+        if let Ok(v) = f.await {
+            results.push(v);
+        }
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "pool": name, "warmed": results })))
 }
 
 async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
@@ -153,7 +207,19 @@ pub(crate) async fn handle_model_request(
         .strip_prefix("pool/")
         .map(ToString::to_string)
         .or(pool_header);
-    if let Some(pool) = pool_name {
+    let is_explicit_local_scheduled = pool_name.is_none()
+        && model != "auto"
+        && st.router.scheduler.has_placements_for(&model)
+        && !st.router.config.read().await.cloud_models.contains(&model);
+
+    if pool_name.is_some() || is_explicit_local_scheduled {
+        let is_pool = pool_name.is_some();
+        let pool = pool_name.unwrap_or_default();
+        if is_pool {
+            st.router.counters.lock().unwrap().pool_routed += 1;
+        } else {
+            st.router.counters.lock().unwrap().passthrough += 1;
+        }
         let exclude_families: Vec<String> = headers
             .get("x-cuttle-exclude-family")
             .and_then(|v| v.to_str().ok())
@@ -166,33 +232,64 @@ pub(crate) async fn handle_model_request(
             })
             .unwrap_or_default();
         let aff_key = affinity_session_key(&headers, body_msgs);
-        let measured = st.router.telemetry.measured_tps_map();
-        let wedged = st.router.telemetry.wedged_set();
+        let priority = Priority::from_header(
+            headers
+                .get("x-cuttle-priority")
+                .and_then(|v| v.to_str().ok()),
+        );
+        let requires_vision = request_has_vision(&body);
+        let has_tools = request_has_tools(&body, body_msgs);
+        let snap = telemetry_snapshot(&st.router.telemetry);
         let sched_req = ScheduleRequest {
             pool: pool.clone(),
+            explicit_model: (!is_pool).then(|| model.clone()),
             session_key: aff_key.clone(),
             need_tokens,
             exclude_families,
+            requires_vision,
+            has_tools,
+            priority,
         };
-        let Some((decision, lease_guard)) =
-            st.router.scheduler.acquire_lease(&sched_req, &measured, &wedged)
-        else {
-            st.router.log_forward_failure(
-                &model,
-                "pool_unavailable",
-                &format!("no eligible placement in pool '{pool}' for ~{need_tokens} tokens"),
-            );
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": {
-                        "message": format!("no eligible placement in pool '{pool}'"),
-                        "type": "pool_unavailable",
-                        "pool": pool,
-                    }
-                })),
-            )
-                .into_response();
+        let queue_timeout =
+            Duration::from_millis(st.router.config.read().await.queue_timeout_ms.max(1000));
+        let (decision, lease_guard) = match st
+            .router
+            .scheduler
+            .acquire_lease_queued(&sched_req, &snap, queue_timeout)
+            .await
+        {
+            Ok(res) => res,
+            Err(AcquireError::QueueTimeout) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "2")],
+                    Json(json!({
+                        "error": {
+                            "message": format!("queue timeout waiting for slot in '{model}'"),
+                            "type": "queue_timeout",
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            Err(AcquireError::NoEligiblePlacement) => {
+                st.router.log_forward_failure(
+                    &model,
+                    "pool_unavailable",
+                    &format!("no eligible placement for '{model}' (~{need_tokens} tokens)"),
+                );
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": {
+                            "message": format!("no eligible placement for '{model}'"),
+                            "type": "pool_unavailable",
+                            "pool": pool,
+                        }
+                    })),
+                )
+                    .into_response();
+            }
         };
         if !decision.loaded {
             let cfg = st.router.config.read().await.clone();
@@ -205,13 +302,12 @@ pub(crate) async fn handle_model_request(
                 return refusal;
             }
         }
-        let forwarded = {
-            let cfg = st.router.config.read().await;
-            RouterService::pinned_name(&cfg, &decision.model, Some(&decision.host))
-        };
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("model".into(), json!(forwarded));
-        }
+
+        let cfg_direct = st.router.config.read().await.direct_local_proxy;
+        let can_direct = cfg_direct
+            && !decision.gateway_url.is_empty()
+            && matches!(upstream_path, "/v1/chat/completions" | "/v1/responses");
+
         let watch = SlotWatch {
             model: decision.model.clone(),
             node: decision.host.clone(),
@@ -223,37 +319,87 @@ pub(crate) async fn handle_model_request(
             None,
         ));
         let etc_str = decision.etc_ms.to_string();
-        let resp_headers = [
+        let queued_str = decision.queued_ms.to_string();
+        let mut resp_headers: Vec<(&str, &str)> = vec![
             ("x-served-model", decision.model.as_str()),
             ("x-cuttle-host", decision.host.as_str()),
             ("x-cuttle-backend", decision.backend.as_str()),
-            ("x-cuttle-pool", decision.pool.as_str()),
             ("x-cuttle-etc-ms", etc_str.as_str()),
+            ("x-cuttle-queued-ms", queued_str.as_str()),
         ];
-        inject_cuttle_metadata(
-            &mut body,
-            upstream_path,
-            &decision.host,
-            Some(&decision.backend),
-        );
-        if upstream_path != "/v1/messages" {
-            if let Some(meta_obj) = body.get_mut("metadata").and_then(|v| v.as_object_mut()) {
-                meta_obj.insert("cuttle_pool".into(), json!(decision.pool));
-                meta_obj.insert("cuttle_model".into(), json!(decision.model));
-                meta_obj.insert("cuttle_etc_ms".into(), json!(decision.etc_ms));
-            }
+        if !decision.pool.is_empty() {
+            resp_headers.push(("x-cuttle-pool", decision.pool.as_str()));
         }
-        return forward_upstream(
-            upstream_path,
-            &headers,
-            &body,
-            &st.router,
-            Some(&resp_headers),
-            tracker,
-            Some(&watch),
-            Some(lease_guard),
-        )
-        .await;
+        if let Some(mf) = decision.migrated_from.as_deref() {
+            resp_headers.push(("x-cuttle-migrated-from", mf));
+        }
+
+        let turn_start = Instant::now();
+        let resp = if can_direct {
+            st.router.counters.lock().unwrap().direct_local += 1;
+            resp_headers.push(("x-cuttle-direct", "true"));
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), json!(decision.model_id));
+            }
+            apply_pool_thinking_controls(
+                &mut body,
+                &decision.backend,
+                decision.thinking_budget,
+                decision.reasoning_effort.as_deref(),
+            );
+            forward_direct_local(
+                &decision.gateway_url,
+                &decision.api_key,
+                upstream_path,
+                &headers,
+                &body,
+                &decision.model,
+                &st.router,
+                Some(&resp_headers),
+                tracker,
+                Some(&watch),
+                Some(lease_guard),
+            )
+            .await
+        } else {
+            let forwarded = {
+                let cfg = st.router.config.read().await;
+                RouterService::pinned_name(&cfg, &decision.model, Some(&decision.host))
+            };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), json!(forwarded));
+            }
+            inject_cuttle_metadata(
+                &mut body,
+                upstream_path,
+                &decision.host,
+                Some(&decision.backend),
+            );
+            if upstream_path != "/v1/messages" && !decision.pool.is_empty() {
+                if let Some(meta_obj) = body.get_mut("metadata").and_then(|v| v.as_object_mut()) {
+                    meta_obj.insert("cuttle_pool".into(), json!(decision.pool));
+                    meta_obj.insert("cuttle_model".into(), json!(decision.model));
+                    meta_obj.insert("cuttle_etc_ms".into(), json!(decision.etc_ms));
+                }
+            }
+            forward_upstream(
+                upstream_path,
+                &headers,
+                &body,
+                &st.router,
+                Some(&resp_headers),
+                tracker,
+                Some(&watch),
+                Some(lease_guard),
+            )
+            .await
+        };
+        if let Some(sk) = aff_key.as_deref() {
+            st.router
+                .telemetry
+                .record_session_turn(sk, turn_start.elapsed().as_secs_f64() * 1000.0);
+        }
+        return resp;
     }
 
     if model != "auto" {
@@ -653,6 +799,8 @@ pub fn create_app(
         .route("/healthz", get(handle_healthz))
         .route("/telemetry", get(handle_telemetry))
         .route("/schedule", get(handle_schedule))
+        .route("/capacity", get(handle_capacity))
+        .route("/pools/{name}/warm", post(handle_pool_warm))
         .route("/reload", post(handle_reload))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/messages", post(handle_messages))

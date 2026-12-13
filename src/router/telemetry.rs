@@ -61,6 +61,7 @@ pub struct ActiveStream {
     pub prompt_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub recent_ticks: VecDeque<(Instant, u64)>,
+    pub concurrency_at_start: u64,
 }
 
 impl ActiveStream {
@@ -291,6 +292,13 @@ struct SlotExhaustedRecord {
     last_error: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct SessionTurnStat {
+    last_end: Instant,
+    inference_ms_ema: f64,
+    wall_ms_ema: f64,
+}
+
 #[derive(Debug, Default)]
 struct TelemetryInner {
     next_id: u64,
@@ -301,6 +309,10 @@ struct TelemetryInner {
     cluster_buckets_5m: VecDeque<(u64, f64)>,
     /// Issue #89: litellm slot-exhaustion errors per (model, host) placement.
     slot_exhausted: HashMap<(String, String), SlotExhaustedRecord>,
+    tps_by_concurrency: HashMap<(String, String, u64), VecDeque<f64>>,
+    avg_out_tokens: HashMap<(String, String), VecDeque<u64>>,
+    prefill_tps_by_placement: HashMap<(String, String), VecDeque<f64>>,
+    session_turns: HashMap<String, SessionTurnStat>,
 }
 
 pub struct TelemetryStore {
@@ -329,6 +341,10 @@ impl TelemetryStore {
                 cluster_buckets: VecDeque::new(),
                 cluster_buckets_5m: VecDeque::new(),
                 slot_exhausted: HashMap::new(),
+                tps_by_concurrency: HashMap::new(),
+                avg_out_tokens: HashMap::new(),
+                prefill_tps_by_placement: HashMap::new(),
+                session_turns: HashMap::new(),
             }),
             stats_path,
         }
@@ -379,6 +395,96 @@ impl TelemetryStore {
         out
     }
 
+    pub fn measured_tps_by_concurrency(&self) -> HashMap<(String, String, u64), f64> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .tps_by_concurrency
+            .iter()
+            .filter_map(|(k, v)| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some((k.clone(), v.iter().sum::<f64>() / v.len() as f64))
+                }
+            })
+            .collect()
+    }
+
+    pub fn measured_prefill_tps(&self) -> HashMap<(String, String), f64> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .prefill_tps_by_placement
+            .iter()
+            .filter_map(|(k, v)| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some((k.clone(), v.iter().sum::<f64>() / v.len() as f64))
+                }
+            })
+            .collect()
+    }
+
+    pub fn avg_output_tokens(&self) -> HashMap<(String, String), f64> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .avg_out_tokens
+            .iter()
+            .filter_map(|(k, v)| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some((k.clone(), v.iter().sum::<u64>() as f64 / v.len() as f64))
+                }
+            })
+            .collect()
+    }
+
+    pub fn observed_duty_cycle(&self) -> f64 {
+        let guard = self.inner.lock().unwrap();
+        let samples: Vec<f64> = guard
+            .session_turns
+            .values()
+            .filter(|s| s.wall_ms_ema > 0.0)
+            .map(|s| (s.inference_ms_ema / s.wall_ms_ema).clamp(0.20, 0.98))
+            .collect();
+        if samples.len() < 4 {
+            return 0.60;
+        }
+        let avg = samples.iter().sum::<f64>() / samples.len() as f64;
+        avg.clamp(0.35, 0.95)
+    }
+
+    pub fn record_session_turn(&self, session_key: &str, inference_ms: f64) {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(st) = guard.session_turns.get_mut(session_key) {
+            let wall_ms = now.duration_since(st.last_end).as_secs_f64() * 1000.0 + inference_ms;
+            st.inference_ms_ema = 0.7 * st.inference_ms_ema + 0.3 * inference_ms.max(1.0);
+            st.wall_ms_ema = 0.7 * st.wall_ms_ema + 0.3 * wall_ms.max(inference_ms).max(1.0);
+            st.last_end = now;
+        } else {
+            if guard.session_turns.len() >= 256 {
+                if let Some(oldest) = guard
+                    .session_turns
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_end)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.session_turns.remove(&oldest);
+                }
+            }
+            guard.session_turns.insert(
+                session_key.to_string(),
+                SessionTurnStat {
+                    last_end: now,
+                    inference_ms_ema: inference_ms.max(1.0),
+                    wall_ms_ema: (inference_ms / 0.60).max(1.0),
+                },
+            );
+        }
+    }
+
     /// Currently wedged `(model, node)` pairs.
     pub fn wedged_set(&self) -> std::collections::HashSet<(String, String)> {
         let guard = self.inner.lock().unwrap();
@@ -407,13 +513,20 @@ impl TelemetryStore {
     ) -> StreamTracker {
         let now = Instant::now();
         let ts = now_ts();
+        let model_s = model.into();
+        let node_s = node.into();
         let mut guard = self.inner.lock().unwrap();
+        let concurrency_at_start = guard
+            .active
+            .iter()
+            .filter(|s| s.model == model_s && s.node == node_s)
+            .count() as u64;
         let id = guard.next_id;
         guard.next_id += 1;
         guard.active.push(ActiveStream {
             id,
-            model: model.into(),
-            node: node.into(),
+            model: model_s,
+            node: node_s,
             tier,
             started_at: now,
             started_ts: ts,
@@ -423,6 +536,7 @@ impl TelemetryStore {
             prompt_tokens: None,
             cached_tokens: None,
             recent_ticks: VecDeque::new(),
+            concurrency_at_start,
         });
         StreamTracker {
             id,
@@ -556,6 +670,37 @@ impl TelemetryStore {
                 // Issue #19: measured tok/s window per (model, node); the
                 // persisted historic snapshot below carries it to disk.
                 record_measured(&mut guard.historic.measured, &st.model, &st.node, ts, tps);
+                let bucket_k = st.concurrency_at_start.min(16);
+                let tps_q = guard
+                    .tps_by_concurrency
+                    .entry((st.model.clone(), st.node.clone(), bucket_k))
+                    .or_default();
+                tps_q.push_back(tps);
+                while tps_q.len() > 16 {
+                    tps_q.pop_front();
+                }
+            }
+            if status < 400 && st.completion_tokens > 0 {
+                let out_q = guard
+                    .avg_out_tokens
+                    .entry((st.model.clone(), st.node.clone()))
+                    .or_default();
+                out_q.push_back(st.completion_tokens);
+                while out_q.len() > 32 {
+                    out_q.pop_front();
+                }
+            }
+            if status < 400 {
+                if let Some(ptps) = prefill_tps(st.prompt_tokens, st.cached_tokens, ttft_ms) {
+                    let pf_q = guard
+                        .prefill_tps_by_placement
+                        .entry((st.model.clone(), st.node.clone()))
+                        .or_default();
+                    pf_q.push_back(ptps);
+                    while pf_q.len() > 16 {
+                        pf_q.pop_front();
+                    }
+                }
             }
 
             guard.recent.push_front(RecentRequest {
