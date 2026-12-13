@@ -47,7 +47,14 @@ fn stub_child_on(name: &str, port: u16) -> Child {
     };
     let mut c = Child::new(
         name,
-        vec![bin, "-m".into(), "http.server".into(), port.to_string()],
+        vec![
+            bin,
+            "-m".into(),
+            "http.server".into(),
+            "--bind".into(),
+            "127.0.0.1".into(),
+            port.to_string(),
+        ],
         port,
     );
     c.health_path = "/".into();
@@ -62,7 +69,13 @@ fn start_adopt_status_stop_children() {
     let d = Daemon::new("/nonexistent", Some(vec![a.clone(), b.clone()]), "rendered");
 
     let res = d.start_children(15.0);
-    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(
+        res.error.is_none(),
+        "{:?}\nstub-a log:\n{}\nstub-b log:\n{}",
+        res.error,
+        proc::log_tail("stub-a", 2000),
+        proc::log_tail("stub-b", 2000)
+    );
     assert_eq!(res.started, vec!["stub-a", "stub-b"]);
     assert!(proc::alive("stub-a") && proc::alive("stub-b"));
 
@@ -89,14 +102,19 @@ fn children_survive_exec_rewrites() {
         vec![
             "bash".into(),
             "-c".into(),
-            format!("exec python3 -m http.server {port}"),
+            format!("exec python3 -m http.server --bind 127.0.0.1 {port}"),
         ],
         port,
     );
     c.health_path = "/".into();
     let d = Daemon::new("/nonexistent", Some(vec![c]), "rendered");
     let res = d.start_children(15.0);
-    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(
+        res.error.is_none(),
+        "{:?}\nstub-shim log:\n{}",
+        res.error,
+        proc::log_tail("stub-shim", 2000)
+    );
     assert!(d.status().children["stub-shim"].alive);
     let stopped = d.stop_children();
     assert_eq!(stopped.stopped, vec!["stub-shim"]);
@@ -266,7 +284,12 @@ fn untracked_child_holding_its_port_is_still_stopped_and_restarted() {
     let d = Daemon::new("/nonexistent", Some(vec![child.clone()]), "rendered");
 
     let res = d.start_children(15.0);
-    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(
+        res.error.is_none(),
+        "{:?}\nstub-orphan log:\n{}",
+        res.error,
+        proc::log_tail("stub-orphan", 2000)
+    );
     assert!(port_in_use(child.port));
 
     // Simulate lost metadata: the process lives, the record is gone.
@@ -345,7 +368,12 @@ fn start_children_replaces_recycled_pid_instead_of_adopting_a_stranger() {
 
     let d = Daemon::new("/nonexistent", Some(vec![child.clone()]), "rendered");
     let res = d.start_children(15.0);
-    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(
+        res.error.is_none(),
+        "{:?}\nstub-recycled log:\n{}",
+        res.error,
+        proc::log_tail("stub-recycled", 2000)
+    );
     assert!(res.adopted.is_empty(), "a stranger must never be adopted");
     assert_eq!(res.started, vec!["stub-recycled".to_string()]);
     assert!(port_in_use(child.port));
