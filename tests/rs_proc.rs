@@ -6,6 +6,21 @@ use tempfile::TempDir;
 // Tests mutate process-wide CUTTLE_RUN_DIR, so serialize them with a mutex.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// Bounded poll: spin until `f` is true or the timeout passes (issue #85:
+/// no fixed sleep where the effect is observable).
+fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if f() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn setup_run_dir() -> (std::sync::MutexGuard<'static, ()>, TempDir) {
     let g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new().unwrap();
@@ -53,8 +68,10 @@ fn adopt_returns_none_for_dead_process() {
         )
         .unwrap();
     }
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(proc::adopt("t-sleep").is_none());
+    assert!(
+        wait_until(Duration::from_secs(2), || proc::adopt("t-sleep").is_none()),
+        "killed process must stop being adoptable"
+    );
 }
 
 /// Legacy records (no start time) are identified by their command line, and
@@ -180,8 +197,10 @@ fn owned_survives_exec_argv_rewrite() {
         None,
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(proc::owned("t-exec"), "exec keeps pid and start time");
+    assert!(
+        wait_until(Duration::from_secs(2), || proc::owned("t-exec")),
+        "exec keeps pid and start time"
+    );
     assert!(proc::stop("t-exec", Duration::from_secs(5)));
 }
 
@@ -218,8 +237,9 @@ fn spawn_records_post_exec_cmdline_and_log() {
     )
     .unwrap();
     assert!(proc::running("t-reexec"));
-    std::thread::sleep(Duration::from_millis(300));
-    proc::refresh_meta("t-reexec");
+    assert!(wait_until(Duration::from_secs(2), || {
+        proc::refresh_meta("t-reexec").is_some()
+    }));
     assert!(proc::alive("t-reexec"));
     assert!(proc::stop("t-reexec", Duration::from_secs(5)));
     assert!(!proc::running("t-reexec"));
@@ -230,9 +250,12 @@ fn spawn_records_post_exec_cmdline_and_log() {
         None,
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    let log = std::fs::read_to_string(dir.path().join("run/t-echo.log")).unwrap();
-    assert!(log.contains("hello-from-child"));
+    let log_path = dir.path().join("run/t-echo.log");
+    assert!(wait_until(Duration::from_secs(2), || {
+        std::fs::read_to_string(&log_path)
+            .map(|l| l.contains("hello-from-child"))
+            .unwrap_or(false)
+    }));
 }
 
 /// Issue #81: a child log grown past CUTTLE_LOG_CAP_MB is truncated to its

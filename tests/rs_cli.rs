@@ -6,6 +6,19 @@ fn cuttle_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cuttle")
 }
 
+
+/// Assert a spawned cuttle command succeeded, showing its output when it did
+/// not (issue #85: a bare assert hides the reason).
+fn assert_ok(out: &std::process::Output) {
+    assert!(
+        out.status.success(),
+        "command failed ({}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("examples")
@@ -16,11 +29,11 @@ fn example(name: &str) -> PathBuf {
 #[test]
 fn cli_version_and_no_args_help() {
     let ver = Command::new(cuttle_bin()).arg("--version").output().unwrap();
-    assert!(ver.status.success());
+    assert_ok(&ver);
     assert!(String::from_utf8_lossy(&ver.stdout).contains("cuttle"));
 
     let bare = Command::new(cuttle_bin()).output().unwrap();
-    assert!(bare.status.success());
+    assert_ok(&bare);
     assert!(String::from_utf8_lossy(&bare.stdout).contains("quick start:"));
 }
 
@@ -31,7 +44,7 @@ fn cli_validate_render_and_dry_run() {
         .args(["validate", ex.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(val.status.success());
+    assert_ok(&val);
     assert!(String::from_utf8_lossy(&val.stdout).contains("OK"));
 
     let out = TempDir::new().unwrap();
@@ -39,7 +52,7 @@ fn cli_validate_render_and_dry_run() {
         .args(["render", ex.to_str().unwrap(), "--out", out.path().to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(ren.status.success());
+    assert_ok(&ren);
     assert!(out.path().join("litellm.yaml").exists());
     assert!(out.path().join("controller.json").exists());
 
@@ -51,7 +64,7 @@ fn cli_validate_render_and_dry_run() {
         .current_dir(out.path())
         .output()
         .unwrap();
-    assert!(dry.status.success());
+    assert_ok(&dry);
     assert!(String::from_utf8_lossy(&dry.stdout).contains("cuttle-controller"));
     assert!(!out.path().join("rendered").exists());
 }
@@ -62,14 +75,14 @@ fn cli_skills_install_prompt_and_harness_dry_run() {
         .args(["skills", "list"])
         .output()
         .unwrap();
-    assert!(sk.status.success());
+    assert_ok(&sk);
     assert!(String::from_utf8_lossy(&sk.stdout).contains("cuttle-setup"));
 
     let pr = Command::new(cuttle_bin())
         .arg("install-prompt")
         .output()
         .unwrap();
-    assert!(pr.status.success());
+    assert_ok(&pr);
     assert!(String::from_utf8_lossy(&pr.stdout).contains("x-served-model"));
 
     let tmp = TempDir::new().unwrap();
@@ -87,7 +100,7 @@ fn cli_skills_install_prompt_and_harness_dry_run() {
         ])
         .output()
         .unwrap();
-    assert!(har.status.success());
+    assert_ok(&har);
     assert!(String::from_utf8_lossy(&har.stdout).contains("cuttle/auto"));
     assert!(!tmp.path().join("cuttle-router.json").exists());
 }
