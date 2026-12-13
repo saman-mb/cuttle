@@ -2415,6 +2415,48 @@ async fn state_reports_live_backend_figures_not_stale_vitals_cache() {
     assert_eq!(state["nodes"]["h"]["mem_used_gb"].as_f64().unwrap(), 999.0);
 }
 
+/// #63: the state probe takes activity from the placement's adapter for
+/// every engine, not just oMLX. A llama_swap backend whose /slots endpoint
+/// reports a busy slot must carry active_requests in its state entry —
+/// through the adapter trait, with the engine name as data.
+#[tokio::test]
+async fn state_reports_adapter_activity_for_non_omlx_engines() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": [{"name": "qwen", "state": "ready"}]})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/slots".into()),
+            (
+                StatusCode::OK,
+                json!([{"id": 0, "task": [{"id": 0}]}, {"id": 1, "task": []}]),
+            ),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    let ctl = Controller::new(json!({
+        "models": {"q": {
+            "memory_gb": 36,
+            "placements": [{"host": "h", "backend": "llama_swap", "model_id": "qwen", "control_url": base}]
+        }},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+    }));
+    ctl.set_vitals_cache(stale_vitals("h")).await;
+
+    let state = ctl.state().await;
+    let b = &state["backends"]["h/llama_swap"];
+    assert_eq!(
+        b["active_requests"].as_u64(),
+        Some(1),
+        "llama_swap slot load must reach state via the adapter: {b}"
+    );
+    assert_eq!(b["error"].as_str().map(|e| e.to_string()), None, "{b}");
+}
+
 /// Issue #92: a backend whose probes fail must carry honest markers —
 /// explicit nulls and errors — never figures that read as current.
 #[tokio::test]

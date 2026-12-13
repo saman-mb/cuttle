@@ -1,9 +1,12 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::Duration;
 
-use super::{get_json, is_truthy, post_json, quote, strip_v1, Adapter, BackendModel, Capabilities};
+use super::{
+    get_json, is_truthy, post_json, quote, strip_v1, Adapter, BackendActivity, BackendModel,
+    Capabilities,
+};
 
 pub struct LmStudioAdapter;
 
@@ -57,6 +60,27 @@ impl Adapter for LmStudioAdapter {
             }
         }
         Ok(out)
+    }
+
+    /// LM Studio reports no request counters or memory pressure; the only
+    /// honest activity signal `/api/v0/models` carries is how many of its
+    /// models are loaded. Counts go to `raw`; the request/pressure fields
+    /// stay at their no-signal defaults. Probe failures degrade to `Ok(None)`
+    /// — lmstudio decisions never depend on this figure.
+    async fn activity(&self, client: &reqwest::Client, base: &str) -> Result<Option<BackendActivity>> {
+        let url = format!("{}/api/v0/models", strip_v1(base));
+        let Ok(data) = get_json(client, &url, Duration::from_secs(3)).await else {
+            return Ok(None);
+        };
+        let Some(arr) = data.get("data").and_then(|v| v.as_array()) else {
+            return Ok(None);
+        };
+        let total = arr.len();
+        let loaded = arr.iter().filter(|m| entry_is_loaded(m)).count();
+        Ok(Some(BackendActivity {
+            raw: json!({ "loaded_models": loaded, "total_models": total }),
+            ..Default::default()
+        }))
     }
 
     async fn unload(&self, client: &reqwest::Client, base: &str, model_id: &str) -> Result<()> {

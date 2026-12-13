@@ -421,3 +421,53 @@ async fn collect_all_vitals_hot_path_skips_ssh_for_dead_hosts() {
         assert!(!v.online, "{host} must not be claimed online");
     }
 }
+
+// #63: scoring must take a non-oMLX engine's in-flight load through the
+// adapter's activity() trait method. A llama_swap host whose /slots
+// endpoint reports a busy slot must score below an otherwise identical
+// idle host — the engine name is not special-cased in the scoring path,
+// and the figure comes from the adapter, not a hardcoded omlx client.
+#[tokio::test]
+async fn llama_swap_busy_slots_score_below_idle_via_adapter_activity() {
+    let idle_base = start_mock(llama_swap_mock()).await;
+    let busy_base = start_mock(
+        llama_swap_mock().route(
+            "/slots",
+            any(|| async { axum::Json(json!([{"id": 0, "task": [{"id": 0, "question": "hi"}]}])) }),
+        ),
+    )
+    .await;
+    let busy_p = json!({"host": "busy", "backend": "llama_swap", "model_id": "m", "control_url": busy_base});
+    let idle_p = json!({"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": idle_base});
+    let controllable: Vec<&Value> = vec![&busy_p, &idle_p];
+    let mut node_vitals = HashMap::new();
+    node_vitals.extend(vitals("busy", 10.0, 64.0));
+    node_vitals.extend(vitals("idle", 10.0, 64.0));
+    let ctl = Controller::new(json!({}));
+    let (ranked, _errors, excluded) = ctl
+        .score_placements(
+            &controllable,
+            5.0,
+            10.0,
+            &node_vitals,
+            85.0,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        )
+        .await;
+    assert!(excluded.is_empty(), "{excluded:?}");
+    let score_of = |host: &str| {
+        ranked
+            .iter()
+            .find(|(_, p, _)| p["host"] == host)
+            .map(|(s, _, _)| *s)
+            .unwrap_or_else(|| panic!("missing ranked placement for {host}"))
+    };
+    assert!(
+        score_of("busy") < score_of("idle"),
+        "busy {} must score below idle {} via adapter-reported slot load",
+        score_of("busy"),
+        score_of("idle")
+    );
+}

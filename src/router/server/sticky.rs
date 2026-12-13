@@ -200,6 +200,9 @@ impl StickyTiers {
         Some((tier, hhmm))
     }
 
+    /// Lock-order contract: eviction here briefly holds `order` while locking
+    /// `entries`; any helper that takes `entries` then `order` would be an ABBA
+    /// deadlock (issue #63 — the old `prune_expired` did exactly that and was deleted).
     pub fn set(&self, key: String, tier: String) {
         let hhmm = now_hhmm();
         let updated_epoch_s = now_epoch_s();
@@ -230,13 +233,6 @@ impl StickyTiers {
             }
         }
         self.flush_to_disk();
-    }
-
-    pub fn prune_expired(&self) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, e| e.at.elapsed() < self.ttl);
-        let mut order = self.order.lock().unwrap();
-        order.retain(|k| entries.contains_key(k));
     }
 
     /// Drop every sticky tier, including the on-disk copy, so a later process

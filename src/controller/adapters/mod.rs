@@ -70,8 +70,14 @@ pub trait Adapter: Send + Sync {
         Ok(items.into_iter().map(|m| m.id).collect())
     }
 
-    async fn activity(&self, _client: &reqwest::Client, _base: &str) -> Result<BackendActivity> {
-        Ok(BackendActivity::default())
+    /// Engine-reported load/activity signal (memory figures, request counts,
+    /// pressure). `Ok(None)` means the engine cannot report — callers must
+    /// treat that as "no signal", never as zero. Engines whose activity is
+    /// decision-critical (oMLX: eviction ceilings) propagate probe errors;
+    /// engines where absence is routine (llama_swap, lmstudio) map failures
+    /// to `Ok(None)` instead.
+    async fn activity(&self, _client: &reqwest::Client, _base: &str) -> Result<Option<BackendActivity>> {
+        Ok(None)
     }
 
     async fn load(&self, _client: &reqwest::Client, _base: &str, _model_id: &str) -> Result<()> {

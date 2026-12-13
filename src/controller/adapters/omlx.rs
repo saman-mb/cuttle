@@ -61,7 +61,11 @@ impl Adapter for OmlxAdapter {
         Ok(out)
     }
 
-    async fn activity(&self, client: &reqwest::Client, base: &str) -> Result<BackendActivity> {
+    /// oMLX always reports activity (its admin endpoint is the source of the
+    /// eviction ceilings the ensure/sweep paths depend on), so probe errors
+    /// propagate instead of degrading to `Ok(None)` — those paths are
+    /// fail-closed on a missing activity figure.
+    async fn activity(&self, client: &reqwest::Client, base: &str) -> Result<Option<BackendActivity>> {
         let url = format!("{}/admin/api/activity", base.trim_end_matches('/'));
         let data = get_json(client, &url, Duration::from_secs(3)).await?;
         let active = data
@@ -91,14 +95,14 @@ impl Adapter for OmlxAdapter {
             .and_then(|v| v.as_str())
             .unwrap_or("ok")
             .to_string();
-        Ok(BackendActivity {
+        Ok(Some(BackendActivity {
             used_bytes,
             max_bytes,
             soft_bytes,
             active_requests,
             pressure,
             raw: active,
-        })
+        }))
     }
 
     async fn load(&self, client: &reqwest::Client, base: &str, model_id: &str) -> Result<()> {

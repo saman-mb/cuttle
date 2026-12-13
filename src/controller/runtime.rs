@@ -325,17 +325,18 @@ fn host_memory_assessment(
     (true, headroom_bonus, None)
 }
 
-/// Free-memory signal for a non-oMLX (llama.cpp / llama-swap) placement.
+/// Free-memory signal for engines that do not report engine-level memory
+/// (llama.cpp / llama-swap / any adapter without an activity figure).
 ///
-/// The llama_swap adapter reports no engine memory figures, so the signal is
-/// assembled from existing plumbing: the host's declared `ceiling_gb` (or
+/// The signal is assembled from existing plumbing: the host's declared
+/// `ceiling_gb` (or
 /// `memory_gb` fallback) is the ceiling, and OS vitals `mem_used_gb` is
 /// current usage. `None` means the figure is unknown — callers must keep the
 /// placement's previous score; unknown memory is never treated as zero.
 ///
 /// Returns `(fits, free_gb, needed_gb, ceiling_gb)` where `needed_gb` is the
 /// model size plus the configured headroom.
-fn non_omlx_memory_signal(
+fn host_ram_memory_signal(
     host: &str,
     host_ceilings: &HashMap<String, f64>,
     node_vitals: &HashMap<String, NodeVitals>,
@@ -787,7 +788,14 @@ impl Controller {
                     }
                 }
 
-                match adapter.models(&client, &control_url).await {
+                // #63: the models and activity probes are independent, so
+                // they run concurrently — a hanging engine must not stack
+                // two sequential probe timeouts inside one state() pass.
+                let (models_res, act_res) = tokio::join!(
+                    adapter.models(&client, &control_url),
+                    adapter.activity(&client, &control_url),
+                );
+                match models_res {
                     Ok(models) => {
                         let loaded: Vec<Value> = models
                             .into_iter()
@@ -817,15 +825,17 @@ impl Controller {
                     }
                 }
 
-                if backend == "omlx" {
-                    let round_gb = |bytes: u64| {
-                        ((bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0
-                    };
-                    // #92: activity probe result is explicit — Ok fills the
-                    // figures, Err emits nulls + activity_error so an
-                    // unprobeable backend never reads as idle/current.
-                    match adapter.activity(&client, &control_url).await {
-                        Ok(act) => {
+                // #63/#92: activity figures come from the placement adapter — oMLX
+                // reports memory/pressure/per-model request counts, llama_swap reports
+                // slot load, lmstudio reports loaded-model counts. An engine that cannot
+                // report returns None and simply carries no activity fields. A probe
+                // error (fail-closed engines like oMLX) emits explicit nulls so an
+                // unprobeable backend never reads as idle/current.
+                match act_res {
+                    Ok(Some(act)) => {
+                        let round_gb = |bytes: u64| {
+                            ((bytes as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0
+                        };
                         if act.max_bytes > 0 {
                             entry.insert("used_gb".into(), json!(round_gb(act.used_bytes)));
                             entry.insert("max_gb".into(), json!(round_gb(act.max_bytes)));
@@ -872,14 +882,19 @@ impl Controller {
                                 }
                             }
                         }
-                        }
-                        Err(err) => {
-                            entry.insert("used_gb".into(), Value::Null);
-                            entry.insert("max_gb".into(), Value::Null);
-                            entry.insert("activity_error".into(), json!(err.to_string()));
-                        }
                     }
+                    Ok(None) => {}
+                    Err(err) => {
+                        entry.insert("used_gb".into(), Value::Null);
+                        entry.insert("max_gb".into(), Value::Null);
+                        entry.insert("activity_error".into(), json!(err.to_string()));
+                    }
+                }
 
+                if backend == "omlx" {
+                    // oMLX-only admin API: per-model token/TPS/cache usage figures.
+                    // No cross-engine endpoint exists for these; other backends
+                    // simply carry no usage_by_model.
                     let usage_url = format!("{}/admin/api/usage", control_url.trim_end_matches('/'));
                     if let Ok(usage) = get_json(&client, &usage_url, Duration::from_millis(1500)).await {
                         if let Some(arr) = usage.get("models").and_then(|v| v.as_array()) {
@@ -910,7 +925,7 @@ impl Controller {
                                 entry.insert("usage_by_model".into(), Value::Object(usage_map));
                             }
                         }
-                    }
+                }
                 }
 
                 // #92: freshness stamp — consumers can compute the entry's
@@ -1363,10 +1378,13 @@ impl Controller {
             );
         }
 
-        if backend == "omlx" {
+        // #63: controller-managed load is a capability, not an engine name —
+        // every engine whose adapter declares supports_ensure is loaded
+        // through its own adapter (oMLX today).
+        if self.adapter_for(winner_p).capabilities().supports_ensure {
             // Status strings and JSON shape preserved (no reason field); it
             // performs the load. Exclusion diagnostics are attached around it.
-            let (code, body) = self.ensure_omlx(winner_p, model_id, wait, cfg.headroom_gb).await;
+            let (code, body) = self.ensure_managed_load(winner_p, model_id, wait, cfg.headroom_gb).await;
             return (code, with_exclusions(body, &excluded));
         }
 
@@ -1393,11 +1411,13 @@ impl Controller {
     }
 
     /// Score every controllable, non-supervised placement for the request.
-    /// Omlx placements: models() + activity(); ceiling = soft > 0 ? soft : max;
-    /// ceiling == 0 stays in the loop with score 0 (the zero-limits branch —
-    /// it only wins when nothing else is a candidate, and ensure_omlx takes
-    /// over); placements that would evict (used + size + headroom > ceiling)
-    /// are excluded. Every other placement: one available() call; an
+    /// Placements whose adapter declares supports_ensure (controller-managed
+    /// loads — oMLX today): models() + activity(); ceiling = soft > 0 ?
+    /// soft : max; ceiling == 0 stays in the loop with score 0 (the
+    /// zero-limits branch — it only wins when nothing else is a candidate,
+    /// and ensure_managed_load takes over); placements that would evict
+    /// (used + size + headroom > ceiling) are excluded. Every other
+    /// placement: one available() call; an
     /// available-but-absent model scores the spread-first coarse value, plus a
     /// headroom bonus against the host's declared ceiling when both the
     /// ceiling and current usage are known (issue #30) — a placement that
@@ -1431,9 +1451,13 @@ impl Controller {
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
             let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
-            if backend == "omlx" {
-                let omlx = adapter_for("omlx");
-                let models = match omlx.models(&self.client, base).await {
+            let adapter = self.adapter_for(p);
+            // #63: eviction-aware scoring is gated by the adapter's
+            // supports_ensure capability, not the engine name — an engine
+            // that manages its own loads also reports byte-level activity
+            // (oMLX today). The scoring math itself is engine-agnostic.
+            if adapter.capabilities().supports_ensure {
+                let models = match adapter.models(&self.client, base).await {
                     Ok(m) => m,
                     Err(e) => {
                         errors.push(e.to_string());
@@ -1462,8 +1486,14 @@ impl Controller {
                     }
                     continue;
                 }
-                let act = match omlx.activity(&self.client, base).await {
-                    Ok(a) => a,
+                let act = match adapter.activity(&self.client, base).await {
+                    Ok(Some(a)) => a,
+                    Ok(None) => {
+                        errors.push(format!(
+                            "backend '{backend}' manages its own loads but reports no activity"
+                        ));
+                        continue;
+                    }
                     Err(e) => {
                         errors.push(e.to_string());
                         continue;
@@ -1518,7 +1548,6 @@ impl Controller {
                 ranked.push((score, p, Some(target.loaded)));
                 continue;
             }
-            let adapter = self.adapter_for(p);
             let avail = match adapter.available(&self.client, base).await {
                 Ok(a) => a,
                 Err(e) => {
@@ -1552,13 +1581,17 @@ impl Controller {
                 }
                 continue;
             }
-            // Activity is real for oMLX and empty for most other adapters.
-            // Also read counters already on the model payload, and streams the
-            // router is forwarding to this host. The highest of the three is
-            // the in-flight load; penalties then apply before the idle term.
+            // Engines that report activity contribute it here (oMLX memory
+            // pressure, llama_swap slot load); an engine that cannot report
+            // (None) contributes zero — never a fabricated figure. Also read
+            // counters already on the model payload, and streams the router is
+            // forwarding to this host. The highest of the three is the
+            // in-flight load; penalties then apply before the idle term.
             let from_activity = adapter
                 .activity(&self.client, base)
                 .await
+                .ok()
+                .flatten()
                 .map(|a| a.active_requests)
                 .unwrap_or(0);
             let from_models = listed
@@ -1578,7 +1611,7 @@ impl Controller {
             // bonus uses the same per-GB unit as the OS-RAM headroom bonus and
             // stays far below BUSY_REQUEST_PENALTY. Unknown figures leave the
             // score untouched.
-            if let Some((fits, free_gb, needed_gb, ceiling_gb)) = non_omlx_memory_signal(
+            if let Some((fits, free_gb, needed_gb, ceiling_gb)) = host_ram_memory_signal(
                 host,
                 host_ceilings,
                 node_vitals,
@@ -1603,8 +1636,9 @@ impl Controller {
         (ranked, errors, excluded)
     }
 
-    /// Resolve the winner's loaded flag: omlx keeps the models() read from the
-    /// scoring loop; other backends get one extra models() call (winner only).
+    /// Resolve the winner's loaded flag: managed-load engines keep the models()
+    /// read from the scoring loop; other backends get one extra models() call
+    /// (winner only).
     async fn winner_loaded(
         &self,
         placement: &Value,
@@ -1645,10 +1679,12 @@ impl Controller {
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
             let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
-            if backend == "omlx" {
-                return self.ensure_omlx(p, model_id, wait, cfg.headroom_gb).await;
-            }
             let adapter = self.adapter_for(p);
+            // #63: capability gate, not an engine name — managed-load engines
+            // go through their adapter's ensure path.
+            if adapter.capabilities().supports_ensure {
+                return self.ensure_managed_load(p, model_id, wait, cfg.headroom_gb).await;
+            }
             let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
             let avail = match adapter.available(&self.client, base).await {
                 Ok(a) => a,
@@ -1875,7 +1911,12 @@ impl Controller {
         )
     }
 
-    async fn ensure_omlx(
+    /// #63: engine-agnostic name; oMLX is today's implementation of the
+    /// supports_ensure capability. Engine-specific behaviour (control load
+    /// endpoint, memory ceilings, max_context_window persistence) lives in
+    /// the engine's adapter; what remains here is the controller policy:
+    /// verify -> load-if-absent -> evict-to-fit -> wait-for-load -> recheck.
+    async fn ensure_managed_load(
         &self,
         placement: &Value,
         model_id: &str,
@@ -1887,32 +1928,33 @@ impl Controller {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let host = placement.get("host").and_then(|v| v.as_str()).unwrap_or("");
-        let omlx = adapter_for("omlx");
-        let models = match omlx.models(&self.client, base).await {
+        let adapter = self.adapter_for(placement);
+        let backend = placement.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+        let models = match adapter.models(&self.client, base).await {
             Ok(m) => m,
             Err(e) => {
                 return (
                     503,
-                    json!({ "model": model_id, "backend": "omlx", "error": e.to_string() }),
+                    json!({ "model": model_id, "backend": backend, "error": e.to_string() }),
                 )
             }
         };
         let Some(target) = models.iter().find(|m| m.id == model_id).cloned() else {
             return (
                 404,
-                json!({ "model": model_id, "backend": "omlx", "error": "unknown model" }),
+                json!({ "model": model_id, "backend": backend, "error": "unknown model" }),
             );
         };
         if target.loaded {
             return (
                 200,
-                json!({ "model": model_id, "backend": "omlx", "host": host, "status": "loaded" }),
+                json!({ "model": model_id, "backend": backend, "host": host, "status": "loaded" }),
             );
         }
         if target.loading {
             return (
                 202,
-                json!({ "model": model_id, "backend": "omlx", "host": host, "status": "loading" }),
+                json!({ "model": model_id, "backend": backend, "host": host, "status": "loading" }),
             );
         }
 
@@ -1923,7 +1965,7 @@ impl Controller {
             .get("context")
             .and_then(|v| v.as_u64())
         {
-            let _ = omlx
+            let _ = adapter
                 .set_context(&self.client, base, model_id, context)
                 .await;
         }
@@ -1931,17 +1973,25 @@ impl Controller {
             .get("thinking_budget")
             .and_then(|v| v.as_u64())
         {
-            let _ = omlx
+            let _ = adapter
                 .set_thinking_budget(&self.client, base, model_id, budget)
                 .await;
         }
 
-        let act = match omlx.activity(&self.client, base).await {
-            Ok(a) => a,
+        let act = match adapter.activity(&self.client, base).await {
+            Ok(Some(a)) => a,
+            // supports_ensure engines always report activity; None is
+            // treated as a probe failure so the ensure path stays fail-closed.
+            Ok(None) => {
+                return (
+                    503,
+                    json!({ "model": model_id, "backend": backend, "error": "backend reports no activity" }),
+                );
+            }
             Err(e) => {
                 return (
                     503,
-                    json!({ "model": model_id, "backend": "omlx", "error": e.to_string() }),
+                    json!({ "model": model_id, "backend": backend, "error": e.to_string() }),
                 )
             }
         };
@@ -1965,7 +2015,7 @@ impl Controller {
                     409,
                     json!({
                         "model": model_id,
-                        "backend": "omlx",
+                        "backend": backend,
                         "error": "busy: solo model requires all memory; other models have active requests",
                         "busy_models": busy_models,
                     }),
@@ -1973,7 +2023,7 @@ impl Controller {
             }
             for m in &models {
                 if m.loaded && m.id != model_id && !m.pinned && !m.is_default
-                    && omlx.unload(&self.client, base, &m.id).await.is_ok()
+                    && adapter.unload(&self.client, base, &m.id).await.is_ok()
                 {
                     evicted.push(m.id.clone());
                 }
@@ -1990,7 +2040,7 @@ impl Controller {
                         409,
                         json!({
                             "model": model_id,
-                            "backend": "omlx",
+                            "backend": backend,
                             "error": "busy: active requests on other models; cannot evict",
                             "busy_models": busy_models,
                         }),
@@ -2015,7 +2065,7 @@ impl Controller {
                     {
                         break;
                     }
-                    if omlx.unload(&self.client, base, &m.id).await.is_ok() {
+                    if adapter.unload(&self.client, base, &m.id).await.is_ok() {
                         used = used.saturating_sub(m.size_bytes);
                         evicted.push(m.id);
                     }
@@ -2044,7 +2094,7 @@ impl Controller {
                     409,
                     json!({
                         "model": model_id,
-                        "backend": "omlx",
+                        "backend": backend,
                         "host": host,
                         "error": format!(
                             "insufficient memory: {model_id} needs {need_gb} GB with headroom, \
@@ -2058,12 +2108,12 @@ impl Controller {
             }
         }
 
-        if let Err(e) = omlx.load(&self.client, base, model_id).await {
+        if let Err(e) = adapter.load(&self.client, base, model_id).await {
             return (
                 500,
                 json!({
                     "model": model_id,
-                    "backend": "omlx",
+                    "backend": backend,
                     "status": "failed",
                     "evicted": evicted,
                     "error": e.to_string(),
@@ -2073,14 +2123,14 @@ impl Controller {
 
         let end = Instant::now() + Duration::from_millis(wait_ms);
         while Instant::now() < end {
-            if let Ok(cur_models) = omlx.models(&self.client, base).await {
+            if let Ok(cur_models) = adapter.models(&self.client, base).await {
                 if let Some(cur) = cur_models.into_iter().find(|m| m.id == model_id) {
                     if cur.loaded {
                         return (
                             200,
                             json!({
                                 "model": model_id,
-                                "backend": "omlx",
+                                "backend": backend,
                                 "host": host,
                                 "status": "loaded",
                                 "evicted": evicted,
@@ -2093,7 +2143,7 @@ impl Controller {
                             500,
                             json!({
                                 "model": model_id,
-                                "backend": "omlx",
+                                "backend": backend,
                                 "status": "failed",
                                 "evicted": evicted,
                                 "solo": solo,
@@ -2109,7 +2159,7 @@ impl Controller {
             202,
             json!({
                 "model": model_id,
-                "backend": "omlx",
+                "backend": backend,
                 "host": host,
                 "status": "loading",
                 "evicted": evicted,

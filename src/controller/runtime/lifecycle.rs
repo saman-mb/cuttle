@@ -17,7 +17,7 @@ use super::{Controller, ControllerConfig};
 use super::{
     active_model_ids, append_pressure_preempt_decision, append_wedged_recovery_decision,
     build_id_map, host_memory_assessment, inflight_busy_refusal, is_supervised,
-    litellm_restart_env, non_omlx_memory_signal, now_ts, parse_ts, supervised_name,
+    litellm_restart_env, host_ram_memory_signal, now_ts, parse_ts, supervised_name,
     LITELLM_CHILD_NAME, PRESSURE_PREEMPT_SOFT_RATIO, WedgedRecoveryLimits,
 };
 
@@ -102,40 +102,11 @@ impl Controller {
             }
             controllable = true;
 
-            if backend != "omlx" {
-                let models = match adapter.models(&self.client, base).await {
-                    Ok(ms) => ms,
-                    Err(e) => {
-                        errors.push(json!({
-                            "host": host,
-                            "backend": backend,
-                            "error": format!("cannot verify model state ({e})"),
-                        }));
-                        continue;
-                    }
-                };
-                if !models.iter().any(|m| m.loaded && m.id == model_id) {
-                    skipped.push(json!({ "host": host, "backend": backend, "reason": "not_loaded" }));
-                    continue;
-                }
-                if !force {
-                    let inflight = host_inflight.get(host).copied().unwrap_or(0);
-                    if inflight > 0 {
-                        return inflight_busy_refusal(model, host, inflight, "unload");
-                    }
-                }
-                match adapter.unload(&self.client, base, model_id).await {
-                    Ok(()) => unloaded.push(json!({ "host": host, "backend": backend })),
-                    Err(e) => errors.push(json!({
-                        "host": host,
-                        "backend": backend,
-                        "error": e.to_string(),
-                    })),
-                }
-                continue;
-            }
-
-            // oMLX fail-closed busy check
+            // #63: one unload path for every unload-capable engine — verify
+            // with models(), refuse on router in-flight, then run the
+            // fail-closed busy check when the adapter reports activity. An
+            // engine that cannot report (Ok(None)) leans on the in-flight
+            // guard above; no busy signal is ever fabricated.
             let models = match adapter.models(&self.client, base).await {
                 Ok(ms) => ms,
                 Err(e) => {
@@ -157,8 +128,49 @@ impl Controller {
                     return inflight_busy_refusal(model, host, inflight, "unload");
                 }
             }
-            let act = match adapter.activity(&self.client, base).await {
-                Ok(a) => a,
+            match adapter.activity(&self.client, base).await {
+                Ok(Some(act)) => {
+                    let per_model = act
+                        .raw
+                        .get("models")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find(|am| am.get("id").and_then(|v| v.as_str()) == Some(model_id))
+                        });
+                    if !force {
+                        match per_model {
+                            Some(am) => {
+                                let reqs = am
+                                    .get("active_requests")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                if reqs > 0 {
+                                    return (
+                                        409,
+                                        json!({
+                                            "model": model,
+                                            "error": "busy: model has active requests; refusing to unload",
+                                            "active_requests": reqs,
+                                        }),
+                                    );
+                                }
+                            }
+                            None => {
+                                if act.active_requests > 0 {
+                                    return (
+                                        409,
+                                        json!({
+                                            "model": model,
+                                            "error": "busy: global active requests present; refusing to unload",
+                                            "active_requests": act.active_requests,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
                 Err(e) => {
                     errors.push(json!({
                         "host": host,
@@ -167,53 +179,13 @@ impl Controller {
                     }));
                     continue;
                 }
-            };
-            let per_model = act
-                .raw
-                .get("models")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|am| am.get("id").and_then(|v| v.as_str()) == Some(model_id))
-                });
-            if !force {
-                match per_model {
-                    Some(am) => {
-                        let reqs = am
-                            .get("active_requests")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        if reqs > 0 {
-                            return (
-                                409,
-                                json!({
-                                    "model": model,
-                                    "error": "busy: model has active requests; refusing to unload",
-                                    "active_requests": reqs,
-                                }),
-                            );
-                        }
-                    }
-                    None => {
-                        if act.active_requests > 0 {
-                            return (
-                                409,
-                                json!({
-                                    "model": model,
-                                    "error": "busy: global active requests present; refusing to unload",
-                                    "active_requests": act.active_requests,
-                                }),
-                            );
-                        }
-                    }
-                }
             }
 
             match adapter.unload(&self.client, base, model_id).await {
-                Ok(()) => unloaded.push(json!({ "host": host, "backend": "omlx" })),
+                Ok(()) => unloaded.push(json!({ "host": host, "backend": backend })),
                 Err(e) => errors.push(json!({
                     "host": host,
-                    "backend": "omlx",
+                    "backend": backend,
                     "error": e.to_string(),
                 })),
             }
@@ -344,9 +316,10 @@ impl Controller {
                     continue;
                 }
 
-                if backend != "omlx" {
-                    continue;
-                }
+                // #63: the managed-engine sweep runs for every adapter, not a
+                // single engine name. An engine that cannot report activity
+                // (Ok(None)) carries no busy ids and no pressure data, so its
+                // sweep is inert — nothing is fabricated for it.
                 let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
                 let host_stressed = node_vitals.get(host).is_some_and(|nv| {
                     let pct_high = match (nv.mem_used_gb, nv.mem_total_gb) {
@@ -363,55 +336,59 @@ impl Controller {
                 });
 
                 let act = match adapter.activity(&self.client, base).await {
-                    Ok(a) => a,
+                    Ok(Some(a)) => Some(a),
+                    Ok(None) => None,
                     Err(e) => {
                         unloaded.push(json!({ "backend": base, "error": e.to_string() }));
                         continue;
                     }
                 };
-                let busy_ids = active_model_ids(&act);
+                let busy_ids = act.as_ref().map(active_model_ids).unwrap_or_default();
 
                 // Issue #17: pressure-aware preemption — beat the engine to
                 // the victim pick. When used memory is above the soft
                 // ceiling ratio, unload the largest idle model on this host
                 // (never one with active streams, never pinned) and skip
                 // the regular idle sweep: one victim per sweep per host.
-                // No pressure data (soft_bytes == 0) means no action.
-                if act.soft_bytes > 0
-                    && (act.used_bytes as f64) >= PRESSURE_PREEMPT_SOFT_RATIO * act.soft_bytes as f64
-                {
-                    if let Ok(ms) = adapter.models(&self.client, base).await {
-                        let victim = ms
-                            .iter()
-                            .filter(|m| m.loaded && !m.pinned)
-                            .filter(|m| !busy_ids.iter().any(|b| b == &m.id))
-                            .max_by_key(|m| m.size_bytes);
-                        if let Some(v) = victim {
-                            match adapter.unload(&self.client, base, &v.id).await {
-                                Ok(()) => {
-                                    let (name, mem) = id_map
-                                        .get(&(backend.to_string(), v.id.clone()))
-                                        .cloned()
-                                        .unwrap_or_else(|| (v.id.clone(), Value::Null));
-                                    unloaded.push(json!({
-                                        "id": v.id,
-                                        "model": name,
-                                        "memory_gb": mem,
-                                        "reason": "pressure_preempt",
-                                    }));
-                                    append_pressure_preempt_decision(
-                                        &crate::cloud_budget::flip_decision_log_path(),
-                                        now,
-                                        host,
-                                        &name,
-                                        &act.pressure,
-                                    );
+                // Engines without pressure data (None, or soft_bytes == 0)
+                // take no action.
+                if let Some(act) = &act {
+                    if act.soft_bytes > 0
+                        && (act.used_bytes as f64) >= PRESSURE_PREEMPT_SOFT_RATIO * act.soft_bytes as f64
+                    {
+                        if let Ok(ms) = adapter.models(&self.client, base).await {
+                            let victim = ms
+                                .iter()
+                                .filter(|m| m.loaded && !m.pinned)
+                                .filter(|m| !busy_ids.iter().any(|b| b == &m.id))
+                                .max_by_key(|m| m.size_bytes);
+                            if let Some(v) = victim {
+                                match adapter.unload(&self.client, base, &v.id).await {
+                                    Ok(()) => {
+                                        let (name, mem) = id_map
+                                            .get(&(backend.to_string(), v.id.clone()))
+                                            .cloned()
+                                            .unwrap_or_else(|| (v.id.clone(), Value::Null));
+                                        unloaded.push(json!({
+                                            "id": v.id,
+                                            "model": name,
+                                            "memory_gb": mem,
+                                            "reason": "pressure_preempt",
+                                        }));
+                                        append_pressure_preempt_decision(
+                                            &crate::cloud_budget::flip_decision_log_path(),
+                                            now,
+                                            host,
+                                            &name,
+                                            &act.pressure,
+                                        );
+                                    }
+                                    Err(e) => unloaded.push(json!({ "id": v.id, "error": e.to_string() })),
                                 }
-                                Err(e) => unloaded.push(json!({ "id": v.id, "error": e.to_string() })),
                             }
                         }
+                        continue;
                     }
-                    continue;
                 }
 
                 if !busy_ids.is_empty() {
@@ -540,7 +517,7 @@ impl Controller {
                     node_vitals,
                     cfg.max_host_memory_pct,
                 );
-                let fits_ceiling = non_omlx_memory_signal(
+                let fits_ceiling = host_ram_memory_signal(
                     host,
                     &host_ceilings,
                     node_vitals,
@@ -865,25 +842,27 @@ impl Controller {
                 };
 
                 let mut active: HashMap<String, u64> = HashMap::new();
-                if backend == "omlx" {
-                    match adapter.activity(&self.client, base).await {
-                        Ok(act) => {
-                            if let Some(arr) = act.raw.get("models").and_then(|v| v.as_array()) {
-                                for am in arr {
-                                    if let Some(id) = am.get("id").and_then(|v| v.as_str()) {
-                                        let reqs = am
-                                            .get("active_requests")
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0);
-                                        active.insert(id.to_string(), reqs);
-                                    }
+                // #63: the per-model busy map comes from whichever adapter
+                // reports it; engines that cannot report simply have no busy
+                // entries (nothing fabricated).
+                match adapter.activity(&self.client, base).await {
+                    Ok(Some(act)) => {
+                        if let Some(arr) = act.raw.get("models").and_then(|v| v.as_array()) {
+                            for am in arr {
+                                if let Some(id) = am.get("id").and_then(|v| v.as_str()) {
+                                    let reqs = am
+                                        .get("active_requests")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    active.insert(id.to_string(), reqs);
                                 }
                             }
                         }
-                        Err(e) => {
-                            errors.push(json!({ "backend": base, "error": e.to_string() }));
-                            continue;
-                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        errors.push(json!({ "backend": base, "error": e.to_string() }));
+                        continue;
                     }
                 }
 
@@ -898,7 +877,10 @@ impl Controller {
                     } else {
                         site_mem
                     };
-                    if backend == "omlx" && (m.pinned || m.is_default) {
+                    // pinned/default is whatever the engine itself reports in
+                    // models(); adapters that cannot report those flags leave
+                    // them false, so only engines with the concept are skipped.
+                    if m.pinned || m.is_default {
                         skipped.push(json!({
                             "id": m.id,
                             "model": name,

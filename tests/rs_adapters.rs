@@ -254,9 +254,91 @@ async fn vllm_mtplx_llama_swap_omlx_generic_capabilities_and_models() {
     .await;
     let om = omlx.models(&c, &o_base).await.unwrap();
     assert!(om[0].loaded && om[0].pinned);
-    let act = omlx.activity(&c, &o_base).await.unwrap();
+    let act = omlx.activity(&c, &o_base).await.unwrap().expect("omlx always reports activity");
     assert_eq!(act.used_bytes, 1000);
     assert_eq!(act.max_bytes, 2000);
     assert_eq!(act.active_requests, 2);
     assert_eq!(act.pressure, "warn");
+}
+
+// ---- #63: activity() per engine — Some(loaded/total) when the engine
+// reports, None when it cannot. No live servers; fake HTTP bodies only.
+
+#[tokio::test]
+async fn llama_swap_activity_reports_slot_load_from_slots_endpoint() {
+    let (base, _state) = start_mock(vec![(
+        "GET",
+        "/slots",
+        StatusCode::OK,
+        json!([
+            {"id": 0, "task": [{"id": 0, "question": "hi"}]},
+            {"id": 1, "task": []},
+            {"id": 2, "is_processing": true},
+        ]),
+    )])
+    .await;
+    let act = adapter_for("llama_swap")
+        .activity(&client(), &base)
+        .await
+        .unwrap()
+        .expect("slots endpoint reported — must not degrade to None");
+    assert_eq!(act.active_requests, 2);
+    assert_eq!(act.raw["slots_total"], 3);
+    assert_eq!(act.raw["slots_busy"], 2);
+}
+
+#[tokio::test]
+async fn llama_swap_activity_is_none_when_engine_cannot_report() {
+    // No /slots route → mock answers 404. llama_swap decisions never depend
+    // on this figure, so it must degrade to None, never error or fabricate.
+    let (base, _state) = start_mock(vec![]).await;
+    let act = adapter_for("llama_swap")
+        .activity(&client(), &base)
+        .await
+        .unwrap();
+    assert!(act.is_none());
+}
+
+#[tokio::test]
+async fn lmstudio_activity_reports_loaded_over_total_from_models() {
+    let (base, _state) = start_mock(vec![(
+        "GET",
+        "/api/v0/models",
+        StatusCode::OK,
+        json!({"data": [
+            {"id": "a", "state": {"loaded": true}},
+            {"id": "b", "state": {"loaded": false}},
+            {"id": "c", "loaded_instances": [{"ttl": 60}]},
+        ]}),
+    )])
+    .await;
+    let act = adapter_for("lmstudio")
+        .activity(&client(), &base)
+        .await
+        .unwrap()
+        .expect("models endpoint reported — must not degrade to None");
+    assert_eq!(act.raw["loaded_models"], 2);
+    assert_eq!(act.raw["total_models"], 3);
+}
+
+#[tokio::test]
+async fn lmstudio_activity_is_none_when_models_unavailable() {
+    let (base, _state) = start_mock(vec![]).await;
+    let act = adapter_for("lmstudio")
+        .activity(&client(), &base)
+        .await
+        .unwrap();
+    assert!(act.is_none());
+}
+
+#[tokio::test]
+async fn engines_without_an_activity_signal_return_none() {
+    // ollama/vllm/generic carry no request counters or memory figures —
+    // activity must be None (no signal), never a fabricated zero.
+    let (base, _state) = start_mock(vec![]).await;
+    let c = client();
+    for name in ["ollama", "vllm", "generic"] {
+        let act = adapter_for(name).activity(&c, &base).await.unwrap();
+        assert!(act.is_none(), "{name} must report no activity");
+    }
 }

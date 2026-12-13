@@ -255,9 +255,13 @@ pub fn is_stub_message(s: &str) -> bool {
     STUBS.contains(&norm.as_str())
 }
 
-/// Build full multi-turn session context for live classification:
-/// system head (capped so system prompts cannot crowd out user turns) +
-/// first user + recent substantive user turns + last assistant + last user.
+/// Build full multi-turn session context for live classification: system head (capped
+/// so system prompts cannot crowd out user turns) + first user + recent substantive
+/// user turns + last assistant + last user. Distinct from `build_classify_context`
+/// (issue #63): this one is the live-path transcript (mod.rs classify call) — labeled
+/// sections, stub-turn filtering, up to 3 substantive intermediate user turns, and a
+/// tighter 6 000-char cap; `build_classify_context` is the lightweight prompt-only
+/// fallback with unlabeled sections and an 8 000-char cap.
 pub fn build_session_classify_context(messages: &[Value]) -> String {
     const SYS_CAP: usize = 900;
     const TURN_CAP: usize = 1_100;
@@ -350,6 +354,11 @@ pub fn build_session_classify_context(messages: &[Value]) -> String {
     }
 }
 
+/// Lightweight transcript for the classify-prompt path (issue #40): system head
+/// (quarter-cap), first user, last assistant, last user — unlabeled, no stub or
+/// intermediate-turn filtering, 8 000-char budget. The live auto path uses the
+/// richer, labeled `build_session_classify_context` instead; kept separate per
+/// issue #63 since merging them would change what the fallback classifier sees.
 pub fn build_classify_context(messages: &[Value]) -> String {
     const MAX_CHARS: usize = 8_000;
     let mut parts: Vec<(String, String)> = Vec::new();
