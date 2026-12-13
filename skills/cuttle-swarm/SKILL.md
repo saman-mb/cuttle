@@ -29,8 +29,12 @@ paid for in real runs are in `references/dispatch-contract.md` and
 2. **Cluster state binds the workers.** Scout, authors, and the reviewer bind to models
    discovered at runtime from `cuttle status --json` and `cuttle model list`. Never
    hardcode model ids into dispatches; never assume a worker model is loaded.
-3. **Workers are named local models, never `auto`,** a tier name, or `cuttle/auto` — `auto`
-   can route a hard subtask to the cloud. The coordinator is this harness session; the
+3. **Workers use local capability pools or named local models, never `auto`,** a tier name, or `cuttle/auto` — `auto`
+   can route a hard subtask to the cloud. When capability pools (`pool/local-coder`, `pool/local-fast`) are configured in
+   `GET http://127.0.0.1:4000/schedule` or `~/.pi/agent/models.json`, **prefer `gateway/pool/local-coder`** for authors/implementation
+   and `gateway/pool/local-fast` for scout/fast tasks: Cuttle's deterministic physics-ETC lease scheduler (`:4000`) automatically
+   spreads concurrent workers across all healthy hosts/backends (`studio/omlx`, `studio/mtplx`, `framework/llama_swap`) with
+   per-session KV-cache affinity, so you do not hand-balance models/hosts. The coordinator is this harness session; the
    user already chose its model, so never rebind it from the cluster and never block
    because Cuttle has no cloud model.
 4. **Never work around a cuttle guard.** A 409 busy, memory ceiling, or context-window
@@ -174,14 +178,14 @@ Every worker gets the `references/worker-briefs.md` template verbatim, with the 
 line replaced by the concrete inputs it needs (it cannot see your history).
 
 **L2 — dispatch, check, verify.**
-- Pin each worker to its named local model:
+- Pin each worker to `gateway/pool/local-coder` (preferred when pools are configured) or its named local model:
 
   | Harness | How |
   |---|---|
-  | Pi with `pi-subagents` | per-child `model`: `gateway/<local model name>` |
-  | OpenCode | subagent `model`: `litellm/<local model name>` |
-  | Claude Code | subagent definition naming the local cuttle model explicitly |
-  | No per-subagent model | headless worker or `POST /v1/chat/completions` with `model: "<local model name>"`, all context in the brief |
+  | Pi with `pi-subagents` | per-child `model`: `gateway/pool/local-coder` (or `gateway/<local model name>`) |
+  | OpenCode | subagent `model`: `litellm/pool/local-coder` (or `litellm/<local model name>`) |
+  | Claude Code | subagent definition naming the local cuttle pool or model explicitly |
+  | No per-subagent model | headless worker or `POST /v1/chat/completions` with `model: "pool/local-coder"`, all context in the brief |
 
 - Run at most `max_parallel` at once. First use in a harness: send one tiny worker and
   confirm which model served it.

@@ -22,6 +22,7 @@ use tokio::sync::RwLock;
 
 use crate::daemon::shutdown_signal;
 use crate::router::config::routing_config;
+use crate::router::scheduler::{ClusterScheduler, LeaseGuard, ScheduleRequest};
 use crate::router::telemetry::{StreamTracker, TelemetryStore};
 use crate::schema::load_and_validate;
 
@@ -370,6 +371,8 @@ pub struct RouterService {
     /// simultaneous wave launches observe each other's reserved host slots
     /// instead of thundering-herding a `max_parallel: 1` host.
     ensure_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Deterministic physics-ETC lease scheduler for virtual capability pools.
+    pub scheduler: Arc<ClusterScheduler>,
 }
 
 /// Issue #26: throttle window for quota-event emission — at most one JSONL
@@ -462,10 +465,12 @@ impl RouterService {
             quota_last_written: Mutex::new(HashMap::new()),
             host_affinity: Mutex::new(HashMap::new()),
             ensure_locks: Mutex::new(HashMap::new()),
+            scheduler: Arc::new(ClusterScheduler::from_router_config(&config)),
         }
     }
 
     pub async fn apply_config(&self, config: Value) {
+        self.scheduler.reload(&config);
         let next = RouterConfig::from_value(&config);
         let mut guard = self.config.write().await;
         let routing_changed = guard.routing_hash != next.routing_hash;
@@ -2397,6 +2402,15 @@ async fn handle_telemetry(State(st): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(st.router.telemetry.snapshot()))
 }
 
+async fn handle_schedule(State(st): State<AppState>) -> impl IntoResponse {
+    let measured = st.router.telemetry.measured_tps_map();
+    let wedged = st.router.telemetry.wedged_set();
+    (
+        StatusCode::OK,
+        Json(st.router.scheduler.debug_snapshot(&measured, &wedged)),
+    )
+}
+
 async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
     let Some(site_path) = &st.site_path else {
         return (
@@ -2519,6 +2533,7 @@ fn inject_cuttle_metadata(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_upstream(
     upstream_path: &str,
     req_headers: &HeaderMap,
@@ -2527,6 +2542,7 @@ async fn forward_upstream(
     extra_headers: Option<&[(&str, &str)]>,
     tracker: Option<StreamTracker>,
     slot_watch: Option<&SlotWatch>,
+    lease: Option<LeaseGuard>,
 ) -> Response {
     let url = format!("{}{}", router.litellm_url, upstream_path);
     let mut req = router
@@ -2567,6 +2583,7 @@ async fn forward_upstream(
         tracker,
         slot_watch,
         Some(fwd),
+        lease,
     )
     .await
 }
@@ -2580,6 +2597,7 @@ async fn stream_upstream_response(
     mut tracker: Option<StreamTracker>,
     slot_watch: Option<&SlotWatch>,
     fwd: Option<ForwardCtx<'_>>,
+    lease: Option<LeaseGuard>,
 ) -> Response {
     let mut upstream = match upstream_res {
         Ok(r) => r,
@@ -2743,8 +2761,15 @@ async fn stream_upstream_response(
     // rewritten; the carry buffer stays empty (zero work) without one.
     let requested_model = fwd.as_ref().map(|f| f.requested_model.to_string());
     let stream = futures_util::stream::unfold(
-        (upstream.bytes_stream(), tracker, status_u16, Vec::new(), requested_model),
-        |(mut inner, mut trk, st, mut carry, model)| async move {
+        (
+            upstream.bytes_stream(),
+            tracker,
+            status_u16,
+            Vec::new(),
+            requested_model,
+            lease,
+        ),
+        |(mut inner, mut trk, st, mut carry, model, lease)| async move {
             match inner.next().await {
                 Some(Ok(bytes)) => {
                     if let Some(t) = trk.as_mut() {
@@ -2767,13 +2792,13 @@ async fn stream_upstream_response(
                             Bytes::from(out)
                         }
                     };
-                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model)))
+                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model, lease)))
                 }
                 Some(Err(e)) => {
                     if let Some(t) = trk.take() {
                         t.finish(StatusCode::BAD_GATEWAY.as_u16());
                     }
-                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model)))
+                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model, lease)))
                 }
                 None => {
                     if let Some(t) = trk.take() {
@@ -2786,7 +2811,7 @@ async fn stream_upstream_response(
                             Some(m) => rewrite_sse_line(&tail, m),
                             None => tail,
                         };
-                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model)));
+                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model, lease)));
                     }
                     None
                 }
@@ -2861,6 +2886,119 @@ async fn handle_model_request(
     } else {
         conversation_need_tokens(body_msgs)
     };
+
+    let pool_header = headers
+        .get("x-cuttle-pool")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pool_name = model
+        .strip_prefix("pool/")
+        .map(ToString::to_string)
+        .or(pool_header);
+    if let Some(pool) = pool_name {
+        let exclude_families: Vec<String> = headers
+            .get("x-cuttle-exclude-family")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let aff_key = affinity_session_key(&headers, body_msgs);
+        let measured = st.router.telemetry.measured_tps_map();
+        let wedged = st.router.telemetry.wedged_set();
+        let sched_req = ScheduleRequest {
+            pool: pool.clone(),
+            session_key: aff_key.clone(),
+            need_tokens,
+            exclude_families,
+        };
+        let Some((decision, lease_guard)) =
+            st.router.scheduler.acquire_lease(&sched_req, &measured, &wedged)
+        else {
+            st.router.log_forward_failure(
+                &model,
+                "pool_unavailable",
+                &format!("no eligible placement in pool '{pool}' for ~{need_tokens} tokens"),
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": format!("no eligible placement in pool '{pool}'"),
+                        "type": "pool_unavailable",
+                        "pool": pool,
+                    }
+                })),
+            )
+                .into_response();
+        };
+        if !decision.loaded {
+            let cfg = st.router.config.read().await.clone();
+            if let Err(refusal) = st
+                .router
+                .guard_explicit(&cfg, &decision.model, Some(&decision.host))
+                .await
+            {
+                drop(lease_guard);
+                return refusal;
+            }
+        }
+        let forwarded = {
+            let cfg = st.router.config.read().await;
+            RouterService::pinned_name(&cfg, &decision.model, Some(&decision.host))
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("model".into(), json!(forwarded));
+        }
+        let watch = SlotWatch {
+            model: decision.model.clone(),
+            node: decision.host.clone(),
+            telemetry: Arc::clone(&st.router.telemetry),
+        };
+        let tracker = Some(st.router.telemetry.begin_stream(
+            decision.model.clone(),
+            decision.host.clone(),
+            None,
+        ));
+        let etc_str = decision.etc_ms.to_string();
+        let resp_headers = [
+            ("x-served-model", decision.model.as_str()),
+            ("x-cuttle-host", decision.host.as_str()),
+            ("x-cuttle-backend", decision.backend.as_str()),
+            ("x-cuttle-pool", decision.pool.as_str()),
+            ("x-cuttle-etc-ms", etc_str.as_str()),
+        ];
+        inject_cuttle_metadata(
+            &mut body,
+            upstream_path,
+            &decision.host,
+            Some(&decision.backend),
+        );
+        if upstream_path != "/v1/messages" {
+            if let Some(meta_obj) = body.get_mut("metadata").and_then(|v| v.as_object_mut()) {
+                meta_obj.insert("cuttle_pool".into(), json!(decision.pool));
+                meta_obj.insert("cuttle_model".into(), json!(decision.model));
+                meta_obj.insert("cuttle_etc_ms".into(), json!(decision.etc_ms));
+            }
+        }
+        return forward_upstream(
+            upstream_path,
+            &headers,
+            &body,
+            &st.router,
+            Some(&resp_headers),
+            tracker,
+            Some(&watch),
+            Some(lease_guard),
+        )
+        .await;
+    }
 
     if model != "auto" {
         {
@@ -3003,6 +3141,7 @@ async fn handle_model_request(
             extra,
             tracker,
             Some(&watch),
+            None,
         )
         .await;
     }
@@ -3103,6 +3242,7 @@ async fn handle_model_request(
         Some(resp_headers.as_slice()),
         tracker,
         Some(&watch),
+        None,
     )
     .await
 }
@@ -3233,7 +3373,7 @@ async fn handle_passthrough(
     }
     // Known gap (issue #33): passthrough responses are not alias-rewritten;
     // only the model-routed forward path canonicalizes echoed `model` names.
-    stream_upstream_response(req.send().await, None, None, None, None).await
+    stream_upstream_response(req.send().await, None, None, None, None, None).await
 }
 
 pub fn create_app(
@@ -3256,6 +3396,7 @@ pub fn create_app(
         .route("/route", post(handle_route))
         .route("/healthz", get(handle_healthz))
         .route("/telemetry", get(handle_telemetry))
+        .route("/schedule", get(handle_schedule))
         .route("/reload", post(handle_reload))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/messages", post(handle_messages))
@@ -3273,7 +3414,18 @@ pub async fn run_router(
     port: u16,
     site_path: Option<PathBuf>,
 ) -> Result<()> {
-    let (app, _) = create_app(config, litellm_url, port, site_path);
+    let (app, router) = create_app(config, litellm_url, port, site_path);
+    let sched_router = Arc::clone(&router);
+    tokio::spawn(async move {
+        loop {
+            let ctrl_url = sched_router.config.read().await.controller_url.clone();
+            sched_router
+                .scheduler
+                .refresh_from_controller(&sched_router.api_client, &ctrl_url)
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
     let listener = TcpListener::bind(format!("{host}:{port}")).await?;
     println!("cuttle router on {host}:{port} → {litellm_url}");
     axum::serve(listener, app)
@@ -3760,7 +3912,7 @@ mod issue33_tests {
         let router = RouterService::new(json!({}), &url, 0);
         let body = json!({"model": "m", "messages": []});
         let resp =
-            forward_upstream("/v1/chat/completions", &HeaderMap::new(), &body, &router, None, None, None)
+            forward_upstream("/v1/chat/completions", &HeaderMap::new(), &body, &router, None, None, None, None)
                 .await;
         let status = resp.status();
         let declared: usize = resp
@@ -3819,7 +3971,7 @@ mod issue33_tests {
         let router = RouterService::new(json!({}), &url, 0);
         let body = json!({"model": "m", "stream": true});
         let resp =
-            forward_upstream("/v1/chat/completions", &HeaderMap::new(), &body, &router, None, None, None)
+            forward_upstream("/v1/chat/completions", &HeaderMap::new(), &body, &router, None, None, None, None)
                 .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
@@ -3869,6 +4021,7 @@ mod issue39_tests {
             &HeaderMap::new(),
             &body,
             &service,
+            None,
             None,
             None,
             None,
@@ -3965,6 +4118,7 @@ mod issue26_tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
@@ -3995,6 +4149,7 @@ mod issue26_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await;
         }
@@ -4017,6 +4172,7 @@ mod issue26_tests {
             &HeaderMap::new(),
             &body,
             &service,
+            None,
             None,
             None,
             None,

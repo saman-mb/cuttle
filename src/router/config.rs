@@ -234,6 +234,8 @@ pub fn routing_config(site: &Site) -> Value {
     let mut contexts = Map::new();
     let mut cloud_models: Vec<Value> = Vec::new();
     let mut free_models: Vec<Value> = Vec::new();
+    let mut placements_out: Vec<Value> = Vec::new();
+    let mut local_models_in_tiers: Vec<String> = Vec::new();
     let local_only = site
         .gateway_map()
         .and_then(|g| g.get("local_only"))
@@ -305,6 +307,149 @@ pub fn routing_config(site: &Site) -> Value {
             if let Some(ctx) = placement_ctx.or(declared) {
                 contexts.insert(model_name.to_string(), json!(ctx));
             }
+
+            if !cloud {
+                let model_mem = mv
+                    .get(YamlValue::from("memory_gb"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let model_mp = mv
+                    .get(YamlValue::from("max_parallel"))
+                    .and_then(|v| v.as_u64());
+                let family = match crate::model_families::classify_family(model_name) {
+                    crate::model_families::Family::Unknown => model_name
+                        .split('-')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                    f => format!("{f:?}").to_ascii_lowercase(),
+                };
+                let cap_ctx = crate::harness::model_capabilities(site, model_name).context;
+                for p in site.placements(model_name) {
+                    if p.get(YamlValue::from("manual"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let backend = p
+                        .get(YamlValue::from("backend"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if backend.is_empty() {
+                        continue;
+                    }
+                    let model_id = p
+                        .get(YamlValue::from("model_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(model_name);
+                    let p_ctx = p
+                        .get(YamlValue::from("context"))
+                        .and_then(|v| v.as_u64())
+                        .or(declared)
+                        .or(cap_ctx)
+                        .unwrap_or(131_072);
+                    let p_mp = p.get(YamlValue::from("max_parallel")).and_then(|v| v.as_u64());
+                    for h in resolve_placement_hosts(site, p, backend) {
+                        let backend_mp = site
+                            .hosts_map()
+                            .and_then(|hm| hm.get(YamlValue::from(h.as_str())))
+                            .and_then(|hv| hv.get(YamlValue::from("backend")))
+                            .and_then(|bm| bm.get(YamlValue::from(backend)))
+                            .and_then(|b| b.get(YamlValue::from("max_parallel")))
+                            .and_then(|v| v.as_u64());
+                        let max_parallel = p_mp.or(model_mp).or(backend_mp).unwrap_or(1).max(1);
+                        placements_out.push(json!({
+                            "model": model_name,
+                            "host": h,
+                            "backend": backend,
+                            "model_id": model_id,
+                            "max_parallel": max_parallel,
+                            "context": p_ctx,
+                            "memory_gb": model_mem,
+                            "family": family,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    for members in tiers_out.values() {
+        if let Some(arr) = members.as_array() {
+            for m in arr {
+                if let Some(name) = m.as_str() {
+                    if !cloud_models.iter().any(|c| c.as_str() == Some(name))
+                        && !local_models_in_tiers.iter().any(|x| x == name)
+                    {
+                        local_models_in_tiers.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pools_out = Map::new();
+    if let Some(pools_yaml) = routing
+        .and_then(|r| r.get(YamlValue::from("pools")))
+        .and_then(|v| v.as_mapping())
+    {
+        for (pk, pv) in pools_yaml {
+            let Some(pool_name) = pk.as_str() else { continue };
+            let Some(pm) = pv.as_mapping() else { continue };
+            let models: Vec<String> = pm
+                .get(YamlValue::from("models"))
+                .and_then(|v| v.as_sequence())
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let pool_local_only = pm
+                .get(YamlValue::from("local_only"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !models.is_empty() {
+                pools_out.insert(
+                    pool_name.to_string(),
+                    json!({ "models": models, "local_only": pool_local_only }),
+                );
+            }
+        }
+    }
+    let tier_local_members = |tier_name: &str| -> Vec<String> {
+        tiers_out
+            .get(tier_name)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|name| !cloud_models.iter().any(|c| c.as_str() == Some(*name)))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if !pools_out.contains_key("local-coder") {
+        let mut coder_models = tier_local_members("normal");
+        if coder_models.is_empty() {
+            coder_models = local_models_in_tiers.clone();
+        }
+        if !coder_models.is_empty() {
+            pools_out.insert(
+                "local-coder".to_string(),
+                json!({ "models": coder_models, "local_only": true }),
+            );
+        }
+    }
+    if !pools_out.contains_key("local-fast") {
+        let fast_models = tier_local_members("trivial");
+        if !fast_models.is_empty() {
+            pools_out.insert(
+                "local-fast".to_string(),
+                json!({ "models": fast_models, "local_only": true }),
+            );
         }
     }
 
@@ -329,6 +474,8 @@ pub fn routing_config(site: &Site) -> Value {
         "local_only": Value::Bool(local_only),
         "cloud_models": Value::Array(cloud_models),
         "free_models": Value::Array(free_models),
+        "placements": Value::Array(placements_out),
+        "pools": Value::Object(pools_out),
         "routing": Value::Object(tuning),
     })
 }

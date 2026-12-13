@@ -580,6 +580,46 @@ pub fn validate_site(site: &Site) -> Vec<String> {
             }
         }
     }
+    if let Some(pools_val) = routing.get(Value::from("pools")) {
+        match pools_val.as_mapping() {
+            None => errors.push("routing.pools: must be an object".into()),
+            Some(pools) => {
+                for (pk, pv) in pools {
+                    let pname = pk.as_str().unwrap_or("?");
+                    let Some(pmap) = pv.as_mapping() else {
+                        errors.push(format!("routing.pools.{pname}: must be an object"));
+                        continue;
+                    };
+                    match pmap.get(Value::from("models")).and_then(|v| v.as_sequence()) {
+                        None => errors.push(format!("routing.pools.{pname}.models: must be an array")),
+                        Some(seq) if seq.is_empty() => {
+                            errors.push(format!("routing.pools.{pname}.models: must not be empty"));
+                        }
+                        Some(seq) => {
+                            for (idx, item) in seq.iter().enumerate() {
+                                match item.as_str() {
+                                    Some(m) if model_names.contains(m) => {}
+                                    Some(m) => errors.push(format!(
+                                        "routing.pools.{pname}.models[{idx}]: unknown model '{m}'"
+                                    )),
+                                    None => errors.push(format!(
+                                        "routing.pools.{pname}.models[{idx}]: must be a string"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    if let Some(lo) = pmap.get(Value::from("local_only")) {
+                        if !lo.is_bool() {
+                            errors.push(format!(
+                                "routing.pools.{pname}.local_only: must be a boolean"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(policy) = routing
         .get(Value::from("policy"))
         .and_then(|v| v.as_mapping())

@@ -1187,6 +1187,38 @@ pub fn render_opencode(site: &Site) -> JsonValue {
         }),
     );
 
+    let rcfg = crate::router::routing_config(site);
+    if let Some(pools) = rcfg.get("pools").and_then(|v| v.as_object()) {
+        let mut names: Vec<&String> = pools.keys().collect();
+        names.sort();
+        for pool_name in names {
+            let members = pools[pool_name]
+                .get("models")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let min_cw = members
+                .iter()
+                .filter_map(|m| m.as_str())
+                .filter_map(|m| declared_context(site, m))
+                .min()
+                .unwrap_or(131_072);
+            let pool_id = format!("pool/{pool_name}");
+            models.insert(
+                pool_id.clone(),
+                json!({
+                    "name": pool_id,
+                    "reasoning": true,
+                    "attachment": true,
+                    "tool_call": true,
+                    "temperature": true,
+                    "limit": {"context": min_cw, "output": 32768},
+                    "cost": {"input": 0, "output": 0},
+                }),
+            );
+        }
+    }
+
     json!({
         "provider": {
             "litellm": {
@@ -1217,6 +1249,35 @@ pub fn render_pi(site: &Site) -> JsonValue {
                 "id": name,
                 "name": name,
                 "contextWindow": context,
+                "maxTokens": 32768,
+                "input": ["text", "image"],
+                "reasoning": true,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            }));
+        }
+    }
+
+    let rcfg = crate::router::routing_config(site);
+    if let Some(pools) = rcfg.get("pools").and_then(|v| v.as_object()) {
+        let mut names: Vec<&String> = pools.keys().collect();
+        names.sort();
+        for pool_name in names {
+            let members = pools[pool_name]
+                .get("models")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let min_cw = members
+                .iter()
+                .filter_map(|m| m.as_str())
+                .filter_map(|m| declared_context(site, m))
+                .min()
+                .unwrap_or(131_072);
+            let pool_id = format!("pool/{pool_name}");
+            models.push(json!({
+                "id": pool_id,
+                "name": pool_id,
+                "contextWindow": min_cw,
                 "maxTokens": 32768,
                 "input": ["text", "image"],
                 "reasoning": true,

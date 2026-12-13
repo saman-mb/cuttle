@@ -93,7 +93,7 @@ fn gateway_models(site: &Site) -> Vec<Value> {
     let Some(models) = site.models_map() else {
         return vec![];
     };
-    models
+    let mut out: Vec<Value> = models
         .iter()
         .filter_map(|(k, v)| {
             let name = k.as_str()?;
@@ -130,7 +130,37 @@ fn gateway_models(site: &Site) -> Vec<Value> {
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             }))
         })
-        .collect()
+        .collect();
+
+    let rcfg = crate::router::routing_config(site);
+    if let Some(pools) = rcfg.get("pools").and_then(|v| v.as_object()) {
+        let mut names: Vec<&String> = pools.keys().collect();
+        names.sort();
+        for pool_name in names {
+            let members = pools[pool_name]
+                .get("models")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let min_cw = members
+                .iter()
+                .filter_map(|m| m.as_str())
+                .filter_map(|m| model_capabilities(site, m).context)
+                .min()
+                .unwrap_or(131_072);
+            let pool_id = format!("pool/{pool_name}");
+            out.push(json!({
+                "id": pool_id,
+                "name": pool_id,
+                "contextWindow": min_cw,
+                "maxTokens": 32768,
+                "input": ["text", "image"],
+                "reasoning": true,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            }));
+        }
+    }
+    out
 }
 
 fn merge_classifier(providers: &mut Map<String, Value>, classifier: &serde_yaml_ng::Mapping) {

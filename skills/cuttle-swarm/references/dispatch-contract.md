@@ -6,11 +6,11 @@ failure was a dispatch-shape error; the cluster served fine. Get the shape right
 ## The shapes
 
 ```js
-// parallel wave
+// parallel wave (prefer pool/local-coder when configured; Cuttle's deterministic scheduler spreads load across hosts/backends)
 subagent({
   workflow: "parallel",
   args: { tasks: [
-    { agent: "worker", task: "<6-field brief>", model: "gateway/qwen4-35b", label: "slice-a" },
+    { agent: "worker", task: "<6-field brief>", model: "gateway/pool/local-coder", label: "slice-a" },
   ] },
   cwd: "/abs/worktree",
 })
@@ -56,5 +56,7 @@ per object). Six inline briefs hit it: `workflow args exceed 16384 bytes`, nothi
 ## Prove the model served
 
 First use in a harness: send one tiny task and read the `model` field in the response
-body (named-model responses carry no `x-served-model` header). A result served by a
-different model is labelled "served by <model>" and is not counted as local work.
+body (pool responses also include `x-served-model`, `x-cuttle-host`, `x-cuttle-backend`,
+`x-cuttle-pool`, and `x-cuttle-etc-ms` headers; named-model responses carry no
+`x-served-model` header). A result served by a different model is labelled
+"served by <model>" and is not counted as local work.

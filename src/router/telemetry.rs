@@ -363,6 +363,42 @@ impl TelemetryStore {
         counts
     }
 
+    /// Measured average decode tok/s per `(model, node)` for the scheduler.
+    pub fn measured_tps_map(&self) -> HashMap<(String, String), f64> {
+        let guard = self.inner.lock().unwrap();
+        let mut out = HashMap::new();
+        for (model, node_map) in &guard.historic.models {
+            for (node, stats) in node_map {
+                if let Some(tps) = stats.avg_tps() {
+                    if tps > 0.0 {
+                        out.insert((model.clone(), node.clone()), tps);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Currently wedged `(model, node)` pairs.
+    pub fn wedged_set(&self) -> std::collections::HashSet<(String, String)> {
+        let guard = self.inner.lock().unwrap();
+        let mut inflight: HashMap<&str, u64> = HashMap::new();
+        for st in &guard.active {
+            if !st.node.is_empty() && st.node != "unknown" {
+                *inflight.entry(st.node.as_str()).or_insert(0) += 1;
+            }
+        }
+        guard
+            .slot_exhausted
+            .iter()
+            .filter_map(|((model, node), rec)| {
+                let secs = rec.last_error.elapsed().as_secs_f64();
+                let busy = inflight.get(node.as_str()).copied().unwrap_or(0);
+                is_wedged(rec.errors, busy, secs).then(|| (model.clone(), node.clone()))
+            })
+            .collect()
+    }
+
     pub fn begin_stream(
         self: &Arc<Self>,
         model: impl Into<String>,
