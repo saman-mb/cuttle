@@ -3571,7 +3571,7 @@ mod issue26_tests {
     use std::path::Path;
 
     /// Serializes tests that mutate CUTTLE_RUN_DIR (process-global env).
-    static RUN_DIR_LOCK: Mutex<()> = Mutex::new(());
+    static RUN_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Mock upstream that answers every chat completion with `status`.
     async fn mock_status_upstream(status: u16) -> String {
@@ -3623,10 +3623,9 @@ mod issue26_tests {
 
     #[tokio::test]
     async fn cloud_402_writes_one_quota_line_under_the_run_dir() {
-        let _guard = RUN_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = RUN_DIR_LOCK.lock().await;
         let dir = tempfile::TempDir::new().unwrap();
         std::env::set_var("CUTTLE_RUN_DIR", dir.path());
-        drop(_guard);
         let url = mock_status_upstream(402).await;
         let service = cloud_service(&url);
         let body = json!({"model": "cloudy", "messages": []});
@@ -3653,10 +3652,9 @@ mod issue26_tests {
 
     #[tokio::test]
     async fn second_402_within_throttle_window_writes_nothing() {
-        let _guard = RUN_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = RUN_DIR_LOCK.lock().await;
         let dir = tempfile::TempDir::new().unwrap();
         std::env::set_var("CUTTLE_RUN_DIR", dir.path());
-        drop(_guard);
         let url = mock_status_upstream(402).await;
         let service = cloud_service(&url);
         let body = json!({"model": "cloudy", "messages": []});
@@ -3678,10 +3676,9 @@ mod issue26_tests {
 
     #[tokio::test]
     async fn local_429_is_not_a_quota_event() {
-        let _guard = RUN_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = RUN_DIR_LOCK.lock().await;
         let dir = tempfile::TempDir::new().unwrap();
         std::env::set_var("CUTTLE_RUN_DIR", dir.path());
-        drop(_guard);
         let url = mock_status_upstream(429).await;
         let service = cloud_service(&url);
         // "localm" is absent from cloud_models: a local engine, not a quota
