@@ -236,6 +236,38 @@ fn identity_matches(meta: &ProcMeta) -> bool {
     }
 }
 
+/// When `CUTTLE_OWNER_PID` is set to a live pid, wrap `argv` so the child
+/// exits once that owner dies. Used by tests: `cuttle up` detaches via
+/// setsid, so a SIGKILL'd `cargo test` would otherwise leave stub-litellm /
+/// temp controller stacks forever. Production leaves the env unset.
+#[cfg(unix)]
+fn argv_with_owner_watch(argv: &[String]) -> Vec<String> {
+    let Ok(owner) = std::env::var("CUTTLE_OWNER_PID") else {
+        return argv.to_vec();
+    };
+    if owner.parse::<u32>().is_err() || argv.is_empty() {
+        return argv.to_vec();
+    }
+    let mut out = vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        // $1 = owner pid; remaining args are the real argv after shift.
+        // After exec, $$ is still the server pid the watcher should signal.
+        // Prefer an absolute interpreter; `exec "$@"` must not rely on PATH.
+        // Redirect the watcher's noise so it cannot fill the child log.
+        r#"owner="$1"; shift; main=$$; (while kill -0 "$owner" 2>/dev/null; do sleep 0.5; done; kill -TERM "$main" 2>/dev/null; sleep 1; kill -KILL "$main" 2>/dev/null) >/dev/null 2>&1 & exec "$@" || exit 127"#.into(),
+        "cuttle-owner-watch".into(),
+        owner,
+    ];
+    out.extend(argv.iter().cloned());
+    out
+}
+
+#[cfg(not(unix))]
+fn argv_with_owner_watch(argv: &[String]) -> Vec<String> {
+    argv.to_vec()
+}
+
 pub fn spawn(
     name: &str,
     argv: &[String],
@@ -254,8 +286,9 @@ pub fn spawn(
         .with_context(|| format!("open log {}", lpath.display()))?;
     let log_err = log_out.try_clone()?;
 
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
+    let launch = argv_with_owner_watch(argv);
+    let mut cmd = Command::new(&launch[0]);
+    cmd.args(&launch[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
@@ -289,6 +322,8 @@ pub fn spawn(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Record the logical argv (not the bash watch wrapper) so adopt/refresh
+    // still describe the intended child after exec.
     let info = ProcInfo {
         pid,
         argv: argv.to_vec(),

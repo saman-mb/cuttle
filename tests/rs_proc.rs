@@ -38,6 +38,60 @@ fn spawn_is_alive_and_recorded() {
     assert!(proc::stop("t-sleep", Duration::from_secs(5)));
 }
 
+/// Detached children (setsid) survive a killed test binary unless they watch
+/// CUTTLE_OWNER_PID. Integration tests set that so a SIGKILL'd `cargo test`
+/// cannot leave stub-litellm / temp controller stacks behind.
+#[cfg(unix)]
+#[test]
+fn child_exits_when_cuttle_owner_pid_dies() {
+    let (_g, _dir) = setup_run_dir();
+    let mut owner = std::process::Command::new("sleep")
+        .arg("300")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let owner_pid = owner.id();
+    std::env::set_var("CUTTLE_OWNER_PID", owner_pid.to_string());
+    let info = proc::spawn("t-owner-watch", &["sleep".into(), "300".into()], None).unwrap();
+    std::env::remove_var("CUTTLE_OWNER_PID");
+    assert!(proc::running_pid(info.pid), "child must start");
+
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(owner_pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let _ = owner.wait();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || !proc::running_pid(info.pid)),
+        "child must die once CUTTLE_OWNER_PID exits"
+    );
+    let _ = proc::stop("t-owner-watch", Duration::from_secs(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_watch_allows_oneshot_touch() {
+    let (_g, dir) = setup_run_dir();
+    let marker = dir.path().join("touched");
+    std::env::set_var("CUTTLE_OWNER_PID", std::process::id().to_string());
+    let info = proc::spawn(
+        "t-touch",
+        &["touch".into(), marker.to_string_lossy().into_owned()],
+        None,
+    )
+    .unwrap();
+    std::env::remove_var("CUTTLE_OWNER_PID");
+    assert!(
+        wait_until(Duration::from_secs(2), || marker.exists()),
+        "oneshot touch under owner-watch must still create the file; pid={} log={}",
+        info.pid,
+        proc::log_tail("t-touch", 500)
+    );
+}
+
 #[test]
 fn stop_terminates_and_cleans() {
     let (_g, dir) = setup_run_dir();

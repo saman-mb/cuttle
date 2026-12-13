@@ -15,6 +15,9 @@ fn setup_env() -> (std::sync::MutexGuard<'static, ()>, TempDir) {
     let dir = TempDir::new().unwrap();
     std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
     std::env::set_var("HOME", dir.path());
+    // If this test binary is SIGKILL'd, detached children die with it instead
+    // of leaking stub http.server / litellm processes under /var/folders.
+    std::env::set_var("CUTTLE_OWNER_PID", std::process::id().to_string());
     (g, dir)
 }
 

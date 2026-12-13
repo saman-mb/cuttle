@@ -179,25 +179,36 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
     }
     // `cuttle up` detaches controller/router/litellm on purpose, so the test
     // owns the teardown: without it every run leaks a stack that outlives the
-    // test binary (and keeps advertising itself over mDNS).
-    let _down = DownOnDrop(cluster.clone(), tmp.path().to_path_buf());
+    // test binary (and keeps advertising itself over mDNS). CUTTLE_OWNER_PID
+    // also kills those children if this test process is SIGKILL'd.
+    let owner = std::process::id().to_string();
+    let _down = DownOnDrop(cluster.clone(), tmp.path().to_path_buf(), stub.clone());
     let out = Command::new(cuttle_bin())
         .args(["up", "--no-daemon", "--no-doctor", "--cluster", cluster.to_str().unwrap()])
         .env("HOME", tmp.path())
         .env("CUTTLE_RUN_DIR", tmp.path().join("run"))
         .env("CUTTLE_NO_DISCOVERY", "1")
         .env("CUTTLE_LITELLM_BIN", &stub)
+        .env("CUTTLE_OWNER_PID", &owner)
         .output()
         .unwrap();
+    // Owner-watch wraps spawn in bash; the oneshot `touch` may land a beat
+    // after `up` returns, so poll briefly instead of asserting instantly.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(
         marker.exists(),
-        "cuttle up must start the supervised engine:\n{}",
+        "cuttle up must start the supervised engine:\nstatus: {}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
 }
 
 /// Stops the detached stack a test started, even when the test panics.
-struct DownOnDrop(PathBuf, PathBuf);
+struct DownOnDrop(PathBuf, PathBuf, PathBuf);
 
 impl Drop for DownOnDrop {
     fn drop(&mut self) {
@@ -206,6 +217,35 @@ impl Drop for DownOnDrop {
             .env("HOME", &self.1)
             .env("CUTTLE_RUN_DIR", self.1.join("run"))
             .env("CUTTLE_NO_DISCOVERY", "1")
+            // Same stub bin as `up`, so argv-match fallback can find litellm.
+            .env("CUTTLE_LITELLM_BIN", &self.2)
             .output();
+        // Belt-and-suspenders: if `down` missed a pidfile (or argv mismatch),
+        // SIGKILL anything still recorded under this test's run dir.
+        let run = self.1.join("run");
+        if let Ok(entries) = std::fs::read_dir(&run) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                if let Some(pid) = val.get("pid").and_then(|p| p.as_u64()) {
+                    #[cfg(unix)]
+                    {
+                        let _ = nix::sys::signal::kill(
+                            nix::unistd::Pid::from_raw(pid as i32),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 }
