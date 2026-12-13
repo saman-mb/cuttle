@@ -203,8 +203,8 @@ worker, check results, anything refused or escalated.
   `L2-dispatch`, `spec_path` null). Update each worker on hand-off or failure.
   Set the terminal `status` when L2 ends. One worker, or none: do not create a
   run file.
-- Do not create worktrees by default. Create them only when 2 or more workers
-  write files and the Phase 2 preconditions hold. Otherwise they share the cwd.
+- Do not create worktrees by default. Create them when 2 or more workers
+  write files and the Phase 2 preconditions hold — **mandatory** for compiled whole-crate repos (e.g., Rust) where disjoint files still share a build unit. Otherwise they share the cwd.
   Owned files stay disjoint whenever more than one worker writes.
 - When you do use worktrees, follow the Phase 2 create rules and the Phase 3
   merge rules, then the Phase 4 cleanup rules for that terminal status. Do not
@@ -309,7 +309,7 @@ After authors hand off:
 ## Phase 4 — write back and report
 
 1. If a run file exists, set `phase` to `4-writeback` and `status` to the
-   terminal value, then write the checkpoint:
+   terminal value, then write the checkpoint (verify every open run file in `.agents/runs/` for this run is closed out before reporting):
    - `accepted` — final `PASS`, score ≥ 90, and no Blocker or Major.
    - `blocked` — waiting on the user or a guard. Causes: a contract amendment,
      an unresolved spec contradiction, a 409 or memory ceiling that stops

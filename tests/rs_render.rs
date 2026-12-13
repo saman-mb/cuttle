@@ -906,3 +906,77 @@ routing:
         "controller placements stay empty on unmatched select: {placements:?}"
     );
 }
+
+#[test]
+fn multi_tier_model_derives_fallbacks_from_primary_tier_and_excludes_cloud_for_local() {
+    let dir = TempDir::new().unwrap();
+    let cluster = r#"version: 2
+name: primary-tier-fallbacks
+hosts:
+  alpha:
+    os: linux
+    memory_gb: 64
+    backend:
+      omlx:
+        gateway_url: "http://10.0.0.1:8000/v1"
+        control_url: "http://10.0.0.1:8000"
+models:
+  bonsai:
+    memory_gb: 8
+    placements:
+      - host: alpha
+        backend: omlx
+        model_id: bonsai
+  cloud-free:
+    cloud: true
+    cloud_params:
+      model: free
+      api_base: https://example.com/v1
+      api_key_env: FREE_KEY
+  qwen:
+    memory_gb: 32
+    thinking_budget: 4096
+    placements:
+      - host: alpha
+        backend: omlx
+        model_id: qwen
+  inkling:
+    memory_gb: 20
+    placements:
+      - host: alpha
+        backend: omlx
+        model_id: inkling
+routing:
+  tiers:
+    trivial: [bonsai, cloud-free, qwen]
+    normal: [qwen, inkling]
+  fallbacks:
+    qwen: [inkling]
+  policy: {default_tier: normal}
+"#;
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster).unwrap();
+    let site = load_and_validate(&path).unwrap();
+    let config = render_litellm(&site).unwrap();
+    let chains = rendered_fallbacks(&config);
+
+    let qwen_chain = chains
+        .iter()
+        .find(|(s, _)| s == "qwen")
+        .map(|(_, t)| t.clone())
+        .unwrap();
+    assert_eq!(qwen_chain, vec!["inkling".to_string()]);
+
+    let bonsai_chain = chains
+        .iter()
+        .find(|(s, _)| s == "bonsai")
+        .map(|(_, t)| t.clone())
+        .unwrap();
+    assert_eq!(bonsai_chain, vec!["qwen".to_string()]);
+
+    let ctl = render_controller(&site).unwrap();
+    assert_eq!(
+        ctl["models"]["qwen"]["placements"][0]["thinking_budget"],
+        serde_json::json!(4096)
+    );
+}

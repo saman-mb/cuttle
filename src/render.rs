@@ -192,21 +192,46 @@ fn litellm_fallback_plan(site: &Site) -> LitellmFallbackPlan {
     };
     let local_only = gateway_local_only(site);
 
-    // A model in several tiers keeps its first tier's chain: litellm keys
-    // fallbacks by source model, so later tiers cannot re-declare it.
+    // A model in several tiers keeps its primary tier: smallest position index
+    // (e.g. first in `normal` beats overflow in `trivial`), breaking ties in
+    // favor of the later/higher tier.
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(tiers) = site
         .routing_map()
         .and_then(|r| r.get(YamlValue::from("tiers")))
         .and_then(|v| v.as_mapping())
     {
-        for members in tiers.values() {
-            let names: Vec<&str> = members
-                .as_sequence()
-                .map(|s| s.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
-            for (index, source) in names.iter().enumerate() {
-                if !seen.insert((*source).to_string()) {
+        let tier_lists: Vec<Vec<&str>> = tiers
+            .values()
+            .map(|members| {
+                members
+                    .as_sequence()
+                    .map(|s| s.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        let mut primary_tier: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::new();
+        for (tier_idx, names) in tier_lists.iter().enumerate() {
+            for (pos, &source) in names.iter().enumerate() {
+                primary_tier
+                    .entry(source)
+                    .and_modify(|best| {
+                        if pos < best.0 || (pos == best.0 && tier_idx > best.1) {
+                            *best = (pos, tier_idx);
+                        }
+                    })
+                    .or_insert((pos, tier_idx));
+            }
+        }
+
+        for (tier_idx, names) in tier_lists.iter().enumerate() {
+            for (index, &source) in names.iter().enumerate() {
+                if primary_tier.get(source).map(|&(_, t)| t) != Some(tier_idx) {
+                    continue;
+                }
+                if !seen.insert(source.to_string()) {
                     continue;
                 }
                 // The router never picks a cloud member under local_only
@@ -215,16 +240,20 @@ fn litellm_fallback_plan(site: &Site) -> LitellmFallbackPlan {
                 if local_only && is_cloud_model(site, source) {
                     continue;
                 }
+                let source_is_cloud = is_cloud_model(site, source);
                 let targets: Vec<String> = names
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != index)
-                    .map(|(_, t)| t.to_string())
-                    .filter(|t| local_fallback_allowed(site, local_only, source, t))
+                    .map(|(_, t)| (*t).to_string())
+                    .filter(|t| {
+                        local_fallback_allowed(site, local_only, source, t)
+                            && (source_is_cloud || !is_cloud_model(site, t))
+                    })
                     .collect();
                 if !targets.is_empty() {
-                    plan.derived.insert((*source).to_string());
-                    plan.chains.push(((*source).to_string(), targets));
+                    plan.derived.insert(source.to_string());
+                    plan.chains.push((source.to_string(), targets));
                 }
             }
         }
@@ -898,6 +927,17 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                         })
                     {
                         rendered.insert("max_parallel".into(), json!(max_parallel));
+                    }
+                    if let Some(thinking_budget) = p
+                        .get(YamlValue::from("thinking_budget"))
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            model
+                                .get(YamlValue::from("thinking_budget"))
+                                .and_then(|v| v.as_u64())
+                        })
+                    {
+                        rendered.insert("thinking_budget".into(), json!(thinking_budget));
                     }
                     if opt_yaml_str(backend, "kind").as_deref() == Some("supervised") {
                         rendered.insert("kind".into(), JsonValue::String("supervised".into()));

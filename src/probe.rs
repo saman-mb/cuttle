@@ -115,6 +115,44 @@ fn is_cuttle_or_proxy_process(comm: Option<&str>) -> bool {
     lower.contains("cuttle") || lower.contains("litellm")
 }
 
+fn managed_cuttle_ports_in(run_dir: &std::path::Path) -> std::collections::HashSet<u16> {
+    let mut ports = std::collections::HashSet::new();
+    for name in [
+        "cuttle-router.json",
+        "cuttle-litellm.json",
+        "cuttle-controller.json",
+        "cuttle-dashboard.json",
+    ] {
+        let Ok(text) = std::fs::read_to_string(run_dir.join(name)) else {
+            continue;
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(p) = v.get("port").and_then(|x| x.as_u64()).and_then(|p| u16::try_from(p).ok()) {
+                ports.insert(p);
+            }
+        }
+    }
+    ports
+}
+
+fn managed_cuttle_ports() -> std::collections::HashSet<u16> {
+    managed_cuttle_ports_in(&crate::proc::home_dir().join(".cuttle").join("run"))
+}
+
+fn loopback_port(base: &str) -> Option<u16> {
+    let rest = base
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| base.trim().strip_prefix("https://"))?;
+    let host_port = rest.split('/').next()?;
+    let (host, port_str) = host_port.rsplit_once(':')?;
+    if matches!(host, "127.0.0.1" | "localhost" | "0.0.0.0") {
+        port_str.parse::<u16>().ok()
+    } else {
+        None
+    }
+}
+
 /// Parse `lsof -nP -iTCP -sTCP:LISTEN -F pcn` output into candidate local listening ports.
 pub fn parse_lsof_listeners(output: &str) -> Vec<ListeningPort> {
     let mut by_port: BTreeMap<u16, Option<String>> = BTreeMap::new();
@@ -235,6 +273,11 @@ pub async fn probe_port_engine(
 ) -> Option<String> {
     if is_cuttle_or_proxy_process(process_hint) {
         return None;
+    }
+    if let Some(port) = loopback_port(base) {
+        if managed_cuttle_ports().contains(&port) {
+            return None;
+        }
     }
     let b = base.trim_end_matches('/');
     let t = Duration::from_millis(500);
@@ -697,4 +740,27 @@ pub fn starter_site(info: &ProbeInfo, docker: bool) -> Value {
             },
         },
     })
+}
+
+#[cfg(test)]
+mod managed_port_tests {
+    use super::*;
+
+    #[test]
+    fn managed_cuttle_ports_in_reads_daemon_state_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cuttle-litellm.json"), r#"{"port": 4001}"#).unwrap();
+        std::fs::write(dir.path().join("cuttle-router.json"), r#"{"port": 4000}"#).unwrap();
+        let ports = managed_cuttle_ports_in(dir.path());
+        assert!(ports.contains(&4001));
+        assert!(ports.contains(&4000));
+        assert!(!ports.contains(&8000));
+    }
+
+    #[test]
+    fn loopback_port_extracts_local_ports_only() {
+        assert_eq!(loopback_port("http://127.0.0.1:4001"), Some(4001));
+        assert_eq!(loopback_port("http://localhost:8000/v1"), Some(8000));
+        assert_eq!(loopback_port("http://10.0.0.50:8080"), None);
+    }
 }

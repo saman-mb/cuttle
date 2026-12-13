@@ -137,4 +137,28 @@ impl Adapter for OmlxAdapter {
         put_json(client, &url, &body, Duration::from_secs(5)).await?;
         Ok(())
     }
+
+    async fn set_thinking_budget(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        model_id: &str,
+        tokens: u64,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/admin/api/models/{}/settings",
+            base.trim_end_matches('/'),
+            quote(model_id)
+        );
+        let body = if tokens == 0 {
+            serde_json::json!({ "thinking_budget_enabled": false })
+        } else {
+            serde_json::json!({
+                "thinking_budget_enabled": true,
+                "thinking_budget_tokens": tokens,
+            })
+        };
+        put_json(client, &url, &body, Duration::from_secs(5)).await?;
+        Ok(())
+    }
 }

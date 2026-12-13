@@ -212,6 +212,12 @@ const IDLE_UNOBSERVABLE_SCORE: f64 = 2_000_000_000_000.0; // 2 TB
 /// Per-request penalty applied to any placement with active/in-flight requests
 /// so idle healthy placements always outrank busy ones, regardless of engine.
 const BUSY_REQUEST_PENALTY: f64 = 10_000_000_000_000.0; // 10 TB
+/// Bonus for the host already holding this conversation's warm KV cache.
+/// Larger than `IDLE_UNOBSERVABLE_SCORE` (2 TB) and non-saturated utilization
+/// penalties (<= 10 TB), smaller than `SATURATED_PENALTY` (20 TB) and
+/// `HOST_STRESS_PENALTY` (50 TB), so warm sessions stay pinned until their
+/// host actually saturates or hits memory stress.
+const AFFINITY_BONUS: f64 = 15_000_000_000_000.0; // 15 TB
 /// Additional penalty when `active_requests >= max_parallel`.
 const SATURATED_PENALTY: f64 = 20_000_000_000_000.0; // 20 TB
 /// Penalty when host OS RAM utilization reaches or would exceed `max_host_memory_pct`.
@@ -301,7 +307,7 @@ fn placement_load_penalty(active_requests: u64, placement: &Value) -> f64 {
         .and_then(|v| v.as_u64())
         .unwrap_or(1)
         .max(1);
-    let mut penalty = (active_requests as f64) * BUSY_REQUEST_PENALTY;
+    let mut penalty = (active_requests as f64 / max_parallel as f64) * BUSY_REQUEST_PENALTY;
     if active_requests >= max_parallel {
         penalty += SATURATED_PENALTY;
     }
@@ -1005,6 +1011,26 @@ impl Controller {
         respect_host_cap: bool,
         host_inflight: &HashMap<String, u64>,
     ) -> (u16, Value) {
+        self.ensure_with_affinity(
+            model,
+            wait_ms,
+            check_only,
+            respect_host_cap,
+            host_inflight,
+            None,
+        )
+        .await
+    }
+
+    pub async fn ensure_with_affinity(
+        &self,
+        model: &str,
+        wait_ms: Option<u64>,
+        check_only: bool,
+        respect_host_cap: bool,
+        host_inflight: &HashMap<String, u64>,
+        preferred_host: Option<&str>,
+    ) -> (u16, Value) {
         let lock = self.model_lock(model).await;
         let _guard = lock.lock().await;
 
@@ -1071,6 +1097,7 @@ impl Controller {
                 cfg.max_host_memory_pct,
                 host_inflight,
                 &host_ceilings,
+                preferred_host,
             )
             .await;
 
@@ -1239,6 +1266,7 @@ impl Controller {
         max_host_memory_pct: f64,
         host_inflight: &HashMap<String, u64>,
         host_ceilings: &HashMap<String, f64>,
+        preferred_host: Option<&str>,
     ) -> (Vec<(f64, &'a Value, Option<bool>)>, Vec<String>, Vec<Value>) {
         let mut ranked = Vec::new();
         let mut errors = Vec::new();
@@ -1325,8 +1353,14 @@ impl Controller {
                 } else {
                     0.0
                 };
+                let affinity_bonus = if preferred_host == Some(host) {
+                    AFFINITY_BONUS
+                } else {
+                    0.0
+                };
                 let score = base_score
                     + warm_bonus
+                    + affinity_bonus
                     - host_penalty
                     - placement_load_penalty(act.active_requests, p);
                 ranked.push((score, p, Some(target.loaded)));
@@ -1381,7 +1415,12 @@ impl Controller {
                 .unwrap_or(0);
             let from_router = host_inflight.get(host).copied().unwrap_or(0);
             let active_reqs = from_activity.max(from_models).max(from_router);
-            let mut score = unobservable_score(active_reqs, p, host_penalty);
+            let affinity_bonus = if preferred_host == Some(host) {
+                AFFINITY_BONUS
+            } else {
+                0.0
+            };
+            let mut score = unobservable_score(active_reqs, p, host_penalty) + affinity_bonus;
             // Issue #30: llama.cpp/llama-swap placements score against the
             // host's declared memory ceiling when both figures are known. The
             // bonus uses the same per-GB unit as the OS-RAM headroom bonus and
@@ -1700,6 +1739,14 @@ impl Controller {
         {
             let _ = omlx
                 .set_context(&self.client, base, model_id, context)
+                .await;
+        }
+        if let Some(budget) = placement
+            .get("thinking_budget")
+            .and_then(|v| v.as_u64())
+        {
+            let _ = omlx
+                .set_thinking_budget(&self.client, base, model_id, budget)
                 .await;
         }
 
@@ -2687,6 +2734,7 @@ mod tests {
                 85.0,
                 &HashMap::new(),
                 &ceilings,
+                None,
             )
             .await;
         assert!(excluded.is_empty(), "{excluded:?}");
@@ -2728,6 +2776,7 @@ mod tests {
                 85.0,
                 &HashMap::new(),
                 &ceilings,
+                None,
             )
             .await;
         assert!(ranked.is_empty(), "{ranked:?}");
@@ -2757,6 +2806,7 @@ mod tests {
                 85.0,
                 &HashMap::new(),
                 &HashMap::new(),
+                None,
             )
             .await;
         assert!(excluded.is_empty(), "{excluded:?}");
@@ -2774,6 +2824,7 @@ mod tests {
                 85.0,
                 &HashMap::new(),
                 &ceilings,
+                None,
             )
             .await;
         assert!(excluded2.is_empty(), "{excluded2:?}");

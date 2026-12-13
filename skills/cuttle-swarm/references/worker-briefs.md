@@ -19,6 +19,7 @@ REUSE & NEVER:
 - Reuse/extend: <existing components, variants, utilities — named>
 - NEVER create duplicate components; NEVER leave two parallel APIs for the same thing;
   NEVER run the full test suite or a full build (see DONE WELL).
+- Use `read`/`grep` tools (batched) instead of piecemeal `bash` `sed`/`grep`; start editing within ≤8 exploration turns.
 
 DONE WELL:
 - Core data structures and discriminated unions first.
@@ -44,6 +45,7 @@ ESCALATE IF:
 - The contract contradicts itself, the architecture sketch cannot hold, or you have
   failed the same review round twice. Then stop blind-patching, output ESCALATE +
   the exact conflict, and let the coordinator arbitrate.
+- `contact_supervisor` times out once: do NOT retry — output ESCALATE with the exact blocker and stop immediately.
 ```
 
 ## Ownership rules

@@ -8,8 +8,7 @@ had to repair mid-run. Read before slicing; add a line only after a run proves i
 - **Repo rule beats skill default.** When the repo has a "work in a worktree, never in
   place" rule, one shared worktree for the whole run satisfies both the repo rule and
   disjoint file ownership. The skill's "no worktree by default" is for repos without one.
-- **The whole wave shares one worktree.** Per-author worktrees add merge steps and buy
-  nothing once ownership is disjoint. Merge is the coordinator's job at the end.
+- **The whole wave shares one worktree only for uncompiled/doc-only waves.** For compiled whole-crate repos (Rust, Go, TypeScript monorepos), **one worktree per parallel author is required** — disjoint files still share the build unit, so one worker mid-edit breaks `cargo test` for every sibling and triggers `sleep 120` loops.
 - **Never touch another session's worktrees.** Existing `.worktrees/*` from other runs are
   not yours: leave them, name them in the report, do not prune them.
 
@@ -21,6 +20,8 @@ had to repair mid-run. Read before slicing; add a line only after a run proves i
 - **Private symbols are a slice boundary bug.** When slice B needs a helper private to
   slice A's file, put the one-line visibility change in A's brief, or land it as a
   pre-wave coordinator commit. Two authors on one file is never the fix.
+- **Verify owned files and code anchors before dispatch.** Coordinator must `grep`/verify every owned path and referenced symbol exists on HEAD before fanning out; unverified guesses caused 3/6 slices in one wave to stall or roll back.
+- **Never bundle two complex issues into one local worker slice.** One coherent surface per slice; bundled multi-issue slices consistently hit 30-min timeouts on 35B models.
 - **Background is not context.** Workers cannot see the coordinator's history. Anything a
   worker needs — command syntax, expected markers, file paths — is in the brief as literal
   text.
@@ -45,3 +46,5 @@ had to repair mid-run. Read before slicing; add a line only after a run proves i
 - A local worker that base64/sed-reads a file instead of using `read` will not converge.
   Take its partial result, re-dispatch once with literal old/new anchors, and if it fails
   again do the edit yourself and say so.
+- **Never retry `contact_supervisor` after a timeout.** If a supervisor call times out (e.g., coordinator hit rate limits), immediately return an `ESCALATE` handoff instead of retrying for another 10 minutes.
+- **Cap exploration turns.** Batch reads using `read`/`grep` tools rather than piecemeal `bash` `sed`/`grep` turns; begin editing within ≤8 exploration turns.

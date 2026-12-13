@@ -46,6 +46,8 @@ struct EnsureQuery {
     respect_host_cap: Option<bool>,
     /// `host=count` pairs, comma-separated, from the router's live streams.
     inflight: Option<String>,
+    /// Preferred host for session-sticky KV cache affinity.
+    preferred_host: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -124,12 +126,13 @@ async fn handle_ensure(
         .unwrap_or_default();
     let (code, payload) = state
         .controller
-        .ensure_with_options(
+        .ensure_with_affinity(
             &model,
             q.wait_ms,
             check_only,
             respect_host_cap,
             &host_inflight,
+            q.preferred_host.as_deref(),
         )
         .await;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

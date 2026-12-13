@@ -364,11 +364,21 @@ pub struct RouterService {
     /// A burst of the same cloud 402/429 must not spam the events file; the
     /// controller sweep counts two 429s in its window anyway.
     quota_last_written: Mutex<HashMap<(String, u16), f64>>,
+    /// Session-sticky host affinity: `(session_key, model) -> (host, last_seen)`.
+    host_affinity: Mutex<HashMap<(String, String), (String, Instant)>>,
 }
 
 /// Issue #26: throttle window for quota-event emission — at most one JSONL
 /// line per (model, status) per this many seconds.
 const QUOTA_EVENT_THROTTLE_SECS: f64 = 60.0;
+const HOST_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
+const HOST_AFFINITY_CAP: usize = 512;
+
+#[derive(Debug, Clone, Default)]
+struct EnsureOutcome {
+    host: Option<String>,
+    backend: Option<String>,
+}
 
 impl RouterService {
     pub fn new(config: Value, litellm_url: impl Into<String>, port: u16) -> Self {
@@ -446,6 +456,7 @@ impl RouterService {
             decision_log_path: log_path,
             telemetry,
             quota_last_written: Mutex::new(HashMap::new()),
+            host_affinity: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1122,22 +1133,56 @@ impl RouterService {
     /// instead of refusing outright. Non-busy refusals and other 4xx/5xx are
     /// returned unchanged. The `cfg` snapshot is owned by the caller, so no
     /// config lock is held across the retry sleeps (issue #82 pattern).
+    fn preferred_host(&self, session_key: &str, model: &str) -> Option<String> {
+        let mut map = self.host_affinity.lock().unwrap();
+        let key = (session_key.to_string(), model.to_string());
+        if let Some((host, at)) = map.get(&key) {
+            if at.elapsed() < HOST_AFFINITY_TTL {
+                return Some(host.clone());
+            }
+            map.remove(&key);
+        }
+        None
+    }
+
+    fn remember_host(&self, session_key: &str, model: &str, host: &str) {
+        let mut map = self.host_affinity.lock().unwrap();
+        let now = Instant::now();
+        map.insert(
+            (session_key.to_string(), model.to_string()),
+            (host.to_string(), now),
+        );
+        if map.len() > HOST_AFFINITY_CAP {
+            map.retain(|_, (_, at)| at.elapsed() < HOST_AFFINITY_TTL);
+            if map.len() > HOST_AFFINITY_CAP {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+        }
+    }
+
     async fn guard_explicit(
         &self,
         cfg: &RouterConfig,
         model: &str,
-    ) -> Result<Option<String>, Response> {
+        preferred_host: Option<&str>,
+    ) -> Result<EnsureOutcome, Response> {
         let in_tiers = cfg
             .tiers
             .values()
             .any(|members| members.iter().any(|m| m == model));
         if !in_tiers {
-            return Ok(None);
+            return Ok(EnsureOutcome::default());
         }
         let wait = Self::wait_for_cfg(cfg, model);
         if wait == 0 {
             self.counters.lock().unwrap().preflight_skip += 1;
-            return Ok(None);
+            return Ok(EnsureOutcome::default());
         }
         let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
         let url = format!("{}/ensure", cfg.controller_url);
@@ -1151,13 +1196,20 @@ impl RouterService {
             if let Some(inflight) = inflight.as_deref() {
                 req = req.query(&[("inflight", inflight)]);
             }
+            if let Some(pref) = preferred_host.filter(|h| !h.is_empty()) {
+                req = req.query(&[("preferred_host", pref)]);
+            }
             req.timeout(Duration::from_secs_f64(timeout_s))
         };
-        let host_of = |payload: &Value| {
-            payload
+        let outcome_of = |payload: &Value| EnsureOutcome {
+            host: payload
                 .get("host")
                 .and_then(|h| h.as_str())
-                .map(ToString::to_string)
+                .map(ToString::to_string),
+            backend: payload
+                .get("backend")
+                .and_then(|b| b.as_str())
+                .map(ToString::to_string),
         };
         let refuse = |status: reqwest::StatusCode, payload: Value| {
             Err((
@@ -1175,12 +1227,12 @@ impl RouterService {
             match resp {
                 Ok(r) if r.status() == reqwest::StatusCode::OK => {
                     let payload = r.json::<Value>().await.unwrap_or(Value::Null);
-                    return Ok(host_of(&payload));
+                    return Ok(outcome_of(&payload));
                 }
                 // Still loading on another placement: the forward waits it out.
                 Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
                     let payload = r.json::<Value>().await.unwrap_or(Value::Null);
-                    return Ok(host_of(&payload));
+                    return Ok(outcome_of(&payload));
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::CONFLICT && budget_left > Duration::ZERO => {
                     let status = r.status();
@@ -1200,7 +1252,7 @@ impl RouterService {
                     });
                     return refuse(status, payload);
                 }
-                Err(_) if cfg.fail_open => return Ok(None),
+                Err(_) if cfg.fail_open => return Ok(EnsureOutcome::default()),
                 Err(_) => {
                     return Err((
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -1891,6 +1943,23 @@ pub fn is_stub_message(s: &str) -> bool {
         .trim()
         .to_lowercase();
     STUBS.contains(&norm.as_str())
+}
+
+fn affinity_session_key(headers: &HeaderMap, messages: &[Value]) -> Option<String> {
+    for name in ["x-cuttle-session", "x-session-id"] {
+        if let Some(val) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("hdr:{val}"));
+        }
+    }
+    if messages.is_empty() {
+        return None;
+    }
+    Some(session_prompt_key(messages).unwrap_or_else(|| sticky_key(messages)))
 }
 
 /// Issue #40: conversation identity = hash(system + first user text). Stable
@@ -2790,15 +2859,27 @@ async fn handle_model_request(
                 }
             }
         }
-        let (pinned, actual_host) = {
+        let aff_key = affinity_session_key(&headers, body_msgs);
+        let pref_host = aff_key
+            .as_deref()
+            .and_then(|k| st.router.preferred_host(k, &model));
+        let (pinned, actual_host, actual_backend) = {
             // Clone and drop the config guard before awaiting the controller:
             // the guard may sleep through busy-retry budget (issue #16) and
             // must not hold the lock across that wait (issue #82).
             let cfg = st.router.config.read().await.clone();
-            match st.router.guard_explicit(&cfg, &model).await {
-                Ok(host) => {
-                    let pinned = RouterService::pinned_name(&cfg, &model, host.as_deref());
-                    ((pinned != model).then_some(pinned), host)
+            match st
+                .router
+                .guard_explicit(&cfg, &model, pref_host.as_deref())
+                .await
+            {
+                Ok(outcome) => {
+                    if let (Some(k), Some(h)) = (aff_key.as_deref(), outcome.host.as_deref()) {
+                        st.router.remember_host(k, &model, h);
+                    }
+                    let pinned =
+                        RouterService::pinned_name(&cfg, &model, outcome.host.as_deref());
+                    ((pinned != model).then_some(pinned), outcome.host, outcome.backend)
                 }
                 Err(refusal) => {
                     st.router.counters.lock().unwrap().guard_refusals += 1;
@@ -2831,14 +2912,26 @@ async fn handle_model_request(
         let tracker = if model.is_empty() {
             None
         } else {
-            Some(st.router.telemetry.begin_stream(model, node, None))
+            Some(
+                st.router
+                    .telemetry
+                    .begin_stream(model, node.clone(), None),
+            )
         };
+        let mut resp_headers: Vec<(&str, &str)> = Vec::new();
+        if !node.is_empty() {
+            resp_headers.push(("x-cuttle-host", node.as_str()));
+        }
+        if let Some(b) = actual_backend.as_deref().filter(|b| !b.is_empty()) {
+            resp_headers.push(("x-cuttle-backend", b));
+        }
+        let extra = (!resp_headers.is_empty()).then_some(resp_headers.as_slice());
         return forward_upstream(
             upstream_path,
             &headers,
             &body,
             &st.router,
-            None,
+            extra,
             tracker,
             Some(&watch),
         )
@@ -2915,13 +3008,21 @@ async fn handle_model_request(
         node: node.clone(),
         telemetry: Arc::clone(&st.router.telemetry),
     };
-    let tracker = Some(st.router.telemetry.begin_stream(resolved.clone(), node, Some(tier)));
+    let tracker = Some(
+        st.router
+            .telemetry
+            .begin_stream(resolved.clone(), node.clone(), Some(tier)),
+    );
+    let mut resp_headers: Vec<(&str, &str)> = vec![("x-served-model", &resolved)];
+    if !node.is_empty() {
+        resp_headers.push(("x-cuttle-host", node.as_str()));
+    }
     forward_upstream(
         upstream_path,
         &headers,
         &body,
         &st.router,
-        Some(&[("x-served-model", &resolved)]),
+        Some(resp_headers.as_slice()),
         tracker,
         Some(&watch),
     )
@@ -3215,11 +3316,11 @@ mod busy_retry_tests {
         let cfg = RouterConfig::from_value(&cfg_value);
 
         let start = Instant::now();
-        let result = router.guard_explicit(&cfg, "mid").await;
+        let result = router.guard_explicit(&cfg, "mid", None).await;
         let elapsed = start.elapsed();
 
         assert!(
-            matches!(&result, Ok(host) if host.as_deref() == Some("studio")),
+            matches!(&result, Ok(out) if out.host.as_deref() == Some("studio")),
             "second explicit request must wait out the busy stream, got {result:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 3, "ensure asked once, retried twice");
@@ -3237,7 +3338,7 @@ mod busy_retry_tests {
         let cfg = RouterConfig::from_value(&cfg_value);
 
         let start = Instant::now();
-        let result = router.guard_explicit(&cfg, "mid").await;
+        let result = router.guard_explicit(&cfg, "mid", None).await;
         let elapsed = start.elapsed();
 
         assert!(result.is_err(), "budget 0 is the documented escape hatch: refuse now");
@@ -3253,7 +3354,7 @@ mod busy_retry_tests {
         let cfg = RouterConfig::from_value(&cfg_value);
 
         let start = Instant::now();
-        let result = router.guard_explicit(&cfg, "mid").await;
+        let result = router.guard_explicit(&cfg, "mid", None).await;
         let elapsed = start.elapsed();
 
         let refusal = result.expect_err("a permanently busy slot must refuse");
@@ -3276,7 +3377,7 @@ mod busy_retry_tests {
         let router = service(cfg_value.clone());
         let cfg = RouterConfig::from_value(&cfg_value);
 
-        let result = router.guard_explicit(&cfg, "mid").await;
+        let result = router.guard_explicit(&cfg, "mid", None).await;
         let refusal = result.expect_err("400 must surface unchanged");
         assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "non-busy 4xx is never retried");
@@ -3301,7 +3402,7 @@ mod busy_retry_tests {
         let cfg = RouterConfig::from_value(&cfg_value);
 
         let refusal = router
-            .guard_explicit(&cfg, "mid")
+            .guard_explicit(&cfg, "mid", None)
             .await
             .expect_err("memory refusals must surface");
         assert_eq!(refusal.status(), StatusCode::CONFLICT);
@@ -4365,7 +4466,7 @@ mod issue23_reason_tests {
         let router = RouterService::new(cfg_value.clone(), "http://127.0.0.1:1/v1", 0);
         let cfg = RouterConfig::from_value(&cfg_value);
         let refusal = router
-            .guard_explicit(&cfg, "mid")
+            .guard_explicit(&cfg, "mid", None)
             .await
             .expect_err("a busy slot with zero budget must refuse");
         assert_eq!(refusal.status(), StatusCode::CONFLICT);

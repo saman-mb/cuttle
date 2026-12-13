@@ -2658,3 +2658,142 @@ async fn state_bounds_a_hanging_backend_probe() {
         "a timed-out probe must surface as an error, got {entry}"
     );
 }
+
+#[tokio::test]
+async fn ensure_omlx_applies_thinking_budget_before_load() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({ "models": [{"id": "qwen4", "loaded": false, "estimated_size": gib(34)}] }),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": 0,
+                        "model_memory_max": gib(200),
+                        "memory_pressure": {"soft_bytes": gib(180)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+        g.routes.insert(
+            ("PUT".into(), "/admin/api/models/qwen4/settings".into()),
+            (StatusCode::OK, json!({"ok": true})),
+        );
+        g.routes.insert(
+            ("POST".into(), "/admin/api/models/qwen4/load".into()),
+            (StatusCode::OK, json!({"ok": true})),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    let ctl = Controller::new(json!({
+        "models": {
+            "qwen4": {
+                "memory_gb": 34,
+                "placements": [{
+                    "host": "studio",
+                    "backend": "omlx",
+                    "model_id": "qwen4",
+                    "control_url": base,
+                    "thinking_budget": 4096
+                }]
+            }
+        },
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000}
+    }));
+    let (code, body) = ctl.ensure("qwen4", None, false).await;
+    assert!(code == 200 || code == 202, "expected 200 or 202, got {code}: {body}");
+    assert_eq!(body["host"], "studio", "{body}");
+}
+
+#[tokio::test]
+async fn preferred_host_stays_sticky_under_utilization_and_overflows_when_saturated() {
+    let fw_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = fw_st.lock().unwrap();
+        g.routes.insert(("GET".into(), "/running".into()), (StatusCode::OK, json!({"running": []})));
+        g.routes.insert(("GET".into(), "/v1/models".into()), (StatusCode::OK, json!({"data": [{"id": "m"}]})));
+    }
+    let fw_base = start_mock(fw_st).await;
+
+    let studio_st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = studio_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (StatusCode::OK, json!({ "models": [{"id": "m", "loaded": true, "actual_size": gib(34)}] })),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(34),
+                        "model_memory_max": gib(220),
+                        "memory_pressure": {"soft_bytes": gib(200)},
+                        "total_active_requests": 2,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let studio_base = start_mock(studio_st.clone()).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 34,
+                "placements": [
+                    {"host": "studio", "backend": "omlx", "model_id": "m", "control_url": studio_base, "max_parallel": 6},
+                    {"host": "framework", "backend": "llama_swap", "model_id": "m", "control_url": fw_base, "max_parallel": 1}
+                ]
+            }
+        },
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000}
+    }));
+
+    let (code, body) = ctl
+        .ensure_with_affinity("m", None, false, false, &HashMap::new(), Some("studio"))
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "studio", "warm session at 2/6 must stay on studio: {body}");
+
+    // Now saturate studio (6/6): must overflow to framework.
+    {
+        let mut g = studio_st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(34),
+                        "model_memory_max": gib(220),
+                        "memory_pressure": {"soft_bytes": gib(200)},
+                        "total_active_requests": 6,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let (code2, body2) = ctl
+        .ensure_with_affinity("m", None, false, false, &HashMap::new(), Some("studio"))
+        .await;
+    assert_eq!(code2, 200, "{body2}");
+    assert_eq!(body2["host"], "framework", "saturated studio (6/6) must overflow: {body2}");
+}

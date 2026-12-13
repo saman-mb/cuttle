@@ -101,6 +101,20 @@ pub trait Adapter: Send + Sync {
             self.backend_name()
         ))
     }
+
+    /// Persist a per-model thinking/reasoning token budget where supported.
+    async fn set_thinking_budget(
+        &self,
+        _client: &reqwest::Client,
+        _base: &str,
+        _model_id: &str,
+        _tokens: u64,
+    ) -> Result<()> {
+        Err(anyhow!(
+            "backend '{}' does not support thinking budget settings",
+            self.backend_name()
+        ))
+    }
 }
 
 pub fn adapter_for(name: &str) -> Box<dyn Adapter> {
