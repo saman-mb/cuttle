@@ -48,3 +48,7 @@ had to repair mid-run. Read before slicing; add a line only after a run proves i
   again do the edit yourself and say so.
 - **Never retry `contact_supervisor` after a timeout.** If a supervisor call times out (e.g., coordinator hit rate limits), immediately return an `ESCALATE` handoff instead of retrying for another 10 minutes.
 - **Cap exploration turns.** Batch reads using `read`/`grep` tools rather than piecemeal `bash` `sed`/`grep` turns; begin editing within ≤8 exploration turns.
+- **Doers never design (`thinking: high` trap).** `worker.md` at `thinking: high` + vague briefs (`gh issue view`, "figure out the layout") caused 60–96% thinking-token burn and 30m zero-edit timeouts. Scouts (`thinking: off`) gather facts; Brain writes Execution-Ready Work Orders; Doers run at `thinking: low` with `-ne --no-mcp`.
+- **Disable `pi-headroom` on local workers.** `headroom` collapsed code blocks mid-read and triggered infinite `sed`/`python3` re-read loops while local KV prefix cache already hits ~87%.
+- **No `contact_supervisor` in backlog Doers.** Unreachable supervisors cost 600s timeouts per blocked child; Doers escalate immediately and free their slot.
+- **Guard `exclusive_group` and `supports_vision` in `cluster.yaml`.** Prevents mid-stream `llama-swap` SIGTERMs and vision-to-GGUF 500s.

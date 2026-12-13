@@ -53,6 +53,12 @@ per object). Six inline briefs hit it: `workflow args exceed 16384 bytes`, nothi
 - `child` → one worker failed. Re-dispatch that slice per the failure-handling rules.
 - `runtime` → host/cwd/infrastructure. Report it; do not silently switch execution modes.
 
+## Backlog & Rolling-Pool Execution
+
+For >4 tickets or long-horizon backlogs, prefer `cuttle swarm init` + `cuttle swarm run` (zero wave barriers, zero 64-spawn cap, reusable warm worktrees, and 5m/8-turn zero-edit circuit breaker).
+
+For interactive `pi-subagents` sessions that cannot use `cuttle swarm run`, replace `workflow: "parallel"` wave barriers with a `Promise.race` rolling worker pool in `workflow: true` (chunked under 48 spawns per run) so finished slots immediately claim the next ticket via `cuttle swarm next <run-id> --slot <slot>` and `cuttle swarm complete`.
+
 ## Prove the model served
 
 Before every wave (pools configured): snapshot `GET /healthz`, send one tiny probe

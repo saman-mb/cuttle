@@ -59,9 +59,8 @@ ESCALATE IF:
 - When WORKTREE is `shared cwd`, authors do not commit. The coordinator
   integrates the shared tree.
 
-## Sizing
+## Sizing & Execution-Ready Work Orders
 
-- One slice = one coherent domain module or feature surface. If a slice needs more than
-  ~6 owned files, it is two slices.
-- Complex cross-module work (data modeling, concurrency, core abstractions) is its own
-  slice (`author-core` in the skill's role binding), dispatched to the strongest model.
+- One slice = one coherent domain module or feature surface. If a slice needs more than ~6 owned files, it is two slices.
+- Complex cross-module work (data modeling, concurrency, core abstractions) is its own slice (`author-core` in the skill's role binding), dispatched to the strongest model.
+- **Execution-Ready Work Order rule:** Every Doer brief MUST carry verified file paths, exact symbol names or line-range split maps, and an exact `<30s` `verify_cmd`. Never instruct a Doer to run `gh issue view`, "survey the repo", or resolve open design questions — `cuttle swarm init` rejects those briefs.

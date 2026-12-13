@@ -13,8 +13,9 @@ ceremony the work justifies.
 
 | Mode | When | Phases |
 |---|---|---|
-| **light** (a.k.a. delegate) | bounded, independent tasks; no delivery gate needed | 0 → L1 → L2 |
-| **full** (swarm) | multi-file feature, needs spec + review gate | 0 → 1 → 2 → 3 → 4 |
+| **light** (a.k.a. delegate) | bounded, 1–4 independent tasks; no delivery gate | 0 → L1 → L2 |
+| **full** (swarm) | single multi-file feature, needs spec + review gate | 0 → 1 → 2 → 3 → 4 |
+| **backlog** (work-stealing) | >4 tickets or "finish N tickets until done"; zero wave barriers | 0 → Scout → Brain → `cuttle swarm run` |
 
 Requires the `pi-subagents` tool (parallel workflow fanout with per-child model routing).
 In harnesses without it, follow the same phases manually and say so.
@@ -173,7 +174,18 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
    provider (`xai/…`, `opencode-go/…`) never touches the gateway. With local-only on, bind
    such a reviewer to a **provider-qualified** model, never a `gateway/cloud-*` name — the
    gateway rejects it.
-   Defaults: `max_parallel` = sum of the pool candidates' `max_parallel` from `GET /schedule`, capped at 6, floor 2 (never a flat 2 when the cluster has more slots), `max_self_checks` 2, `max_fix_rounds` 2.
+   Defaults: `max_parallel` = `pools.local-coder.recommended_workers` from `GET http://127.0.0.1:4000/capacity` (oversubscribed ~1.5x–2x over `hardware_slots` backed by Cuttle's work-conserving KV-warm priority queue, floor `hardware_slots`, never capped at a flat 6), `max_self_checks` 2, `max_fix_rounds` 2.
+
+## Backlog path — continuous work-stealing (Scout → Brain → Doer)
+
+Use **backlog** mode whenever the goal has >4 tickets or asks to work through a backlog until done:
+1. **Pre-warm & probe:** Warm `pool/local-coder` via `POST http://127.0.0.1:4000/pools/local-coder/warm` and inspect `GET http://127.0.0.1:4000/capacity`. Verify `x-cuttle-pool`, `x-cuttle-direct: true`, and `/healthz` `pool_routed` increment (`passthrough` does not).
+2. **Scout (`pool/local-fast`, `thinking: off`):** Fan out parallel read-only scouts to gather `gh issue view`, file line counts, structs/derives, symbol maps, and test commands into `.agents/swarm/<run-id>/facts/<ticket>.md`.
+3. **Brain (Coordinator):** Read the compact Scout facts and write **Execution-Ready Work Orders** (verified paths, exact signatures or line-range split maps, exact `<30s` `verify_cmd`, disjoint `owned_files`, `depends_on`) plus a DAG JSON file. Never punt `gh issue view` or open-ended design questions to Doers.
+4. **Doer (`cuttle swarm run`):** Initialize and run the deterministic Rust work-stealing engine:
+   - `cuttle swarm init --run-id <run-id> --tickets <dag.json>` (lints work orders and rejects vague briefs)
+   - `cuttle swarm run <run-id>` (headless `pi -p -ne --no-mcp --thinking low`, reusable warm worktrees with per-slot `CARGO_TARGET_DIR`, AIMD concurrency scaling against `/capacity`, 5m/8-turn zero-edit circuit breaker, automatic multi-turn straggler migration, pipelined fast-forward merge).
+   - Monitor or resume with `cuttle swarm status <run-id>`, `cuttle swarm resume <run-id>`, and `cuttle swarm clean <run-id>`.
 
 ## Light path — bounded tasks, no gate
 
