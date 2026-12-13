@@ -1490,7 +1490,9 @@ fn browser_refusal_banner_wraps_cleanly_without_clipping_at_140_cols() {
 
 #[test]
 fn browser_download_progress_survives_esc_and_resumes_on_reopen() {
-    let state = BrowserState::with_hosts_and_catalog(sample_hosts(), sample_catalog(), None);
+    let mut state = BrowserState::with_hosts_and_catalog(sample_hosts(), sample_catalog(), None);
+    // Pin free disk so the confirm gate does not depend on the CI runner's free space.
+    state.disk_free_override = Some(64 * 1024 * 1024 * 1024);
 
     let mut app = CuttleApp::new("test-cluster", true);
     app.modal = Some(Modal::Browser(Box::new(state)));

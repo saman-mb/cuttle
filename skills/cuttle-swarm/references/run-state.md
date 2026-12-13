@@ -49,7 +49,7 @@ Do not edit a committed `.gitignore` unless the user asks. If there is no
     "fallback_reason": null
   },
   "binding": {
-    "coordinator": {"model": "<bound model>", "served_by": "<model that answered>"},
+    "coordinator": {"model": "<this harness session, or the planner override>", "served_by": "<model that answered>"},
     "scout":       {"model": "<bound model>", "served_by": null},
     "authors":     {"<slice-id>": {"model": "<bound model>", "served_by": "<model>"}},
     "reviewer":    {"model": "<bound model>", "family": "<prefix family>", "served_by": "<model>"},
@@ -94,9 +94,10 @@ Do not edit a committed `.gitignore` unless the user asks. If there is no
 }
 ```
 
-Model fields hold whatever `cuttle model list` or the response body reported
-at runtime. Do not invent names and do not copy an example from this file
-into a real run.
+`binding.coordinator.model` records this harness session (or the `planner`
+override); it is never picked from `cuttle model list`. Worker model fields hold
+whatever `cuttle model list` or the response body reported at runtime. Do not
+invent names and do not copy an example from this file into a real run.
 
 ### Enums
 
