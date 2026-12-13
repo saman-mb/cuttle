@@ -366,6 +366,10 @@ pub struct RouterService {
     quota_last_written: Mutex<HashMap<(String, u16), f64>>,
     /// Session-sticky host affinity: `(session_key, model) -> (host, last_seen)`.
     host_affinity: Mutex<HashMap<(String, String), (String, Instant)>>,
+    /// Per-model serialization lock held across `/ensure` + `begin_stream` so
+    /// simultaneous wave launches observe each other's reserved host slots
+    /// instead of thundering-herding a `max_parallel: 1` host.
+    ensure_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Issue #26: throttle window for quota-event emission — at most one JSONL
@@ -457,6 +461,7 @@ impl RouterService {
             telemetry,
             quota_last_written: Mutex::new(HashMap::new()),
             host_affinity: Mutex::new(HashMap::new()),
+            ensure_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1137,6 +1142,14 @@ impl RouterService {
     /// instead of refusing outright. Non-busy refusals and other 4xx/5xx are
     /// returned unchanged. The `cfg` snapshot is owned by the caller, so no
     /// config lock is held across the retry sleeps (issue #82 pattern).
+    fn ensure_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.ensure_locks.lock().unwrap();
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     fn preferred_host(&self, session_key: &str, model: &str) -> Option<String> {
         let mut map = self.host_affinity.lock().unwrap();
         let key = (session_key.to_string(), model.to_string());
@@ -2910,6 +2923,8 @@ async fn handle_model_request(
         let pref_host = aff_key
             .as_deref()
             .and_then(|k| st.router.preferred_host(k, &model));
+        let model_lock = st.router.ensure_lock(&model);
+        let ensure_guard = model_lock.lock().await;
         let (pinned, actual_host, actual_backend) = {
             // Clone and drop the config guard before awaiting the controller:
             // the guard may sleep through busy-retry budget (issue #16) and
@@ -2965,6 +2980,7 @@ async fn handle_model_request(
                     .begin_stream(model, node.clone(), None),
             )
         };
+        drop(ensure_guard);
         let mut resp_headers: Vec<(&str, &str)> = Vec::new();
         if !node.is_empty() {
             resp_headers.push(("x-cuttle-host", node.as_str()));
@@ -3026,6 +3042,8 @@ async fn handle_model_request(
     };
     let tier = hit.tier;
     let aff_key = affinity_session_key(&headers, body_msgs);
+    let tier_lock = st.router.ensure_lock(&format!("tier:{tier}"));
+    let ensure_guard = tier_lock.lock().await;
     let Some((resolved, host)) = st
         .router
         .pick_model_fit_with_host_for_session(&tier, need_tokens, aff_key.as_deref())
@@ -3071,6 +3089,7 @@ async fn handle_model_request(
             .telemetry
             .begin_stream(resolved.clone(), node.clone(), Some(tier)),
     );
+    drop(ensure_guard);
     let mut resp_headers: Vec<(&str, &str)> = vec![("x-served-model", &resolved)];
     if !node.is_empty() {
         resp_headers.push(("x-cuttle-host", node.as_str()));
@@ -4599,5 +4618,55 @@ mod issue23_reason_tests {
         });
         inject_cuttle_metadata(&mut anthropic, "/v1/messages", "studio", Some("omlx"));
         assert!(anthropic["metadata"].get("cuttle_host").is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_explicit_ensures_serialize_slot_reservation() {
+        let app = AxumRouter::new().route(
+            "/ensure",
+            post(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                let inflight = q.get("inflight").cloned().unwrap_or_default();
+                if inflight.contains("framework=1") {
+                    Json(json!({"host": "studio", "backend": "omlx", "status": "loaded"}))
+                } else {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Json(json!({"host": "framework", "backend": "llama_swap", "status": "loaded"}))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg_value = json!({
+            "controller_url": format!("http://{addr}"),
+            "busy_retry_ms": 1500,
+            "tiers": {"normal": ["mid"]},
+            "wait_ms": {"default": 1500}
+        });
+        let router = Arc::new(RouterService::new(cfg_value.clone(), "http://127.0.0.1:4001", 4000));
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let r1 = Arc::clone(&router);
+        let c1 = cfg.clone();
+        let r2 = Arc::clone(&router);
+        let c2 = cfg.clone();
+
+        let reserve = |r: Arc<RouterService>, c: RouterConfig| async move {
+            let lock = r.ensure_lock("mid");
+            let guard = lock.lock().await;
+            let outcome = r.guard_explicit(&c, "mid", None).await.unwrap();
+            let host = outcome.host.unwrap();
+            let tracker = r.telemetry.begin_stream("mid", host.clone(), None);
+            drop(guard);
+            (host, tracker)
+        };
+
+        let ((h1, _t1), (h2, _t2)) = tokio::join!(reserve(r1, c1), reserve(r2, c2));
+        let mut hosts = vec![h1, h2];
+        hosts.sort();
+        assert_eq!(hosts, vec!["framework".to_string(), "studio".to_string()]);
     }
 }
