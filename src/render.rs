@@ -157,6 +157,130 @@ fn filter_fallbacks(
         .collect()
 }
 
+/// The fallback chains a site renders for `litellm_settings.fallbacks`.
+///
+/// Hand-written `routing.fallbacks` in cluster.yaml goes stale when tiers
+/// change (#70), so a site that declares it gets tier-covered sources replaced
+/// by chains derived from the live `routing.tiers`: each tier member falls
+/// back to the rest of its tier in tier order — the same chain
+/// `cuttle route --json` reports for that tier. Hand-written entries survive
+/// only for sources no tier covers. Sites declaring no hand-written
+/// fallbacks render no chains.
+struct LitellmFallbackPlan {
+    /// Render order: derived chains (tier order, then member order), then
+    /// retained hand-written entries.
+    chains: Vec<(String, Vec<String>)>,
+    /// Sources whose chain came from tier derivation, for the provenance
+    /// comment. Membership only — order lives in `chains`.
+    derived: HashSet<String>,
+}
+
+fn litellm_fallback_plan(site: &Site) -> LitellmFallbackPlan {
+    let mut plan = LitellmFallbackPlan {
+        chains: Vec::new(),
+        derived: HashSet::new(),
+    };
+    // The derivation replaces a declared hand-written map; without one there is
+    // nothing to replace and today's output stands.
+    let Some(handwritten) = site
+        .routing_map()
+        .and_then(|r| r.get(YamlValue::from("fallbacks")))
+        .and_then(|v| v.as_mapping())
+        .filter(|m| !m.is_empty())
+    else {
+        return plan;
+    };
+    let local_only = gateway_local_only(site);
+
+    // A model in several tiers keeps its first tier's chain: litellm keys
+    // fallbacks by source model, so later tiers cannot re-declare it.
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(tiers) = site
+        .routing_map()
+        .and_then(|r| r.get(YamlValue::from("tiers")))
+        .and_then(|v| v.as_mapping())
+    {
+        for members in tiers.values() {
+            let names: Vec<&str> = members
+                .as_sequence()
+                .map(|s| s.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for (index, source) in names.iter().enumerate() {
+                if !seen.insert((*source).to_string()) {
+                    continue;
+                }
+                // The router never picks a cloud member under local_only
+                // (finish_route filters it), so litellm never serves it and a
+                // chain from it would be dead config.
+                if local_only && is_cloud_model(site, source) {
+                    continue;
+                }
+                let targets: Vec<String> = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != index)
+                    .map(|(_, t)| t.to_string())
+                    .filter(|t| local_fallback_allowed(site, local_only, source, t))
+                    .collect();
+                if !targets.is_empty() {
+                    plan.derived.insert((*source).to_string());
+                    plan.chains.push(((*source).to_string(), targets));
+                }
+            }
+        }
+    }
+
+    // Hand-written entries only for sources the tiers do not cover; a
+    // tier-covered source keeps its derived chain even when that chain is
+    // empty, so a stale hand-written target cannot slip back in.
+    for (key, value) in handwritten {
+        let Some(source) = key.as_str() else { continue };
+        if seen.contains(source) {
+            continue;
+        }
+        let targets: Vec<String> = value
+            .as_sequence()
+            .map(|s| {
+                s.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|t| local_fallback_allowed(site, local_only, source, t))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !targets.is_empty() {
+            plan.chains.push((source.to_string(), targets));
+        }
+    }
+    plan
+}
+
+/// Comment lines naming what the rendered `litellm_settings.fallbacks` came
+/// from (#70). `render_all` prepends them to litellm.yaml so the file itself
+/// says its chains are derived from the live tiers, not copied from the
+/// hand-written map.
+pub fn litellm_fallbacks_provenance(site: &Site) -> Option<String> {
+    let plan = litellm_fallback_plan(site);
+    if plan.chains.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "# litellm_settings.fallbacks is derived from routing.tiers (#70): each\n\
+         # tier member falls back to the rest of its tier in tier order — the chain\n\
+         # `cuttle route --json` reports. Hand-written routing.fallbacks entries are\n\
+         # kept only for models no tier covers:\n",
+    );
+    for (source, targets) in &plan.chains {
+        let origin = if plan.derived.contains(source) {
+            "derived"
+        } else {
+            "kept"
+        };
+        text.push_str(&format!("#   {origin}: {source} -> [{}]\n", targets.join(", ")));
+    }
+    Some(text)
+}
+
 fn placement_deployment(
     site: &Site,
     name: &str,
@@ -411,16 +535,19 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
     }
 
     let local_only = gateway_local_only(site);
+    // #70: fallbacks come from the live tier chain, not from a possibly stale
+    // hand-written routing.fallbacks map (sites without one render none).
+    let plan = litellm_fallback_plan(site);
     let mut fallback_list = Vec::new();
+    for (source, targets) in &plan.chains {
+        let mut entry = Map::new();
+        entry.insert(
+            source.clone(),
+            JsonValue::Array(targets.iter().map(|t| JsonValue::String(t.clone())).collect()),
+        );
+        fallback_list.push(JsonValue::Object(entry));
+    }
     if let Some(routing) = site.routing_map() {
-        if let Some(fallbacks) = routing
-            .get(YamlValue::from("fallbacks"))
-            .and_then(|v| v.as_mapping())
-        {
-            fallback_list = filter_fallbacks(site, fallbacks, |s, src, tgt| {
-                local_fallback_allowed(s, local_only, src, tgt)
-            });
-        }
         if let Some(ctx_fb) = routing
             .get(YamlValue::from("context_window_fallbacks"))
             .and_then(|v| v.as_mapping())
@@ -450,19 +577,11 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         }
     }
     for (base_model, alias) in &deployment_aliases {
+        // A pinned deployment falls back to the plain name first (the other
+        // host), then walks the same chain the base model derives.
         let mut targets = vec![JsonValue::String(base_model.clone())];
-        if let Some(fallbacks) = site
-            .routing_map()
-            .and_then(|r| r.get(YamlValue::from("fallbacks")))
-            .and_then(|v| v.as_mapping())
-            .and_then(|m| m.get(YamlValue::from(base_model.as_str())))
-            .and_then(|v| v.as_sequence())
-        {
-            for t in fallbacks.iter().filter_map(|v| v.as_str()) {
-                if local_fallback_allowed(site, local_only, base_model, t) {
-                    targets.push(JsonValue::String(t.to_string()));
-                }
-            }
+        if let Some((_, chain)) = plan.chains.iter().find(|(s, _)| s == base_model) {
+            targets.extend(chain.iter().map(|t| JsonValue::String(t.clone())));
         }
         let mut entry = Map::new();
         entry.insert(alias.clone(), JsonValue::Array(targets));
@@ -1047,7 +1166,15 @@ pub fn render_all(site: &Site, outdir: impl AsRef<Path>) -> Result<Vec<PathBuf>>
         Ok(())
     };
 
-    write_yaml("litellm.yaml", &render_litellm(site)?, &mut written)?;
+    let litellm = render_litellm(site)?;
+    let mut litellm_text = serde_yaml_ng::to_string(&litellm)?;
+    // #70: the rendered file must say its fallbacks came from the live tiers.
+    if let Some(comment) = litellm_fallbacks_provenance(site) {
+        litellm_text = format!("{comment}{litellm_text}");
+    }
+    let litellm_path = out.join("litellm.yaml");
+    fs::write(&litellm_path, litellm_text)?;
+    written.push(litellm_path);
     if let Some(hosts) = site.hosts_map() {
         for (h_key, _) in hosts {
             if let Some(host) = h_key.as_str() {

@@ -205,6 +205,11 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: DaemonCmd,
     },
+    /// Manage the gateway master key (~/.cuttle/master.key)
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
+    },
     /// Validate cluster.yaml
     Validate { site: Option<PathBuf> },
     /// Render configs (litellm/controller/harness) from cluster.yaml
@@ -333,6 +338,12 @@ pub enum Commands {
         #[arg(long)]
         rollback: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum KeyCmd {
+    /// Generate a new master key into ~/.cuttle/master.key (mode 0600)
+    Rotate,
 }
 
 #[derive(Subcommand)]
@@ -1244,6 +1255,9 @@ async fn dispatch(cmd: Commands) -> i32 {
                 },
             }
         }
+        Commands::Key { cmd } => match cmd {
+            KeyCmd::Rotate => cmd_key_rotate(),
+        },
         Commands::Validate { site } => {
             let site = match site_or_default(site) {
                 Ok(p) => p,
@@ -1660,14 +1674,16 @@ async fn dispatch(cmd: Commands) -> i32 {
 
                 let port = crate::harness::gateway_port(&s);
                 let base = crate::harness::gateway_base_url(&s);
-                let key = crate::harness::raw_gateway_master_key(&s);
+                let key = crate::schema::resolve_master_key(Some(&s.path))
+                    .ok()
+                    .map(|k| k.key);
                 match crate::harness::verify_gateway(&base, key.as_deref()).await {
                     crate::harness::GatewayCheck::Ok { .. } => {
                         println!("verified  gateway :{port} answers (model: auto)");
                     }
                     crate::harness::GatewayCheck::AuthRejected { status, .. } => {
                         println!(
-                            "warning   gateway :{port} rejected the key (HTTP {status}) — check gateway.master_key in cluster.yaml"
+                            "warning   gateway :{port} rejected the key (HTTP {status}) — check the master key (CUTTLE_MASTER_KEY, ~/.cuttle/master.key, or gateway.master_key in cluster.yaml)"
                         );
                     }
                     crate::harness::GatewayCheck::HttpError { status, .. } => {
@@ -3582,6 +3598,21 @@ fn browser_suppressed(no_open: bool) -> bool {
         || std::path::Path::new("/.dockerenv").exists()
 }
 
+/// `cuttle key rotate` — new master key into ~/.cuttle/master.key (0600).
+/// Never echoes the key material; the gateway and harnesses read it from the
+/// file (or CUTTLE_MASTER_KEY / legacy cluster.yaml via `resolve_master_key`).
+fn cmd_key_rotate() -> i32 {
+    let path = crate::schema::master_key_file_path();
+    let key = crate::schema::generate_master_key();
+    if let Err(e) = crate::schema::write_master_key_file(&path, &key) {
+        eprintln!("error writing {}: {e}", path.display());
+        return 1;
+    }
+    println!("wrote new gateway master key to {} (mode 0600)", path.display());
+    println!("next: run `cuttle apply`, then re-run `cuttle harness install` so every harness picks up the new key");
+    0
+}
+
 fn cmd_gateway(print: bool, docs: bool, explicit: Option<PathBuf>) -> i32 {
     let (url, api_base) = gateway_urls(docs, explicit);
     println!("gateway ui:  {url}");
@@ -4229,6 +4260,14 @@ async fn cmd_model_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_rotate_parses_without_extra_flags() {
+        match Cli::parse_from(["cuttle", "key", "rotate"]).command {
+            Some(Commands::Key { cmd: KeyCmd::Rotate }) => {}
+            _ => panic!("expected Commands::Key::Rotate"),
+        }
+    }
 
     #[test]
     fn up_parses_no_engines_flag() {

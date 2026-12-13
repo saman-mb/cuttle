@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::nodes::match_hosts;
+use crate::proc::home_dir;
 
 #[derive(Debug, Error)]
 #[error("{0}")]
@@ -646,4 +647,115 @@ pub fn load_and_validate(path: impl AsRef<Path>) -> Result<Site, SiteError> {
         return Err(SiteError(errors.join("\n")));
     }
     Ok(site)
+}
+
+// ---- gateway master key resolution (issue #22) ----
+
+/// Env var that explicitly overrides the gateway master key.
+pub const MASTER_KEY_ENV: &str = "CUTTLE_MASTER_KEY";
+
+/// Where a resolved gateway master key came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MasterKeySource {
+    /// `CUTTLE_MASTER_KEY` environment variable.
+    Env,
+    /// `~/.cuttle/master.key` file (the canonical non-YAML home).
+    File,
+    /// Legacy `gateway.master_key` in `cluster.yaml`.
+    ClusterYaml,
+}
+
+/// `~/.cuttle/master.key` — the canonical file location for the gateway master key.
+pub fn master_key_file_path() -> PathBuf {
+    home_dir().join(".cuttle").join("master.key")
+}
+
+/// Generates a fresh gateway master key matching the `sk-cuttle-*` shape.
+pub fn generate_master_key() -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let mut bytes = [0u8; 24];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    format!("sk-cuttle-{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Writes the master key to `path`, forcing owner-only 0600 permissions so it
+/// never sits world-readable like a checked-in cluster.yaml would.
+pub fn write_master_key_file(path: &Path, key: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::File::create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(key.as_bytes())?;
+    Ok(())
+}
+
+#[derive(Debug, Error)]
+#[error(
+    "gateway master key not found: set {MASTER_KEY_ENV}, run `cuttle key rotate` to create ~/.cuttle/master.key, or keep using gateway.master_key in cluster.yaml (legacy)"
+)]
+pub struct MasterKeyNotFoundError;
+
+/// Resolved gateway master key plus where it came from (for doctor-style warnings).
+#[derive(Debug, Clone)]
+pub struct ResolvedMasterKey {
+    pub key: String,
+    pub source: MasterKeySource,
+}
+
+fn usable_str(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Resolution order for the gateway master key:
+/// `CUTTLE_MASTER_KEY` env → `~/.cuttle/master.key` → `gateway.master_key` in
+/// `cluster_path` (legacy, kept so existing deployments keep authenticating).
+/// Blank values count as missing at every source.
+pub fn resolve_master_key(
+    cluster_path: Option<&Path>,
+) -> Result<ResolvedMasterKey, MasterKeyNotFoundError> {
+    if let Some(key) = std::env::var(MASTER_KEY_ENV).ok().and_then(|v| usable_str(&v)) {
+        return Ok(ResolvedMasterKey {
+            key,
+            source: MasterKeySource::Env,
+        });
+    }
+    let file = master_key_file_path();
+    if let Ok(text) = fs::read_to_string(&file) {
+        if let Some(key) = usable_str(&text) {
+            return Ok(ResolvedMasterKey {
+                key,
+                source: MasterKeySource::File,
+            });
+        }
+    }
+    if let Some(path) = cluster_path {
+        // Validation errors are the validator's job; an unparseable cluster
+        // simply means no legacy key here.
+        if let Ok(site) = load_site(path) {
+            if let Some(key) = site
+                .gateway_map()
+                .and_then(|g| g.get(Value::from("master_key")))
+                .and_then(|v| v.as_str())
+                .and_then(usable_str)
+            {
+                return Ok(ResolvedMasterKey {
+                    key,
+                    source: MasterKeySource::ClusterYaml,
+                });
+            }
+        }
+    }
+    Err(MasterKeyNotFoundError)
 }

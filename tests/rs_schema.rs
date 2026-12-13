@@ -260,3 +260,176 @@ fn gateway_local_only_must_be_a_boolean() {
     let errs = validate_site(&site);
     assert!(errs.is_empty(), "{errs:?}");
 }
+
+// ---- gateway master key resolution (issue #22) ----
+
+use cuttle::schema::{
+    generate_master_key, master_key_file_path, resolve_master_key, write_master_key_file,
+    MasterKeySource, MASTER_KEY_ENV,
+};
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Env + HOME are process-global; serialize the tests that mutate them.
+static KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Points HOME at a temp dir and clears CUTTLE_MASTER_KEY; restores on drop.
+struct KeyEnvGuard {
+    home: TempDir,
+    saved_home: Option<OsString>,
+    saved_key: Option<OsString>,
+}
+
+impl KeyEnvGuard {
+    fn new() -> Self {
+        let home = TempDir::new().unwrap();
+        let saved_home = std::env::var_os("HOME");
+        let saved_key = std::env::var_os(MASTER_KEY_ENV);
+        std::env::set_var("HOME", home.path());
+        std::env::remove_var(MASTER_KEY_ENV);
+        Self {
+            home,
+            saved_home,
+            saved_key,
+        }
+    }
+
+    fn set_env_key(&self, key: &str) {
+        std::env::set_var(MASTER_KEY_ENV, key);
+    }
+}
+
+impl Drop for KeyEnvGuard {
+    fn drop(&mut self) {
+        match self.saved_home.take() {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        match self.saved_key.take() {
+            Some(k) => std::env::set_var(MASTER_KEY_ENV, k),
+            None => std::env::remove_var(MASTER_KEY_ENV),
+        }
+    }
+}
+
+fn yaml_key_cluster(dir: &TempDir, key: &str) -> PathBuf {
+    let p = dir.path().join("cluster.yaml");
+    std::fs::write(
+        &p,
+        format!("version: 2\ngateway:\n  master_key: {key}\n"),
+    )
+    .unwrap();
+    p
+}
+
+fn seed_key_file(home: &Path, key: &str) {
+    let dir = home.join(".cuttle");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("master.key"), key).unwrap();
+}
+
+#[test]
+fn resolve_master_key_prefers_env_over_file_and_yaml() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let g = KeyEnvGuard::new();
+    seed_key_file(g.home.path(), "sk-cuttle-file");
+    let yaml = yaml_key_cluster(&g.home, "sk-cuttle-yaml");
+    g.set_env_key("sk-cuttle-env");
+    let r = resolve_master_key(Some(&yaml)).unwrap();
+    assert_eq!(r.key, "sk-cuttle-env");
+    assert_eq!(r.source, MasterKeySource::Env);
+}
+
+#[test]
+fn resolve_master_key_prefers_file_over_legacy_yaml() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let g = KeyEnvGuard::new();
+    seed_key_file(g.home.path(), "sk-cuttle-file");
+    let yaml = yaml_key_cluster(&g.home, "sk-cuttle-yaml");
+    let r = resolve_master_key(Some(&yaml)).unwrap();
+    assert_eq!(r.key, "sk-cuttle-file");
+    assert_eq!(r.source, MasterKeySource::File);
+}
+
+#[test]
+fn resolve_master_key_falls_back_to_legacy_yaml_key() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let g = KeyEnvGuard::new();
+    let yaml = yaml_key_cluster(&g.home, "sk-cuttle-yaml");
+    let r = resolve_master_key(Some(&yaml)).unwrap();
+    assert_eq!(r.key, "sk-cuttle-yaml");
+    assert_eq!(r.source, MasterKeySource::ClusterYaml);
+}
+
+#[test]
+fn resolve_master_key_legacy_yaml_still_works_end_to_end_on_example_cluster() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let _g = KeyEnvGuard::new();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/single-mac/cluster.yaml");
+    if !example.exists() {
+        return;
+    }
+    let r = resolve_master_key(Some(&example)).unwrap();
+    assert!(!r.key.is_empty());
+    assert_eq!(r.source, MasterKeySource::ClusterYaml);
+}
+
+#[test]
+fn resolve_master_key_missing_everywhere_errors_with_guidance() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let _g = KeyEnvGuard::new();
+    let err = resolve_master_key(None).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains(MASTER_KEY_ENV), "names the env var: {msg}");
+    assert!(msg.contains("key rotate"), "names the rotate command: {msg}");
+    assert!(msg.contains("gateway.master_key"), "names the yaml fallback: {msg}");
+}
+
+#[test]
+fn resolve_master_key_treats_blank_values_as_missing() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let g = KeyEnvGuard::new();
+    seed_key_file(g.home.path(), "  \n");
+    let yaml = yaml_key_cluster(&g.home, "");
+    g.set_env_key("");
+    assert!(resolve_master_key(Some(&yaml)).is_err());
+}
+
+#[test]
+fn generate_master_key_has_cuttle_prefix_and_is_unique() {
+    let a = generate_master_key();
+    let b = generate_master_key();
+    assert!(a.starts_with("sk-cuttle-"), "{a}");
+    assert!(a.len() > "sk-cuttle-".len() + 8, "{a}");
+    assert_ne!(a, b);
+}
+
+#[test]
+fn master_key_file_path_lives_under_cuttle_home_dir() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let g = KeyEnvGuard::new();
+    let p = master_key_file_path();
+    assert_eq!(
+        p,
+        g.home.path().join(".cuttle").join("master.key")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_master_key_file_writes_key_with_0600_mode() {
+    let _lock = KEY_ENV_LOCK.lock().unwrap();
+    let _g = KeyEnvGuard::new();
+    let path = master_key_file_path();
+    write_master_key_file(&path, "sk-cuttle-fresh").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sk-cuttle-fresh");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // re-rotate over an existing file keeps 0600
+    write_master_key_file(&path, "sk-cuttle-fresh-2").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sk-cuttle-fresh-2");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

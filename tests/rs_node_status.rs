@@ -167,6 +167,8 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
                 chip: Some("gfx1151".to_string()),
                 memory_gb: Some(124.0),
                 online: Some(true),
+                health: None,
+                health_down_since: None,
                 backends: vec!["ollama".to_string()],
             },
             HostSummary {
@@ -175,6 +177,8 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
                 chip: Some("apple-m5-ultra".to_string()),
                 memory_gb: Some(256.0),
                 online: Some(true),
+                health: None,
+                health_down_since: None,
                 backends: vec!["omlx".to_string()],
             },
         ],

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{OriginalUri, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -1294,6 +1294,37 @@ impl RouterService {
         }
     }
 
+    /// Issue #39: record a forward that failed before litellm answered
+    /// (upstream connect error or pre-forward guard refusal). Same file and
+    /// rotation guard as the routing decision log, strictly best-effort:
+    /// every failure is ignored so the record can never delay or replace
+    /// the error response.
+    pub fn log_forward_failure(&self, model: &str, phase: &str, error: &str) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let entry = json!({
+            "ts": ts,
+            "event": "forward_failed",
+            "model": model,
+            "phase": phase,
+            "error": error,
+        });
+        // Issue #81: same size bound and same drop-on-rotation-failure rule.
+        let _ = crate::router::telemetry::rotate_log_if_over_cap(
+            &self.decision_log_path,
+            crate::router::telemetry::log_cap_bytes(),
+        );
+        if let Ok(mut fh) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.decision_log_path)
+        {
+            let _ = writeln!(fh, "{entry}");
+        }
+    }
+
     /// Test/CLI convenience: log with a ClassifyHit's tier+reason.
     pub fn log_decision_for(
         &self,
@@ -2128,6 +2159,80 @@ struct SlotWatch {
     telemetry: Arc<TelemetryStore>,
 }
 
+/// Context for a model-routed forward. `requested_model` canonicalizes any
+/// deployment alias litellm echoes back (issue #33); `router` is the
+/// decision-log target for `forward_failed` records (issue #39).
+struct ForwardCtx<'a> {
+    requested_model: &'a str,
+    router: &'a RouterService,
+}
+
+/// Issue #33: litellm echoes the deployment alias (e.g. `qwen4-35b@framework`)
+/// in response `model` fields. The client-facing name is the canonical
+/// requested model with any `@host` suffix stripped, so strip the alias off
+/// the echoed value. When the echoed field carries no '@' the value passes
+/// through unchanged — the common path does no rewriting.
+fn canonical_model_name(requested: &str, echoed: &str) -> String {
+    if !echoed.contains('@') {
+        return echoed.to_string();
+    }
+    let canonical = match requested.rfind('@') {
+        Some(i) => &requested[..i],
+        None => requested,
+    };
+    if canonical.is_empty() {
+        // Degenerate empty requested name: fall back to the echoed base.
+        match echoed.rfind('@') {
+            Some(i) => echoed[..i].to_string(),
+            None => echoed.to_string(),
+        }
+    } else {
+        canonical.to_string()
+    }
+}
+
+/// Issue #33: rewrite a buffered JSON response body's `model` field to the
+/// canonical requested name. Returns `None` — pass the bytes through
+/// unchanged — when the body is not JSON, has no string `model` field, or
+/// the field carries no '@' alias.
+fn rewrite_model_alias(bytes: &[u8], requested_model: &str) -> Option<Vec<u8>> {
+    let mut parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let echoed = parsed.get("model")?.as_str()?;
+    if !echoed.contains('@') {
+        return None;
+    }
+    parsed["model"] = json!(canonical_model_name(requested_model, echoed));
+    serde_json::to_vec(&parsed).ok()
+}
+
+/// Issue #33: per-SSE-line alias rewrite for `data:` chunks. Only a line
+/// that starts with `data:`, parses as a JSON object whose `model` field
+/// contains '@' is touched; everything else (including `data: [DONE]`) is
+/// returned byte-identical.
+fn rewrite_sse_line(line: &[u8], requested_model: &str) -> Vec<u8> {
+    let Some(rest) = line.strip_prefix(b"data:") else {
+        return line.to_vec();
+    };
+    let payload = rest.trim_ascii();
+    if !payload.starts_with(b"{") || !payload.contains(&b'@') {
+        return line.to_vec();
+    }
+    let Ok(mut parsed) = serde_json::from_slice::<Value>(payload) else {
+        return line.to_vec();
+    };
+    let Some(echoed) = parsed.get("model").and_then(|v| v.as_str()) else {
+        return line.to_vec();
+    };
+    if !echoed.contains('@') {
+        return line.to_vec();
+    }
+    parsed["model"] = json!(canonical_model_name(requested_model, echoed));
+    match serde_json::to_vec(&parsed) {
+        Ok(rewritten) => [b"data: ".to_vec(), rewritten].concat(),
+        Err(_) => line.to_vec(),
+    }
+}
+
 async fn forward_upstream(
     upstream_path: &str,
     req_headers: &HeaderMap,
@@ -2158,11 +2263,24 @@ async fn forward_upstream(
             req = req.header(*k, *v);
         }
     }
+    // Issue #33/#39: carry the client's requested model name (the body's
+    // value, which may hold a `@host` pin) for alias canonicalization, and
+    // the router for `forward_failed` records when the send fails.
+    let requested_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let fwd = ForwardCtx {
+        requested_model: &requested_model,
+        router,
+    };
     stream_upstream_response(
         req.json(body).send().await,
         extra_headers,
         tracker,
         slot_watch,
+        Some(fwd),
     )
     .await
 }
@@ -2175,12 +2293,22 @@ async fn stream_upstream_response(
     extra_headers: Option<&[(&str, &str)]>,
     mut tracker: Option<StreamTracker>,
     slot_watch: Option<&SlotWatch>,
+    fwd: Option<ForwardCtx<'_>>,
 ) -> Response {
     let mut upstream = match upstream_res {
         Ok(r) => r,
         Err(e) => {
             if let Some(t) = tracker.take() {
                 t.finish(StatusCode::BAD_GATEWAY.as_u16());
+            }
+            // Issue #39: the forward never reached litellm; record it in the
+            // decision log before answering 502.
+            if let Some(fwd) = &fwd {
+                fwd.router.log_forward_failure(
+                    fwd.requested_model,
+                    "upstream_connect",
+                    &format!("{e}"),
+                );
             }
             return (
                 StatusCode::BAD_GATEWAY,
@@ -2244,6 +2372,50 @@ async fn stream_upstream_response(
         }
         return resp;
     }
+    // Issue #33: buffer the non-streaming response so a deployment alias
+    // echoed in the `model` field can be rewritten to the canonical
+    // requested name. Content-Length is recomputed from the new bytes;
+    // bodies without an alias pass through unchanged.
+    if !is_sse {
+        if let Some(fwd) = &fwd {
+            let mut buf = Vec::new();
+            while let Some(chunk) = upstream.chunk().await.unwrap_or(None) {
+                buf.extend_from_slice(&chunk);
+            }
+            if let Some(t) = tracker.take() {
+                t.finish(status.as_u16());
+            }
+            let rewritten = rewrite_model_alias(&buf, fwd.requested_model);
+            let body_len = rewritten.as_ref().map_or(buf.len(), |b| b.len());
+            let mut resp = Response::new(match rewritten {
+                Some(bytes) => Body::from(bytes),
+                None => Body::from(buf),
+            });
+            *resp.status_mut() = status;
+            for (k, v) in upstream.headers() {
+                let lower = k.as_str().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "transfer-encoding" | "content-encoding" | "content-length"
+                ) {
+                    continue;
+                }
+                resp.headers_mut().append(k.clone(), v.clone());
+            }
+            if let Some(extras) = extra_headers {
+                for (k, v) in extras {
+                    if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                        resp.headers_mut().insert(hn, hv);
+                    }
+                }
+            }
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-length"),
+                HeaderValue::from(body_len),
+            );
+            return resp;
+        }
+    }
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream.headers() {
         let lower = k.as_str().to_ascii_lowercase();
@@ -2263,25 +2435,55 @@ async fn stream_upstream_response(
         }
     }
     let status_u16 = status.as_u16();
+    // Issue #33: when a canonical name is known, SSE chunks are re-framed on
+    // newline boundaries so a `model` alias split across chunks still gets
+    // rewritten; the carry buffer stays empty (zero work) without one.
+    let requested_model = fwd.as_ref().map(|f| f.requested_model.to_string());
     let stream = futures_util::stream::unfold(
-        (upstream.bytes_stream(), tracker, status_u16),
-        |(mut inner, mut trk, st)| async move {
+        (upstream.bytes_stream(), tracker, status_u16, Vec::new(), requested_model),
+        |(mut inner, mut trk, st, mut carry, model)| async move {
             match inner.next().await {
                 Some(Ok(bytes)) => {
                     if let Some(t) = trk.as_mut() {
                         t.on_chunk(&bytes);
                     }
-                    Some((Ok::<_, std::io::Error>(bytes), (inner, trk, st)))
+                    let out = match model.as_deref() {
+                        None => bytes,
+                        Some(m) => {
+                            carry.extend_from_slice(&bytes);
+                            let mut out = Vec::new();
+                            let mut start = 0usize;
+                            for (i, b) in carry.iter().enumerate() {
+                                if *b == b'\n' {
+                                    out.extend_from_slice(&rewrite_sse_line(&carry[start..i], m));
+                                    out.push(b'\n');
+                                    start = i + 1;
+                                }
+                            }
+                            carry.drain(..start);
+                            Bytes::from(out)
+                        }
+                    };
+                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model)))
                 }
                 Some(Err(e)) => {
                     if let Some(t) = trk.take() {
                         t.finish(StatusCode::BAD_GATEWAY.as_u16());
                     }
-                    Some((Err(std::io::Error::other(e)), (inner, None, st)))
+                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model)))
                 }
                 None => {
                     if let Some(t) = trk.take() {
                         t.finish(st);
+                    }
+                    // Flush a trailing partial line (no final newline).
+                    if !carry.is_empty() {
+                        let tail = std::mem::take(&mut carry);
+                        let line = match model.as_deref() {
+                            Some(m) => rewrite_sse_line(&tail, m),
+                            None => tail,
+                        };
+                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model)));
                     }
                     None
                 }
@@ -2360,6 +2562,12 @@ async fn handle_model_request(
         {
             let cfg = st.router.config.read().await;
             if cfg.local_only && cfg.cloud_models.contains(&model) {
+                // Issue #39: pre-forward guard refusal — record before answering.
+                st.router.log_forward_failure(
+                    &model,
+                    "guard_refusal",
+                    &format!("local-only mode is on; {model} is a cloud model"),
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
@@ -2383,6 +2591,12 @@ async fn handle_model_request(
                     } else {
                         format!("use {}", fits.join(", "))
                     };
+                    // Issue #39: pre-forward guard refusal — record before answering.
+                    st.router.log_forward_failure(
+                        &model,
+                        "guard_refusal",
+                        &format!("prompt is ~{need_tokens} tokens but {model} has a {context}-token context window"),
+                    );
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(json!({
@@ -2413,6 +2627,13 @@ async fn handle_model_request(
                 }
                 Err(refusal) => {
                     st.router.counters.lock().unwrap().guard_refusals += 1;
+                    // Issue #39: the controller /ensure guard refused; record
+                    // before answering with the refusal.
+                    st.router.log_forward_failure(
+                        &model,
+                        "guard_refusal",
+                        "controller /ensure guard refused the request",
+                    );
                     return refusal;
                 }
             }
@@ -2599,7 +2820,9 @@ async fn handle_passthrough(
     if matches!(method, Method::POST | Method::PUT | Method::PATCH) && !body.is_empty() {
         req = req.body(body.to_vec());
     }
-    stream_upstream_response(req.send().await, None, None, None).await
+    // Known gap (issue #33): passthrough responses are not alias-rewritten;
+    // only the model-routed forward path canonicalizes echoed `model` names.
+    stream_upstream_response(req.send().await, None, None, None, None).await
 }
 
 pub fn create_app(
@@ -3079,5 +3302,176 @@ mod issue81_tests {
         let entry: Value = live.lines().last().unwrap().parse().unwrap();
         assert_eq!(entry["tier"], "small");
         assert_eq!(entry["prompt_hash"].as_str().unwrap().len(), 16);
+    }
+}
+
+#[cfg(test)]
+mod issue33_tests {
+    //! Issue #33: litellm echoes the deployment alias (`model@host`) in
+    //! response `model` fields; every client-facing response must carry the
+    //! canonical requested name instead.
+    use super::*;
+    use axum::{routing::post, Json, Router};
+
+    /// Mock litellm that always echoes `model@host` in the response body.
+    async fn mock_alias_upstream() -> String {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "id": "cmpl-1",
+                    "model": "m@h",
+                    "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn canonical_name_strips_alias_only_when_echoed_carries_one() {
+        assert_eq!(canonical_model_name("m", "m@h"), "m");
+        assert_eq!(canonical_model_name("m@h", "m@h"), "m");
+        assert_eq!(canonical_model_name("m", "m"), "m");
+        // Degenerate empty requested name falls back to the echoed base.
+        assert_eq!(canonical_model_name("", "m@h"), "m");
+    }
+
+    #[tokio::test]
+    async fn blocking_response_model_alias_is_rewritten() {
+        let url = mock_alias_upstream().await;
+        let router = RouterService::new(json!({}), &url, 0);
+        let body = json!({"model": "m", "messages": []});
+        let resp =
+            forward_upstream("/v1/chat/completions", &HeaderMap::new(), &body, &router, None, None, None)
+                .await;
+        let status = resp.status();
+        let declared: usize = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["model"], "m");
+        assert_eq!(declared, bytes.len(), "Content-Length must match the rewritten bytes");
+    }
+
+    #[tokio::test]
+    async fn sse_chunks_with_alias_are_rewritten_and_others_pass_through() {
+        // Frame 1 and 2 arrive in separate network chunks; frame 2's `model`
+        // alias is split across the chunk boundary to prove the carry buffer
+        // re-frames correctly. Frame 3 has no '@' and must stay byte-identical.
+        let app = {
+            let chunks: Vec<Bytes> = vec![
+                Bytes::from("data: {\"model\":\"m@h\"}\n\n"),
+                Bytes::from("data: {\"mod"),
+                Bytes::from("el\":\"m@h\"}\n\n"),
+                Bytes::from("data: {\"model\":\"m\"}\n\n"),
+                Bytes::from("data: [DONE]\n\n"),
+            ];
+            Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let chunks = chunks.clone();
+                    async move {
+                        let stream = futures_util::stream::iter(
+                            chunks.into_iter().map(Ok::<_, std::io::Error>),
+                        );
+                        let mut resp = Response::new(Body::from_stream(stream));
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut().insert(
+                            HeaderName::from_static("content-type"),
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                        resp
+                    }
+                }),
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://127.0.0.1:{port}");
+
+        let router = RouterService::new(json!({}), &url, 0);
+        let body = json!({"model": "m", "stream": true});
+        let resp =
+            forward_upstream("/v1/chat/completions", &HeaderMap::new(), &body, &router, None, None, None)
+                .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(
+            text,
+            "data: {\"model\":\"m\"}\n\ndata: {\"model\":\"m\"}\n\ndata: {\"model\":\"m\"}\n\ndata: [DONE]\n\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue39_tests {
+    //! Issue #39: a forward that fails before litellm answers (connect
+    //! refused, guard refusal) must leave one `forward_failed` JSON line in
+    //! the decision log — same file, same rotation guard, best-effort.
+    use super::*;
+
+    fn test_service(log_path: PathBuf) -> RouterService {
+        let mut service = RouterService::new(
+            json!({
+                "controller_url": "http://127.0.0.1:1",
+                "tier_order": ["normal"],
+                "tiers": {"normal": ["mid"]},
+                "criteria": {"normal": "routine coding"},
+                "default_tier": "normal",
+            }),
+            "http://127.0.0.1:1/v1",
+            0,
+        );
+        // Point the decision log at the test's temp file (same override the
+        // issue81 tests use) so the test never depends on env globals.
+        service.decision_log_path = log_path;
+        service
+    }
+
+    #[tokio::test]
+    async fn refused_upstream_records_one_forward_failed_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_path = dir.path().join("decisions.jsonl");
+        let service = test_service(log_path.clone());
+        // Port 1 on loopback: nothing listens, so the connect is refused
+        // before litellm can answer.
+        let body = json!({"model": "m", "messages": []});
+        let resp = forward_upstream(
+            "/v1/chat/completions",
+            &HeaderMap::new(),
+            &body,
+            &service,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "exactly one failure record expected: {log}");
+        let entry: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(entry["event"], "forward_failed");
+        assert_eq!(entry["model"], "m");
+        assert_eq!(entry["phase"], "upstream_connect");
+        assert!(entry["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert!(entry["ts"].as_f64().is_some());
     }
 }

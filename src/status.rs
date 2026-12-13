@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent::NodeEnrollment;
 use crate::controller::runtime::{Controller, ControllerConfig};
@@ -22,6 +22,14 @@ pub struct HostSummary {
     pub memory_gb: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// `"up"` | `"degraded"` | `"down"`, taken from the controller payload's
+    /// node health; absent on older controller payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// Epoch seconds of the up→down transition; only present with health
+    /// `"down"` (payload field `down_since`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_down_since: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
 }
@@ -206,6 +214,8 @@ pub fn hosts_from_state(
         chip: Option<String>,
         memory_gb: Option<f64>,
         online: Option<bool>,
+        health: Option<String>,
+        health_down_since: Option<f64>,
         backends: BTreeSet<String>,
     }
 
@@ -266,6 +276,12 @@ pub fn hosts_from_state(
                 if let Some(online) = nval.get("online").and_then(|v| v.as_bool()) {
                     acc.online = Some(online);
                 }
+                if let Some(health) = nval.get("health").and_then(|v| v.as_str()) {
+                    acc.health = Some(health.to_string());
+                }
+                if let Some(ds) = nval.get("down_since").and_then(|v| v.as_f64()) {
+                    acc.health_down_since = Some(ds);
+                }
             }
         }
 
@@ -299,6 +315,8 @@ pub fn hosts_from_state(
             chip: acc.chip,
             memory_gb: acc.memory_gb,
             online: acc.online,
+            health: acc.health,
+            health_down_since: acc.health_down_since,
             backends: acc.backends.into_iter().collect(),
         })
         .collect()
@@ -596,6 +614,17 @@ fn format_gb(gb: f64) -> String {
     }
 }
 
+/// Compact age for the human host line: `42s`, `5m`, `3h`.
+fn format_age(secs: f64) -> String {
+    if secs < 90.0 {
+        format!("{}s", secs.round() as i64)
+    } else if secs < 5400.0 {
+        format!("{}m", (secs / 60.0).round() as i64)
+    } else {
+        format!("{}h", (secs / 3600.0).round() as i64)
+    }
+}
+
 pub fn render_status_human(snapshot: &StatusSnapshot) -> String {
     let mut lines = Vec::new();
     lines.push(format!("cluster: {}", snapshot.cluster));
@@ -656,10 +685,21 @@ pub fn render_status_human(snapshot: &StatusSnapshot) -> String {
                 .memory_gb
                 .map(format_gb)
                 .unwrap_or_else(|| "-".to_string());
-            let state = match h.online {
-                Some(true) => "online",
-                Some(false) => "offline",
-                None => "-",
+            let state = match (h.health.as_deref(), h.online) {
+                (Some("down"), _) => match h.health_down_since {
+                    Some(ts) => {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(ts);
+                        format!("down (since {} ago)", format_age((now - ts).max(0.0)))
+                    }
+                    None => "down".to_string(),
+                },
+                (Some(health), _) => health.to_string(),
+                (None, Some(true)) => "online".to_string(),
+                (None, Some(false)) => "offline".to_string(),
+                (None, None) => "-".to_string(),
             };
             let backends = if h.backends.is_empty() {
                 "-".to_string()

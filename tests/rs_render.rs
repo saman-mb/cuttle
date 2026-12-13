@@ -67,10 +67,15 @@ fn render_litellm_matches_python_contract() {
         1
     );
 
+    // #70: fallbacks are derived from the live tiers, not copied from the
+    // hand-written routing.fallbacks map. qwen4-35b sits in tier `normal`
+    // [qwen4-35b, inkling-2-mini, muse-glimmer], so its chain is the rest of
+    // the tier in tier order — the stale hand-written `[glm-5.3-flash,
+    // cloud-glm-5.3]` entry is gone.
     let fallbacks = config["litellm_settings"]["fallbacks"].as_array().unwrap();
     assert!(fallbacks
         .iter()
-        .any(|item| *item == serde_json::json!({"qwen4-35b": ["glm-5.3-flash", "cloud-glm-5.3"]})));
+        .any(|item| *item == serde_json::json!({"qwen4-35b": ["inkling-2-mini", "muse-glimmer"]})));
 }
 
 #[test]
@@ -288,7 +293,11 @@ fn local_only_mode_removes_every_cloud_endpoint() {
     }
     let fallbacks = config["litellm_settings"]["fallbacks"].as_array().cloned().unwrap_or_default();
     for entry in &fallbacks {
-        for (_, targets) in entry.as_object().unwrap() {
+        for (source, targets) in entry.as_object().unwrap() {
+            assert!(
+                !source.starts_with("cloud-"),
+                "the router never serves a cloud model under local-only, so it must not carry a derived chain: {source}"
+            );
             for t in targets.as_array().unwrap() {
                 assert!(
                     !t.as_str().unwrap().starts_with("cloud-"),
@@ -679,6 +688,161 @@ routing:
     assert!(
         bare.get("max_parallel").is_none(),
         "missing max_parallel stays omitted: {bare}"
+    );
+}
+
+/// #70 fixture: two tiered models on separate hosts plus a `stray` model that
+/// exists but belongs to no tier. Hand-written fallbacks name `stray` for a
+/// tiered source — stale, because the tiers no longer cover it.
+fn stale_fallback_cluster_yaml(fallbacks_block: &str) -> String {
+    format!(
+        r#"version: 2
+name: derive-fallbacks
+hosts:
+  alpha:
+    os: linux
+    memory_gb: 64
+    backend:
+      omlx:
+        gateway_url: "http://10.0.0.1:8000/v1"
+        control_url: "http://10.0.0.1:8000"
+  beta:
+    os: linux
+    memory_gb: 64
+    backend:
+      omlx:
+        gateway_url: "http://10.0.0.2:8000/v1"
+        control_url: "http://10.0.0.2:8000"
+models:
+  tiered-a:
+    memory_gb: 8
+    placements:
+      - host: alpha
+        backend: omlx
+        model_id: tiered-a
+  tiered-b:
+    memory_gb: 8
+    placements:
+      - host: beta
+        backend: omlx
+        model_id: tiered-b
+  stray:
+    memory_gb: 8
+    placements:
+      - host: alpha
+        backend: omlx
+        model_id: stray
+routing:
+  tiers: {{normal: [tiered-a, tiered-b]}}
+{fallbacks_block}  policy: {{default_tier: normal}}
+"#
+    )
+}
+
+fn rendered_fallbacks(config: &serde_json::Value) -> Vec<(String, Vec<String>)> {
+    config["litellm_settings"]["fallbacks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("litellm_settings.fallbacks missing: {config}"))
+        .iter()
+        .map(|entry| {
+            let (source, targets) = entry.as_object().unwrap().iter().next().unwrap();
+            (
+                source.clone(),
+                targets
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// #70: hand-written `routing.fallbacks` naming a model no longer in the tiers
+/// must be replaced by the chain derived from the live tiers — the stale entry
+/// is dropped, and a hand-written entry for a model the tiers do not cover is
+/// kept.
+#[test]
+fn stale_handwritten_fallbacks_are_replaced_by_derived_tier_chain() {
+    let dir = TempDir::new().unwrap();
+    let cluster = stale_fallback_cluster_yaml(
+        "  fallbacks:\n    tiered-a: [stray]\n    tiered-b: [tiered-a]\n    stray: [tiered-b]\n",
+    );
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster).unwrap();
+    let site = load_and_validate(&path).unwrap();
+    let config = render_litellm(&site).unwrap();
+    let chains = rendered_fallbacks(&config);
+
+    // Derived from tiers, in tier-member order minus self: exactly what
+    // `cuttle route --json` reports for the `normal` tier.
+    assert!(
+        chains.contains(&(String::from("tiered-a"), vec![String::from("tiered-b")])),
+        "stale hand-written target must be replaced by the derived chain: {chains:?}"
+    );
+    assert!(
+        chains.contains(&(String::from("tiered-b"), vec![String::from("tiered-a")])),
+        "{chains:?}"
+    );
+    // The stale entry named `stray`, a model the tiers no longer cover: it is
+    // gone from tiered-a's chain, so the mismatch cannot persist silently.
+    let tiered_a = chains
+        .iter()
+        .find(|(s, _)| s == "tiered-a")
+        .expect("tiered-a entry");
+    assert!(
+        !tiered_a.1.iter().any(|t| t == "stray"),
+        "a stale hand-written fallback must not survive: {tiered_a:?}"
+    );
+    // Hand-written entries survive only for sources no tier covers.
+    assert!(
+        chains.contains(&(String::from("stray"), vec![String::from("tiered-b")])),
+        "an uncovered source keeps its hand-written entry: {chains:?}"
+    );
+}
+
+/// No hand-written fallbacks: the renderer keeps today's output — no derived
+/// chains appear out of nowhere.
+#[test]
+fn site_without_handwritten_fallbacks_renders_no_fallbacks() {
+    let dir = TempDir::new().unwrap();
+    let cluster = stale_fallback_cluster_yaml("");
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster).unwrap();
+    let site = load_and_validate(&path).unwrap();
+    let config = render_litellm(&site).unwrap();
+    assert!(
+        config["litellm_settings"].get("fallbacks").is_none(),
+        "a site that declares no fallbacks must render none: {config}"
+    );
+}
+
+/// The rendered litellm.yaml must say where its fallbacks came from: a comment
+/// naming the tier derivation (#70), not the stale hand-written map.
+#[test]
+fn rendered_litellm_yaml_names_the_derived_fallbacks() {
+    let dir = TempDir::new().unwrap();
+    let cluster = stale_fallback_cluster_yaml(
+        "  fallbacks:\n    tiered-a: [stray]\n    tiered-b: [tiered-a]\n    stray: [tiered-b]\n",
+    );
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, cluster).unwrap();
+    let site = load_and_validate(&path).unwrap();
+    let written = render_all(&site, dir.path()).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("litellm.yaml")).unwrap();
+    assert!(written.iter().any(|p| p.ends_with("litellm.yaml")));
+    assert!(
+        text.contains("derived from routing.tiers"),
+        "litellm.yaml must name the derivation: {text}"
+    );
+    assert!(
+        text.contains("#   derived: tiered-a -> [tiered-b]"),
+        "the comment must name each derived chain: {text}"
+    );
+    assert!(
+        text.contains("#   kept: stray -> [tiered-b]"),
+        "retained hand-written entries must be marked as kept: {text}"
     );
 }
 

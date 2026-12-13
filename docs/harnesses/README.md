@@ -44,6 +44,27 @@ Useful path/behavior overrides:
 - `--pi-agent-dir <path>` — non-default Pi agent directory
 - `--no-set-default` — do not set `cuttle/auto` as Pi's default model
 
+## Gateway master key
+
+The key harnesses authenticate with is resolved in this order (first non-blank
+source wins):
+
+1. `CUTTLE_MASTER_KEY` environment variable
+2. `~/.cuttle/master.key` (mode `0600`, the canonical file location)
+3. `gateway.master_key` in `cluster.yaml` (legacy — still supported so
+   existing clusters keep authenticating, but prefer the file or env var so
+   secrets stay out of backed-up YAML)
+
+Generate or replace the key with:
+
+```bash
+cuttle key rotate   # writes a fresh key to ~/.cuttle/master.key (0600)
+```
+
+`cuttle key rotate` never prints the key material. After rotating, run
+`cuttle apply` and re-run `cuttle harness install` so the gateway and every
+harness pick up the new key.
+
 ## Backups and uninstall
 
 Before modifying an existing file, cuttle copies it beside the original

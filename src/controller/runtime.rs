@@ -119,6 +119,86 @@ fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Persisted per-host health memory: when the host was last healthy and,
+/// while down, when the up→down transition happened. Survives across
+/// `state()` calls so `down_since` is stable while a host stays down.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostHealthState {
+    pub last_ok_ts: Option<f64>,
+    pub down_since_ts: Option<f64>,
+}
+
+/// Derived per-host health published on the state() nodes payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostHealth {
+    /// `"up"` | `"degraded"` | `"down"`.
+    pub state: String,
+    /// Epoch seconds of the up→down transition; only set while `state` is
+    /// `"down"`, and only when a prior `last_ok_ts` is known.
+    pub down_since: Option<f64>,
+}
+
+/// Host is up while a probe succeeded within this window, degraded until the
+/// newest probe is older than this, down beyond it.
+const HEALTH_UP_WINDOW_S: f64 = 30.0;
+const HEALTH_DOWN_AFTER_S: f64 = 300.0;
+
+/// Derive per-host health from the fresh `backends` payload (#92 `probed_at`
+/// stamps + `error` markers) and persist down-transition memory in `health`.
+/// Hosts with no backend probe entries get no health — absence of signal is
+/// not a verdict. Mutates `health` in place (last_ok on up, down_since on the
+/// first down) and returns one entry per probed host.
+pub fn derive_host_health(
+    backends: &Map<String, Value>,
+    health: &mut HashMap<String, HostHealthState>,
+    now: f64,
+) -> HashMap<String, HostHealth> {
+    let mut newest_probed: HashMap<&str, f64> = HashMap::new();
+    let mut any_ok: HashSet<&str> = HashSet::new();
+    for entry in backends.values() {
+        let Some(host) = entry.get("host").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(p) = entry.get("probed_at").and_then(|v| v.as_f64()) {
+            let slot = newest_probed.entry(host).or_insert(p);
+            *slot = (*slot).max(p);
+        }
+        if entry.get("error").map(|v| v.is_null()).unwrap_or(false) {
+            any_ok.insert(host);
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (host, newest_ts) in newest_probed {
+        let age = now - newest_ts;
+        let st = health.entry(host.to_string()).or_default();
+        let hh = if any_ok.contains(host) && age <= HEALTH_UP_WINDOW_S {
+            st.last_ok_ts = Some(newest_ts);
+            st.down_since_ts = None;
+            HostHealth {
+                state: "up".to_string(),
+                down_since: None,
+            }
+        } else if age <= HEALTH_DOWN_AFTER_S {
+            HostHealth {
+                state: "degraded".to_string(),
+                down_since: None,
+            }
+        } else {
+            // Up→down transition: down_since is the last known-good instant.
+            if st.down_since_ts.is_none() {
+                st.down_since_ts = st.last_ok_ts;
+            }
+            HostHealth {
+                state: "down".to_string(),
+                down_since: st.down_since_ts,
+            }
+        };
+        out.insert(host.to_string(), hh);
+    }
+    out
+}
+
 /// Idle term for a placement that cannot report byte headroom.
 ///
 /// `unobservable_score` is `IDLE_UNOBSERVABLE_SCORE - load_penalty - host_penalty`.
@@ -330,6 +410,7 @@ pub struct Controller {
     port_busy: PortBusyFn,
     model_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     vitals_cache: Mutex<Option<(Instant, HashMap<String, NodeVitals>)>>,
+    host_health: Mutex<HashMap<String, HostHealthState>>,
     last_touched: Mutex<HashMap<(String, String, String), Instant>>,
 }
 
@@ -345,6 +426,7 @@ impl Controller {
             port_busy: Arc::new(default_port_busy),
             model_locks: Mutex::new(HashMap::new()),
             vitals_cache: Mutex::new(None),
+            host_health: Mutex::new(HashMap::new()),
             last_touched: Mutex::new(HashMap::new()),
         }
     }
@@ -738,6 +820,22 @@ impl Controller {
             }
         }
 
+        // Host health rides on the nodes payload: `health` is always set for
+        // probed hosts, `down_since` (epoch) only while the host is down.
+        let now = now_ts();
+        let host_health_out = {
+            let mut health = self.host_health.lock().await;
+            derive_host_health(&backends_map, &mut health, now)
+        };
+        for (host, hh) in &host_health_out {
+            if let Some(Some(obj)) = nodes_out.get_mut(host).map(|v| v.as_object_mut()) {
+                obj.insert("health".into(), json!(hh.state));
+                if let Some(ds) = hh.down_since {
+                    obj.insert("down_since".into(), json!(ds));
+                }
+            }
+        }
+
         let local_only = cfg
             .raw
             .get("gateway")
@@ -764,7 +862,7 @@ impl Controller {
         };
 
         json!({
-            "ts": now_ts(),
+            "ts": now,
             "idle_minutes": cfg.idle_minutes,
             "headroom_gb": cfg.headroom_gb,
             "max_host_memory_pct": cfg.max_host_memory_pct,

@@ -6,6 +6,10 @@ use axum::{
     Json, Router,
 };
 use cuttle::controller::{make_router, Controller};
+use cuttle::controller::runtime::{derive_host_health, HostHealthState};
+use cuttle::status::{
+    render_status_human, render_status_json, DecisioningStatus, HostSummary, StatusSnapshot,
+};
 use cuttle::proc;
 use cuttle::render::render_controller;
 use cuttle::schema::load_and_validate;
@@ -2297,4 +2301,131 @@ async fn state_distinguishes_idle_backend_from_failed_models_probe() {
     assert_eq!(live["used_gb"].as_f64().unwrap(), 0.0, "{live}");
     assert!(dead_entry["models"].is_null(), "{dead_entry}");
     assert!(dead_entry["error"].as_str().is_some(), "{dead_entry}");
+}
+
+// ---- Host health: up / degraded / down on the state() nodes payload ----
+
+#[test]
+fn host_health_down_when_newest_probe_is_400s_old() {
+    let backends = serde_json::Map::from_iter(vec![(
+        "h/omlx".to_string(),
+        json!({"host": "h", "error": "connection refused", "probed_at": 600.0}),
+    )]);
+    // Host was healthy at t=500, so the up→down transition pins down_since there.
+    let mut health = HashMap::new();
+    health.insert(
+        "h".to_string(),
+        HostHealthState {
+            last_ok_ts: Some(500.0),
+            down_since_ts: None,
+        },
+    );
+    let out = derive_host_health(&backends, &mut health, 1000.0);
+    let hh = out.get("h").expect("host h missing from health output");
+    assert_eq!(hh.state, "down");
+    assert_eq!(hh.down_since, Some(500.0));
+    // The transition is remembered: a second derivation keeps the same stamp.
+    let out2 = derive_host_health(&backends, &mut health, 1100.0);
+    assert_eq!(out2["h"].down_since, Some(500.0));
+}
+
+#[test]
+fn host_health_degraded_not_down_when_probes_failing_but_60s_old() {
+    let backends = serde_json::Map::from_iter(vec![(
+        "h/omlx".to_string(),
+        json!({"host": "h", "error": "connection refused", "probed_at": 940.0}),
+    )]);
+    let mut health = HashMap::new();
+    let out = derive_host_health(&backends, &mut health, 1000.0);
+    let hh = out.get("h").expect("host h missing from health output");
+    assert_eq!(hh.state, "degraded");
+    assert_eq!(hh.down_since, None);
+}
+
+#[tokio::test]
+async fn state_publishes_up_health_and_no_down_since_on_fresh_probe() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/admin/api/models".into()),
+        (StatusCode::OK, json!({"models": []})),
+    );
+    let base = start_mock(st.clone()).await;
+    let ctl = Controller::new(json!({
+        "models": {"q": {
+            "memory_gb": 36,
+            "placements": [{"host": "h", "backend": "omlx", "model_id": "qwen", "control_url": base}]
+        }},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+    }));
+    // Seed the vitals cache so state() does not shell out to real host probing.
+    ctl.set_vitals_cache(stale_vitals("h")).await;
+
+    let state = ctl.state().await;
+    let node = &state["nodes"]["h"];
+    assert_eq!(node["health"].as_str(), Some("up"), "{node}");
+    assert!(node.get("down_since").is_none(), "up host must omit down_since: {node}");
+}
+
+#[test]
+fn status_render_passes_host_health_through() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let snap = StatusSnapshot {
+        cluster: "home".to_string(),
+        cluster_name: None,
+        coordinator: None,
+        children: Default::default(),
+        hosts: vec![
+            HostSummary {
+                name: "framework".to_string(),
+                os: Some("linux".to_string()),
+                chip: None,
+                memory_gb: None,
+                online: Some(true),
+                health: Some("degraded".to_string()),
+                health_down_since: None,
+                backends: vec!["ollama".to_string()],
+            },
+            HostSummary {
+                name: "mini".to_string(),
+                os: Some("macos".to_string()),
+                chip: None,
+                memory_gb: None,
+                online: Some(true),
+                health: Some("down".to_string()),
+                health_down_since: Some(now - 42.0),
+                backends: vec![],
+            },
+            HostSummary {
+                // Older controller payload without health: renders as today.
+                name: "studio".to_string(),
+                os: Some("macos".to_string()),
+                chip: None,
+                memory_gb: None,
+                online: Some(true),
+                health: None,
+                health_down_since: None,
+                backends: vec!["omlx".to_string()],
+            },
+        ],
+        controller: None,
+        local_only: false,
+        decisioning: DecisioningStatus::default(),
+        source: None,
+    };
+
+    let human = render_status_human(&snap);
+    assert!(human.contains("framework") && human.contains("degraded"), "{human}");
+    assert!(human.contains("down (since 42s ago)"), "{human}");
+    assert!(human.contains("online"), "healthless host keeps the old render: {human}");
+
+    let js = render_status_json(&snap);
+    assert_eq!(js["hosts"][0]["health"], json!("degraded"));
+    assert!(js["hosts"][0].get("health_down_since").is_none());
+    assert_eq!(js["hosts"][1]["health"], json!("down"));
+    assert!(js["hosts"][1]["health_down_since"].as_f64().is_some());
+    assert!(js["hosts"][2].get("health").is_none());
 }
