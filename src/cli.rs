@@ -2050,13 +2050,6 @@ async fn cmd_up(
     explicit: Option<PathBuf>,
 ) -> i32 {
     let cluster_path = explicit
-        .or_else(|| {
-            // In a repo, the repo copy is the source of truth: `up --init`
-            // writes ./cluster.yaml, not the home fallback.
-            (init && in_git_worktree())
-                .then(|| std::env::current_dir().ok().map(|d| d.join("cluster.yaml")))
-                .flatten()
-        })
         .or_else(resolve_cluster_path)
         .unwrap_or_else(default_cluster_path);
 
@@ -4217,24 +4210,6 @@ async fn cmd_dashboard(
 
 /// Cloud-only starter used by `cuttle up --init --cloud`.
 const CLOUD_ONLY: &str = include_str!("../examples/cloud-only/cluster.yaml");
-
-/// True when the current directory is inside a git worktree. Used so
-/// `up --init` writes `./cluster.yaml` in a config repo rather than the
-/// per-user default.
-fn in_git_worktree() -> bool {
-    let mut dir = match std::env::current_dir() {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
-    loop {
-        if dir.join(".git").exists() {
-            return true;
-        }
-        if !dir.pop() {
-            return false;
-        }
-    }
-}
 
 fn site_or_default(explicit: Option<PathBuf>) -> Result<PathBuf, String> {    explicit.or_else(resolve_cluster_path).ok_or_else(|| {
         format!(
