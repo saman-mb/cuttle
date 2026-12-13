@@ -18,6 +18,10 @@ ceremony the work justifies.
 Requires the `pi-subagents` tool (parallel workflow fanout with per-child model routing).
 In harnesses without it, follow the same phases manually and say so.
 
+The dispatch shape, the 16 KiB `args` ceiling, and the brief/ownership mistakes already
+paid for in real runs are in `references/dispatch-contract.md` and
+`references/field-notes.md`. Read both before the first dispatch.
+
 ## Non-negotiables
 
 1. **Coordinator never codes.** You slice, dispatch, arbitrate, report. Implementation
@@ -156,8 +160,9 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
 Use when the work splits into independent tasks and nothing needs a delivery gate. No spec
 file, no approval step, no reviewer.
 
-**L1 — plan and brief.** Read the request and the files it touches. Split into 1–4
-independent tasks; if it will not split, say so and do it directly or with one worker.
+**L1 — plan and brief.** Read the request and the files it touches. Split into as many
+independent tasks as the file boundaries allow, up to `max_parallel`; if it will not
+split, say so and do it directly or with one worker.
 Every worker gets the `references/worker-briefs.md` template verbatim, with the contract
 line replaced by the concrete inputs it needs (it cannot see your history).
 

@@ -1,0 +1,60 @@
+# dispatch-contract — pi-subagents fanout
+
+One cuttle run lost three of six `subagent` calls before a single worker started. Every
+failure was a dispatch-shape error; the cluster served fine. Get the shape right once.
+
+## The shapes
+
+```js
+// parallel wave
+subagent({
+  workflow: "parallel",
+  args: { tasks: [
+    { agent: "worker", task: "<6-field brief>", model: "gateway/qwen4-35b", label: "slice-a" },
+  ] },
+  cwd: "/abs/worktree",
+})
+```
+
+```js
+// script workflow: one ```js workflow fenced block in the reply, then:
+subagent({ workflow: true, args: { ... }, cwd })
+```
+
+- A `workflow` string **containing `/`** is a script file path. **Any other string** is a
+  named resource (`"parallel"`, `"review"`, ...).
+- A JSON task list passed as `workflow` is read as a name/path and dies in the parser
+  (`Unexpected token 'o', ... is not valid JSON`). Put tasks in `args.tasks`.
+- `workflow: "parallel"` without `args.tasks` is a validation failure. `args.tasks` must
+  be a non-empty array.
+- Legacy top-level `tasks` / `chain` / `parallel` are rejected unless workflow scripts
+  are disabled. Do not use them.
+- `cwd` goes on the outer request. There is no per-step `cwd`.
+- Every task item names `agent` explicitly; `worker` is the packaged implementation agent.
+
+## The 16 KiB ceiling
+
+`args` is capped at 16 KiB of encoded JSON (also 64 items per array, depth 8, 16 fields
+per object). Six inline briefs hit it: `workflow args exceed 16384 bytes`, nothing ran.
+
+- Write each brief to `.agents/briefs/<run-id>/<slice>.md` and put only the **path** plus
+  the six field headings in `task`.
+- Inline briefs are fine for a small wave; the moment a brief carries a contract excerpt,
+  file list, or code anchors, write it to a file.
+- Inside a script, join long text as an array with `"\n"` instead of one giant literal.
+
+## Read the failure kind before reacting
+
+`workflow.failureKind` is `validation`, `script`, `child`, `return-serialization`,
+`timeout`, `detached-child`, or `runtime`.
+
+- `validation` → the host rejected the request before any child ran. Fix the dispatch; do
+  not rebind models, do not report a cluster problem.
+- `child` → one worker failed. Re-dispatch that slice per the failure-handling rules.
+- `runtime` → host/cwd/infrastructure. Report it; do not silently switch execution modes.
+
+## Prove the model served
+
+First use in a harness: send one tiny task and read the `model` field in the response
+body (named-model responses carry no `x-served-model` header). A result served by a
+different model is labelled "served by <model>" and is not counted as local work.

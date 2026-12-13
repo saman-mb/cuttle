@@ -175,6 +175,8 @@ fn cuttle_swarm_skill_is_embedded_with_references() {
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/strict-review.md").is_some());
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/worker-briefs.md").is_some());
     assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/run-state.md").is_some());
+    assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/dispatch-contract.md").is_some());
+    assert!(cuttle::assets::SkillsAssets::get("cuttle-swarm/references/field-notes.md").is_some());
     assert!(skill_names().contains(&"cuttle-swarm".to_string()));
 }
 
