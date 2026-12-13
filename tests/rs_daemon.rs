@@ -21,6 +21,27 @@ fn setup_env() -> (std::sync::MutexGuard<'static, ()>, TempDir) {
     (g, dir)
 }
 
+/// Failure diagnostics for a spawned stub child: recorded pid, liveness,
+/// and its live command line (`ps` state catches stopped/zombie children
+/// that a log tail alone cannot distinguish on CI runners).
+fn child_diag(name: &str) -> String {
+    let pid = proc::recorded_pid(name);
+    let ps = pid
+        .map(|p| {
+            std::process::Command::new("ps")
+                .args(["-o", "stat=,command=", "-p", &p.to_string()])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    format!(
+        "pid={pid:?} running={} ps=[{ps}] log:\n{}",
+        proc::running(name),
+        proc::log_tail(name, 2000)
+    )
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -71,10 +92,10 @@ fn start_adopt_status_stop_children() {
     let res = d.start_children(15.0);
     assert!(
         res.error.is_none(),
-        "{:?}\nstub-a log:\n{}\nstub-b log:\n{}",
+        "{:?}\nstub-a: {}\nstub-b: {}",
         res.error,
-        proc::log_tail("stub-a", 2000),
-        proc::log_tail("stub-b", 2000)
+        child_diag("stub-a"),
+        child_diag("stub-b")
     );
     assert_eq!(res.started, vec!["stub-a", "stub-b"]);
     assert!(proc::alive("stub-a") && proc::alive("stub-b"));
@@ -111,9 +132,9 @@ fn children_survive_exec_rewrites() {
     let res = d.start_children(15.0);
     assert!(
         res.error.is_none(),
-        "{:?}\nstub-shim log:\n{}",
+        "{:?}\nstub-shim: {}",
         res.error,
-        proc::log_tail("stub-shim", 2000)
+        child_diag("stub-shim")
     );
     assert!(d.status().children["stub-shim"].alive);
     let stopped = d.stop_children();
@@ -286,9 +307,9 @@ fn untracked_child_holding_its_port_is_still_stopped_and_restarted() {
     let res = d.start_children(15.0);
     assert!(
         res.error.is_none(),
-        "{:?}\nstub-orphan log:\n{}",
+        "{:?}\nstub-orphan: {}",
         res.error,
-        proc::log_tail("stub-orphan", 2000)
+        child_diag("stub-orphan")
     );
     assert!(port_in_use(child.port));
 
@@ -370,9 +391,9 @@ fn start_children_replaces_recycled_pid_instead_of_adopting_a_stranger() {
     let res = d.start_children(15.0);
     assert!(
         res.error.is_none(),
-        "{:?}\nstub-recycled log:\n{}",
+        "{:?}\nstub-recycled: {}",
         res.error,
-        proc::log_tail("stub-recycled", 2000)
+        child_diag("stub-recycled")
     );
     assert!(res.adopted.is_empty(), "a stranger must never be adopted");
     assert_eq!(res.started, vec!["stub-recycled".to_string()]);
