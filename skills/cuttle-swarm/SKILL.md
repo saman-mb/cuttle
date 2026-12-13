@@ -34,7 +34,14 @@ paid for in real runs are in `references/dispatch-contract.md` and
    `GET http://127.0.0.1:4000/schedule` or `~/.pi/agent/models.json`, **prefer `gateway/pool/local-coder`** for authors/implementation
    and `gateway/pool/local-fast` for scout/fast tasks: Cuttle's deterministic physics-ETC lease scheduler (`:4000`) automatically
    spreads concurrent workers across all healthy hosts/backends (`studio/omlx`, `studio/mtplx`, `framework/llama_swap`) with
-   per-session KV-cache affinity, so you do not hand-balance models/hosts. The coordinator is this harness session; the
+   per-session KV-cache affinity, so you do not hand-balance models/hosts.
+   **Pass the pool id verbatim as the worker's model** (`pool/local-coder`, not a
+   resolved member like `qwen4-35b`): a named model takes the explicit-model
+   path, which bypasses the lease scheduler entirely (affinity-pinned to one
+   host, no ETC spread). **Verify engagement after the first worker call:**
+   `GET http://127.0.0.1:4000/healthz` — if `passthrough` incremented for worker
+   traffic, the pool was bypassed; rebind and redispatch, do not hand-balance.
+   The coordinator is this harness session; the
    user already chose its model, so never rebind it from the cluster and never block
    because Cuttle has no cloud model.
 4. **Never work around a cuttle guard.** A 409 busy, memory ceiling, or context-window

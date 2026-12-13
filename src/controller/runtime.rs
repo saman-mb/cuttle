@@ -254,17 +254,18 @@ pub fn derive_host_health(
 /// Idle term for a placement that cannot report byte headroom.
 ///
 /// `unobservable_score` is `IDLE_UNOBSERVABLE_SCORE - load_penalty - host_penalty`.
-/// 2 TB stays above any realistic oMLX headroom, so an *idle* unobservable
-/// placement still beats a busy oMLX. It is not a floor: `BUSY_REQUEST_PENALTY`
-/// (10 TB) is larger, so one in-flight request scores below any positive oMLX
-/// headroom. The idle term is not lowered to compete with idle oMLX headroom;
-/// that would undo spread onto an idle llama_swap/generic host.
-const IDLE_UNOBSERVABLE_SCORE: f64 = 2_000_000_000_000.0; // 2 TB
+/// Sized at ~50 GB of headroom: below a healthy idle oMLX placement's byte
+/// headroom (so fresh sessions land on the faster engine instead of piling
+/// onto an idle llama_swap), above a nearly-full oMLX's (so spread onto an
+/// idle unobservable host still happens there). Spread under load is
+/// unaffected: `BUSY_REQUEST_PENALTY` (10 TB) dwarfs this term, so any busy
+/// placement still loses to any idle one.
+const IDLE_UNOBSERVABLE_SCORE: f64 = 50_000_000_000.0; // 50 GB
 /// Per-request penalty applied to any placement with active/in-flight requests
 /// so idle healthy placements always outrank busy ones, regardless of engine.
 const BUSY_REQUEST_PENALTY: f64 = 10_000_000_000_000.0; // 10 TB
 /// Bonus for the host already holding this conversation's warm KV cache.
-/// Larger than `IDLE_UNOBSERVABLE_SCORE` (2 TB) and non-saturated utilization
+/// Larger than `IDLE_UNOBSERVABLE_SCORE` (50 GB) and non-saturated utilization
 /// penalties (<= 10 TB), smaller than `SATURATED_PENALTY` (20 TB) and
 /// `HOST_STRESS_PENALTY` (50 TB), so warm sessions stay pinned until their
 /// host actually saturates or hits memory stress.

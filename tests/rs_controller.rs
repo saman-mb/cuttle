@@ -1146,6 +1146,74 @@ async fn ensure_idle_unobservable_beats_request_busy_omlx() {
 }
 
 #[tokio::test]
+async fn ensure_idle_omlx_with_headroom_beats_idle_unobservable() {
+    // Both placements idle: oMLX with 85 GiB of real headroom must beat the
+    // flat idle term of an unobservable llama_swap placement. (The 2 TB idle
+    // term this replaces made idle llama_swap win every fresh session,
+    // pinning sequential load on the slower host while oMLX sat idle.)
+    let omlx = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = omlx.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/admin/api/models".into()),
+            (
+                StatusCode::OK,
+                json!({"models": [{"id": "m", "loaded": false, "actual_size": gib(10)}]}),
+            ),
+        );
+        g.routes.insert(
+            ("GET".into(), "/admin/api/activity".into()),
+            (
+                StatusCode::OK,
+                json!({
+                    "active_models": {
+                        "model_memory_used": gib(10),
+                        "model_memory_max": gib(100),
+                        "memory_pressure": {"soft_bytes": gib(95)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }
+                }),
+            ),
+        );
+    }
+    let omlx_base = start_mock(omlx).await;
+
+    let swap = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = swap.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": []})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/v1/models".into()),
+            (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+        );
+    }
+    let swap_base = start_mock(swap).await;
+
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 10,
+                "placements": [
+                    {"host": "swap", "backend": "llama_swap", "model_id": "m", "control_url": swap_base},
+                    {"host": "omlx", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+                ]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 5,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "omlx", "{body}");
+}
+
+#[tokio::test]
 async fn ensure_router_inflight_makes_idle_looking_swap_lose_to_omlx() {
     // Engine reports nothing in flight. The router still has a live stream on
     // the llama_swap host, so that host must lose to idle oMLX headroom.
