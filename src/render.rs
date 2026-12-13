@@ -989,6 +989,14 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
         .and_then(|p| p.get(YamlValue::from("sweep_seconds")))
         .and_then(|v| v.as_f64())
         .unwrap_or(60.0);
+    // Issue #24: warm-standby policy — forwarded verbatim (list, `{models: [...]}`
+    // or `{model: minutes}`); the controller's ControllerConfig normalizes it.
+    let warm_standby = ["warm_standby", "standby"]
+        .iter()
+        .filter_map(|k| policy.and_then(|p| p.get(YamlValue::from(*k))))
+        .next()
+        .map(yaml_to_json)
+        .filter(|v| !v.is_null());
     // Issue #66: `routing.policy.preflight` is deliberately not read — preflight
     // behaviour is controlled by the wait_ms budget (0 skips) and the
     // controller's /ensure call. Existing cluster.yaml files that still carry
@@ -1102,6 +1110,9 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
     out.insert("headroom_gb".into(), json!(headroom_gb));
     out.insert("max_host_memory_pct".into(), json!(max_host_memory_pct));
     out.insert("sweep_seconds".into(), json!(sweep_seconds));
+    if let Some(ws) = warm_standby {
+        out.insert("warm_standby".into(), ws);
+    }
     out.insert("wait_ms".into(), wait_ms);
     out.insert("tiers".into(), tiers);
     out.insert("hosts".into(), JsonValue::Object(hosts_out));

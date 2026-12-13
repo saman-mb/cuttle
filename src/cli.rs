@@ -1204,6 +1204,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                         println!(
                             "enrolled as {node_name} — slice saved to ~/.cuttle/agent/slice.json"
                         );
+                        announce_join_handshake(&payload).await;
                         println!("next: run the agent service:  cuttle agent run --token {token}");
                         0
                     }
@@ -3801,6 +3802,63 @@ async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) -> i32 {
     0
 }
 
+/// Join-time version handshake + binary bootstrap lines (issue #56), as pure
+/// decision rendering: compares the coordinator's `cuttle_version` from the
+/// 200 join payload against `local_version`. The actual bootstrap download
+/// runs via `crate::agent::bootstrap_worker_binary` and is exercised
+/// integration-only.
+fn join_post_payload_lines(
+    payload: &Value,
+    local_version: &str,
+    no_bootstrap: bool,
+) -> Vec<String> {
+    let coord = payload
+        .get("cuttle_version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let action =
+        crate::agent::bootstrap_decision(local_version, coord, no_bootstrap, false);
+    crate::agent::render_bootstrap_action(&action)
+}
+
+/// Announce the join-time version handshake and binary bootstrap (issue #56).
+/// The join already succeeded and enrollment is saved, so every path here
+/// warns on stderr and never fails the join. `version_handshake` prints its
+/// own mismatch warning; the bootstrap action lines follow, stderr-only so
+/// any machine-readable join output stays clean.
+async fn announce_join_handshake(payload: &Value) {
+    crate::agent::version_handshake(payload, crate::upgrade::VERSION);
+    let coord = payload
+        .get("cuttle_version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let no_bootstrap = std::env::var("CUTTLE_NO_BOOTSTRAP")
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    if no_bootstrap {
+        // Same lines `bootstrap_worker_binary` would render for a skip; the
+        // opt-out short-circuits before any exe inspection or download.
+        for line in join_post_payload_lines(payload, crate::upgrade::VERSION, true) {
+            eprintln!("{line}");
+        }
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    match crate::agent::bootstrap_worker_binary(&exe, coord).await {
+        Ok(action) => {
+            for line in crate::agent::render_bootstrap_action(&action) {
+                eprintln!("{line}");
+            }
+        }
+        Err(e) => eprintln!(
+            "warning: binary bootstrap failed ({e}) — join succeeded; \
+             run `cuttle upgrade` to align with the coordinator"
+        ),
+    }
+}
+
 async fn cmd_join(
     raw_code: &str,
     name: Option<String>,
@@ -3892,6 +3950,8 @@ async fn cmd_join(
                 );
                 println!("  state  ~/.cuttle/agent/node.json");
                 println!("  slice  ~/.cuttle/agent/slice.json");
+
+                announce_join_handshake(&payload).await;
 
                 // The dial-back listener owns the agent port during pairing;
                 // release it before the service starts.
@@ -5414,4 +5474,42 @@ mod tests {
             _ => panic!("expected Commands::Model::Add with cloud fields"),
         }
     }
+#[test]
+fn join_post_payload_match_is_silent() {
+    let payload = json!({ "slice": {}, "cuttle_version": "0.8.22" });
+    assert!(join_post_payload_lines(&payload, "0.8.22", false).is_empty());
 }
+
+#[test]
+fn join_post_payload_no_coordinator_version_is_silent() {
+    let payload = json!({ "slice": {} });
+    assert!(join_post_payload_lines(&payload, "0.8.22", false).is_empty());
+}
+
+#[test]
+fn join_post_payload_mismatch_names_both_versions() {
+    let payload = json!({ "slice": {}, "cuttle_version": "0.9.0" });
+    let lines = join_post_payload_lines(&payload, "0.8.22", false);
+    let joined = lines.join("\n");
+    assert!(joined.contains("0.8.22"), "local version missing: {joined}");
+    assert!(joined.contains("0.9.0"), "coordinator version missing: {joined}");
+}
+
+#[test]
+fn join_post_payload_worker_newer_warns_mismatch() {
+    let payload = json!({ "slice": {}, "cuttle_version": "0.8.22" });
+    let lines = join_post_payload_lines(&payload, "0.9.0", false);
+    assert!(lines.iter().any(|l| l.contains("warning: version mismatch")));
+    assert!(lines.iter().any(|l| l.contains("0.8.22") && l.contains("0.9.0")));
+}
+
+#[test]
+fn join_post_payload_no_bootstrap_emits_skip_line() {
+    let payload = json!({ "slice": {}, "cuttle_version": "0.9.0" });
+    let lines = join_post_payload_lines(&payload, "0.8.22", true);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("bin bootstrap skipped:"));
+    assert!(lines[0].contains("CUTTLE_NO_BOOTSTRAP=1"));
+}
+}
+

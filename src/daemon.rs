@@ -45,6 +45,12 @@ pub struct StartResult {
 pub struct StopResult {
     pub stopped: Vec<String>,
     pub not_running: Vec<String>,
+    /// Ports that are held but whose listener cannot be identified on this
+    /// OS (Windows: no lsof, no /proc). `down` must never fold these into
+    /// `not_running` — that would claim a possibly-live child is free
+    /// (issue #1, fail-closed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverifiable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +79,30 @@ pub struct DaemonStatus {
 pub fn port_in_use(port: u16) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+}
+
+/// Pure classification of an untracked child's port, testable on any host:
+/// when the port is held, we did not identify the owner, and this OS cannot
+/// answer who holds it, the answer is [`UntrackedPortState::Unverifiable`]
+/// — never "free"/"not running" (issue #1, fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntrackedPortState {
+    /// Port free, owner identified, or the OS can answer — normal logic applies.
+    Answerable,
+    /// Port held but this OS cannot identify the listener.
+    Unverifiable,
+}
+
+pub fn untracked_port_state(
+    port_in_use: bool,
+    owner: Option<u32>,
+    identity_available: bool,
+) -> UntrackedPortState {
+    if port_in_use && owner.is_none() && !identity_available {
+        UntrackedPortState::Unverifiable
+    } else {
+        UntrackedPortState::Answerable
+    }
 }
 
 /// True when the on-disk binary is strictly newer than the process start
@@ -626,9 +656,20 @@ impl Daemon {
                             }
                         }
                     }
-                    let who = owner
-                        .map(|pid| format!("pid {pid}"))
-                        .unwrap_or_else(|| "an unidentified process".to_string());
+                    // Fail closed on the error text too: where listener
+                    // identity cannot be answered (Windows), say so rather
+                    // than implying we looked and found only "some process"
+                    // (issue #1).
+                    let who = match owner {
+                        Some(pid) => format!("pid {pid}"),
+                        None if proc::listener_identity_available() => {
+                            "an unidentified process".to_string()
+                        }
+                        None => "an unidentified process — this OS cannot answer \
+                                 who holds the port, and cuttle will not assume \
+                                 the port is free"
+                            .to_string(),
+                    };
                     return StartResult {
                         started,
                         adopted,
@@ -690,6 +731,7 @@ impl Daemon {
     pub fn stop_children(&self) -> StopResult {
         let mut stopped = Vec::new();
         let mut not_running = Vec::new();
+        let mut unverifiable = Vec::new();
         for child in &self.children {
             if proc::owned(&child.name) {
                 proc::stop(&child.name, Duration::from_secs(10));
@@ -707,6 +749,16 @@ impl Daemon {
                     proc::stop_pid(pid, Duration::from_secs(10));
                 }
                 stopped.push(child.name.clone());
+            } else if untracked_port_state(
+                port_in_use(child.port),
+                owner,
+                proc::listener_identity_available(),
+            ) == UntrackedPortState::Unverifiable
+            {
+                // Windows: the port is held and the OS cannot answer who
+                // holds it — reporting "not running" would claim a
+                // possibly-live child is free (issue #1, fail-closed).
+                unverifiable.push(child.name.clone());
             } else {
                 not_running.push(child.name.clone());
             }
@@ -714,6 +766,7 @@ impl Daemon {
         StopResult {
             stopped,
             not_running,
+            unverifiable,
         }
     }
 
@@ -882,7 +935,35 @@ pub fn resolve_cluster_path() -> Option<PathBuf> {
     fallback.exists().then_some(fallback)
 }
 
+/// Which supervisor integration this OS gets, decided purely so the branch
+/// is testable on any host (issue #1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceBackend {
+    LaunchdAgent,
+    SystemdUserUnit,
+    /// No service integration exists for this OS (Windows). Nothing is
+    /// installed; callers fail closed with an honest workaround message
+    /// instead of pretending a unit was created.
+    Unsupported,
+}
+
+/// macOS keeps launchd, Windows refuses honestly, and everything else keeps
+/// the existing systemd user-unit path unchanged.
+pub fn service_backend_decision(os: &str) -> ServiceBackend {
+    match os {
+        "macos" => ServiceBackend::LaunchdAgent,
+        "windows" => ServiceBackend::Unsupported,
+        _ => ServiceBackend::SystemdUserUnit,
+    }
+}
+
+pub fn service_backend() -> ServiceBackend {
+    service_backend_decision(std::env::consts::OS)
+}
+
 pub fn service_paths() -> (PathBuf, PathBuf) {
+    // On Windows the returned unit path is never written: `install_service_with_ctl`
+    // refuses before touching the filesystem (see ServiceBackend::Unsupported).
     let home = proc::home_dir();
     let logs = home.join(".cuttle").join("logs");
     if cfg!(target_os = "macos") {
@@ -963,6 +1044,20 @@ WantedBy=default.target
 }
 
 pub fn install_service_with_ctl(cluster_path: impl AsRef<Path>, run_ctl: bool) -> Result<i32> {
+    // Windows: no service integration exists — fail closed with an honest
+    // message and workaround instead of writing a systemd unit path nobody
+    // reads (issue #1). Guaranteed: refuses, and the caller prints the
+    // workaround as an error/warning. Not guaranteed: a cuttled Windows
+    // service (none is invented).
+    if service_backend() == ServiceBackend::Unsupported {
+        return Err(anyhow!(
+            "cuttled cannot be installed as a service on {}: cuttle has no Windows \
+             service integration. Workaround: run `cuttle daemon run` in a terminal, \
+             or schedule it at logon with Task Scheduler (schtasks /Create /SC ONLOGON \
+             /TN cuttled /TR \"<path-to-cuttle> daemon run\").",
+            std::env::consts::OS
+        ));
+    }
     let (path, logs) = service_paths();
     fs::create_dir_all(&logs)?;
     let content = render_unit(cluster_path)?;
@@ -1052,6 +1147,11 @@ pub fn install_service(cluster_path: impl AsRef<Path>) -> Result<i32> {
 /// supervisor rather than looking for the unit file: a deleted plist can still
 /// leave a live KeepAlive job behind.
 pub fn service_loaded() -> bool {
+    if service_backend() == ServiceBackend::Unsupported {
+        // No supervisor to ask on this OS (Windows) — an honest false,
+        // not a failed `systemctl` probe that happens to look like false.
+        return false;
+    }
     if cfg!(target_os = "macos") {
         #[cfg(unix)]
         let uid = nix::unistd::getuid().as_raw();
@@ -1495,5 +1595,43 @@ mod orphan_and_first_run_tests {
         std::env::set_var("CUTTLE_NO_AUTO_INSTALL", "1");
         assert!(ensure_litellm_installed().is_err());
         assert!(!dir.path().join(".local/bin/litellm").exists());
+    }
+}
+
+#[cfg(test)]
+mod windows_support_tests {
+    use super::*;
+
+    #[test]
+    fn service_backend_keeps_unix_supervisors_and_refuses_windows() {
+        assert_eq!(service_backend_decision("macos"), ServiceBackend::LaunchdAgent);
+        assert_eq!(service_backend_decision("linux"), ServiceBackend::SystemdUserUnit);
+        // Non-mac, non-Windows keeps the pre-existing systemd path unchanged.
+        assert_eq!(service_backend_decision("freebsd"), ServiceBackend::SystemdUserUnit);
+        assert_eq!(service_backend_decision("windows"), ServiceBackend::Unsupported);
+    }
+
+    #[test]
+    fn untracked_port_is_unverifiable_only_when_held_and_unanswerable() {
+        // Windows shape: port held, no owner, no listener-identity capability.
+        assert_eq!(
+            untracked_port_state(true, None, false),
+            UntrackedPortState::Unverifiable
+        );
+        // Owner identified: normal logic applies.
+        assert_eq!(
+            untracked_port_state(true, Some(42), false),
+            UntrackedPortState::Answerable
+        );
+        // Port free: nothing to verify.
+        assert_eq!(
+            untracked_port_state(false, None, false),
+            UntrackedPortState::Answerable
+        );
+        // OS can answer, found nobody: pre-existing (racy) behaviour.
+        assert_eq!(
+            untracked_port_state(true, None, true),
+            UntrackedPortState::Answerable
+        );
     }
 }

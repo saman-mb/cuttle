@@ -669,6 +669,28 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                         }
                     }
                 }
+                // Issue #24: the `{model: minutes}` form — a numeric value
+                // under a model-name key is a per-model warm-standby window.
+                // Non-numeric legacy keys stay ignored (back-compatible).
+                for (mk, mv) in map {
+                    let mk_name = mk.as_str().unwrap_or("?");
+                    if mk_name == "budget_gb" || mk_name == "models" {
+                        continue;
+                    }
+                    let Some(num) = mv.as_f64() else {
+                        continue;
+                    };
+                    if !model_names.contains(mk_name) {
+                        errors.push(format!(
+                            "routing.policy.{key}.{mk_name}: unknown model"
+                        ));
+                    }
+                    if !num.is_finite() || num <= 0.0 {
+                        errors.push(format!(
+                            "routing.policy.{key}.{mk_name}: minutes must be a finite number > 0"
+                        ));
+                    }
+                }
             } else {
                 errors.push(format!(
                     "routing.policy.{key}: must be an array or object"
@@ -798,4 +820,82 @@ pub fn resolve_master_key(
         }
     }
     Err(MasterKeyNotFoundError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site_with_policy(policy_yaml: &str) -> Site {
+        let yaml = format!(
+            r#"
+version: 2
+hosts:
+  studio:
+    os: macos
+    memory_gb: 64
+    backend:
+      llama_swap: {{gateway_url: "http://127.0.0.1:8080/v1"}}
+models:
+  workhorse:
+    memory_gb: 20
+    placements:
+      - host: studio
+        backend: llama_swap
+        model_id: workhorse
+        model_file: /models/w.gguf
+routing:
+  tiers: {{normal: [workhorse]}}
+  policy:
+{policy_yaml}
+"#
+        );
+        Site::from_value("cluster.yaml", serde_yaml_ng::from_str(&yaml).unwrap()).unwrap()
+    }
+
+    // Issue #24: warm-standby policy accepts a list of models, a
+    // `{models: [...]}` object, and a `{model: minutes}` object.
+    #[test]
+    fn warm_standby_policy_forms_validate() {
+        for policy in [
+            "    warm_standby: [workhorse]",
+            "    warm_standby:\n      models: [workhorse]\n      budget_gb: 100",
+            "    warm_standby:\n      workhorse: 30",
+            "    standby:\n      workhorse: 30",
+            "    standby: [workhorse]",
+        ] {
+            let errors = validate_site(&site_with_policy(policy));
+            assert!(
+                errors.is_empty(),
+                "policy form {policy:?} must validate, got {errors:?}"
+            );
+        }
+    }
+
+    // Issue #24: warm-standby minutes must be a finite number > 0 and the key
+    // must name a declared model; list entries keep the unknown-model check.
+    #[test]
+    fn warm_standby_policy_rejects_bad_models_and_minutes() {
+        let errors = validate_site(&site_with_policy("    warm_standby:\n      ghost: 30"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("routing.policy.warm_standby.ghost")),
+            "{errors:?}"
+        );
+        let errors = validate_site(&site_with_policy("    standby:\n      workhorse: 0"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("routing.policy.standby.workhorse")),
+            "{errors:?}"
+        );
+        let errors = validate_site(&site_with_policy("    warm_standby: [ghost]"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("routing.policy.warm_standby[0]")),
+            "{errors:?}"
+        );
+    }
 }

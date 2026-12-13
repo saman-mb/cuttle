@@ -31,6 +31,9 @@ pub struct ControllerConfig {
     pub max_host_memory_pct: f64,
     pub sweep_seconds: f64,
     pub wait_ms_default: u64,
+    /// Issue #24: models kept resident — exempt from idle sweeps and
+    /// re-loaded by the sweep when their host has room.
+    pub warm_standby: Vec<String>,
 }
 
 impl ControllerConfig {
@@ -68,6 +71,7 @@ impl ControllerConfig {
             .and_then(|w| w.get("normal"))
             .and_then(|v| v.as_u64())
             .unwrap_or(6000);
+        let warm_standby = parse_warm_standby(raw.get("warm_standby").or(raw.get("standby")));
         Self {
             raw,
             models,
@@ -77,7 +81,41 @@ impl ControllerConfig {
             max_host_memory_pct,
             sweep_seconds,
             wait_ms_default,
+            warm_standby,
         }
+    }
+}
+
+/// Issue #24: normalize the rendered warm-standby policy into a model list.
+/// Accepted shapes: `["model", ...]`, `{"models": [...]}`, or
+/// `{"model": minutes, ...}` (numeric value = per-model keep-warm minutes).
+/// Anything else yields an empty list — the policy is optional.
+fn parse_warm_standby(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(v) = v else { return out };
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            push_warm_standby_name(&mut out, item.as_str().unwrap_or(""));
+        }
+    } else if let Some(map) = v.as_object() {
+        if let Some(arr) = map.get("models").and_then(|v| v.as_array()) {
+            for item in arr {
+                push_warm_standby_name(&mut out, item.as_str().unwrap_or(""));
+            }
+        }
+        for (k, val) in map {
+            if k == "models" || k == "budget_gb" || !val.is_number() {
+                continue;
+            }
+            push_warm_standby_name(&mut out, k);
+        }
+    }
+    out
+}
+
+fn push_warm_standby_name(out: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !out.iter().any(|m| m == name) {
+        out.push(name.to_string());
     }
 }
 
@@ -2320,6 +2358,13 @@ impl Controller {
         let mut unloaded: Vec<Value> = Vec::new();
         let now = now_ts();
         let id_map = build_id_map(&cfg.models);
+        // Issue #24: (backend, model_id) pairs whose config name is on the
+        // warm-standby list — never idle-unloaded, re-loaded when unloaded.
+        let warm_ids: Vec<(String, String)> = id_map
+            .iter()
+            .filter(|(_, (name, _))| cfg.warm_standby.iter().any(|w| w == name))
+            .map(|(k, _)| k.clone())
+            .collect();
         let node_vitals = if cfg.hosts.is_empty() {
             let guard = self.vitals_cache.lock().await;
             guard.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
@@ -2352,6 +2397,11 @@ impl Controller {
                             let touched = self.last_touched.lock().await.clone();
                             for m in ms {
                                 if !m.loaded {
+                                    continue;
+                                }
+                                if warm_ids.iter().any(|(b, i)| b.as_str() == backend && i == &m.id)
+                                {
+                                    // Issue #24: warm-standby stays hot.
                                     continue;
                                 }
                                 if idle_secs > 0.0 {
@@ -2466,6 +2516,10 @@ impl Controller {
                             if !m.loaded || m.pinned || (m.is_default && !host_stressed) {
                                 continue;
                             }
+                            if warm_ids.iter().any(|(b, i)| b.as_str() == backend && i == &m.id) {
+                                // Issue #24: warm-standby stays hot.
+                                continue;
+                            }
                             if busy_ids.iter().any(|b| b == &m.id) {
                                 continue;
                             }
@@ -2495,9 +2549,17 @@ impl Controller {
             }
         }
 
+        let warm_restore = if cfg.warm_standby.is_empty() {
+            Value::Null
+        } else {
+            self.warm_standby_restore(&cfg, &node_vitals).await
+        };
         let quota = self.quota_watch().await;
         let wedged_recovery = self.wedged_auto_recovery().await;
         let mut out = json!({ "unloaded": unloaded, "idle_minutes": idle });
+        if !warm_restore.is_null() {
+            out["warm_standby"] = warm_restore;
+        }
         if let Some(q) = quota {
             out["quota"] = q;
         }
@@ -2505,6 +2567,104 @@ impl Controller {
             out["wedged_recovery"] = json!(wedged_recovery);
         }
         out
+    }
+
+    /// Issue #24: keep warm-standby models resident. Each standby model that
+    /// is not loaded anywhere gets exactly one action per sweep: when at least
+    /// one non-managed placement host has room for the model + headroom it is
+    /// loaded through the regular ensure path (which carries its own #68
+    /// in-flight and memory-ceiling guards); when no host fits, the skip is
+    /// logged instead of forcing a load that would starve a serving model.
+    async fn warm_standby_restore(
+        &self,
+        cfg: &ControllerConfig,
+        node_vitals: &HashMap<String, NodeVitals>,
+    ) -> Value {
+        let mut restored = Vec::new();
+        let mut skipped = Vec::new();
+        let host_ceilings: HashMap<String, f64> = cfg
+            .hosts
+            .iter()
+            .filter_map(|(h, hv)| {
+                hv.get("ceiling_gb")
+                    .or_else(|| hv.get("memory_gb"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|&c| c > 0.0)
+                    .map(|c| (h.clone(), c))
+            })
+            .collect();
+        for name in &cfg.warm_standby {
+            let Some(model_obj) = cfg.models.get(name) else {
+                continue;
+            };
+            let Some(placements) = model_obj.get("placements").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mem_gb = model_obj
+                .get("memory_gb")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let mut loaded_anywhere = false;
+            let mut any_host_has_room = false;
+            for p in placements {
+                if p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false) || is_supervised(p) {
+                    continue;
+                }
+                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
+                let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                if base.is_empty() || model_id.is_empty() {
+                    continue;
+                }
+                let adapter = adapter_for(backend);
+                if let Ok(ms) = adapter.models(&self.client, base).await {
+                    if ms.iter().any(|m| m.id == model_id && m.loaded) {
+                        loaded_anywhere = true;
+                        break;
+                    }
+                }
+                // Room gate: the same memory signals ensure's scoring uses, so
+                // the sweep never loads where ensure would exclude the host.
+                let (fits_os, _, _) = host_memory_assessment(
+                    host,
+                    mem_gb,
+                    Some(false),
+                    node_vitals,
+                    cfg.max_host_memory_pct,
+                );
+                let fits_ceiling = non_omlx_memory_signal(
+                    host,
+                    &host_ceilings,
+                    node_vitals,
+                    mem_gb,
+                    cfg.headroom_gb,
+                )
+                .map(|(fits, _, _, _)| fits)
+                .unwrap_or(true);
+                if fits_os && fits_ceiling {
+                    any_host_has_room = true;
+                }
+            }
+            if loaded_anywhere {
+                continue;
+            }
+            if !any_host_has_room {
+                skipped.push(json!({
+                    "model": name,
+                    "reason": "no placement host has room for the model + headroom; warm-standby load skipped, not forced",
+                }));
+                eprintln!("cuttle: warm-standby '{name}' skipped: no host has room (not forced)");
+                continue;
+            }
+            let (code, body) = self.ensure(name, None, false).await;
+            restored.push(json!({
+                "model": name,
+                "status": code,
+                "result": body.get("status").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        json!({ "restored": restored, "skipped": skipped })
     }
 
     /// Issue #89: production path — derive the local router's `/telemetry`
@@ -2930,6 +3090,7 @@ mod tests {
     use super::*;
     use axum::routing::any;
     use axum::Router;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn gib(n: u64) -> u64 {
         n * 1024u64.pow(3)
@@ -3157,6 +3318,171 @@ mod tests {
         assert!(excluded2.is_empty(), "{excluded2:?}");
         assert_eq!(ranked2.len(), 1);
         assert_eq!(ranked2[0].0, IDLE_UNOBSERVABLE_SCORE);
+    }
+
+    /// Idle llama_swap host with two models loaded and ready; unload is a no-op.
+    fn llama_swap_two_loaded_mock() -> Router {
+        Router::new()
+            .route(
+                "/running",
+                any(|| async {
+                    axum::Json(json!({"running": [
+                        {"model": "hot", "state": "ready"},
+                        {"model": "cold", "state": "ready"}
+                    ]}))
+                }),
+            )
+            .route("/api/models/unload/{id}", any(|| async { axum::Json(json!({"ok": true})) }))
+    }
+
+    /// oMLX host with one declared-but-unloaded model. The `loaded` flag is
+    /// stateful: the `/load` route flips it so the ensure wait-loop can see
+    /// the model become loaded.
+    fn omlx_restorable_mock() -> (Router, Arc<AtomicBool>) {
+        let loaded = Arc::new(AtomicBool::new(false));
+        let s1 = loaded.clone();
+        let s2 = loaded.clone();
+        let router = Router::new()
+            .route("/admin/api/models", any(move || {
+                let s = s1.clone();
+                async move {
+                    axum::Json(json!({"models": [
+                        {"id": "workhorse", "loaded": s.load(Ordering::SeqCst), "actual_size": gib(10)}
+                    ]}))
+                }
+            }))
+            .route(
+                "/admin/api/activity",
+                any(|| async {
+                    axum::Json(json!({"active_models": {
+                        "model_memory_used": gib(10),
+                        "model_memory_max": gib(64),
+                        "memory_pressure": {"soft_bytes": gib(64)},
+                        "total_active_requests": 0,
+                        "models": []
+                    }}))
+                }),
+            )
+            .route("/admin/api/models/{id}/load", any(move || {
+                let s = s2.clone();
+                async move {
+                    s.store(true, Ordering::SeqCst);
+                    axum::Json(json!({"ok": true}))
+                }
+            }));
+        (router, loaded)
+    }
+
+    // Issue #24: the warm-standby policy reaches ControllerConfig in every
+    // accepted shape: a plain list, `{models: [...]}`, and `{model: minutes}`.
+    #[tokio::test]
+    async fn warm_standby_config_accepts_list_models_and_minutes_forms() {
+        let a = Controller::new(json!({"warm_standby": ["workhorse", "router"]}))
+            .config_snapshot()
+            .await;
+        assert_eq!(a.warm_standby, vec!["workhorse", "router"]);
+        let b = Controller::new(json!({
+            "warm_standby": {"models": ["workhorse"], "budget_gb": 100}
+        }))
+        .config_snapshot()
+        .await;
+        assert_eq!(b.warm_standby, vec!["workhorse"]);
+        let c = Controller::new(json!({"standby": {"workhorse": 30}}))
+            .config_snapshot()
+            .await;
+        assert_eq!(c.warm_standby, vec!["workhorse"]);
+        let d = Controller::new(json!({})).config_snapshot().await;
+        assert!(d.warm_standby.is_empty());
+    }
+
+    // Issue #24: a warm-standby model idle longer than idle_minutes is never
+    // idle-unloaded, while a non-standby model on the same host is.
+    #[tokio::test]
+    async fn warm_standby_model_survives_idle_sweep_while_others_are_unloaded() {
+        let base = start_mock(llama_swap_two_loaded_mock()).await;
+        let ctl = Controller::new(json!({
+            "models": {
+                "hot": {"memory_gb": 10, "placements": [
+                    {"host": "h1", "backend": "llama_swap", "model_id": "hot", "control_url": base}
+                ]},
+                "cold": {"memory_gb": 10, "placements": [
+                    {"host": "h1", "backend": "llama_swap", "model_id": "cold", "control_url": base}
+                ]},
+            },
+            "warm_standby": ["hot"],
+            "idle_minutes": 15,
+        }));
+        let out = ctl.sweep(None).await;
+        let swept: Vec<String> = out["unloaded"]
+            .as_array()
+            .expect("sweep must report unloads")
+            .iter()
+            .map(|e| e["model"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(swept.contains(&"cold".to_string()), "{out}");
+        assert!(
+            !swept.contains(&"hot".to_string()),
+            "warm-standby model must survive the idle sweep: {out}"
+        );
+    }
+
+    // Issue #24: a warm-standby model that is not loaded gets loaded back
+    // through the ensure path when its host has room.
+    #[tokio::test]
+    async fn warm_standby_unloaded_model_is_restored_when_host_has_room() {
+        let (router, loaded) = omlx_restorable_mock();
+        let base = start_mock(router).await;
+        let ctl = Controller::new(json!({
+            "models": {"workhorse": {"memory_gb": 10, "placements": [
+                {"host": "workhorse-host", "backend": "omlx", "model_id": "workhorse", "control_url": base}
+            ]}},
+            "warm_standby": ["workhorse"],
+            "wait_ms": {"normal": 1500},
+        }));
+        let out = ctl.sweep(None).await;
+        let restored = out["warm_standby"]["restored"]
+            .as_array()
+            .unwrap_or_else(|| panic!("sweep must report warm-standby restores: {out}"));
+        assert_eq!(restored.len(), 1, "{out}");
+        assert_eq!(restored[0]["model"], "workhorse", "{out}");
+        assert_eq!(restored[0]["result"], "loaded", "{out}");
+        assert!(
+            loaded.load(Ordering::SeqCst),
+            "the engine load call must have been made"
+        );
+    }
+
+    // Issue #24: a warm-standby load that does not fit the host's memory cap
+    // is skipped with a logged reason — never forced.
+    #[tokio::test]
+    async fn warm_standby_restore_is_skipped_without_headroom() {
+        let (router, loaded) = omlx_restorable_mock();
+        let base = start_mock(router).await;
+        let ctl = Controller::new(json!({
+            "models": {"workhorse": {"memory_gb": 20, "placements": [
+                {"host": "workhorse-host", "backend": "omlx", "model_id": "workhorse", "control_url": base}
+            ]}},
+            "warm_standby": ["workhorse"],
+            "wait_ms": {"normal": 1500},
+        }));
+        // 60/64 GB used = 93.75% >= the 85% cap: loading +20 GB never fits.
+        ctl.set_vitals_cache(vitals("workhorse-host", 60.0, 64.0))
+            .await;
+        let out = ctl.sweep(None).await;
+        let ws = out["warm_standby"]
+            .as_object()
+            .unwrap_or_else(|| panic!("sweep must report warm-standby outcomes: {out}"));
+        assert!(
+            ws["restored"].as_array().unwrap_or(&Vec::new()).is_empty(),
+            "no load may be forced without headroom: {out}"
+        );
+        let skipped = ws["skipped"].as_array().expect("skip must be logged");
+        assert_eq!(skipped.len(), 1, "{out}");
+        assert_eq!(skipped[0]["model"], "workhorse", "{out}");
+        assert!(
+            !loaded.load(Ordering::SeqCst),
+            "the engine load call must NOT have been made"
+        );
     }
 
     // Ensure-path vitals collection must never shell out to SSH: with two

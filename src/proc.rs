@@ -386,8 +386,88 @@ pub fn refresh_meta(name: &str) -> Option<ProcInfo> {
     })
 }
 
+/// Which mechanism serialises a cluster-file style exclusive lock.
+///
+/// `Flock` is a blocking advisory lock that the kernel releases on process
+/// death; it exists only where libc provides it (unix). Every other OS must
+/// fail closed with the portable create_new lockfile below — never a no-op
+/// that lets concurrent editors interleave (issue #1, fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockDecision {
+    Flock,
+    CreateNewLockfile,
+}
+
+/// Pure lock-mechanism decision, testable on any host. unix with flock gets
+/// [`LockDecision::Flock`]; everything else gets the portable
+/// `CreateNewLockfile` fallback. Call site to wire (not in this file):
+/// `cluster_edit.rs` `EditLock` — its `#[cfg(not(unix))]` branch is currently
+/// a no-op `Ok(Self)`; it should call [`try_lock_file_exclusive`] and return
+/// an error when the lock cannot be taken.
+pub fn lock_fallback_decision(has_flock: bool, os: &str) -> LockDecision {
+    if has_flock && os != "windows" {
+        LockDecision::Flock
+    } else {
+        LockDecision::CreateNewLockfile
+    }
+}
+
+/// A held portable lockfile. The lock is the file's existence; the guard
+/// removes it on drop. A hard kill leaves the file behind — manual cleanup,
+/// no kernel auto-release.
+pub struct FileLockGuard {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Fail-closed cross-platform exclusive lock: `create_new` succeeds only
+/// when the lockfile does not exist yet, on unix and Windows alike, with no
+/// extra dependency. `None` means the lock is held — callers must refuse,
+/// not proceed.
+///
+/// Portable stand-in for the `flock` in `cluster_edit.rs` `EditLock`, which
+/// on Windows is a no-op today. Guaranteed: mutual exclusion while the guard
+/// is held, on every OS cuttle builds for. Not guaranteed: crash cleanup or
+/// blocking-wait semantics.
+pub fn try_lock_file_exclusive(path: &Path) -> Option<FileLockGuard> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .ok()
+        .map(|file| FileLockGuard {
+            _file: file,
+            path: path.to_path_buf(),
+        })
+}
+
+/// Can this OS answer *who* is listening on a port?
+///
+/// [`pid_listening_on`] uses lsof (present on macOS and most Linux installs)
+/// and falls back to `/proc/net/tcp` on Linux. Windows has neither, so it
+/// returns `None` there — "cannot verify", never "no listener". Callers must
+/// treat `None` on an OS without listener identity as unverifiable, not as
+/// the port being free (issue #1, fail-closed).
+pub fn listener_identity_available() -> bool {
+    listener_identity_decision(std::env::consts::OS)
+}
+
+/// Pure form of [`listener_identity_available`], testable on any host.
+pub fn listener_identity_decision(os: &str) -> bool {
+    os != "windows"
+}
+
 /// Best-effort pid listening on a loopback port. lsof is present on macOS and
 /// most Linux installs; on Linux without it, fall back to /proc/net/tcp.
+/// `None` means "no listener found" on unix, but on Windows it means
+/// "cannot verify" (no lsof, no /proc) — check [`listener_identity_available`]
+/// before treating `None` as a free port.
 pub fn pid_listening_on(port: u16) -> Option<u32> {
     let out = std::process::Command::new("lsof")
         .args([
@@ -594,4 +674,55 @@ pub fn log_tail(name: &str, max_bytes: usize) -> String {
 pub fn check_binary_exists(bin: &str) -> bool {
     let p = Path::new(bin);
     p.exists() || which::which(bin).is_ok()
+}
+
+#[cfg(test)]
+mod windows_fail_closed_tests {
+    use super::*;
+
+    #[test]
+    fn lock_decision_falls_back_to_create_new_without_flock_or_on_windows() {
+        assert_eq!(lock_fallback_decision(true, "macos"), LockDecision::Flock);
+        assert_eq!(lock_fallback_decision(true, "linux"), LockDecision::Flock);
+        assert_eq!(
+            lock_fallback_decision(false, "macos"),
+            LockDecision::CreateNewLockfile
+        );
+        assert_eq!(
+            lock_fallback_decision(true, "windows"),
+            LockDecision::CreateNewLockfile
+        );
+        assert_eq!(
+            lock_fallback_decision(false, "windows"),
+            LockDecision::CreateNewLockfile
+        );
+    }
+
+    #[test]
+    fn listener_identity_is_unavailable_on_windows_only() {
+        assert!(listener_identity_decision("macos"));
+        assert!(listener_identity_decision("linux"));
+        assert!(!listener_identity_decision("windows"));
+        // The live helper agrees with the pure decision for this host.
+        assert_eq!(
+            listener_identity_available(),
+            listener_identity_decision(std::env::consts::OS)
+        );
+    }
+
+    #[test]
+    fn try_lock_file_exclusive_is_mutually_exclusive_and_released_on_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = dir.path().join("cluster.yaml.lock");
+        let guard = try_lock_file_exclusive(&lock).expect("first lock must succeed");
+        assert!(
+            try_lock_file_exclusive(&lock).is_none(),
+            "a second lock must fail closed while the first is held"
+        );
+        drop(guard);
+        assert!(
+            try_lock_file_exclusive(&lock).is_some(),
+            "the lock must be released when the guard drops"
+        );
+    }
 }
