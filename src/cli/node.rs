@@ -301,6 +301,22 @@ pub(crate) async fn cmd_join(
 
                 announce_join_handshake(&payload).await;
 
+                // Issue #56 remainder: warm this worker's OWN disk with the
+                // models the coordinator expects it to serve. Best effort —
+                // pulls warn on stderr and can never fail the join.
+                let no_bootstrap = std::env::var("CUTTLE_NO_BOOTSTRAP")
+                    .ok()
+                    .is_some_and(|v| v.trim() == "1");
+                for line in crate::model_get::warm_join_models(
+                    &payload,
+                    &crate::model_get::HubConfig::default(),
+                    no_bootstrap,
+                )
+                .await
+                {
+                    eprintln!("{line}");
+                }
+
                 // The dial-back listener owns the agent port during pairing;
                 // release it before the service starts.
                 drop(dialback_guard);

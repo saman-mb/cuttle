@@ -1,0 +1,423 @@
+use super::*;
+use axum::routing::any;
+use axum::Router;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn gib(n: u64) -> u64 {
+    n * 1024u64.pow(3)
+}
+
+async fn start_mock(app: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(l, app).await.unwrap();
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// Idle llama_swap host: model listed as available, nothing running.
+fn llama_swap_mock() -> Router {
+    Router::new()
+        .route(
+            "/v1/models",
+            any(|| async { axum::Json(json!({"data": [{"id": "m"}]})) }),
+        )
+        .route("/running", any(|| async { axum::Json(json!({"running": []})) }))
+}
+
+/// Busy oMLX host: 100 GiB model loaded, 90 GiB used of a 95 GiB soft
+/// ceiling — a load needing model + headroom can never fit (issue #43
+/// eviction-exclusion fixture).
+fn busy_omlx_mock() -> Router {
+    Router::new()
+        .route(
+            "/admin/api/models",
+            any(|| async {
+                axum::Json(json!({"models": [
+                    {"id": "m", "loaded": true, "actual_size": gib(100)}
+                ]}))
+            }),
+        )
+        .route(
+            "/admin/api/activity",
+            any(|| async {
+                axum::Json(json!({"active_models": {
+                    "model_memory_used": gib(90),
+                    "model_memory_max": gib(100),
+                    "memory_pressure": {"soft_bytes": gib(95)},
+                    "total_active_requests": 0,
+                    "models": []
+                }}))
+            }),
+        )
+}
+
+fn vitals(host: &str, used_gb: f64, total_gb: f64) -> HashMap<String, NodeVitals> {
+    HashMap::from([(
+        host.to_string(),
+        NodeVitals {
+            host: host.to_string(),
+            mem_used_gb: Some(used_gb),
+            mem_total_gb: Some(total_gb),
+            ..Default::default()
+        },
+    )])
+}
+
+// Issue #43: an eviction-excluded placement must be observable with its
+// own reason, distinguishable from a placement that merely scored lower.
+#[tokio::test]
+async fn excluded_omlx_eviction_reports_distinct_reason() {
+    let omlx_base = start_mock(busy_omlx_mock()).await;
+    let swap_base = start_mock(llama_swap_mock()).await;
+    let ctl = Controller::new(json!({
+        "models": { "m": { "memory_gb": 100, "placements": [
+            {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+            {"host": "idle", "backend": "llama_swap", "model_id": "m", "control_url": swap_base},
+        ]}},
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["host"], "idle", "{body}");
+    let excluded = body["excluded"]
+        .as_array()
+        .expect("exclusion diagnostics must be reported in the response");
+    assert_eq!(excluded.len(), 1, "{excluded:?}");
+    assert_eq!(excluded[0]["reason"], "excluded_eviction", "{excluded:?}");
+    assert_eq!(excluded[0]["host"], "busy", "{excluded:?}");
+}
+
+// Issue #43: when every placement is excluded, the check_only 409 must
+// carry the exclusion reasons, not an empty errors list.
+#[tokio::test]
+async fn check_only_409_reports_exclusions() {
+    let omlx_base = start_mock(busy_omlx_mock()).await;
+    let ctl = Controller::new(json!({
+        "models": { "m": { "memory_gb": 100, "placements": [
+            {"host": "busy", "backend": "omlx", "model_id": "m", "control_url": omlx_base},
+        ]}},
+        "headroom_gb": 8,
+    }));
+    let (code, body) = ctl.ensure("m", None, true).await;
+    assert_eq!(code, 409, "{body}");
+    let excluded = body["excluded"]
+        .as_array()
+        .expect("409 must report why the placement was excluded");
+    assert_eq!(excluded[0]["reason"], "excluded_eviction", "{excluded:?}");
+}
+
+// Issue #30: with the host's declared ceiling and current OS usage known,
+// a roomy llama_swap host must outscore an otherwise-identical
+// low-headroom one.
+#[tokio::test]
+async fn low_headroom_llama_swap_host_scores_below_roomy_host() {
+    let tight_base = start_mock(llama_swap_mock()).await;
+    let roomy_base = start_mock(llama_swap_mock()).await;
+    let tight = json!({"host": "tight", "backend": "llama_swap", "model_id": "m", "control_url": tight_base});
+    let roomy = json!({"host": "roomy", "backend": "llama_swap", "model_id": "m", "control_url": roomy_base});
+    let controllable: Vec<&Value> = vec![&tight, &roomy];
+    let mut node_vitals = vitals("tight", 10.0, 64.0);
+    node_vitals.extend(vitals("roomy", 10.0, 64.0));
+    let ceilings: HashMap<String, f64> =
+        HashMap::from([("tight".to_string(), 40.0), ("roomy".to_string(), 128.0)]);
+    let ctl = Controller::new(json!({}));
+    let (ranked, _errors, excluded) = ctl
+        .score_placements(
+            &controllable,
+            5.0,
+            10.0,
+            &node_vitals,
+            85.0,
+            &HashMap::new(),
+            &ceilings,
+            None,
+        )
+        .await;
+    assert!(excluded.is_empty(), "{excluded:?}");
+    assert_eq!(ranked.len(), 2);
+    let tight_score = ranked
+        .iter()
+        .find(|(_, p, _)| p["host"] == "tight")
+        .map(|(s, _, _)| *s)
+        .unwrap();
+    let roomy_score = ranked
+        .iter()
+        .find(|(_, p, _)| p["host"] == "roomy")
+        .map(|(s, _, _)| *s)
+        .unwrap();
+    assert!(
+        roomy_score > tight_score,
+        "roomy {roomy_score} must outrank tight {tight_score}"
+    );
+}
+
+// Issue #30: a llama_swap host whose ceiling leaves no room for the model
+// + headroom is excluded with a distinct memory reason naming free GB.
+#[tokio::test]
+async fn llama_swap_host_without_room_is_excluded_with_memory_reason() {
+    let tight_base = start_mock(llama_swap_mock()).await;
+    let tight =
+        json!({"host": "tight", "backend": "llama_swap", "model_id": "m", "control_url": tight_base});
+    let controllable: Vec<&Value> = vec![&tight];
+    // ceiling 40, used 34 → 6 GB free < 10 GB model + 5 GB headroom.
+    let node_vitals = vitals("tight", 34.0, 64.0);
+    let ceilings: HashMap<String, f64> = HashMap::from([("tight".to_string(), 40.0)]);
+    let ctl = Controller::new(json!({}));
+    let (ranked, _errors, excluded) = ctl
+        .score_placements(
+            &controllable,
+            5.0,
+            10.0,
+            &node_vitals,
+            85.0,
+            &HashMap::new(),
+            &ceilings,
+            None,
+        )
+        .await;
+    assert!(ranked.is_empty(), "{ranked:?}");
+    assert_eq!(excluded.len(), 1, "{excluded:?}");
+    assert_eq!(excluded[0]["reason"], "excluded_memory", "{excluded:?}");
+    let detail = excluded[0]["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("6"), "detail must name free GB: {detail}");
+    assert!(detail.contains("15"), "detail must name needed GB: {detail}");
+}
+
+// Issue #30: a backend that reports no memory figure (no declared ceiling
+// or no vitals usage) keeps its previous score — unknown is never zero.
+#[tokio::test]
+async fn unknown_memory_host_keeps_previous_score() {
+    let base = start_mock(llama_swap_mock()).await;
+    let p = json!({"host": "h", "backend": "llama_swap", "model_id": "m", "control_url": base});
+    let controllable: Vec<&Value> = vec![&p];
+    let ctl = Controller::new(json!({}));
+
+    // No ceilings, no vitals: the idle sentinel score stands.
+    let (ranked, _errors, excluded) = ctl
+        .score_placements(
+            &controllable,
+            5.0,
+            10.0,
+            &HashMap::new(),
+            85.0,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        )
+        .await;
+    assert!(excluded.is_empty(), "{excluded:?}");
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].0, IDLE_UNOBSERVABLE_SCORE);
+
+    // Ceiling declared but usage unknown: still unchanged, still ranked.
+    let ceilings: HashMap<String, f64> = HashMap::from([("h".to_string(), 64.0)]);
+    let (ranked2, _errors2, excluded2) = ctl
+        .score_placements(
+            &controllable,
+            5.0,
+            10.0,
+            &HashMap::new(),
+            85.0,
+            &HashMap::new(),
+            &ceilings,
+            None,
+        )
+        .await;
+    assert!(excluded2.is_empty(), "{excluded2:?}");
+    assert_eq!(ranked2.len(), 1);
+    assert_eq!(ranked2[0].0, IDLE_UNOBSERVABLE_SCORE);
+}
+
+/// Idle llama_swap host with two models loaded and ready; unload is a no-op.
+fn llama_swap_two_loaded_mock() -> Router {
+    Router::new()
+        .route(
+            "/running",
+            any(|| async {
+                axum::Json(json!({"running": [
+                    {"model": "hot", "state": "ready"},
+                    {"model": "cold", "state": "ready"}
+                ]}))
+            }),
+        )
+        .route("/api/models/unload/{id}", any(|| async { axum::Json(json!({"ok": true})) }))
+}
+
+/// oMLX host with one declared-but-unloaded model. The `loaded` flag is
+/// stateful: the `/load` route flips it so the ensure wait-loop can see
+/// the model become loaded.
+fn omlx_restorable_mock() -> (Router, Arc<AtomicBool>) {
+    let loaded = Arc::new(AtomicBool::new(false));
+    let s1 = loaded.clone();
+    let s2 = loaded.clone();
+    let router = Router::new()
+        .route("/admin/api/models", any(move || {
+            let s = s1.clone();
+            async move {
+                axum::Json(json!({"models": [
+                    {"id": "workhorse", "loaded": s.load(Ordering::SeqCst), "actual_size": gib(10)}
+                ]}))
+            }
+        }))
+        .route(
+            "/admin/api/activity",
+            any(|| async {
+                axum::Json(json!({"active_models": {
+                    "model_memory_used": gib(10),
+                    "model_memory_max": gib(64),
+                    "memory_pressure": {"soft_bytes": gib(64)},
+                    "total_active_requests": 0,
+                    "models": []
+                }}))
+            }),
+        )
+        .route("/admin/api/models/{id}/load", any(move || {
+            let s = s2.clone();
+            async move {
+                s.store(true, Ordering::SeqCst);
+                axum::Json(json!({"ok": true}))
+            }
+        }));
+    (router, loaded)
+}
+
+// Issue #24: the warm-standby policy reaches ControllerConfig in every
+// accepted shape: a plain list, `{models: [...]}`, and `{model: minutes}`.
+#[tokio::test]
+async fn warm_standby_config_accepts_list_models_and_minutes_forms() {
+    let a = Controller::new(json!({"warm_standby": ["workhorse", "router"]}))
+        .config_snapshot()
+        .await;
+    assert_eq!(a.warm_standby, vec!["workhorse", "router"]);
+    let b = Controller::new(json!({
+        "warm_standby": {"models": ["workhorse"], "budget_gb": 100}
+    }))
+    .config_snapshot()
+    .await;
+    assert_eq!(b.warm_standby, vec!["workhorse"]);
+    let c = Controller::new(json!({"standby": {"workhorse": 30}}))
+        .config_snapshot()
+        .await;
+    assert_eq!(c.warm_standby, vec!["workhorse"]);
+    let d = Controller::new(json!({})).config_snapshot().await;
+    assert!(d.warm_standby.is_empty());
+}
+
+// Issue #24: a warm-standby model idle longer than idle_minutes is never
+// idle-unloaded, while a non-standby model on the same host is.
+#[tokio::test]
+async fn warm_standby_model_survives_idle_sweep_while_others_are_unloaded() {
+    let base = start_mock(llama_swap_two_loaded_mock()).await;
+    let ctl = Controller::new(json!({
+        "models": {
+            "hot": {"memory_gb": 10, "placements": [
+                {"host": "h1", "backend": "llama_swap", "model_id": "hot", "control_url": base}
+            ]},
+            "cold": {"memory_gb": 10, "placements": [
+                {"host": "h1", "backend": "llama_swap", "model_id": "cold", "control_url": base}
+            ]},
+        },
+        "warm_standby": ["hot"],
+        "idle_minutes": 15,
+    }));
+    let out = ctl.sweep(None).await;
+    let swept: Vec<String> = out["unloaded"]
+        .as_array()
+        .expect("sweep must report unloads")
+        .iter()
+        .map(|e| e["model"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(swept.contains(&"cold".to_string()), "{out}");
+    assert!(
+        !swept.contains(&"hot".to_string()),
+        "warm-standby model must survive the idle sweep: {out}"
+    );
+}
+
+// Issue #24: a warm-standby model that is not loaded gets loaded back
+// through the ensure path when its host has room.
+#[tokio::test]
+async fn warm_standby_unloaded_model_is_restored_when_host_has_room() {
+    let (router, loaded) = omlx_restorable_mock();
+    let base = start_mock(router).await;
+    let ctl = Controller::new(json!({
+        "models": {"workhorse": {"memory_gb": 10, "placements": [
+            {"host": "workhorse-host", "backend": "omlx", "model_id": "workhorse", "control_url": base}
+        ]}},
+        "warm_standby": ["workhorse"],
+        "wait_ms": {"normal": 1500},
+    }));
+    let out = ctl.sweep(None).await;
+    let restored = out["warm_standby"]["restored"]
+        .as_array()
+        .unwrap_or_else(|| panic!("sweep must report warm-standby restores: {out}"));
+    assert_eq!(restored.len(), 1, "{out}");
+    assert_eq!(restored[0]["model"], "workhorse", "{out}");
+    assert_eq!(restored[0]["result"], "loaded", "{out}");
+    assert!(
+        loaded.load(Ordering::SeqCst),
+        "the engine load call must have been made"
+    );
+}
+
+// Issue #24: a warm-standby load that does not fit the host's memory cap
+// is skipped with a logged reason — never forced.
+#[tokio::test]
+async fn warm_standby_restore_is_skipped_without_headroom() {
+    let (router, loaded) = omlx_restorable_mock();
+    let base = start_mock(router).await;
+    let ctl = Controller::new(json!({
+        "models": {"workhorse": {"memory_gb": 20, "placements": [
+            {"host": "workhorse-host", "backend": "omlx", "model_id": "workhorse", "control_url": base}
+        ]}},
+        "warm_standby": ["workhorse"],
+        "wait_ms": {"normal": 1500},
+    }));
+    // 60/64 GB used = 93.75% >= the 85% cap: loading +20 GB never fits.
+    ctl.set_vitals_cache(vitals("workhorse-host", 60.0, 64.0))
+        .await;
+    let out = ctl.sweep(None).await;
+    let ws = out["warm_standby"]
+        .as_object()
+        .unwrap_or_else(|| panic!("sweep must report warm-standby outcomes: {out}"));
+    assert!(
+        ws["restored"].as_array().unwrap_or(&Vec::new()).is_empty(),
+        "no load may be forced without headroom: {out}"
+    );
+    let skipped = ws["skipped"].as_array().expect("skip must be logged");
+    assert_eq!(skipped.len(), 1, "{out}");
+    assert_eq!(skipped[0]["model"], "workhorse", "{out}");
+    assert!(
+        !loaded.load(Ordering::SeqCst),
+        "the engine load call must NOT have been made"
+    );
+}
+
+// Ensure-path vitals collection must never shell out to SSH: with two
+// dead TEST-NET-1 hosts (192.0.2.0/24, guaranteed non-answering) the
+// hot-path call has to return honest config-only vitals quickly. The
+// bounded agent-HTTP probe (1.2s) is the floor for an unreachable
+// address; the pre-fix SSH fallthrough added ~2s ConnectTimeout per
+// host on top (≈3.2s total here), so the 2.5s timeout fails on the old
+// behavior and passes on the new one.
+#[tokio::test]
+async fn collect_all_vitals_hot_path_skips_ssh_for_dead_hosts() {
+    let ctl = Controller::new(json!({
+        "hosts": {
+            "dead-a": { "address": "192.0.2.1" },
+            "dead-b": { "address": "192.0.2.2" }
+        }
+    }));
+    let cfg = ctl.config_snapshot().await;
+    let map = tokio::time::timeout(Duration::from_millis(2500), ctl.collect_all_vitals(&cfg, true))
+        .await
+        .expect("hot-path vitals must not block on ssh probes");
+    for host in ["dead-a", "dead-b"] {
+        let v = map.get(host).unwrap_or_else(|| panic!("missing vitals for {host}"));
+        assert_eq!(v.source, "config", "{host} must fall back to config vitals");
+        assert!(!v.online, "{host} must not be claimed online");
+    }
+}

@@ -159,6 +159,55 @@ pub fn apply_node(cluster_path: impl AsRef<Path>, name: &str, entry: &JsonValue)
     Ok(())
 }
 
+/// Issue #56 join-time model warm-up: the model IDs the cluster config
+/// already expects `name` to serve — placements pinned to the node by `host`
+/// or whose `select` matches the enrolled host entry. Model IDs only (never
+/// paths or secrets); deduplicated, in config order. Best-effort warm-up
+/// signal: real model delivery stays lazy in the placement flow.
+pub fn expected_models_for_node(site: &Site, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(host) = site
+        .hosts_map()
+        .and_then(|hosts| hosts.get(Value::from(name)))
+        .and_then(|v| v.as_mapping())
+    else {
+        return out;
+    };
+    let Some(models) = site.models_map() else {
+        return out;
+    };
+    for (_model_key, model_val) in models {
+        let Some(placements) = model_val
+            .as_mapping()
+            .and_then(|m| m.get(Value::from("placements")))
+            .and_then(|v| v.as_sequence())
+        else {
+            continue;
+        };
+        for p in placements.iter().filter_map(|v| v.as_mapping()) {
+            let pinned = p.get(Value::from("host")).and_then(|v| v.as_str()) == Some(name);
+            let selected = p
+                .get(Value::from("select"))
+                .and_then(|v| v.as_mapping())
+                .is_some_and(|sel| host_matches(host, sel));
+            if !(pinned || selected) {
+                continue;
+            }
+            if let Some(mid) = p
+                .get(Value::from("model_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !out.iter().any(|m| m == mid) {
+                    out.push(mid.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn slice_for_node(site: &Site, name: &str) -> Option<JsonValue> {
     let host = site
         .hosts_map()?
@@ -711,6 +760,12 @@ where
     };
     let _ = record_enrolled_agent(name, advertise, agent_token);
     let slice = slice_for_node(&site, name);
+    // Issue #56 remainder: worker-side model warm-up signal. The worker pulls
+    // each expected model it is missing onto its own disk (see
+    // model_get::warm_join_models). Best-effort only — a newly enrolled node
+    // usually has no placements yet, so an empty list here is normal and the
+    // placement flow pulls models lazily later.
+    let expected_models = expected_models_for_node(&site, name);
     (
         200,
         json!({
@@ -718,6 +773,7 @@ where
             "node": name,
             "slice": slice,
             "backends_found": backends_found,
+            "expected_models": expected_models,
             // Issue #56 mixed-version check: the worker compares this against
             // its own version (see agent::version_handshake) and warns on mismatch.
             "cuttle_version": crate::upgrade::VERSION,
@@ -949,6 +1005,10 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    /// `issue_join_token`/`verify_join_token` resolve through HOME; tests that
+    /// point HOME at a TempDir must not run concurrently with each other.
+    static HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     const VALID_CLUSTER: &str = "\
 version: 2
 name: nodes-unit
@@ -1001,6 +1061,7 @@ routing:
 
     #[tokio::test]
     async fn handle_join_reports_the_coordinator_version_for_the_mixed_version_check() {
+        let _home = HOME_LOCK.lock().await;
 
                 let dir = TempDir::new().unwrap();
         std::env::set_var("HOME", dir.path());
@@ -1023,6 +1084,82 @@ routing:
             "join response must carry the coordinator version: {payload}"
         );
     }
+
+    #[tokio::test]
+    async fn join_payload_lists_expected_models_matching_the_enrolled_node() {
+        let _home = HOME_LOCK.lock().await;
+        let dir = TempDir::new().unwrap();
+        std::env::set_var("HOME", dir.path());
+        let cluster = dir.path().join("cluster.yaml");
+        std::fs::write(&cluster, EXPECTED_MODELS_CLUSTER).unwrap();
+
+        let body = json!({
+            "token": issue_join_token(600).unwrap(),
+            "name": "worker",
+            "advertise_url": "http://10.0.0.99:8100",
+            "entry": {"os": "linux", "memory_gb": 16, "backend": {"ollama": {"gateway_url": "http://127.0.0.1:11434/v1"}}},
+        });
+        let (code, payload) = handle_join(&cluster, &body, |_| async { true }).await;
+        assert_eq!(code, 200, "{payload}");
+
+        let expected = payload["expected_models"]
+            .as_array()
+            .unwrap_or_else(|| panic!("join payload must carry expected_models: {payload}"));
+        // Pinned to the new node by explicit host, deduped despite two placements.
+        assert_eq!(
+            expected.iter().filter(|m| *m == &json!("llama3.2:latest")).count(),
+            1,
+            "pinned placement must appear exactly once: {expected:?}"
+        );
+        // Label/os-selected placement matching the freshly enrolled host entry.
+        assert!(
+            expected.contains(&json!("qwen2.5:7b")),
+            "select-matched placement must be expected: {expected:?}"
+        );
+        // Placement pinned to a different host is not this node's business.
+        assert!(
+            !expected.contains(&json!("mistral:7b")),
+            "other host's placement must not leak: {expected:?}"
+        );
+    }
+
+    const EXPECTED_MODELS_CLUSTER: &str = "\
+version: 2
+name: expected-models-unit
+hosts:
+  seed:
+    os: linux
+    memory_gb: 16
+    labels: {role: light}
+    backend:
+      ollama: {gateway_url: \"http://127.0.0.1:11434/v1\"}
+models:
+  pinned:
+    memory_gb: 4
+    placements:
+      - host: worker
+        backend: ollama
+        model_id: llama3.2:latest
+      - host: worker
+        backend: ollama
+        model_id: llama3.2:latest
+  byselect:
+    memory_gb: 8
+    placements:
+      - select: {os: linux}
+        backend: ollama
+        model_id: qwen2.5:7b
+  elsewhere:
+    memory_gb: 4
+    placements:
+      - host: seed
+        backend: ollama
+        model_id: mistral:7b
+routing:
+  tiers: {normal: [pinned, byselect, elsewhere]}
+  fallbacks: {}
+  policy: {default_tier: normal}
+";
 
     #[test]
     fn apply_node_backs_up_before_writing_the_node_entry() {
