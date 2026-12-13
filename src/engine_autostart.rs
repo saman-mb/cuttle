@@ -594,7 +594,15 @@ models:
     fn managed_paths_use_the_documented_locations() {
         let p = managed_path("omlx");
         let name = p.file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(name, "com.cuttle.engine.omlx.plist");
-        assert!(p.to_string_lossy().contains("LaunchAgents"));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(name, "com.cuttle.engine.omlx.plist");
+            assert!(p.to_string_lossy().contains("LaunchAgents"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(name, "cuttle-engine-omlx.service");
+            assert!(p.to_string_lossy().contains("systemd/user"));
+        }
     }
 }
