@@ -147,6 +147,19 @@ body.nav-collapsed .sidebar-toggle svg { transform: rotate(180deg); }
 
 main { padding: 22px 24px 40px; display: flex; flex-direction: column; gap: 20px; }
 
+/* ── stale-data banner ─────────────────────────────────────── */
+.stale-banner {
+  margin: 14px 24px 0;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--rose) 45%, var(--line));
+  border-left: 3px solid var(--rose);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--rose) 10%, transparent);
+  color: var(--rose);
+  font-family: var(--sans);
+  font-size: 13px;
+}
+
 /* ── buttons ────────────────────────────────────────────────── */
 .btn {
   font-family: var(--sans);

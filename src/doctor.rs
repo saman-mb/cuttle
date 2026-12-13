@@ -2,7 +2,7 @@ use serde_yaml_ng::Value as YamlValue;
 use std::fs;
 use std::time::Duration;
 
-use crate::schema::Site;
+use crate::schema::{MasterKeySource, ResolvedMasterKey, Site};
 
 #[derive(Debug, Clone)]
 pub struct DoctorRow {
@@ -34,6 +34,17 @@ async fn check_status(
     }
 }
 
+/// A gateway key still living in cluster.yaml is a migration notice, not a
+/// failure: an ok row naming the two better sources (issue #22).
+fn master_key_row(resolved: Option<&ResolvedMasterKey>) -> Option<DoctorRow> {
+    let resolved = resolved?;
+    (resolved.source == MasterKeySource::ClusterYaml).then(|| DoctorRow {
+        name: "master key source".into(),
+        ok: true,
+        detail: "gateway key still in cluster.yaml; prefer CUTTLE_MASTER_KEY env or ~/.cuttle/master.key (`cuttle key rotate`)".into(),
+    })
+}
+
 fn candidates(url: &str) -> Vec<String> {
     let mut out = vec![url.to_string()];
     let replaced = url.replace("host.docker.internal", "127.0.0.1");
@@ -54,13 +65,17 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
         .and_then(|g| g.get(YamlValue::from("port")))
         .and_then(|v| v.as_u64())
         .unwrap_or(4000);
-    let key = gateway
-        .and_then(|g| g.get(YamlValue::from("master_key")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("sk-local-gateway")
-        .to_string();
+    // Env → ~/.cuttle/master.key → legacy gateway.master_key (issue #22).
+    let resolved_key = crate::schema::resolve_master_key(Some(&site.path)).ok();
+    let key = resolved_key
+        .as_ref()
+        .map(|r| r.key.clone())
+        .unwrap_or_else(|| "sk-local-gateway".to_string());
 
     let mut rows = Vec::new();
+    if let Some(row) = master_key_row(resolved_key.as_ref()) {
+        rows.push(row);
+    }
     let mut ok = false;
     let mut detail = String::new();
     for url in candidates(&format!("http://127.0.0.1:{port}/v1/models")) {
@@ -692,6 +707,55 @@ fn engine_autostart_installed(backend: &str) -> bool {
             .join(".config/systemd/user")
             .join(format!("{needle}.service"));
         unit.exists()
+    }
+}
+
+#[cfg(test)]
+mod master_key_tests {
+    use super::*;
+    use crate::daemon::master_key_tests::{cluster_yaml, setup_env, write_key_file};
+    use crate::schema::{resolve_master_key, MasterKeySource};
+
+    fn site_with_key(dir: &std::path::Path, master_key: Option<&str>) -> Site {
+        let path = cluster_yaml(dir, master_key);
+        let raw: YamlValue =
+            serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        Site::from_value(path, raw).unwrap()
+    }
+
+    #[test]
+    fn yaml_sourced_key_emits_migration_row_naming_both_better_sources() {
+        let (_r, _g, dir) = setup_env();
+        let site = site_with_key(dir.path(), Some("sk-yaml"));
+        let resolved = resolve_master_key(Some(&site.path)).unwrap();
+        assert_eq!(resolved.source, MasterKeySource::ClusterYaml);
+        let row = master_key_row(Some(&resolved)).expect("yaml source must produce a row");
+        assert!(row.ok, "migration is not a failure");
+        assert!(
+            row.detail.contains("CUTTLE_MASTER_KEY") && row.detail.contains("~/.cuttle/master.key"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn file_sourced_key_produces_no_row() {
+        let (_r, _g, dir) = setup_env();
+        let site = site_with_key(dir.path(), Some("sk-yaml"));
+        write_key_file(dir.path(), "sk-file");
+        let resolved = resolve_master_key(Some(&site.path)).unwrap();
+        assert_eq!(resolved.source, MasterKeySource::File);
+        assert!(master_key_row(Some(&resolved)).is_none());
+    }
+
+    #[test]
+    fn env_sourced_key_produces_no_row() {
+        let (_r, _g, dir) = setup_env();
+        let site = site_with_key(dir.path(), Some("sk-yaml"));
+        write_key_file(dir.path(), "sk-file");
+        std::env::set_var("CUTTLE_MASTER_KEY", "sk-env");
+        let resolved = resolve_master_key(Some(&site.path)).unwrap();
+        assert_eq!(resolved.source, MasterKeySource::Env);
+        assert!(master_key_row(Some(&resolved)).is_none());
     }
 }
 

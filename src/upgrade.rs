@@ -10,7 +10,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tar::Archive;
@@ -215,6 +215,41 @@ pub fn extract_binary(tar_gz: &[u8]) -> Result<Vec<u8>> {
     bail!("release archive does not contain a `cuttle` binary")
 }
 
+/// Minimal download progress line (issue #86: `cuttle upgrade` was silent
+/// during the archive download). Renders only on a TTY — `None` off a TTY
+/// means the caller prints nothing, which is what the non-TTY branch tests.
+/// Bytes/total formatting reuses `model_get::format_bytes`, the same helper
+/// the `model get` progress line uses.
+fn progress_line(
+    label: &str,
+    downloaded: u64,
+    total: Option<u64>,
+    bytes_per_sec: f64,
+    is_tty: bool,
+) -> Option<String> {
+    if !is_tty {
+        return None;
+    }
+    let pct = match total {
+        Some(t) if t > 0 => (downloaded.saturating_mul(100) / t).min(100),
+        _ => 0,
+    };
+    let size = match total {
+        Some(t) => format!(
+            "{}/{}",
+            crate::model_get::format_bytes(downloaded),
+            crate::model_get::format_bytes(t)
+        ),
+        None => crate::model_get::format_bytes(downloaded),
+    };
+    let rate = if bytes_per_sec > 0.0 {
+        format!(" ({}/s)", crate::model_get::format_bytes(bytes_per_sec as u64))
+    } else {
+        String::new()
+    };
+    Some(format!("[{pct:>3}%] {label} {size}{rate}"))
+}
+
 async fn download(url: &str) -> Result<Vec<u8>> {
     let resp = client()?
         .get(url)
@@ -225,10 +260,35 @@ async fn download(url: &str) -> Result<Vec<u8>> {
     if !status.is_success() {
         bail!("download failed (HTTP {}) for {url}", status.as_u16());
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .with_context(|| format!("reading {url}"))
+    let total = resp.content_length();
+    let is_tty = std::io::stdout().is_terminal();
+    let label = url.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(url);
+    let mut stream = resp;
+    let mut bytes: Vec<u8> = Vec::with_capacity(total.unwrap_or(0) as usize);
+    let started = std::time::Instant::now();
+    let mut last_render = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    while let Some(chunk) = stream.chunk().await.with_context(|| format!("reading {url}"))? {
+        bytes.extend_from_slice(&chunk);
+        if is_tty && last_render.elapsed() >= std::time::Duration::from_millis(100) {
+            let rate =
+                bytes.len() as f64 / started.elapsed().as_secs_f64().max(0.001);
+            if let Some(line) = progress_line(label, bytes.len() as u64, total, rate, true) {
+                print!("\r{line:<78}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            last_render = std::time::Instant::now();
+        }
+    }
+    if is_tty {
+        let rate = bytes.len() as f64 / started.elapsed().as_secs_f64().max(0.001);
+        if let Some(line) = progress_line(label, bytes.len() as u64, total, rate, true) {
+            print!("\r{line:<78}");
+        }
+        println!();
+    }
+    Ok(bytes)
 }
 
 /// Run `<binary> --version` and require the expected version in its output.
@@ -448,4 +508,31 @@ pub async fn run(
         to: latest,
         backup,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_progress_renders_nothing_off_tty() {
+        assert_eq!(progress_line("cuttle-v9.9.9-x.tar.gz", 1024, Some(4096), 512.0, false), None);
+    }
+
+    #[test]
+    fn upgrade_progress_tty_line_shows_bytes_total_and_rate() {
+        let line = progress_line("cuttle-v9.9.9-x.tar.gz", 2048, Some(4096), 1024.0, true).unwrap();
+        assert!(line.contains("50%"), "{line}");
+        assert!(line.contains("2.0 KiB"), "{line}");
+        assert!(line.contains("4.0 KiB"), "{line}");
+        assert!(line.contains("1.0 KiB/s"), "{line}");
+    }
+
+    #[test]
+    fn upgrade_progress_tty_line_without_content_length_shows_bytes_only() {
+        let line = progress_line("SHA256SUMS", 512, None, 0.0, true).unwrap();
+        assert!(line.contains("512 B"), "{line}");
+        assert!(!line.contains('/'), "{line}");
+        assert!(!line.contains("/s)"), "{line}");
+    }
 }

@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::stdout;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 use crate::daemon::{cluster_ports, load_env_file, resolve_cluster_path};
@@ -48,6 +48,10 @@ use crate::tui::theme::{
 
 const RAIL_MIN_WIDTH: u16 = 100;
 const DOUBLE_CLICK_MS: u64 = 400;
+/// Cadence of the controller `/state` poll. Also the staleness baseline for
+/// the header data-age line: a view whose last successful poll is older than
+/// 2x this is marked stale.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -224,6 +228,14 @@ pub struct CuttleApp {
     pub last_bench: HashMap<String, BenchResult>,
     pub pulse_phase: f32,
     pub booted: bool,
+    /// Epoch seconds of the last successful `/state` poll; None until one lands.
+    pub last_poll_ok_epoch: Option<f64>,
+    /// The `ts` field of the last successful snapshot — the controller's own
+    /// stamp for the payload this view renders.
+    pub last_snapshot_ts: Option<f64>,
+    /// Error from the most recent failed poll; None while polls succeed. While
+    /// set, the header shows "reconnecting" instead of a data age.
+    pub poll_error: Option<String>,
 
     pub ribbon: ChromatophoreRibbon,
     pub effects: EffectsEngine,
@@ -271,6 +283,9 @@ impl CuttleApp {
             last_bench: HashMap::new(),
             pulse_phase: 0.0,
             booted: false,
+            last_poll_ok_epoch: None,
+            last_snapshot_ts: None,
+            poll_error: None,
             ribbon: ChromatophoreRibbon::new(reduced_motion),
             effects: EffectsEngine::new(reduced_motion),
             modal: None,
@@ -453,6 +468,21 @@ impl CuttleApp {
     }
 
     pub fn apply_poll(&mut self, ctl: Value, health: Value, decisions: Vec<DecisionEntry>) {
+        // A failed poll must not replace the last good view with an empty one;
+        // keep the numbers on screen and surface "reconnecting" in the header.
+        if let Some(err) = ctl.get("error").and_then(|v| v.as_str()) {
+            if self.poll_error.is_none() {
+                self.push_event(format!("controller unreachable — reconnecting ({err})"));
+            }
+            self.poll_error = Some(err.to_string());
+            return;
+        }
+        self.poll_error = None;
+        self.last_poll_ok_epoch = Some(now_epoch_secs());
+        if let Some(ts) = ctl.get("ts").and_then(|v| v.as_f64()) {
+            self.last_snapshot_ts = Some(ts);
+        }
+
         let mut new_view = summarize(&ctl, &health);
         if self.last_telemetry.as_object().is_some_and(|o| !o.is_empty()) {
             apply_telemetry(&mut new_view, &self.last_telemetry);
@@ -1412,6 +1442,8 @@ impl CuttleApp {
             ));
         }
 
+        right_spans.extend(self.poll_status_spans());
+
         let sum = &self.view.summary;
         let dec_color = color_or_reset(state_token(&sum.decisioning), d);
         right_spans.push(Span::styled(
@@ -1443,6 +1475,39 @@ impl CuttleApp {
                 .style(Style::default().bg(color_or_reset(Token::Abyss, d))),
             cols[1],
         );
+    }
+
+    /// Header spans describing how fresh the rendered snapshot is: the data
+    /// age from the snapshot's own `ts`, a `(stale)` marker once the last
+    /// successful poll is older than 2x the poll interval, or "reconnecting"
+    /// while the latest poll is failing.
+    fn poll_status_spans(&self) -> Vec<Span<'_>> {
+        let d = self.depth;
+        if self.poll_error.is_some() {
+            return vec![Span::styled(
+                "⟳ reconnecting · ".to_string(),
+                Style::default()
+                    .fg(color_or_reset(Token::Magma, d))
+                    .add_modifier(Modifier::BOLD),
+            )];
+        }
+        let Some(ts) = self.last_snapshot_ts else {
+            return Vec::new();
+        };
+        let now = now_epoch_secs();
+        let age = snapshot_age_secs(ts, now);
+        let stale = poll_stale(self.last_poll_ok_epoch, now, POLL_INTERVAL.as_secs_f64());
+        vec![Span::styled(
+            format!(
+                "{}{} · ",
+                snapshot_age_label(age),
+                if stale { " (stale)" } else { "" }
+            ),
+            Style::default().fg(color_or_reset(
+                if stale { Token::Gold } else { Token::Muted },
+                d,
+            )),
+        )]
     }
 
     fn memory_bar(&self, b: &BackendRow) -> String {
@@ -3244,6 +3309,43 @@ async fn fetch_state(
     (ctl, health)
 }
 
+/// Current wall-clock time in epoch seconds, for snapshot-age math.
+fn now_epoch_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Age in seconds of a snapshot stamped at `snapshot_ts` epoch seconds.
+fn snapshot_age_secs(snapshot_ts: f64, now_epoch: f64) -> f64 {
+    (now_epoch - snapshot_ts).max(0.0)
+}
+
+/// Header label for a snapshot age, e.g. `as of 3s` or `as of 1m30s`.
+fn snapshot_age_label(age_secs: f64) -> String {
+    let secs = age_secs as u64;
+    if secs < 60 {
+        format!("as of {secs}s")
+    } else {
+        format!("as of {}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// True when the last successful poll is missing or older than 2x the poll
+/// interval — the view is showing numbers the controller has not confirmed
+/// for at least one full poll cycle.
+fn poll_stale(
+    last_poll_ok_epoch: Option<f64>,
+    now_epoch: f64,
+    poll_interval_secs: f64,
+) -> bool {
+    match last_poll_ok_epoch {
+        None => true,
+        Some(t) => now_epoch - t > 2.0 * poll_interval_secs,
+    }
+}
+
 /// Base URL for a coordinator service. A TUI running on a worker node points at
 /// the coordinator's address; everything else stays on loopback.
 fn api_base(host: &str, port: u16) -> String {
@@ -4501,7 +4603,7 @@ pub async fn run_top_with_options(
     });
 
     let mut events = EventStream::new();
-    let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
     let poll_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(250));
     let telemetry_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -4998,5 +5100,111 @@ mod console_tests {
             parse_coordinator_endpoint("host"),
             ("host".to_string(), None)
         );
+    }
+}
+
+#[cfg(test)]
+mod poll_age_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn render_text(app: &mut CuttleApp, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| app.render(f, Duration::from_millis(16))).unwrap();
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn sample_backend_ctl(ts: f64) -> Value {
+        json!({
+            "ts": ts,
+            "backends": {
+                "studio/omlx": {
+                    "host": "studio",
+                    "backend": "omlx",
+                    "models": [],
+                    "used_gb": 0.0,
+                    "max_gb": 256.0,
+                    "active_requests": 0,
+                    "error": null,
+                    "capabilities": {"load": true, "unload": true},
+                }
+            },
+            "models": {},
+        })
+    }
+
+    #[test]
+    fn fresh_snapshot_renders_age_line_without_degraded_marker() {
+        let mut app = CuttleApp::new("t", true);
+        let now = now_epoch_secs();
+        app.apply_poll(sample_backend_ctl(now), json!({}), vec![]);
+        assert!(app.poll_error.is_none());
+        assert!(!poll_stale(
+            app.last_poll_ok_epoch,
+            now_epoch_secs(),
+            POLL_INTERVAL.as_secs_f64()
+        ));
+        let text = render_text(&mut app, 120, 30);
+        assert!(text.contains("as of"));
+        assert!(!text.contains("(stale)"));
+        assert!(!text.contains("reconnecting"));
+    }
+
+    #[test]
+    fn stale_snapshot_renders_degraded_marker_and_age() {
+        let mut app = CuttleApp::new("t", true);
+        let now = now_epoch_secs();
+        app.apply_poll(sample_backend_ctl(now - 90.0), json!({}), vec![]);
+        // Backdate the last successful poll: polls stopped landing 90s ago.
+        app.last_poll_ok_epoch = Some(now - 90.0);
+        let text = render_text(&mut app, 120, 30);
+        assert!(text.contains("as of 1m30s"));
+        assert!(text.contains("(stale)"));
+    }
+
+    #[test]
+    fn failed_poll_keeps_last_good_view_and_shows_reconnecting() {
+        let mut app = CuttleApp::new("t", true);
+        app.apply_poll(
+            sample_backend_ctl(now_epoch_secs()),
+            json!({"decisioning": "up"}),
+            vec![],
+        );
+        let backends_before = app.view.backends.len();
+        assert_eq!(backends_before, 1);
+
+        app.apply_poll(
+            json!({"backends": {}, "models": {}, "error": "connection refused"}),
+            json!({}),
+            vec![],
+        );
+        assert_eq!(app.poll_error.as_deref(), Some("connection refused"));
+        // Last good numbers stay on screen instead of being blanked.
+        assert_eq!(app.view.backends.len(), 1);
+
+        let text = render_text(&mut app, 120, 30);
+        assert!(text.contains("reconnecting"));
+        assert!(!text.contains("(stale)"));
+    }
+
+    #[test]
+    fn age_helpers_format_seconds_and_minutes() {
+        assert_eq!(snapshot_age_label(snapshot_age_secs(97.0, 100.0)), "as of 3s");
+        assert_eq!(
+            snapshot_age_label(snapshot_age_secs(10.0, 100.0)),
+            "as of 1m30s"
+        );
+        assert_eq!(snapshot_age_secs(200.0, 100.0), 0.0);
+        assert!(poll_stale(None, 100.0, 2.0));
+        assert!(poll_stale(Some(95.0), 100.0, 2.0));
+        assert!(!poll_stale(Some(99.0), 100.0, 2.0));
     }
 }

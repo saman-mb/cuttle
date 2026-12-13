@@ -1,8 +1,4 @@
 use anyhow::{anyhow, Result};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use chrono::Local;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value as YamlValue;
 use std::collections::HashMap;
@@ -236,15 +232,9 @@ pub fn default_children(
     let rendered = resolve_rendered_dir(rendered_dir.as_ref(), cluster_dir);
     let litellm_config = rendered.join("litellm.yaml").to_string_lossy().into_owned();
 
-    let master_key = fs::read_to_string(&cluster)
-        .ok()
-        .and_then(|t| serde_yaml_ng::from_str::<YamlValue>(&t).ok())
-        .and_then(|v| {
-            v.get("gateway")?
-                .get("master_key")?
-                .as_str()
-                .map(ToString::to_string)
-        })
+    // Env → ~/.cuttle/master.key → legacy gateway.master_key (issue #22).
+    let master_key = crate::schema::resolve_master_key(Some(&cluster))
+        .map(|r| r.key)
         .unwrap_or_default();
 
     let extra_env = load_env_file(cluster_dir.join(".env"));
@@ -598,44 +588,16 @@ pub async fn shutdown_signal() {
     }
 }
 
+/// Resolve the gateway master key (env → `~/.cuttle/master.key` → legacy
+/// `gateway.master_key`). Only when nothing resolves does it generate a fresh
+/// key — written to `~/.cuttle/master.key` (0600), never into cluster.yaml.
+/// Signature kept stable for callers in cli.rs (issue #22).
 pub fn ensure_master_key(cluster_path: impl AsRef<Path>) -> Result<String> {
-    let path = cluster_path.as_ref();
-    let text = fs::read_to_string(path)?;
-    let mut data: YamlValue =
-        serde_yaml_ng::from_str(&text).unwrap_or_else(|_| YamlValue::Mapping(Default::default()));
-    let root = data
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow::anyhow!("cluster.yaml must be a mapping"))?;
-
-    let gw_val = root
-        .entry(YamlValue::from("gateway"))
-        .or_insert_with(|| YamlValue::Mapping(Default::default()));
-    let gw = gw_val
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow::anyhow!("gateway must be a mapping"))?;
-
-    if let Some(existing) = gw.get(YamlValue::from("master_key")).and_then(|v| v.as_str()) {
-        if !existing.is_empty() {
-            return Ok(existing.to_string());
-        }
+    if let Ok(resolved) = crate::schema::resolve_master_key(Some(cluster_path.as_ref())) {
+        return Ok(resolved.key);
     }
-
-    let mut bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let key = format!("sk-cuttle-{}", URL_SAFE_NO_PAD.encode(bytes));
-    gw.insert(
-        YamlValue::from("master_key"),
-        YamlValue::String(key.clone()),
-    );
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let backup_dir = parent.join("backups");
-    fs::create_dir_all(&backup_dir)?;
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cluster");
-    let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let backup = backup_dir.join(format!("{stem}.bak-{stamp}.yaml"));
-    fs::copy(path, backup)?;
-    fs::write(path, serde_yaml_ng::to_string(&data)?)?;
+    let key = crate::schema::generate_master_key();
+    crate::schema::write_master_key_file(&crate::schema::master_key_file_path(), &key)?;
     Ok(key)
 }
 
@@ -936,4 +898,127 @@ fn render_unit(cluster_path: impl AsRef<Path>) -> Result<String> {
 
 pub fn uninstall_service() -> Result<i32> {
     uninstall_service_with_ctl(true)
+}
+
+#[cfg(test)]
+pub(crate) mod master_key_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    /// Serialises the HOME / CUTTLE_MASTER_KEY manipulation shared by the
+    /// daemon and doctor master-key tests: cargo runs lib tests on parallel
+    /// threads and environment variables are process-wide.
+    pub(crate) static MASTER_KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores HOME and drops CUTTLE_MASTER_KEY when the test ends. Dropped
+    /// before the mutex guard in the returned tuple, so restoration happens
+    /// while the lock is still held.
+    pub(crate) struct EnvRestore(Option<std::ffi::OsString>);
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+            std::env::remove_var("CUTTLE_MASTER_KEY");
+        }
+    }
+
+    pub(crate) fn setup_env() -> (EnvRestore, std::sync::MutexGuard<'static, ()>, TempDir) {
+        let g = MASTER_KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let restore = EnvRestore(std::env::var_os("HOME"));
+        let dir = TempDir::new().unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::remove_var("CUTTLE_MASTER_KEY");
+        (restore, g, dir)
+    }
+
+    pub(crate) fn cluster_yaml(dir: &Path, master_key: Option<&str>) -> PathBuf {
+        let path = dir.join("cluster.yaml");
+        let key_line = match master_key {
+            Some(k) => format!("  master_key: {k}\n"),
+            None => String::new(),
+        };
+        fs::write(
+            &path,
+            format!("version: 2\ngateway:\n  port: 4000\n{key_line}hosts: {{}}\nmodels: {{}}\nrouting: {{}}\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    pub(crate) fn write_key_file(dir: &Path, key: &str) {
+        let kf = dir.join(".cuttle").join("master.key");
+        fs::create_dir_all(kf.parent().unwrap()).unwrap();
+        fs::write(&kf, key).unwrap();
+    }
+
+    fn litellm_master_key(children: &[Child]) -> Option<String> {
+        children
+            .iter()
+            .find(|c| c.name == "cuttle-litellm")
+            .and_then(|c| c.env.get("LITELLM_MASTER_KEY").cloned())
+    }
+
+    #[test]
+    fn env_key_wins_over_file_and_yaml_for_litellm() {
+        let (_r, _g, dir) = setup_env();
+        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
+        write_key_file(dir.path(), "sk-file");
+        std::env::set_var("CUTTLE_MASTER_KEY", "sk-env");
+        let children = default_children(&path, dir.path(), 4000, 4001, 4002);
+        assert_eq!(litellm_master_key(&children).as_deref(), Some("sk-env"));
+    }
+
+    #[test]
+    fn key_file_wins_over_yaml_for_litellm() {
+        let (_r, _g, dir) = setup_env();
+        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
+        write_key_file(dir.path(), "sk-file");
+        let children = default_children(&path, dir.path(), 4000, 4001, 4002);
+        assert_eq!(litellm_master_key(&children).as_deref(), Some("sk-file"));
+    }
+
+    #[test]
+    fn yaml_key_used_when_no_env_or_file() {
+        let (_r, _g, dir) = setup_env();
+        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
+        let children = default_children(&path, dir.path(), 4000, 4001, 4002);
+        assert_eq!(litellm_master_key(&children).as_deref(), Some("sk-yaml"));
+    }
+
+    #[test]
+    fn ensure_master_key_writes_file_not_yaml_when_nothing_resolves() {
+        let (_r, _g, dir) = setup_env();
+        let path = cluster_yaml(dir.path(), None);
+        let before = fs::read_to_string(&path).unwrap();
+        let key = ensure_master_key(&path).unwrap();
+        assert!(key.starts_with("sk-cuttle-"));
+        let kf = dir.path().join(".cuttle").join("master.key");
+        assert_eq!(fs::read_to_string(&kf).unwrap(), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&kf).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "master.key must be owner-only");
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "cluster.yaml must not be rewritten"
+        );
+        assert_eq!(ensure_master_key(&path).unwrap(), key, "second call is idempotent");
+    }
+
+    #[test]
+    fn ensure_master_key_reuses_resolved_key_without_writing() {
+        let (_r, _g, dir) = setup_env();
+        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
+        let before = fs::read_to_string(&path).unwrap();
+        assert_eq!(ensure_master_key(&path).unwrap(), "sk-yaml");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(!dir.path().join(".cuttle").join("master.key").exists());
+    }
 }

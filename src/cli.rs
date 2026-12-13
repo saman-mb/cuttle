@@ -364,6 +364,9 @@ pub enum ModelCmd {
         name: String,
         #[arg(long)]
         wait_ms: Option<u64>,
+        /// Print the raw controller JSON payload instead of the human summary
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -372,6 +375,9 @@ pub enum ModelCmd {
         name: String,
         #[arg(long)]
         force: bool,
+        /// Print the raw controller JSON payload instead of the human summary
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -832,14 +838,23 @@ async fn dispatch(cmd: Commands) -> i32 {
             ModelCmd::Load {
                 name,
                 wait_ms,
+                json,
                 cluster,
-            } => cmd_model_op(Op::Ensure, &name, wait_ms, cluster).await,
+            } => cmd_model_op(Op::Ensure, &name, wait_ms, json, cluster).await,
             ModelCmd::Unload {
                 name,
                 force,
+                json,
                 cluster,
             } => {
-                cmd_model_op(if force { Op::ForceUnload } else { Op::Unload }, &name, None, cluster).await
+                cmd_model_op(
+                    if force { Op::ForceUnload } else { Op::Unload },
+                    &name,
+                    None,
+                    json,
+                    cluster,
+                )
+                .await
             }
             ModelCmd::List { json, cluster } => cmd_model_list(json, cluster).await,
             ModelCmd::Add {
@@ -2284,10 +2299,141 @@ async fn router_inflight_query(router_port: u16) -> Option<String> {
     )
 }
 
+/// Raw controller passthrough for `--json` output (issue #86: `--json` must
+/// keep the pre-summary behaviour byte-for-byte). `None` only for an empty
+/// body, matching the old "print nothing" case.
+fn raw_controller_body(body: &str) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(v) => serde_json::to_string_pretty(&v).ok(),
+        Err(_) => Some(body.to_string()),
+    }
+}
+
+/// `on <host> (<backend>)` suffix for a placement, from whichever fields the
+/// controller payload happens to carry.
+fn placement_suffix(payload: &Value) -> String {
+    let host = payload.get("host").and_then(Value::as_str);
+    let backend = payload.get("backend").and_then(Value::as_str);
+    match (host, backend) {
+        (Some(h), Some(b)) => format!(" on {h} ({b})"),
+        (Some(h), None) => format!(" on {h}"),
+        (None, Some(b)) => format!(" ({b})"),
+        (None, None) => String::new(),
+    }
+}
+
+fn payload_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload.get(key).and_then(Value::as_str)
+}
+
+/// Human summary of the controller `/ensure` and `/unload` payloads
+/// (issue #86: `model load`/`unload` printed raw JSON). A 202 `loading`
+/// answer names the loading state, the wait budget (Retry-After header when
+/// the controller sends one, else the `--wait-ms` the CLI asked for), and
+/// points at `cuttle status` instead of dumping the body.
+fn render_model_op_human(
+    op: Op,
+    http_status: u16,
+    payload: &Value,
+    wait_ms: Option<u64>,
+    retry_after_ms: Option<u64>,
+) -> String {
+    let name = payload_str(payload, "model").unwrap_or("model");
+    let state = payload_str(payload, "status");
+    let error = payload_str(payload, "error");
+    let mut lines: Vec<String> = Vec::new();
+    match op {
+        Op::Ensure => {
+            let where_ = placement_suffix(payload);
+            // 202 arrives with status "loading"; treat a missing status plus
+            // HTTP 202 the same way.
+            let loading = state == Some("loading") || (state.is_none() && http_status == 202);
+            match state {
+                Some("loaded") => {
+                    lines.push(format!("loaded {name}{where_}"));
+                    if let Some(pid) = payload.get("pid").and_then(Value::as_u64) {
+                        lines.push(format!("  pid {pid}"));
+                    }
+                    if payload.get("evicted").and_then(Value::as_bool) == Some(true) {
+                        lines.push("  evicted an idle model to free memory".to_string());
+                    }
+                    if payload.get("solo").and_then(Value::as_bool) == Some(true) {
+                        lines.push("  running solo: over 60% of the host memory budget".to_string());
+                    }
+                }
+                Some("cloud_or_unmanaged") => lines.push(format!(
+                    "{name} is cloud-managed or has no local placement — nothing to load"
+                )),
+                Some("failed") => lines.push(format!(
+                    "failed to load {name}{where_}: {}",
+                    error.unwrap_or("engine failed during startup")
+                )),
+                Some("busy") => lines.push(format!(
+                    "busy: {name}{where_} — {}",
+                    error.unwrap_or("live requests are in flight")
+                )),
+                _ if loading => {
+                    match retry_after_ms.or(wait_ms) {
+                        Some(ms) => lines.push(format!(
+                            "still loading {name}{where_} — the controller accepted the request but did not finish loading within the {ms} ms wait budget; check again with `cuttle status`"
+                        )),
+                        None => lines.push(format!(
+                            "still loading {name}{where_} — the controller accepted the request and is loading in the background; check again with `cuttle status`"
+                        )),
+                    }
+                }
+                _ => match error {
+                    Some(e) => lines.push(format!("cannot load {name}{where_}: {e}")),
+                    None => lines.push(format!(
+                        "load of {name}{where_} returned HTTP {http_status}"
+                    )),
+                },
+            }
+        }
+        Op::Unload | Op::ForceUnload => {
+            if state == Some("busy") || http_status == 409 {
+                lines.push(format!(
+                    "busy: cannot unload {name} — {}",
+                    error.unwrap_or("live requests are in flight")
+                ));
+                lines.push("  retry with --force to drop live requests".to_string());
+            } else if state == Some("unloaded") {
+                lines.push(format!("unloaded {name}"));
+                for p in payload.get("placements").and_then(Value::as_array).into_iter().flatten() {
+                    let host = payload_str(p, "host").unwrap_or("?");
+                    let backend = payload_str(p, "backend").unwrap_or("?");
+                    lines.push(format!("  {host} ({backend})"));
+                }
+                for s in payload.get("skipped").and_then(Value::as_array).into_iter().flatten() {
+                    let host = payload_str(s, "host").unwrap_or("?");
+                    let backend = payload_str(s, "backend").unwrap_or("?");
+                    let reason = payload_str(s, "reason").unwrap_or("not unloaded");
+                    lines.push(format!("  skipped {host} ({backend}): {reason}"));
+                }
+                for e in payload.get("errors").and_then(Value::as_array).into_iter().flatten() {
+                    let host = payload_str(e, "host").unwrap_or("?");
+                    let backend = payload_str(e, "backend").unwrap_or("?");
+                    let err = payload_str(e, "error").unwrap_or("unknown error");
+                    lines.push(format!("  error on {host} ({backend}): {err}"));
+                }
+            } else if let Some(e) = error {
+                lines.push(format!("cannot unload {name}: {e}"));
+            } else {
+                lines.push(format!("unload of {name} returned HTTP {http_status}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 async fn cmd_model_op(
     op: Op,
     name: &str,
     wait_ms: Option<u64>,
+    json: bool,
     explicit: Option<PathBuf>,
 ) -> i32 {
     let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
@@ -2327,11 +2473,23 @@ async fn cmd_model_op(
     match client.post(&url).timeout(Duration::from_secs(180)).send().await {
         Ok(resp) => {
             let status = resp.status();
+            // Retry-After is delta-seconds per HTTP; the CLI reports budgets in ms.
+            let retry_after_ms = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| secs.saturating_mul(1000));
             let body = resp.text().await.unwrap_or_default();
-            if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                    println!("{pretty}");
+            if json {
+                if let Some(out) = raw_controller_body(&body) {
+                    println!("{out}");
                 }
+            } else if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                println!(
+                    "{}",
+                    render_model_op_human(op, status.as_u16(), &v, wait_ms, retry_after_ms)
+                );
             } else if !body.is_empty() {
                 println!("{body}");
             }
@@ -4260,6 +4418,46 @@ async fn cmd_model_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_load_summary_is_human_not_raw_json() {
+        let payload = json!({
+            "model": "qwen3:14b", "backend": "omlx", "host": "studio", "status": "loaded"
+        });
+        let out = render_model_op_human(Op::Ensure, 200, &payload, None, None);
+        assert!(out.contains("qwen3:14b"));
+        assert!(out.contains("studio"));
+        assert!(out.contains("loaded"));
+        assert!(!out.contains("{\""), "human summary leaked raw JSON: {out}");
+    }
+
+    #[test]
+    fn model_op_json_output_is_the_raw_controller_payload() {
+        let body = r#"{"model":"qwen3:14b","backend":"omlx","host":"studio","status":"loaded","pid":421}"#;
+        let out = raw_controller_body(body).expect("json passthrough");
+        let expected = serde_json::to_string_pretty(&json!({
+            "model": "qwen3:14b", "backend": "omlx", "host": "studio",
+            "status": "loaded", "pid": 421
+        }))
+        .unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn ensure_202_message_names_loading_and_wait_budget() {
+        let payload = json!({
+            "model": "qwen3:14b", "backend": "omlx", "host": "studio", "status": "loading"
+        });
+        let out = render_model_op_human(Op::Ensure, 202, &payload, Some(30_000), None);
+        assert!(out.contains("loading"));
+        assert!(out.contains("30000"));
+        assert!(out.contains("cuttle status"));
+        assert!(!out.contains("{\""));
+        // Retry-After from the controller wins over the CLI wait budget.
+        let out2 = render_model_op_human(Op::Ensure, 202, &payload, Some(30_000), Some(5_000));
+        assert!(out2.contains("5000"));
+        assert!(out2.contains("loading"));
+    }
 
     #[test]
     fn key_rotate_parses_without_extra_flags() {

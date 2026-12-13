@@ -144,7 +144,20 @@ fn ensure_master_key_generates_and_keeps_existing() {
     let key = ensure_master_key(&path).unwrap();
     assert!(key.starts_with("sk-cuttle-"));
     assert_eq!(ensure_master_key(&path).unwrap(), key);
-    assert!(dir.path().join("backups").exists());
+    // Issue #22: the generated key lives in ~/.cuttle/master.key (0600),
+    // never written into cluster.yaml and no yaml backup snapshot is made.
+    let key_file = crate::proc::home_dir().join(".cuttle").join("master.key");
+    let text = std::fs::read_to_string(&key_file).unwrap();
+    assert_eq!(text.trim(), key);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let yaml_text = std::fs::read_to_string(&path).unwrap();
+    assert!(!yaml_text.contains("master_key"), "cluster.yaml must not gain a key");
+    assert!(!dir.path().join("backups").exists());
 }
 
 #[test]

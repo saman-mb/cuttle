@@ -17,6 +17,7 @@ const state = {
   configLoaded: false,
   settingsCfg: null,
   available: [],
+  lastGoodFetch: 0,     // client epoch ms of the last successful /api/state
 };
 
 // ── helpers ───────────────────────────────────────────────────
@@ -115,6 +116,26 @@ function toast(text, kind = "ok") {
   }, 4200);
 }
 
+// ── stale-data banner ────────────────────────────────────────
+// Shown when /api/state fails or the controller feed is unreachable; the
+// numbers on screen are then the last good ones, so say how old they are.
+
+function humanAge(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+function showStaleBanner(text) {
+  const el = $("#stale-banner");
+  el.textContent = text;
+  el.classList.remove("hidden");
+}
+
+function hideStaleBanner() {
+  $("#stale-banner").classList.add("hidden");
+}
+
 // ── data ──────────────────────────────────────────────────────
 
 async function fetchState() {
@@ -124,11 +145,20 @@ async function fetchState() {
     const data = await resp.json();
     state.data = data;
     state.idx = buildIndex(data);
+    state.lastGoodFetch = Date.now();
 
     const resident = Object.values(state.idx.machines).reduce((s, m) => s + m.resident, 0);
     if (data.controller !== "unreachable") {
+      hideStaleBanner();
       state.history.push({ t: Date.now(), v: resident });
       if (state.history.length > 200) state.history.shift();
+    } else {
+      const lu = data.lastUpdated || {};
+      showStaleBanner(
+        lu.ts
+          ? `Controller state fetch failed — controller unreachable. Fleet numbers are from ${lu.age} ago.`
+          : "Controller state fetch failed — controller unreachable. No successful fleet update since the dashboard started."
+      );
     }
     renderChart();
 
@@ -141,7 +171,12 @@ async function fetchState() {
       renderState(data);
     }
   } catch (err) {
+    // The page keeps the last good numbers; name the failure and its age.
     console.error("state fetch failed:", err);
+    const age = state.lastGoodFetch ? humanAge(Date.now() - state.lastGoodFetch) : null;
+    showStaleBanner(
+      `Dashboard data fetch failed (${err.message || err}) — showing last good data${age ? ` from ${age} ago` : ""}. Retrying…`
+    );
   }
 }
 

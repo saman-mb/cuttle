@@ -45,6 +45,9 @@ pub struct DashboardService {
     pub site_path: Option<PathBuf>,
     client: reqwest::Client,
     cache: RwLock<SiteCache>,
+    /// Epoch seconds of the last successful controller `/state` fetch, so the
+    /// page payload can report how stale the fleet numbers are.
+    last_state_ok: RwLock<Option<f64>>,
 }
 
 impl DashboardService {
@@ -70,6 +73,7 @@ impl DashboardService {
                 hosts: json!({}),
                 gateway_key: "sk-local-gateway".to_string(),
             }),
+            last_state_ok: RwLock::new(None),
         }
     }
 
@@ -127,10 +131,17 @@ impl DashboardService {
         {
             if resp.status().is_success() {
                 if let Ok(ctrl) = resp.json::<Value>().await {
+                    *self.last_state_ok.write().await = Some(ts);
                     if let Some(obj) = state.as_object_mut() {
                         obj.insert(
                             "hosts".into(),
                             ctrl.get("backends").cloned().unwrap_or_else(|| json!({})),
+                        );
+                        obj.insert(
+                            // Pass-through for wave 4: per-host `health` and
+                            // `down_since` ride on the controller's nodes map.
+                            "nodes".into(),
+                            ctrl.get("nodes").cloned().unwrap_or_else(|| json!({})),
                         );
                         obj.insert(
                             "idle_minutes".into(),
@@ -182,6 +193,14 @@ impl DashboardService {
                 }
             }
         }
+
+        // Honest freshness: when the controller data was last successfully
+        // fetched, and how old that is right now.
+        let last_ok = *self.last_state_ok.read().await;
+        state["lastUpdated"] = match last_ok {
+            Some(t) => json!({ "ts": t, "age": human_age_secs(ts - t) }),
+            None => json!({ "ts": Value::Null, "age": Value::Null }),
+        };
 
         state
     }
@@ -694,6 +713,16 @@ async fn handle_index() -> impl IntoResponse {
     }
 }
 
+/// Human age string for a duration in seconds, e.g. `7s` or `1m30s`.
+fn human_age_secs(secs: f64) -> String {
+    let secs = secs.max(0.0) as u64;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
 fn mime_for(path: &str) -> &'static str {
     if path.ends_with(".css") {
         "text/css; charset=utf-8"
@@ -903,4 +932,32 @@ pub async fn run_dashboard_with_hook<F: FnOnce()>(
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_age_formats_seconds_and_minutes() {
+        assert_eq!(human_age_secs(7.0), "7s");
+        assert_eq!(human_age_secs(59.4), "59s");
+        assert_eq!(human_age_secs(90.0), "1m30s");
+        assert_eq!(human_age_secs(-3.0), "0s");
+    }
+
+    #[tokio::test]
+    async fn state_payload_marks_unreachable_controller_with_null_last_updated() {
+        // Port 1 refuses connections, so every upstream fetch fails fast.
+        let dash = DashboardService::new(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            None,
+        );
+        let state = dash.get_state().await;
+        assert_eq!(state["controller"], json!("unreachable"));
+        assert!(state["lastUpdated"]["ts"].is_null());
+        assert!(state["lastUpdated"]["age"].is_null());
+    }
 }

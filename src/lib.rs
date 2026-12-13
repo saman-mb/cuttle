@@ -3,6 +3,7 @@ pub mod apply;
 pub mod assets;
 pub mod cache_guard;
 pub mod cli;
+pub mod cloud_budget;
 pub mod cluster_edit;
 pub mod controller;
 pub mod daemon;
