@@ -1030,6 +1030,7 @@ impl RouterService {
         cfg: &RouterConfig,
         model: &str,
         dry_run: bool,
+        preferred_host: Option<&str>,
     ) -> (bool, String, Option<String>) {
         let in_tiers = cfg
             .tiers
@@ -1065,6 +1066,9 @@ impl RouterService {
         }
         if let Some(inflight) = inflight.as_deref() {
             req = req.query(&[("inflight", inflight)]);
+        }
+        if let Some(pref) = preferred_host.filter(|h| !h.is_empty()) {
+            req = req.query(&[("preferred_host", pref)]);
         }
         let resp = req
             .timeout(Duration::from_secs_f64(timeout_s))
@@ -1316,13 +1320,33 @@ impl RouterService {
         let cfg = self.config.read().await.clone();
         let mut skipped = Vec::new();
         for model in tier_candidates(&cfg, tier, need_tokens) {
-            let (ok, reason, host) = self.preflight(&cfg, &model, dry_run).await;
+            let (ok, reason, host) = self.preflight(&cfg, &model, dry_run, None).await;
             if ok {
                 return (Some((model, host)), skipped);
             }
             skipped.push((model, reason));
         }
         (None, skipped)
+    }
+
+    pub async fn pick_model_fit_with_host_for_session(
+        &self,
+        tier: &str,
+        need_tokens: u64,
+        session_key: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let cfg = self.config.read().await.clone();
+        for model in tier_candidates(&cfg, tier, need_tokens) {
+            let pref = session_key.and_then(|k| self.preferred_host(k, &model));
+            let (ok, _reason, host) = self.preflight(&cfg, &model, false, pref.as_deref()).await;
+            if ok {
+                if let (Some(k), Some(h)) = (session_key, host.as_deref()) {
+                    self.remember_host(k, &model, h);
+                }
+                return Some((model, host));
+            }
+        }
+        None
     }
 
     /// Models whose declared window can hold `need_tokens`, in tier order.
@@ -2459,6 +2483,29 @@ fn rewrite_sse_line(line: &[u8], requested_model: &str) -> Vec<u8> {
     }
 }
 
+fn inject_cuttle_metadata(
+    body: &mut Value,
+    upstream_path: &str,
+    host: &str,
+    backend: Option<&str>,
+) {
+    if upstream_path == "/v1/messages" || host.is_empty() {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let meta = obj
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(meta_obj) = meta.as_object_mut() {
+        meta_obj.insert("cuttle_host".into(), json!(host));
+        if let Some(b) = backend.filter(|b| !b.is_empty()) {
+            meta_obj.insert("cuttle_backend".into(), json!(b));
+        }
+    }
+}
+
 async fn forward_upstream(
     upstream_path: &str,
     req_headers: &HeaderMap,
@@ -2925,6 +2972,12 @@ async fn handle_model_request(
         if let Some(b) = actual_backend.as_deref().filter(|b| !b.is_empty()) {
             resp_headers.push(("x-cuttle-backend", b));
         }
+        inject_cuttle_metadata(
+            &mut body,
+            upstream_path,
+            &node,
+            actual_backend.as_deref(),
+        );
         let extra = (!resp_headers.is_empty()).then_some(resp_headers.as_slice());
         return forward_upstream(
             upstream_path,
@@ -2972,7 +3025,12 @@ async fn handle_model_request(
             .await
     };
     let tier = hit.tier;
-    let Some((resolved, host)) = st.router.pick_model_fit_with_host(&tier, need_tokens).await else {
+    let aff_key = affinity_session_key(&headers, body_msgs);
+    let Some((resolved, host)) = st
+        .router
+        .pick_model_fit_with_host_for_session(&tier, need_tokens, aff_key.as_deref())
+        .await
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -3017,6 +3075,7 @@ async fn handle_model_request(
     if !node.is_empty() {
         resp_headers.push(("x-cuttle-host", node.as_str()));
     }
+    inject_cuttle_metadata(&mut body, upstream_path, &node, None);
     forward_upstream(
         upstream_path,
         &headers,
@@ -4479,5 +4538,66 @@ mod issue23_reason_tests {
             Some("busy: solo model requires all memory; other models have active requests"),
             "the refusal must carry a reason beside the controller error: {parsed}"
         );
+    }
+
+    #[tokio::test]
+    async fn host_affinity_remembers_and_forwards_preferred_host_to_ensure() {
+        let seen_pref = Arc::new(Mutex::new(None::<String>));
+        let seen_pref_srv = Arc::clone(&seen_pref);
+        let app = AxumRouter::new().route(
+            "/ensure",
+            post(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                let seen = Arc::clone(&seen_pref_srv);
+                async move {
+                    *seen.lock().unwrap() = q.get("preferred_host").cloned();
+                    Json(json!({"host": "studio", "backend": "omlx", "status": "loaded"}))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg_value = json!({
+            "controller_url": format!("http://{addr}"),
+            "busy_retry_ms": 1500,
+            "tiers": {"normal": ["mid"]},
+            "wait_ms": {"default": 1500}
+        });
+        let router = RouterService::new(cfg_value.clone(), "http://127.0.0.1:4001", 4000);
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        router.remember_host("sess-1", "mid", "studio");
+        let pref = router.preferred_host("sess-1", "mid");
+        assert_eq!(pref.as_deref(), Some("studio"));
+
+        let outcome = router
+            .guard_explicit(&cfg, "mid", pref.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(outcome.host.as_deref(), Some("studio"));
+        assert_eq!(outcome.backend.as_deref(), Some("omlx"));
+        assert_eq!(seen_pref.lock().unwrap().as_deref(), Some("studio"));
+    }
+
+    #[test]
+    fn inject_cuttle_metadata_merges_on_openai_and_skips_anthropic_messages() {
+        let mut openai = json!({
+            "model": "qwen4-35b",
+            "metadata": {"trace_id": "abc"}
+        });
+        inject_cuttle_metadata(&mut openai, "/v1/chat/completions", "studio", Some("omlx"));
+        assert_eq!(openai["metadata"]["trace_id"], "abc");
+        assert_eq!(openai["metadata"]["cuttle_host"], "studio");
+        assert_eq!(openai["metadata"]["cuttle_backend"], "omlx");
+
+        let mut anthropic = json!({
+            "model": "qwen4-35b",
+            "metadata": {"user_id": "u1"}
+        });
+        inject_cuttle_metadata(&mut anthropic, "/v1/messages", "studio", Some("omlx"));
+        assert!(anthropic["metadata"].get("cuttle_host").is_none());
     }
 }

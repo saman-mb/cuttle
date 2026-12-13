@@ -434,6 +434,7 @@ fn served_context_from(entry: &serde_json::Value) -> Option<u64> {
         .filter_map(|k| entry.get(*k).and_then(|v| v.as_u64()))
         .next()
         .or_else(|| entry.get("settings").and_then(served_context_from))
+        .or_else(|| entry.get("model_context_length").and_then(|v| v.as_u64()))
 }
 
 /// llama-server's argument parser takes the *last* `-c`/`--ctx-size` on the
@@ -603,7 +604,13 @@ fn observed_for(snapshot: &ServedSnapshot, model_id: &str) -> (bool, Option<u64>
             .iter()
             .find(|m| entry_matches_model(m, model_id))
         {
-            Some(entry) => (true, observed_context(entry)),
+            Some(entry) => {
+                if entry.get("loaded").and_then(|v| v.as_bool()) == Some(false) {
+                    (false, None)
+                } else {
+                    (true, observed_context(entry))
+                }
+            }
             None => (false, None),
         },
     }
@@ -1047,6 +1054,34 @@ mod context_tests {
         });
         assert_eq!(observed_context(&props_entry), Some(32768));
         assert_eq!(observed_context(&serde_json::json!({"id": "m"})), None);
+    }
+
+    #[test]
+    fn unloaded_omlx_entry_is_reported_not_loaded_not_fail() {
+        let snap = ServedSnapshot::Models(vec![serde_json::json!({
+            "id": "Qwen4-35B-A3B-oQ4e-mtp",
+            "loaded": false,
+            "model_context_length": 1048576,
+            "settings": {"max_context_window": null}
+        })]);
+        assert_eq!(observed_for(&snap, "Qwen4-35B-A3B-oQ4e-mtp"), (false, None));
+    }
+
+    #[test]
+    fn omlx_settings_override_wins_over_model_context_length_and_falls_back_when_null() {
+        let with_override = serde_json::json!({
+            "id": "m",
+            "model_context_length": 1048576,
+            "settings": {"max_context_window": 32768}
+        });
+        assert_eq!(observed_context(&with_override), Some(32768));
+
+        let with_null = serde_json::json!({
+            "id": "m",
+            "model_context_length": 1048576,
+            "settings": {"max_context_window": null}
+        });
+        assert_eq!(observed_context(&with_null), Some(1048576));
     }
 
     #[test]
