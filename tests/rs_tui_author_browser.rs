@@ -1490,7 +1490,13 @@ fn browser_refusal_banner_wraps_cleanly_without_clipping_at_140_cols() {
 
 #[test]
 fn browser_download_progress_survives_esc_and_resumes_on_reopen() {
-    let mut state = BrowserState::with_hosts_and_catalog(sample_hosts(), sample_catalog(), None);
+    // A configured cluster makes the fixture host's engine "configured", so the confirm
+    // path does not depend on which engine binaries the test machine happens to have.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cpath = tmp.path().join("cluster.yaml");
+    std::fs::write(&cpath, SAMPLE_CLUSTER_YAML).unwrap();
+    let mut state =
+        BrowserState::with_hosts_and_catalog(sample_hosts(), sample_catalog(), Some(cpath));
     // Pin free disk so the confirm gate does not depend on the CI runner's free space.
     state.disk_free_override = Some(64 * 1024 * 1024 * 1024);
 
