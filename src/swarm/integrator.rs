@@ -68,15 +68,24 @@ pub async fn run_integrator(
             continue;
         };
 
-        // 1. Auto-commit any uncommitted changes in the slot worktree if dirty, then detach
+        // 1. Auto-commit owned_files in the slot worktree if dirty, then detach
         // so `int_wt` can check out `item.branch` cleanly.
         let status_out = git_out(&item.worktree_path, &["status", "--porcelain"]).unwrap_or_default();
         if !status_out.is_empty() {
-            let _ = git_out(&item.worktree_path, &["add", "-A"]);
-            let _ = git_out(
-                &item.worktree_path,
-                &["commit", "-m", &format!("swarm({}): {}", ticket.id, ticket.title)],
-            );
+            let mut add_args = vec!["add", "--"];
+            for f in &ticket.owned_files {
+                add_args.push(f.as_str());
+            }
+            let _ = git_out(&item.worktree_path, &add_args);
+            let staged = git_out(&item.worktree_path, &["diff", "--cached", "--name-only"])
+                .unwrap_or_default();
+            if !staged.trim().is_empty() {
+                let _ = git_out(
+                    &item.worktree_path,
+                    &["commit", "-m", &format!("swarm({}): {}", ticket.id, ticket.title)],
+                );
+            }
+            let _ = git_out(&item.worktree_path, &["clean", "-fd"]);
         }
         let _ = git_out(&item.worktree_path, &["checkout", "--detach", "HEAD"]);
 
