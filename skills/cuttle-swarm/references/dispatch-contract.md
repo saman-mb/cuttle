@@ -6,7 +6,7 @@ failure was a dispatch-shape error; the cluster served fine. Get the shape right
 ## The shapes
 
 ```js
-// parallel wave (prefer pool/local-coder when configured; Cuttle's deterministic scheduler spreads load across hosts/backends)
+// parallel wave (pool/local-coder required when pools are configured; Cuttle's deterministic scheduler spreads load across hosts/backends)
 subagent({
   workflow: "parallel",
   args: { tasks: [
@@ -55,8 +55,12 @@ per object). Six inline briefs hit it: `workflow args exceed 16384 bytes`, nothi
 
 ## Prove the model served
 
-First use in a harness: send one tiny task and read the `model` field in the response
-body (pool responses also include `x-served-model`, `x-cuttle-host`, `x-cuttle-backend`,
-`x-cuttle-pool`, and `x-cuttle-etc-ms` headers; named-model responses carry no
-`x-served-model` header). A result served by a different model is labelled
-"served by <model>" and is not counted as local work.
+Before every wave (pools configured): snapshot `GET /healthz`, send one tiny probe
+task bound to the pool, re-read. Gate passes only if the response carries
+`x-cuttle-pool` (pool responses also include `x-served-model`, `x-cuttle-host`,
+`x-cuttle-backend`, `x-cuttle-etc-ms`) AND `passthrough` did not increment.
+A named model answering the probe is a FAIL — it means dispatch resolved the pool
+to a member model and took the explicit path (no ETC spread, affinity-pinned);
+rebind with the pool id verbatim and re-probe. Do not fan out on a failed gate.
+A result served by a different model than bound is labelled "served by <model>"
+and is not counted as local work.

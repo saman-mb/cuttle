@@ -6,7 +6,8 @@ description: Orchestrate parallel local workers on the live cuttle cluster. Two 
 # cuttle-swarm — cluster-bound parallel delivery
 
 Deliver work as parallel agents bound to the live cuttle cluster: a coordinator (you) never
-writes implementation code. Workers run in parallel, each pinned to a named local model.
+writes implementation code. Workers run in parallel, each pinned to a local pool
+(or a named local model when no pool is configured).
 Pick the mode first — they share Phase 0 and the guard rules, and differ only in how much
 ceremony the work justifies.
 
@@ -29,10 +30,11 @@ paid for in real runs are in `references/dispatch-contract.md` and
 2. **Cluster state binds the workers.** Scout, authors, and the reviewer bind to models
    discovered at runtime from `cuttle status --json` and `cuttle model list`. Never
    hardcode model ids into dispatches; never assume a worker model is loaded.
-3. **Workers use local capability pools or named local models, never `auto`,** a tier name, or `cuttle/auto` — `auto`
+3. **Workers use local capability pools, never `auto`,** a tier name, or `cuttle/auto` — `auto`
    can route a hard subtask to the cloud. When capability pools (`pool/local-coder`, `pool/local-fast`) are configured in
-   `GET http://127.0.0.1:4000/schedule` or `~/.pi/agent/models.json`, **prefer `gateway/pool/local-coder`** for authors/implementation
-   and `gateway/pool/local-fast` for scout/fast tasks: Cuttle's deterministic physics-ETC lease scheduler (`:4000`) automatically
+   `GET http://127.0.0.1:4000/schedule` or `~/.pi/agent/models.json`, **workers bind the pool**
+   (`gateway/pool/local-coder` for authors/implementation, `gateway/pool/local-fast` for scout/fast tasks) —
+   a named local model is only for when **no pool is configured**: Cuttle's deterministic physics-ETC lease scheduler (`:4000`) automatically
    spreads concurrent workers across all healthy hosts/backends (`studio/omlx`, `studio/mtplx`, `framework/llama_swap`) with
    per-session KV-cache affinity, so you do not hand-balance models/hosts.
    **Pass the pool id verbatim as the worker's model** (`pool/local-coder`, not a
@@ -145,9 +147,9 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
    - **solo-model host constraint** → never schedule smaller parallel subagents onto a host actively serving a solo model (>60% host RAM, e.g. a 181 GB model on a 256 GB host) or they will evict each other. Keep parallel local authors/reviewers on non-solo hosts or secondary engines.
    - **families**: infer from model-id prefixes (e.g. `glm-*` → glm family, `qwen*` → qwen,
      `inkling*` → inkling, `muse*` → muse, `bonsai*` → bonsai). Two models share a family when their prefixes match.
-   - **scout / wiki** → the smallest/fastest local model (fewest GB in `cuttle model list`, e.g. on an auxiliary engine so it never evicts authors).
-   - **author-\<slice\>** → a strong local coder; spread authors across distinct backends/hosts so parallel authors don't stack on one GPU.
-   - **author-\<core\>** → the strongest non-solo local coder available (or strongest coder on a dedicated host).
+   - **scout / wiki** → `gateway/pool/local-fast` when pools are configured; otherwise the smallest/fastest local model (fewest GB in `cuttle model list`, e.g. on an auxiliary engine so it never evicts authors).
+   - **author-\<slice\>** → `gateway/pool/local-coder` when pools are configured (the scheduler spreads authors across hosts/backends — do not hand-pick a named model per author, that bypasses it). No pool configured → a strong local coder, spread across distinct backends/hosts so parallel authors don't stack on one GPU.
+   - **author-\<core\>** → `gateway/pool/local-coder` when pools are configured; otherwise the strongest non-solo local coder available (or strongest coder on a dedicated host).
    - **reviewer** → a model from a **different family than the authors**. This is the whole
      point: same-family self-review has blind spots. If a bound local model is currently idle/unloaded and fits within host headroom, load it via `cuttle model load` (or let router auto-ensure load it); never silently review with a same-family model.
 4. **Gate a cloud-bound reviewer on a live WAN probe.** The coordinator never comes from
@@ -162,8 +164,8 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
 5. State the binding to the user in 1–3 lines before dispatching.
 
    Light mode binds `planner` + `workers` (and the numeric caps). Bind workers as
-   **local models only**, preferring models already loaded and spreading parallel workers
-   across different hosts or engines. **Never a worker:** a cloud model, a solo model
+   **local models only** — the bound pool when pools are configured (non-negotiable 3);
+   otherwise models already loaded, spread across different hosts or engines. **Never a worker:** a cloud model, a solo model
    (needs more than 60% of its host's memory), or any model on a host serving a solo model.
    The planner is this session; there is no cloud-model requirement and no reason to
    block when Cuttle has none. **Local-only mode does not block a provider-bound
@@ -171,7 +173,7 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
    provider (`xai/…`, `opencode-go/…`) never touches the gateway. With local-only on, bind
    such a reviewer to a **provider-qualified** model, never a `gateway/cloud-*` name — the
    gateway rejects it.
-   Defaults: `max_parallel` 2, `max_self_checks` 2, `max_fix_rounds` 2.
+   Defaults: `max_parallel` = sum of the pool candidates' `max_parallel` from `GET /schedule`, capped at 6, floor 2 (never a flat 2 when the cluster has more slots), `max_self_checks` 2, `max_fix_rounds` 2.
 
 ## Light path — bounded tasks, no gate
 
@@ -179,13 +181,19 @@ Use when the work splits into independent tasks and nothing needs a delivery gat
 file, no approval step, no reviewer.
 
 **L1 — plan and brief.** Read the request and the files it touches. Split into as many
-independent tasks as the file boundaries allow, up to `max_parallel`; if it will not
-split, say so and do it directly or with one worker.
+independent tasks as the file boundaries allow, up to `max_parallel` — and fill the
+slots: if the natural slices number fewer than `max_parallel`, split finer
+(per-module, per-test-group, docs/changelog, verification-only tasks) and/or add
+scout/research workers until the wave reaches `max_parallel` or the remaining work
+genuinely cannot parallelize. State `<slices>/<max_parallel>` in the binding
+statement; any under-fill gets a one-line reason there, not silence afterwards.
+A truly indivisible task may still run solo — say so explicitly.
 Every worker gets the `references/worker-briefs.md` template verbatim, with the contract
 line replaced by the concrete inputs it needs (it cannot see your history).
 
 **L2 — dispatch, check, verify.**
-- Pin each worker to `gateway/pool/local-coder` (preferred when pools are configured) or its named local model:
+- Pin each worker to `gateway/pool/local-coder` (required when pools are configured;
+  a named local model only when no pool is configured):
 
   | Harness | How |
   |---|---|
@@ -194,18 +202,29 @@ line replaced by the concrete inputs it needs (it cannot see your history).
   | Claude Code | subagent definition naming the local cuttle pool or model explicitly |
   | No per-subagent model | headless worker or `POST /v1/chat/completions` with `model: "pool/local-coder"`, all context in the brief |
 
-- Run at most `max_parallel` at once. First use in a harness: send one tiny worker and
-  confirm which model served it.
-- Named-model responses carry no `x-served-model` header, so read the `model` field in the
-  response body (the `model@host` form of the same model is fine). A result served by a
-  different model is labelled "served by <model>", not counted as local work.
+- Run at most `max_parallel` at once — and actually run that many when the work
+  splits (see L1). Agents are turn-bound (generate → tool → generate), so wall-clock
+  cluster throughput scales with worker count, not with per-call speed.
+- **Pool-engagement gate, before the wave (pools configured):** snapshot
+  `GET http://127.0.0.1:4000/healthz`, send ONE tiny probe worker bound to the pool,
+  then re-read. Proceed only if the probe response carries `x-cuttle-pool` AND
+  `passthrough` did not increment. Either failing means workers are on the
+  explicit-model path (named model, affinity-pinned, no ETC spread): rebind the
+  dispatch to the pool id verbatim and re-probe. Never fan out on a failed gate.
+  (A named model serving a probe is a FAIL under this gate, not a pass — do not
+  accept `model@host` in the body as evidence of correct routing.)
+- A result served by a different model than bound is labelled "served by <model>",
+  not counted as local work (non-negotiable 7).
 - Check each report against its brief; send failures back to the same worker with precise
   fixes, at most `max_fix_rounds` times, then finish it yourself or ask the user.
 - To stop a local worker falling back to the cloud, tell the user to drop cloud entries from
   that model's `routing.fallbacks` and run `cuttle apply`. Never edit config yourself.
 
 **Report:** under 10 lines — what was done, planner and worker models, who served each
-worker, check results, anything refused or escalated.
+worker, check results, anything refused or escalated. Plus one utilization line from
+the router (`GET http://127.0.0.1:4000/telemetry`): per-node request counts from
+`recent_requests` and peak `active_count` observed. A healthy host with zero served
+requests must be explained in that line (pool bypass? affinity? no demand?).
 
 **Run state and worktrees (light mode).**
 
@@ -242,7 +261,12 @@ null until Phase 2.
 Follow `references/worker-briefs.md`: every child gets the 6-field brief verbatim
 (JOB / INPUT & OWNED FILES / REUSE & NEVER / DONE WELL / HANDOFF / ESCALATE IF), with its
 OWNED FILES disjoint from every other author's. The INPUT block includes a
-`WORKTREE:` line. Dispatch all authors in one parallel workflow. Authors run only
+`WORKTREE:` line. Dispatch all authors in one parallel workflow. If the spec's
+slices number fewer than `max_parallel`, split slices finer along the spec's own
+surfaces (module/test-group boundaries) and/or add scout/verification authors to
+fill the slots — state `<slices>/<max_parallel>` in the binding statement, with a
+one-line reason for any under-fill. Runs the L2 pool-engagement gate before the
+wave. Authors run only
 their domain's local tests with a hard ≤30s timeout; they never run full builds or
 the full suite.
 
@@ -281,8 +305,9 @@ binding statement and again in the final report. Never stash, reset, or discard
 the user's uncommitted changes to get a clean tree. In this mode the `WORKTREE:`
 line is `shared cwd` and authors do not commit.
 
-Model loading is the router's job: name the bound model per child and let cuttle's ensure
-path load it (respect `wait_ms`). A refusal is reported, not routed around.
+Model loading is the router's job: name the bound pool per child (verbatim pool id,
+non-negotiable 3) and let cuttle's ensure path load it (respect `wait_ms`). A refusal
+is reported, not routed around.
 
 ## Phase 3 — one bounded integration run + cross-family review
 
@@ -342,8 +367,10 @@ After authors hand off:
    same-key entries, hard cap 30 entries, prune when over.
 4. Report to the user: verdict, score, which models ran which roles, who served
    each result, files changed, verification result, isolation mode and any
-   fallback reason, and preserved worktree paths when you kept them. Keep it
-   under 15 lines.
+   fallback reason, preserved worktree paths when you kept them, and a
+   utilization line from the router (`GET /telemetry`): per-node request counts
+   (`recent_requests`) + peak `active_count`. Healthy host at zero requests =
+   explain it. Keep it under 15 lines.
 
 ## Failure handling
 
