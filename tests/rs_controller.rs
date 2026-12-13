@@ -2797,3 +2797,194 @@ async fn preferred_host_stays_sticky_under_utilization_and_overflows_when_satura
     assert_eq!(code2, 200, "{body2}");
     assert_eq!(body2["host"], "framework", "saturated studio (6/6) must overflow: {body2}");
 }
+/// Issue #52: scripted MTPLX engine stub. Records its argv, publishes the
+/// model it was started with on `/v1/models`, and serves
+/// `/v1/mtplx/flight` — seeded with zero active requests on first start so
+/// tests can rewrite it afterwards to simulate in-flight work.
+fn mtplx_stub_script(dir: &std::path::Path, port: u16) -> PathBuf {
+    let script = dir.join("mtplx-stub.sh");
+    let log = dir.join("argv.log");
+    let srv = dir.join("srv");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+model=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--model" ]; then model="$a"; fi
+  prev="$a"
+done
+srv="{srv}/$model"
+mkdir -p "$srv/v1/mtplx"
+printf '{{"data":[{{"id":"%s"}}]}}' "$model" > "$srv/v1/models"
+if [ ! -f "$srv/v1/mtplx/flight" ]; then
+  printf '{{"active":[]}}' > "$srv/v1/mtplx/flight"
+fi
+exec python3 -m http.server {port} --directory "$srv"
+"#,
+            log = log.display(),
+            srv = srv.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    script
+}
+
+fn start_mtplx_stub(name: &str, script: &std::path::Path, port: u16, model: &str) {
+    let _ = proc::stop(name, Duration::from_secs(1));
+    let argv = vec![
+        script.display().to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    proc::spawn(name, &argv, None).expect("spawn mtplx stub");
+}
+
+async fn wait_mtplx_ready(port: u16, model: &str) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for _ in 0..50 {
+        if let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .send()
+            .await
+        {
+            if let Ok(v) = resp.json::<Value>().await {
+                if v["data"][0]["id"] == model {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("mtplx stub never became ready for {model}");
+}
+
+fn mtplx_stub_ctl(port: u16, script: &std::path::Path, host: &str, model_id: &str) -> Controller {
+    Controller::with_port_busy(
+        json!({
+            "models": { model_id: { "memory_gb": 1, "placements": [{
+                "host": host,
+                "backend": "mtplx",
+                "kind": "supervised",
+                "model_id": model_id,
+                "control_url": format!("http://127.0.0.1:{port}"),
+                "manual": false,
+                "command": format!("{} --model {{model_id}} --port {{port}}", script.display()),
+                "port": port,
+            }]}},
+            "idle_minutes": 15,
+            "headroom_gb": 8,
+            "wait_ms": {"normal": 6000},
+        }),
+        Arc::new(|_| false),
+    )
+}
+
+// Issue #52: an idle MTPLX engine serving a different model must be stopped
+// and relaunched with `--model <requested>` — the NeedsSwap verdict rides the
+// existing supervised stop/start path.
+#[tokio::test]
+async fn mtplx_needs_swap_restarts_engine_with_requested_model() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let port = free_port();
+    let script = mtplx_stub_script(dir.path(), port);
+    let name = "mtplxsweep-a-mtplx";
+    start_mtplx_stub(name, &script, port, "modelA");
+    wait_mtplx_ready(port, "modelA").await;
+
+    let ctl = mtplx_stub_ctl(port, &script, "mtplxsweep-a", "modelB");
+    let (code, body) = ctl.ensure("modelB", Some(6000), false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "loaded", "{body}");
+
+    let log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+    let lines: Vec<&str> = log.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "swap must stop then start exactly once: {lines:?}"
+    );
+    assert!(lines[0].contains("--model modelA"), "{lines:?}");
+    assert!(lines[1].contains("--model modelB"), "{lines:?}");
+    proc::stop(name, Duration::from_secs(5));
+}
+
+// Issue #52: the engine's own flight report is authoritative — a swap while
+// requests are in flight must be refused with 409 and the engine must NOT be
+// stopped (the #68 router-stream guard only sees host streams).
+#[tokio::test]
+async fn mtplx_busy_refuses_swap_and_keeps_engine_running() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let port = free_port();
+    let script = mtplx_stub_script(dir.path(), port);
+    let name = "mtplxsweep-b-mtplx";
+    start_mtplx_stub(name, &script, port, "modelA");
+    wait_mtplx_ready(port, "modelA").await;
+
+    // One in-flight request reported by the engine's flight endpoint.
+    std::fs::write(
+        dir.path().join("srv/modelA/v1/mtplx/flight"),
+        r#"{"active":[{"id":"r1"}]}"#,
+    )
+    .unwrap();
+
+    let ctl = mtplx_stub_ctl(port, &script, "mtplxsweep-b", "modelB");
+    let (code, body) = ctl.ensure("modelB", Some(1500), false).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["status"], "busy", "{body}");
+    assert_eq!(body["active_requests"], 1, "{body}");
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(err.contains("busy") && err.contains("refusing to swap"), "{err}");
+    assert!(
+        proc::alive(name),
+        "Busy must never stop the engine: {body}"
+    );
+    let log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+    assert_eq!(
+        log.lines().count(),
+        1,
+        "Busy must not restart the engine: {log}"
+    );
+    proc::stop(name, Duration::from_secs(5));
+}
+
+// Issue #52: loaded == requested is Serve — route to the running engine,
+// never restart it.
+#[tokio::test]
+async fn mtplx_serve_on_loaded_model_does_not_restart() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("CUTTLE_RUN_DIR", dir.path().join("run"));
+    let port = free_port();
+    let script = mtplx_stub_script(dir.path(), port);
+    let name = "mtplxsweep-c-mtplx";
+    start_mtplx_stub(name, &script, port, "modelA");
+    wait_mtplx_ready(port, "modelA").await;
+    let pid_before = proc::adopt(name).map(|i| i.pid);
+
+    let ctl = mtplx_stub_ctl(port, &script, "mtplxsweep-c", "modelA");
+    let (code, body) = ctl.ensure("modelA", Some(1500), false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "loaded", "{body}");
+    assert_eq!(
+        proc::adopt(name).map(|i| i.pid),
+        pid_before,
+        "Serve must not restart the engine"
+    );
+    let log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "Serve must not relaunch: {log}");
+    proc::stop(name, Duration::from_secs(5));
+}

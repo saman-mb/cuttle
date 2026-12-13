@@ -417,12 +417,14 @@ async fn post_dial_back_probe_and_post_join_engine_appear_in_model_list() {
         ollama.get(YamlValue::from("gateway_url")).and_then(|v| v.as_str()),
         Some(format!("http://127.0.0.1:{odd_ollama_port}/v1").as_str())
     );
+    // Issue #80: node writes go through cluster_edit, whose backup is
+    // cluster.yaml.bak.<stamp> beside the file (the old backups/ dir is gone).
     assert!(
-        std::fs::read_dir(dir.path().join("backups"))
+        std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().contains("node-probe-")),
-        "expected node-probe backup in backups/"
+            .any(|e| e.file_name().to_string_lossy().contains("cluster.yaml.bak.")),
+        "expected a cluster.yaml.bak.* backup beside the file"
     );
 
     // Controller /state should also reflect worker-late/ollama after the automatic reload.

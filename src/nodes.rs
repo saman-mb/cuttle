@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::cluster_edit;
 use crate::probe::{backend_kind, detect_models, ProbedModel};
 use crate::proc;
 use crate::schema::{load_and_validate, Site};
@@ -128,11 +129,19 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Read and parse cluster.yaml for mutation. A parse error is fatal: we must
+/// never start from an empty mapping, or a corrupt file would be replaced by
+/// an empty config (data loss).
+fn read_cluster(path: &Path) -> Result<Value> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+    serde_yaml_ng::from_str(&text)
+        .map_err(|e| anyhow!("refusing to edit {}: malformed YAML: {e}", path.display()))
+}
+
 pub fn apply_node(cluster_path: impl AsRef<Path>, name: &str, entry: &JsonValue) -> Result<()> {
     let path = cluster_path.as_ref();
-    let text = fs::read_to_string(path)?;
-    let mut data: Value =
-        serde_yaml_ng::from_str(&text).unwrap_or_else(|_| Value::Mapping(Mapping::new()));
+    let mut data = read_cluster(path)?;
     let root = data
         .as_mapping_mut()
         .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
@@ -145,13 +154,8 @@ pub fn apply_node(cluster_path: impl AsRef<Path>, name: &str, entry: &JsonValue)
     let yaml_entry: Value = serde_json::from_value(entry.clone())?;
     hosts.insert(Value::from(name), yaml_entry);
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let backup_dir = parent.join("backups");
-    fs::create_dir_all(&backup_dir)?;
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cluster");
-    let ts = now_secs() as u64;
-    fs::copy(path, backup_dir.join(format!("{stem}.node-add-{ts}.yaml")))?;
-    fs::write(path, serde_yaml_ng::to_string(&data)?)?;
+    // Single lock -> validate -> backup -> atomic write path (issue #80).
+    cluster_edit::apply_yaml_value(path, data, format!("node {name} enrolled"))?;
     Ok(())
 }
 
@@ -187,9 +191,7 @@ pub fn slice_for_node(site: &Site, name: &str) -> Option<JsonValue> {
 
 pub fn remove_node(cluster_path: impl AsRef<Path>, name: &str) -> Result<()> {
     let path = cluster_path.as_ref();
-    let text = fs::read_to_string(path)?;
-    let mut data: Value =
-        serde_yaml_ng::from_str(&text).unwrap_or_else(|_| Value::Mapping(Mapping::new()));
+    let mut data = read_cluster(path)?;
 
     let hosts_snapshot = data
         .get("hosts")
@@ -258,13 +260,7 @@ pub fn remove_node(cluster_path: impl AsRef<Path>, name: &str) -> Result<()> {
         }
     }
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let backup_dir = parent.join("backups");
-    fs::create_dir_all(&backup_dir)?;
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cluster");
-    let ts = now_secs() as u64;
-    fs::copy(path, backup_dir.join(format!("{stem}.node-rm-{ts}.yaml")))?;
-    fs::write(path, serde_yaml_ng::to_string(&data)?)?;
+    cluster_edit::apply_yaml_value(path, data, format!("node {name} removed"))?;
     load_and_validate(path)?;
     let _ = remove_enrolled_agent(name);
     Ok(())
@@ -795,9 +791,7 @@ where
     PFut: Future<Output = Option<JsonValue>>,
 {
     let path = cluster_path.as_ref();
-    let text = fs::read_to_string(path)?;
-    let mut data: Value =
-        serde_yaml_ng::from_str(&text).unwrap_or_else(|_| Value::Mapping(Mapping::new()));
+    let mut data = read_cluster(path)?;
 
     let agents = load_enrolled_agents();
     let mut targets: Vec<(String, String, String)> = Vec::new();
@@ -938,15 +932,97 @@ where
     }
 
     if dirty {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let backup_dir = parent.join("backups");
-        fs::create_dir_all(&backup_dir)?;
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cluster");
-        let ts = now_secs() as u64;
-        fs::copy(path, backup_dir.join(format!("{stem}.node-probe-{ts}.yaml")))?;
-        fs::write(path, serde_yaml_ng::to_string(&data)?)?;
+        cluster_edit::apply_yaml_value(path, data, "probe: enroll discovered backends")?;
         load_and_validate(path)?;
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_node;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    const VALID_CLUSTER: &str = "\
+version: 2
+name: nodes-unit
+hosts:
+  seed:
+    os: linux
+    memory_gb: 16
+    labels: {role: light}
+    backend:
+      ollama: {gateway_url: \"http://127.0.0.1:11434/v1\"}
+models:
+  tiny:
+    memory_gb: 1
+    placements:
+      - select: {role: light}
+        backend: ollama
+        model_id: tiny
+routing:
+  tiers: {normal: [tiny]}
+  fallbacks: {}
+  policy: {default_tier: normal}
+";
+
+    const CORRUPT_CLUSTER: &str = "hosts:\n  bigbox:\n   os: linux\n  broken: [unclosed\n";
+
+    #[test]
+    fn apply_node_refuses_corrupt_yaml_and_leaves_bytes_untouched() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cluster.yaml");
+        std::fs::write(&path, CORRUPT_CLUSTER).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let err = apply_node(
+            &path,
+            "newnode",
+            &json!({"os": "linux", "memory_gb": 8, "labels": {}, "backend": {}}),
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(path.to_str().unwrap()),
+            "error must name the offending path: {msg}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a corrupt cluster.yaml must be left byte-identical, never replaced by an empty config"
+        );
+    }
+
+    #[test]
+    fn apply_node_backs_up_before_writing_the_node_entry() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cluster.yaml");
+        std::fs::write(&path, VALID_CLUSTER).unwrap();
+
+        apply_node(
+            &path,
+            "alpha",
+            &json!({
+                "os": "linux",
+                "memory_gb": 16,
+                "labels": {"role": "light"},
+                "backend": {"ollama": {"gateway_url": "http://10.0.0.9:11434/v1"}},
+            }),
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("alpha"), "node entry must be written: {text}");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("cluster.yaml.bak."))
+            .count();
+        assert_eq!(
+            backups, 1,
+            "the atomic edit path must leave a backup before writing"
+        );
+    }
 }

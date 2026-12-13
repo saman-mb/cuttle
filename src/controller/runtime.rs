@@ -8,7 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::controller::adapters::{adapter_for, get_json, Adapter, BackendActivity, BackendModel};
+use crate::controller::adapters::mtplx::{
+    parse_active_requests, parse_loaded_model, swap_plan, MtplxSwap,
+};
+use crate::controller::adapters::{
+    adapter_for, ensure_v1, get_json, Adapter, BackendActivity, BackendModel,
+};
 use crate::proc;
 use crate::vitals::{
     aggregate_cluster_vitals, collect_local_vitals, collect_remote_vitals, NodeVitals,
@@ -1601,6 +1606,39 @@ impl Controller {
             );
         }
 
+        // Issue #52: an mtplx engine is single-model, so the adapter's swap
+        // plan is the authoritative verdict before any stop. Busy (the engine
+        // reports in-flight work on its flight endpoint while serving a
+        // different model) refuses with the #68 shape and leaves the process
+        // untouched; Serve is already answered above, and NeedsSwap/Launch
+        // fall through to the existing stop/start path, relaunched with
+        // `--model <plan target>` from the command template.
+        let mut mtplx_target: Option<String> = None;
+        if backend == "mtplx" {
+            let root = ensure_v1(base);
+            let loaded = get_json(&self.client, &format!("{root}/models"), Duration::from_secs(2))
+                .await
+                .ok()
+                .and_then(|v| parse_loaded_model(&v));
+            let active = get_json(
+                &self.client,
+                &format!("{root}/mtplx/flight"),
+                Duration::from_secs(2),
+            )
+            .await
+            .map(|v| parse_active_requests(&v))
+            .unwrap_or(0);
+            match swap_plan(loaded.as_deref(), model_id, active) {
+                MtplxSwap::Busy { .. } => {
+                    return inflight_busy_refusal(model_id, host, active, "swap");
+                }
+                MtplxSwap::NeedsSwap { to, .. } | MtplxSwap::Launch { to } => {
+                    mtplx_target = Some(to);
+                }
+                MtplxSwap::Serve { .. } => {}
+            }
+        }
+
         if proc::running(&name) && probe_ok && !avail.is_empty() {
             // Issue #68: never stop/restart an engine the router is still
             // streaming to; the port_busy check below only sees established
@@ -1623,9 +1661,10 @@ impl Controller {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
+        let launch_model = mtplx_target.as_deref().unwrap_or(model_id);
         if !proc::running(&name) {
             let expanded = cmd_template
-                .replace("{model_id}", model_id)
+                .replace("{model_id}", launch_model)
                 .replace("{port}", &port.to_string());
             let Some(argv) = shlex::split(&expanded) else {
                 return (
@@ -1654,7 +1693,7 @@ impl Controller {
         let deadline = Instant::now() + Duration::from_millis(wait_ms.max(3000));
         while Instant::now() < deadline {
             if let Ok(list) = sup.available(&self.client, base).await {
-                if list.iter().any(|id| id == model_id) {
+                if list.iter().any(|id| id == launch_model) {
                     proc::refresh_meta(&name);
                     let info = proc::adopt(&name);
                     return (

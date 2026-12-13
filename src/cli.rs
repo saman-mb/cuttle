@@ -265,6 +265,34 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Replay prompts through the router and diff tier decisions (issue #20)
+    ///
+    /// ROUTING FILE FORMAT (prompts.yaml): a `prompts:` list (or a bare list)
+    /// of entries, each `{prompt: <text>, expect: {tier: <trivial|normal|heavy|extreme>, model: <name>?}}`.
+    /// `expect.tier` and `expect.model` are both optional; `tier` mismatches
+    /// always fail the row, `model` mismatches fail only when `expect.model`
+    /// is given. Each prompt is replayed through the same in-process
+    /// classification `cuttle route --prompt` uses — no server is started and
+    /// no new weights are loaded. Exits non-zero when any prompt regresses.
+    ///
+    /// Example:
+    ///   prompts:
+    ///     - prompt: fix a failing rust test
+    ///       expect: {tier: trivial}
+    ///     - prompt: design a distributed scheduler
+    ///       expect: {tier: extreme, model: qwen3:14b}
+    Eval {
+        /// Path to the prompts file (YAML)
+        prompts: PathBuf,
+        /// Path to cluster.yaml
+        #[arg(long)]
+        site: Option<PathBuf>,
+        #[arg(long, default_value = "http://127.0.0.1:4000")]
+        litellm: String,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the auto-routing proxy (normally started by cuttled)
     Router {
         site: PathBuf,
@@ -1486,6 +1514,69 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
             }
             0
+        }
+        Commands::Eval {
+            prompts,
+            site,
+            litellm,
+            json,
+        } => {
+            let text = match std::fs::read_to_string(&prompts) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: cannot read {}: {e}", prompts.display());
+                    return 1;
+                }
+            };
+            let entries = match parse_eval_file(&text) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    eprintln!("error: invalid {}: {e}", prompts.display());
+                    return 1;
+                }
+            };
+            if entries.is_empty() {
+                eprintln!("error: {} contains no prompts", prompts.display());
+                return 1;
+            }
+            let site = match site_or_default(site) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            let s = match load_and_validate(&site) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            let mut cfg = routing_config(&s);
+            if let Some(obj) = cfg.as_object_mut() {
+                for key in ["decisioning_url", "classifier_url", "controller_url"] {
+                    if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(ToString::to_string) {
+                        obj.insert(
+                            key.into(),
+                            Value::String(val.replace("host.docker.internal", "127.0.0.1")),
+                        );
+                    }
+                }
+            }
+            // Same in-process classification path as `cuttle route --prompt`.
+            let r = RouterService::new(cfg, litellm, 4000);
+            let mut rows = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                let result = r.route(&entry.prompt).await;
+                rows.push(eval_check(entry, &result));
+            }
+            if json {
+                println!("{}", eval_render_json(&rows));
+            } else {
+                print!("{}", eval_render_table(&rows));
+            }
+            eval_exit_code(&rows)
         }
         Commands::Router {
             site,
@@ -4604,6 +4695,130 @@ async fn cmd_model_get(
 }
 
 
+/// One entry of a `cuttle eval` prompts file (issue #20).
+#[derive(serde::Deserialize)]
+struct EvalExpect {
+    tier: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct EvalEntry {
+    prompt: String,
+    expect: EvalExpect,
+}
+
+#[derive(serde::Deserialize)]
+struct EvalFile {
+    prompts: Vec<EvalEntry>,
+}
+
+/// Parse a prompts file as either a `prompts:` mapping or a bare list.
+fn parse_eval_file(text: &str) -> Result<Vec<EvalEntry>, String> {
+    if let Ok(file) = serde_yaml_ng::from_str::<EvalFile>(text) {
+        return Ok(file.prompts);
+    }
+    serde_yaml_ng::from_str::<Vec<EvalEntry>>(text)
+        .map_err(|e| e.to_string())
+}
+
+/// One replayed prompt: the expectation, what the router actually decided,
+/// and whether the row passes.
+struct EvalRow {
+    prompt: String,
+    expect_tier: Option<String>,
+    expect_model: Option<String>,
+    actual_tier: Option<String>,
+    actual_model: Option<String>,
+    pass: bool,
+}
+
+/// Diff one router `route()` result against its expectation. Tier mismatch
+/// always fails; model mismatch fails only when `expect.model` is given.
+fn eval_check(entry: &EvalEntry, result: &Value) -> EvalRow {
+    let actual_tier = result
+        .get("tier")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let actual_model = result
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let tier_ok = entry
+        .expect
+        .tier
+        .as_ref()
+        .is_none_or(|t| actual_tier.as_deref() == Some(t.as_str()));
+    let model_ok = entry
+        .expect
+        .model
+        .as_ref()
+        .is_none_or(|m| actual_model.as_deref() == Some(m.as_str()));
+    EvalRow {
+        prompt: entry.prompt.clone(),
+        expect_tier: entry.expect.tier.clone(),
+        expect_model: entry.expect.model.clone(),
+        actual_tier,
+        actual_model,
+        pass: tier_ok && model_ok,
+    }
+}
+
+/// Exit code for `cuttle eval`: non-zero when any row regressed.
+fn eval_exit_code(rows: &[EvalRow]) -> i32 {
+    if rows.iter().any(|r| !r.pass) {
+        1
+    } else {
+        0
+    }
+}
+
+fn eval_render_table(rows: &[EvalRow]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<60} | {:<19} | {:<20} | RESULT\n",
+        "PROMPT", "TIER (exp\u{2192}act)", "MODEL"
+    ));
+    for row in rows {
+        let prompt: String = row.prompt.chars().take(60).collect();
+        let tier = match (&row.expect_tier, &row.actual_tier) {
+            (Some(e), Some(a)) => format!("{e}\u{2192}{a}"),
+            (Some(e), None) => format!("{e}\u{2192}?"),
+            (None, Some(a)) => format!("?\u{2192}{a}"),
+            (None, None) => "?\u{2192}?".to_string(),
+        };
+        let model = row.actual_model.as_deref().unwrap_or("?");
+        out.push_str(&format!(
+            "{prompt:<60} | {tier:<19} | {model:<20} | {}\n",
+            if row.pass { "PASS" } else { "FAIL" }
+        ));
+    }
+    let failed = rows.iter().filter(|r| !r.pass).count();
+    out.push_str(&format!("\n{} passed, {} failed\n", rows.len() - failed, failed));
+    out
+}
+
+fn eval_render_json(rows: &[EvalRow]) -> String {
+    let results: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "prompt": row.prompt,
+                "expect": {"tier": row.expect_tier, "model": row.expect_model},
+                "actual": {"tier": row.actual_tier, "model": row.actual_model},
+                "pass": row.pass,
+            })
+        })
+        .collect();
+    let failed = rows.iter().filter(|r| !r.pass).count();
+    serde_json::to_string_pretty(&json!({
+        "results": results,
+        "passed": rows.len() - failed,
+        "failed": failed,
+    }))
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4800,5 +5015,114 @@ mod tests {
         assert!(label.starts_with('~'));
         assert!(label.contains("(measured"));
         assert!(label.contains("n=7"));
+    }
+
+    // Issue #20: `cuttle eval` routing-regression replay.
+
+    fn eval_entry(prompt: &str, tier: Option<&str>, model: Option<&str>) -> EvalEntry {
+        EvalEntry {
+            prompt: prompt.to_string(),
+            expect: EvalExpect {
+                tier: tier.map(str::to_string),
+                model: model.map(str::to_string),
+            },
+        }
+    }
+
+    fn route_result(tier: &str, model: &str) -> Value {
+        json!({ "tier": tier, "model": model })
+    }
+
+    #[test]
+    fn eval_check_produces_one_pass_and_one_fail_row() {
+        let entries = [
+            eval_entry("fix a failing rust test", Some("trivial"), None),
+            eval_entry("design a distributed scheduler", Some("trivial"), None),
+        ];
+        let rows: Vec<EvalRow> = vec![
+            eval_check(&entries[0], &route_result("trivial", "bonsai")),
+            eval_check(&entries[1], &route_result("heavy", "qwen3:14b")),
+        ];
+        assert!(rows[0].pass);
+        assert!(!rows[1].pass);
+        // Mixed rows must drive a non-zero exit.
+        assert_eq!(eval_exit_code(&rows), 1);
+        assert_eq!(eval_exit_code(&rows[..1]), 0);
+    }
+
+    #[test]
+    fn eval_model_expectation_only_fails_when_given() {
+        // No expect.model: a model choice never fails the row.
+        let row = eval_check(
+            &eval_entry("hello", Some("trivial"), None),
+            &route_result("trivial", "bonsai"),
+        );
+        assert!(row.pass);
+        // expect.model given and differing: fail.
+        let row = eval_check(
+            &eval_entry("hello", Some("trivial"), Some("qwen3:4b")),
+            &route_result("trivial", "bonsai"),
+        );
+        assert!(!row.pass);
+        // expect.model given and matching: pass.
+        let row = eval_check(
+            &eval_entry("hello", Some("trivial"), Some("bonsai")),
+            &route_result("trivial", "bonsai"),
+        );
+        assert!(row.pass);
+    }
+
+    #[test]
+    fn eval_table_truncates_prompt_and_marks_pass_fail() {
+        let entries = [
+            eval_entry("x".repeat(80).as_str(), Some("trivial"), None),
+            eval_entry("short", Some("heavy"), None),
+        ];
+        let rows = [
+            eval_check(&entries[0], &route_result("trivial", "bonsai")),
+            eval_check(&entries[1], &route_result("trivial", "qwen3:14b")),
+        ];
+        let table = eval_render_table(&rows);
+        assert!(table.contains("PASS"));
+        assert!(table.contains("FAIL"));
+        assert!(table.contains("trivial\u{2192}trivial"));
+        assert!(table.contains("heavy\u{2192}trivial"));
+        // Prompt cell capped at 60 chars: 80 x's truncated, short row intact.
+        assert!(!table.contains(&"x".repeat(61)));
+        assert!(table.contains(&"x".repeat(60)));
+        assert!(table.contains("short"));
+    }
+
+    #[test]
+    fn eval_json_shape_is_stable() {
+        let entries = [eval_entry("hello", Some("trivial"), Some("bonsai"))];
+        let rows = [eval_check(
+            &entries[0],
+            &route_result("trivial", "bonsai"),
+        )];
+        let out: Value = serde_json::from_str(&eval_render_json(&rows)).expect("valid json");
+        assert_eq!(out["passed"], json!(1));
+        assert_eq!(out["failed"], json!(0));
+        let row = &out["results"][0];
+        assert_eq!(row["prompt"], json!("hello"));
+        assert_eq!(row["expect"]["tier"], json!("trivial"));
+        assert_eq!(row["expect"]["model"], json!("bonsai"));
+        assert_eq!(row["actual"]["tier"], json!("trivial"));
+        assert_eq!(row["actual"]["model"], json!("bonsai"));
+        assert_eq!(row["pass"], json!(true));
+    }
+
+    #[test]
+    fn eval_file_accepts_prompts_key_and_bare_list() {
+        let mapped = "prompts:\n  - prompt: hello\n    expect: {tier: trivial}\n";
+        let entries = parse_eval_file(mapped).expect("mapped form");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].prompt, "hello");
+        assert_eq!(entries[0].expect.tier.as_deref(), Some("trivial"));
+        let bare = "- prompt: hello\n  expect: {tier: trivial}\n";
+        let entries = parse_eval_file(bare).expect("bare list form");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].prompt, "hello");
+        assert!(parse_eval_file("prompts: []").unwrap().is_empty());
     }
 }

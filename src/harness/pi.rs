@@ -7,9 +7,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::assets::HarnessAssets;
-use crate::harness::model_capabilities;
+use crate::harness::{model_capabilities, receipt};
 use crate::proc;
 use crate::schema::Site;
+
+/// settings.json keys cuttle writes when `set_default` is on; the receipt
+/// (#72) tracks exactly these so uninstall can restore a prior model.
+const MANAGED_SETTINGS_KEYS: &[&str] = &["defaultProvider", "defaultModel"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PiInstallResult {
@@ -314,16 +318,48 @@ pub fn install_pi(
         } else {
             Map::new()
         };
-        settings.insert("defaultProvider".into(), json!("cuttle"));
-        settings.insert("defaultModel".into(), json!("auto"));
-        actions.push(format!("set default model in {}", settings_path.display()));
-        if !dry_run {
-            if let Some(b) = backup_file(&settings_path)? {
-                backups.push(b.to_string_lossy().into_owned());
+        // #72: if the user moved the default model off cuttle's recorded
+        // projection, leave it and report -- there is no force flag, so a
+        // re-install never clobbers the override.
+        let existing_receipt = receipt::load_receipt(&settings_path);
+        let overridden = existing_receipt.as_ref().is_some_and(|r| {
+            r.projection.get("defaultModel").is_some_and(|proj| {
+                settings
+                    .get("defaultModel")
+                    .is_some_and(|cur| cur != proj)
+            })
+        });
+        if overridden {
+            let cur = settings
+                .get("defaultModel")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            actions.push(format!(
+                "default model in {} left alone (user override: {cur})",
+                settings_path.display()
+            ));
+        } else {
+            actions.push(format!("set default model in {}", settings_path.display()));
+            if !dry_run {
+                if let Some(b) = backup_file(&settings_path)? {
+                    backups.push(b.to_string_lossy().into_owned());
+                }
+                let written: Map<String, Value> =
+                    [("defaultProvider", json!("cuttle")), ("defaultModel", json!("auto"))]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v))
+                        .collect();
+                let mut replaced = existing_receipt.unwrap_or_default();
+                receipt::record_replaced(&mut replaced, &settings, &written);
+                for (k, v) in written {
+                    settings.insert(k, v);
+                }
+                let mut s = serde_json::to_string_pretty(&Value::Object(settings))?;
+                s.push('\n');
+                fs::write(&settings_path, s)?;
+                receipt::save_receipt(&settings_path, &replaced)?;
             }
-            let mut s = serde_json::to_string_pretty(&Value::Object(settings))?;
-            s.push('\n');
-            fs::write(&settings_path, s)?;
         }
     }
 
@@ -377,6 +413,49 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
         } else {
             fs::remove_file(&target)?;
             actions.push(format!("removed {}", target.display()));
+        }
+    }
+
+    // #72: restore the receipted pre-cuttle default model (only where the
+    // current value is still cuttle's projection -- user edits survive) and
+    // strip keys cuttle created. Without a receipt (old install) settings.json
+    // is left untouched, exactly as today.
+    let settings_path = agent_dir.join("settings.json");
+    if let Some(r) = receipt::load_receipt(&settings_path) {
+        if let Ok(text) = fs::read_to_string(&settings_path) {
+            if let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(&text) {
+                let plan = receipt::restore_plan(&r, &settings, MANAGED_SETTINGS_KEYS);
+                let mut updated = settings.clone();
+                let mut touched = false;
+                for (key, restore) in plan {
+                    match restore {
+                        Some(value) => {
+                            if updated.get(&key) != Some(&value) {
+                                updated.insert(key.clone(), value);
+                                touched = true;
+                            }
+                        }
+                        None => {
+                            if updated.remove(&key).is_some() {
+                                touched = true;
+                            }
+                        }
+                    }
+                }
+                if touched {
+                    if let Some(b) = backup_file(&settings_path)? {
+                        actions.push(format!("backed up {} to {}", settings_path.display(), b.display()));
+                    }
+                    let mut s = serde_json::to_string_pretty(&Value::Object(updated))?;
+                    s.push('\n');
+                    fs::write(&settings_path, s)?;
+                    actions.push(format!(
+                        "restored prior default model in {}",
+                        settings_path.display()
+                    ));
+                    receipt::remove_receipt(&settings_path);
+                }
+            }
         }
     }
 
@@ -456,5 +535,127 @@ mod tests {
             "  qwen4-35b:\n    memory_gb: 34\n    placements:\n    - host: studio\n      backend: omlx\n      model_id: Qwen4-35B-A3B-oQ4e-mtp\n",
         );
         assert_eq!(card(&site, "qwen4-35b")["contextWindow"], json!(262144));
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn site() -> Site {
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            "version: 2\nname: test-cluster\nhosts: {}\nmodels: {}\nrouting:\n  tiers:\n    normal: []\n",
+        )
+        .unwrap();
+        Site::from_value("cluster.yaml", raw).unwrap()
+    }
+
+    fn read_settings(agent: &Path) -> Map<String, Value> {
+        let v: Value =
+            serde_json::from_str(&fs::read_to_string(agent.join("settings.json")).unwrap()).unwrap();
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    // (a) A pre-existing default model is receipted; uninstall restores it
+    // (not absent, not `auto`), unrelated keys survive, receipt is consumed.
+    #[test]
+    fn install_receipts_prior_default_and_uninstall_restores_it() {
+        let tmp = TempDir::new().unwrap();
+        let agent = tmp.path().join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "defaultModel": "old-model",
+                "theme": "dark",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        install_pi(&site(), Some(&agent), true, false).unwrap();
+        let receipt = crate::harness::receipt::load_receipt(&agent.join("settings.json"))
+            .expect("receipt written");
+        assert_eq!(receipt.previous["defaultModel"], json!("old-model"));
+        assert_eq!(receipt.projection["defaultModel"], json!("auto"));
+        assert_eq!(read_settings(&agent)["defaultModel"], json!("auto"));
+
+        uninstall_pi(Some(&agent)).unwrap();
+        let settings = read_settings(&agent);
+        assert_eq!(settings["defaultModel"], json!("old-model"));
+        assert_eq!(settings["theme"], json!("dark"));
+        // No prior provider: cuttle-owned key stripped, not left at `cuttle`.
+        assert!(!settings.contains_key("defaultProvider"));
+        assert!(crate::harness::receipt::load_receipt(&agent.join("settings.json")).is_none());
+    }
+
+    // (b) A user who points Pi off cuttle's projection keeps it across a
+    // second install; the install reports the override instead of resetting.
+    #[test]
+    fn second_install_does_not_reset_user_model() {
+        let tmp = TempDir::new().unwrap();
+        let agent = tmp.path().join("agent");
+        install_pi(&site(), Some(&agent), true, false).unwrap();
+
+        fs::write(
+            agent.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "defaultProvider": "cuttle",
+                "defaultModel": "llama-local",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res = install_pi(&site(), Some(&agent), true, false).unwrap();
+        assert_eq!(read_settings(&agent)["defaultModel"], json!("llama-local"));
+        assert!(
+            res.actions.iter().any(|a| a.contains("user override")),
+            "actions: {:?}",
+            res.actions
+        );
+    }
+
+    // (d) No receipt (old install): uninstall leaves settings.json exactly
+    // as it is today -- untouched.
+    #[test]
+    fn uninstall_without_receipt_leaves_settings_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let agent = tmp.path().join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join("settings.json"),
+            serde_json::to_string_pretty(&json!({"defaultModel": "keep-me"})).unwrap(),
+        )
+        .unwrap();
+
+        uninstall_pi(Some(&agent)).unwrap();
+        assert_eq!(read_settings(&agent)["defaultModel"], json!("keep-me"));
+    }
+
+    // A user edit made after the receipt was written survives uninstall.
+    #[test]
+    fn user_edit_after_receipt_survives_uninstall() {
+        let tmp = TempDir::new().unwrap();
+        let agent = tmp.path().join("agent");
+        install_pi(&site(), Some(&agent), true, false).unwrap();
+
+        fs::write(
+            agent.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "defaultProvider": "cuttle",
+                "defaultModel": "llama-local",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        uninstall_pi(Some(&agent)).unwrap();
+        let settings = read_settings(&agent);
+        // The user's model edit survives; `defaultProvider` still holds
+        // cuttle's own projection with no prior value, so it is stripped.
+        assert_eq!(settings["defaultModel"], json!("llama-local"));
+        assert!(!settings.contains_key("defaultProvider"));
     }
 }

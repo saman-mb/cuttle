@@ -196,7 +196,9 @@ fn claude_merge_preserves_existing_settings_and_unrelated_env() {
     assert_eq!(after["theme"], "dark");
     assert_eq!(after["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "0");
     assert_eq!(after["env"]["MY_CUSTOM_FLAG"], "keep-me");
-    assert!(after["env"].get("ANTHROPIC_BASE_URL").is_none());
+    // Issue #72: a key cuttle replaced is RESTORED to its prior value.
+    assert_eq!(after["env"]["ANTHROPIC_BASE_URL"], "http://old-host:9999");
+    // Keys cuttle created (no prior value) are removed.
     assert!(after["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
     assert!(after["env"].get("ANTHROPIC_MODEL").is_none());
     assert!(after["env"].get("ANTHROPIC_DEFAULT_HAIKU_MODEL").is_none());
