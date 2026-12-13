@@ -67,12 +67,28 @@ impl EditLock {
 }
 
 #[cfg(not(unix))]
-pub struct EditLock;
+pub struct EditLock {
+    _guard: crate::proc::FileLockGuard,
+}
 
 #[cfg(not(unix))]
 impl EditLock {
-    pub fn acquire(_path: &Path) -> Result<Self> {
-        Ok(Self)
+    /// Fail closed (issue #1): non-unix has no flock, so use proc's portable
+    /// create_new lockfile. A held lock is an error, never a no-op proceed.
+    pub fn acquire(path: &Path) -> Result<Self> {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cluster.yaml".into());
+        let lock_path = dir.join(format!(".{name}.lock"));
+        let _guard = crate::proc::try_lock_file_exclusive(&lock_path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "another cuttle edit holds {}; refusing to proceed unlocked",
+                lock_path.display()
+            )
+        })?;
+        Ok(Self { _guard })
     }
 }
 
