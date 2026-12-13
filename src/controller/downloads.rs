@@ -5,6 +5,7 @@
 
 use crate::tui::browser::{BrowserOutcome, DownloadProgress, InstallPlan};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,6 +27,7 @@ pub enum JobStatus {
     Running,
     Done,
     Failed,
+    Cancelled,
 }
 
 impl JobStatus {
@@ -34,8 +36,20 @@ impl JobStatus {
             JobStatus::Running => "running",
             JobStatus::Done => "done",
             JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
         }
     }
+}
+
+/// Result of [`DownloadStore::cancel`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The job was running and its executor task was aborted.
+    Cancelled,
+    /// No job with that id exists.
+    NotFound,
+    /// The job already finished (done/failed) or was already cancelled.
+    NotRunning,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +87,8 @@ impl DownloadJob {
 struct StoreInner {
     jobs: Vec<DownloadJob>,
     active: Option<String>,
+    /// Executor tasks by job id, kept so `cancel` can abort a running job.
+    handles: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 /// Shared download job state for the controller daemon. One job runs at a
@@ -122,11 +138,11 @@ impl DownloadStore {
                 store1.set_progress(&id1, p);
             }
         });
-        // Run the job itself.
+        // Run the job itself. The handle is kept so `cancel` can abort it.
         let fut = (self.executor)(plan, tx);
         let store2 = self.clone();
         let id2 = id.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             match fut.await {
                 Ok(outcome) => {
                     store2.finish(&id2, JobStatus::Done, Some(outcome), None);
@@ -136,7 +152,34 @@ impl DownloadStore {
                 }
             }
         });
+        self.inner.lock().unwrap().handles.insert(id.clone(), handle);
         Ok(id)
+    }
+
+    /// Cancels a running job: aborts its executor task and marks it
+    /// `cancelled`. Finished jobs are not revived; cancelling twice is a
+    /// no-op error (`NotRunning`).
+    pub fn cancel(&self, id: &str) -> CancelOutcome {
+        let handle = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.jobs.iter_mut().find(|j| j.id == id) {
+                None => return CancelOutcome::NotFound,
+                Some(job) => {
+                    if job.status != JobStatus::Running {
+                        return CancelOutcome::NotRunning;
+                    }
+                    job.status = JobStatus::Cancelled;
+                }
+            }
+            if inner.active.as_deref() == Some(id) {
+                inner.active = None;
+            }
+            inner.handles.remove(id)
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+        CancelOutcome::Cancelled
     }
 
     pub fn list_json(&self) -> Value {
@@ -173,7 +216,13 @@ impl DownloadStore {
         error: Option<String>,
     ) {
         let mut inner = self.inner.lock().unwrap();
+        inner.handles.remove(id);
         if let Some(job) = inner.jobs.iter_mut().find(|j| j.id == id) {
+            // A concurrent `cancel` already terminalized the job; do not
+            // overwrite its status with the aborted task's result.
+            if job.status == JobStatus::Cancelled {
+                return;
+            }
             job.status = status;
             job.outcome = outcome;
             job.error = error;
@@ -215,6 +264,80 @@ mod tests {
         assert_eq!(JobStatus::Running.as_str(), "running");
         assert_eq!(JobStatus::Done.as_str(), "done");
         assert_eq!(JobStatus::Failed.as_str(), "failed");
+    }
+
+    #[test]
+    fn cancelled_status_string() {
+        assert_eq!(JobStatus::Cancelled.as_str(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_running_job_and_marks_cancelled() {
+        let store = DownloadStore::new(Arc::new(|_plan, _tx| {
+            Box::pin(async {
+                // Never completes on its own; only a cancel can end it.
+                std::future::pending::<anyhow::Result<BrowserOutcome>>().await
+            })
+        }));
+        let plan = crate::tui::browser::InstallPlan {
+            model_alias: "m".into(),
+            model_id: "m".into(),
+            target_host: "h".into(),
+            engine: "e".into(),
+            quant: "Q4_K_M".into(),
+            format: "gguf".into(),
+            dest_path: None,
+            download_bytes: 0,
+            disk_free_bytes: None,
+            estimated_memory_gb: 1.0,
+            context: 4096,
+            tiers: vec![],
+            missing_engine: false,
+            bandwidth_refused: false,
+            cluster_path: None,
+            controller_port: 0,
+            router_port: 0,
+            gateway_key: None,
+            hub_plan: crate::model_get::InstallPlan {
+                model_name: "m".into(),
+                model_id: "m".into(),
+                format: crate::model_get::ModelFormat::Gguf,
+                quant: None,
+                target_host: "h".into(),
+                target_host_is_local: true,
+                engine: crate::model_get::TargetEngine::LlamaCpp,
+                backend_key: "llama_cpp".into(),
+                download_bytes: 0,
+                estimated_memory_gb: 1.0,
+                context: 4096,
+                available_disk_bytes: None,
+                host_memory_gb: None,
+                host_ceiling_gb: None,
+                missing_engine: None,
+                existing_engine_path: None,
+                dest_path: std::path::PathBuf::from("/tmp/x"),
+                files: vec![],
+                source: crate::model_get::ModelSource::HuggingFace {
+                    repo_id: "m".into(),
+                    revision: "main".into(),
+                    files: vec![],
+                    primary_file: "x.gguf".into(),
+                },
+                tier: None,
+                parameters_raw: None,
+                is_embedding: false,
+                warnings: vec![],
+            },
+            hub_config: None,
+        };
+        let id = store.submit(plan).unwrap();
+        assert_eq!(store.cancel(&id), CancelOutcome::Cancelled);
+        assert_eq!(store.cancel(&id), CancelOutcome::NotRunning);
+        assert_eq!(store.cancel("nope"), CancelOutcome::NotFound);
+        let job = store.get_json(&id).unwrap();
+        assert_eq!(job["status"], "cancelled");
+        let list = store.list_json();
+        assert!(list["active"].is_null());
     }
 
     #[test]

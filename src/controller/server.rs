@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
     middleware,
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -299,6 +299,24 @@ async fn handle_downloads_submit(
     }
 }
 
+async fn handle_download_cancel(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    use crate::controller::downloads::CancelOutcome;
+    match state.downloads.cancel(&id) {
+        CancelOutcome::Cancelled => (StatusCode::OK, Json(json!({ "job_id": id, "status": "cancelled" }))),
+        CancelOutcome::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no such download job: {id}") })),
+        ),
+        CancelOutcome::NotRunning => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("download job {id} is not running") })),
+        ),
+    }
+}
+
 pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> Router {
     let downloads = DownloadStore::new(crate::controller::downloads::default_executor());
     // Issue #57: the controller binds 0.0.0.0 on the LAN. Mutating routes
@@ -343,6 +361,7 @@ pub fn make_router_with_store(
             get(handle_downloads_list).post(handle_downloads_submit),
         )
         .route("/downloads/{id}", get(handle_download_get))
+        .route("/downloads/{id}/cancel", post(handle_download_cancel))
         .route(
             "/nodes/probe",
             get(handle_nodes_probe).post(handle_nodes_probe),
@@ -484,6 +503,29 @@ mod auth_tests {
         assert!(!controller_request_allowed("/downloads", &Method::POST, false, None, "sk"));
         assert!(!controller_request_allowed("/downloads", &Method::POST, false, Some("nope"), "sk"));
         assert!(controller_request_allowed("/downloads", &Method::POST, false, Some("sk"), "sk"));
+        // Issue #61: cancelling a download is a mutation, so LAN peers need
+        // the master key; loopback stays exempt.
+        assert!(!controller_request_allowed(
+            "/downloads/dl-1/cancel",
+            &Method::POST,
+            false,
+            None,
+            "sk"
+        ));
+        assert!(controller_request_allowed(
+            "/downloads/dl-1/cancel",
+            &Method::POST,
+            false,
+            Some("sk"),
+            "sk"
+        ));
+        assert!(controller_request_allowed(
+            "/downloads/dl-1/cancel",
+            &Method::POST,
+            true,
+            None,
+            "sk"
+        ));
     }
 
     #[test]

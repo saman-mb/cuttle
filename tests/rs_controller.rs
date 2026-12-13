@@ -3400,3 +3400,171 @@ async fn wedged_recovery_untracked_litellm_flags_manual_restart() {
     let deps = state["wedged_manual_deployments"].as_array().unwrap();
     assert!(deps.iter().any(|d| d["deployment"] == json!("qwen4-35b@framework")));
 }
+
+// ---- Controller download cancel (#61) ----
+
+fn cancel_stub_plan() -> cuttle::tui::browser::InstallPlan {
+    let hub = cuttle::model_get::InstallPlan {
+        model_name: "stub-model".into(),
+        model_id: "stub/repo".into(),
+        format: cuttle::model_get::ModelFormat::Gguf,
+        quant: None,
+        target_host: "studio".into(),
+        target_host_is_local: true,
+        engine: cuttle::model_get::TargetEngine::LlamaCpp,
+        backend_key: "llama_cpp".into(),
+        download_bytes: 100,
+        estimated_memory_gb: 1.0,
+        context: 4096,
+        available_disk_bytes: None,
+        host_memory_gb: None,
+        host_ceiling_gb: None,
+        missing_engine: None,
+        existing_engine_path: None,
+        dest_path: std::path::PathBuf::from("/tmp/stub.gguf"),
+        files: vec![],
+        source: cuttle::model_get::ModelSource::HuggingFace {
+            repo_id: "stub/repo".into(),
+            revision: "main".into(),
+            files: vec![],
+            primary_file: "model.gguf".into(),
+        },
+        tier: None,
+        parameters_raw: None,
+        is_embedding: false,
+        warnings: vec![],
+    };
+    cuttle::tui::browser::InstallPlan {
+        model_alias: "stub-model".into(),
+        model_id: "stub/repo".into(),
+        target_host: "studio".into(),
+        engine: "llama_cpp".into(),
+        quant: "Q4_K_M".into(),
+        format: "gguf".into(),
+        dest_path: None,
+        download_bytes: 100,
+        disk_free_bytes: None,
+        estimated_memory_gb: 1.0,
+        context: 4096,
+        tiers: vec![],
+        missing_engine: false,
+        bandwidth_refused: false,
+        cluster_path: None,
+        controller_port: 8099,
+        router_port: 8090,
+        gateway_key: None,
+        hub_plan: hub,
+        hub_config: Some(cuttle::model_get::HubConfig {
+            offline: true,
+            ..Default::default()
+        }),
+    }
+}
+
+async fn spawn_cancel_app(store: Arc<cuttle::controller::downloads::DownloadStore>) -> u16 {
+    let ctl = Arc::new(Controller::new(json!({
+        "models": {},
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 50},
+    })));
+    let app = cuttle::controller::make_router_with_store(ctl, None, store, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn download_cancel_stops_child_and_marks_cancelled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The executor ticks forever; only a cancel can end it. The tick counter
+    // proves the child task actually stopped after the cancel.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks2 = ticks.clone();
+    let store = cuttle::controller::downloads::DownloadStore::new(Arc::new(
+        move |_plan, _tx| {
+            let ticks = ticks2.clone();
+            Box::pin(async move {
+                loop {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        },
+    ));
+    let port = spawn_cancel_app(store).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/downloads"))
+        .json(&cancel_stub_plan())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let job_id: String = resp.json::<Value>().await.unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/downloads/{job_id}/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let job: Value = client
+        .get(format!("http://127.0.0.1:{port}/downloads/{job_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(job["status"], json!("cancelled"));
+
+    // The aborted task must not keep ticking.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let after = ticks.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        ticks.load(Ordering::SeqCst),
+        after,
+        "executor task kept running after cancel"
+    );
+}
+
+#[tokio::test]
+async fn download_cancel_unknown_id_is_404() {
+    let store = cuttle::controller::downloads::DownloadStore::new(Arc::new(
+        |_plan, _tx| {
+            Box::pin(async { Ok(cuttle::tui::browser::BrowserOutcome {
+                ok: true,
+                model_alias: "stub-model".into(),
+                target_host: "studio".into(),
+                engine: "llama_cpp".into(),
+                message: String::new(),
+                litellm_pending: false,
+                litellm_restart_failed: false,
+                verified: true,
+                sample_reply: None,
+                measured_tps: None,
+                backup_path: None,
+            }) })
+        },
+    ));
+    let port = spawn_cancel_app(store).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/downloads/no-such-job/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
