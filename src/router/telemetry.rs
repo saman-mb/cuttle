@@ -10,6 +10,10 @@ const MAX_RECENT_REQUESTS: usize = 50;
 const MAX_SPARKLINE_POINTS: usize = 60;
 const MAX_5M_BUCKETS: usize = 150;
 const MAX_TTFT_SAMPLES: usize = 100;
+/// Issue #19: rolling tok/s window per (model, node) — last N measured tps.
+const MAX_MEASURED_SAMPLES: usize = 32;
+/// Issue #19: hard cap on measured keys; past the cap the staleest last_ts is evicted.
+const MAX_MEASURED_KEYS: usize = 256;
 const LIVE_WINDOW: Duration = Duration::from_secs(2);
 const MIN_DECODE_SECS: f64 = 0.05;
 const MAX_JSON_ACCUM_BYTES: usize = 2 * 1024 * 1024;
@@ -203,6 +207,9 @@ impl NodeHistoricStats {
 pub struct PersistedStats {
     pub version: u32,
     pub models: HashMap<String, HashMap<String, NodeHistoricStats>>,
+    /// Issue #19: measured tok/s windows per (model, node), persisted in the
+    /// same shape the /telemetry snapshot exposes.
+    pub measured: Vec<MeasuredRecord>,
 }
 
 impl Default for PersistedStats {
@@ -210,8 +217,72 @@ impl Default for PersistedStats {
         Self {
             version: 1,
             models: HashMap::new(),
+            measured: Vec::new(),
         }
     }
+}
+
+/// Issue #19: one measured tok/s window for a (model, node) placement.
+/// The consumer contract for `/telemetry`'s `measured` array.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasuredRecord {
+    pub model: String,
+    pub node: String,
+    pub samples: VecDeque<f64>,
+    pub tps_mean: f64,
+    pub tps_p50: f64,
+    pub last_ts: f64,
+}
+
+impl MeasuredRecord {
+    fn new(model: &str, node: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            node: node.to_string(),
+            samples: VecDeque::new(),
+            tps_mean: 0.0,
+            tps_p50: 0.0,
+            last_ts: 0.0,
+        }
+    }
+
+    fn push_sample(&mut self, tps: f64) {
+        self.samples.push_back(tps);
+        while self.samples.len() > MAX_MEASURED_SAMPLES {
+            self.samples.pop_front();
+        }
+        let sum: f64 = self.samples.iter().sum();
+        self.tps_mean = sum / self.samples.len() as f64;
+        self.tps_p50 = percentile(&self.samples.iter().copied().collect::<Vec<_>>(), 0.5)
+            .unwrap_or(self.tps_mean);
+    }
+}
+
+/// Issue #19: record one measured tps for a (model, node) placement, keeping
+/// the list capped at MAX_MEASURED_KEYS by evicting the staleest last_ts.
+fn record_measured(list: &mut Vec<MeasuredRecord>, model: &str, node: &str, ts: f64, tps: f64) {
+    if let Some(rec) = list
+        .iter_mut()
+        .find(|r| r.model == model && r.node == node)
+    {
+        rec.push_sample(tps);
+        rec.last_ts = ts;
+        return;
+    }
+    if list.len() >= MAX_MEASURED_KEYS {
+        if let Some(pos) = list
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.last_ts.partial_cmp(&b.1.last_ts).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+        {
+            list.remove(pos);
+        }
+    }
+    let mut rec = MeasuredRecord::new(model, node);
+    rec.push_sample(tps);
+    rec.last_ts = ts;
+    list.push(rec);
 }
 
 #[derive(Debug)]
@@ -446,6 +517,9 @@ impl TelemetryStore {
             if let Some(tps) = req_tps {
                 Self::record_bucket(&mut guard.cluster_buckets, now_s, tps);
                 Self::record_bucket_5m(&mut guard.cluster_buckets_5m, now_s, tps);
+                // Issue #19: measured tok/s window per (model, node); the
+                // persisted historic snapshot below carries it to disk.
+                record_measured(&mut guard.historic.measured, &st.model, &st.node, ts, tps);
             }
 
             guard.recent.push_front(RecentRequest {
@@ -728,6 +802,27 @@ impl TelemetryStore {
 
         let wedged = Self::wedged_entries(&guard);
 
+        // Issue #19: measured tok/s windows, sorted for deterministic output.
+        let mut measured_out: Vec<Value> = guard
+            .historic
+            .measured
+            .iter()
+            .map(|r| {
+                json!({
+                    "model": r.model,
+                    "node": r.node,
+                    "samples": r.samples,
+                    "tps_mean": round1(r.tps_mean),
+                    "tps_p50": round1(r.tps_p50),
+                    "last_ts": r.last_ts,
+                })
+            })
+            .collect();
+        measured_out.sort_by(|a, b| {
+            (a["model"].as_str(), a["node"].as_str())
+                .cmp(&(b["model"].as_str(), b["node"].as_str()))
+        });
+
         json!({
             "ts": ts,
             "active_count": guard.active.len(),
@@ -742,6 +837,7 @@ impl TelemetryStore {
             "recent_requests": recent_requests,
             "models": Value::Object(models_out),
             "wedged": Value::Array(wedged),
+            "measured": Value::Array(measured_out),
         })
     }
 
@@ -1068,7 +1164,7 @@ fn percentile(samples: &[f64], p: f64) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{log_cap_bytes, rotate_log_if_over_cap, write_atomic};
+    use super::{log_cap_bytes, record_measured, rotate_log_if_over_cap, write_atomic, TelemetryStore};
     use std::sync::{Arc, Barrier};
 
     /// Issue #81: concurrent flushers must never share a tmp path. N writers
@@ -1148,6 +1244,100 @@ mod tests {
         // A missing file is a no-op, not an error (a concurrent rotator that
         // already renamed the file reports the same way).
         assert!(!rotate_log_if_over_cap(&path, 100).unwrap());
+    }
+
+    /// Issue #19: complete one successful stream with a known token count.
+    /// Sleeps past MIN_DECODE_SECS so finish_stream derives a real tps.
+    fn complete_stream(store: &Arc<TelemetryStore>, model: &str, node: &str, tokens: u64) {
+        let mut tracker = store.begin_stream(model, node, None);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "usage": {"completion_tokens": tokens, "prompt_tokens": tokens * 2}
+        }))
+        .unwrap();
+        tracker.on_json_response(&body);
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        tracker.finish(200);
+    }
+
+    /// Issue #19: two completed streams on the same (model, node) update one
+    /// measured key and both tps samples land in its rolling window.
+    #[test]
+    fn measured_two_completed_streams_update_same_key() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        complete_stream(&store, "llama", "host-a", 40);
+        complete_stream(&store, "llama", "host-a", 80);
+        let measured = store.snapshot()["measured"].as_array().expect("measured array").clone();
+        assert_eq!(measured.len(), 1, "expected one measured key, got {measured:?}");
+        assert_eq!(measured[0]["model"].as_str(), Some("llama"));
+        assert_eq!(measured[0]["node"].as_str(), Some("host-a"));
+        assert_eq!(measured[0]["samples"].as_array().unwrap().len(), 2);
+    }
+
+    /// Issue #19: tok/s is measured per model×engine×host — different hosts
+    /// are different keys even for the same model.
+    #[test]
+    fn measured_different_hosts_are_different_keys() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        complete_stream(&store, "llama", "host-a", 40);
+        complete_stream(&store, "llama", "host-b", 40);
+        let measured = store.snapshot()["measured"].as_array().unwrap().clone();
+        assert_eq!(measured.len(), 2);
+        let nodes: Vec<&str> = measured
+            .iter()
+            .map(|m| m["node"].as_str().unwrap())
+            .collect();
+        assert!(nodes.contains(&"host-a") && nodes.contains(&"host-b"));
+    }
+
+    /// Issue #19: the /telemetry snapshot carries the measured array with the
+    /// exact consumer-contract fields.
+    #[test]
+    fn measured_snapshot_carries_contract_fields() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        complete_stream(&store, "llama", "host-a", 40);
+        let entry = &store.snapshot()["measured"][0];
+        for field in ["model", "node", "samples", "tps_mean", "tps_p50", "last_ts"] {
+            assert!(entry.get(field).is_some(), "missing contract field {field}");
+        }
+        assert!(entry["samples"].as_array().unwrap()[0].as_f64().unwrap() > 0.0);
+        assert!(entry["tps_mean"].as_f64().unwrap() > 0.0);
+        assert!(entry["tps_p50"].as_f64().unwrap() > 0.0);
+        assert!(entry["last_ts"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Issue #19: a fresh store hydrates measured windows from the stats
+    /// file a previous store wrote (same shape as the snapshot).
+    #[test]
+    fn measured_hydrates_from_stats_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("stats.json");
+        {
+            let store = TelemetryStore::with_stats_path(Some(path.clone()));
+            let store = Arc::new(store);
+            complete_stream(&store, "llama", "host-a", 40);
+            complete_stream(&store, "llama", "host-a", 80);
+        }
+        let store = TelemetryStore::with_stats_path(Some(path));
+        let measured = store.snapshot()["measured"].as_array().unwrap().clone();
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0]["model"].as_str(), Some("llama"));
+        assert_eq!(measured[0]["samples"].as_array().unwrap().len(), 2);
+    }
+
+    /// Issue #19: the measured map is capped at 256 keys; inserting past the
+    /// cap evicts the staleest last_ts, not an arbitrary key.
+    #[test]
+    fn measured_cap_evicts_stalest_key() {
+        let mut list = Vec::new();
+        for i in 0..256 {
+            record_measured(&mut list, &format!("m{i}"), "n", 1000.0 + i as f64, 10.0);
+        }
+        assert_eq!(list.len(), 256);
+        record_measured(&mut list, "newest", "n", 5000.0, 12.0);
+        assert_eq!(list.len(), 256, "cap must hold at 256 keys");
+        assert!(list.iter().any(|m| m.model == "newest"));
+        assert!(!list.iter().any(|m| m.model == "m0"), "stalest key must be evicted");
+        assert!(list.iter().any(|m| m.model == "m1"));
     }
 
     #[test]

@@ -197,6 +197,7 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
             queried_from: None,
             via: None,
         }),
+        wedged: Vec::new(),
     };
 
     let mut remote = base.clone();
@@ -732,6 +733,7 @@ fn status_human_prints_backend_privacy_hint() {
         local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
+        wedged: Vec::new(),
     };
     let out = render_status_human(&snap);
     assert!(
@@ -766,6 +768,7 @@ fn status_human_names_untracked_process_on_child_port() {
         local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
+        wedged: Vec::new(),
     };
     let out = render_status_human(&snap);
     assert!(
@@ -800,6 +803,7 @@ fn status_human_flags_stale_binary_and_recommends_cuttle_apply() {
         local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
+        wedged: Vec::new(),
     };
     let out = render_status_human(&snap);
     let line = out
@@ -837,6 +841,7 @@ fn status_human_is_silent_about_fresh_binaries() {
         local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
+        wedged: Vec::new(),
     };
     let out = render_status_human(&snap);
     assert!(

@@ -588,3 +588,93 @@ async fn cli_harness_install_auto_detect_status_idempotent_and_uninstall() {
     let codex_after = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
     assert_eq!(codex_after, "# user codex\nmodel = \"o3\"\n");
 }
+
+#[test]
+fn harness_sync_repoints_drifted_port_and_preserves_user_model() {
+    // Issue #69: sync rewrites only drifted gateway fields; a user-chosen
+    // default model survives untouched.
+    let (dir, cluster) = site_with_gateway(4000, "sk-test", None);
+    let home = dir.path().join("home");
+    let agent_dir = home.join(".pi").join("agent");
+    std::fs::create_dir_all(agent_dir.join("extensions")).unwrap();
+    let site = load_and_validate(&cluster).unwrap();
+
+    // Install with the current site so a managed baseline exists.
+    cuttle::harness::install_pi(&site, Some(&agent_dir), true, false).unwrap();
+
+    // Drift: rewrite the router URL to a stale port, and set a user model.
+    let router_cfg = agent_dir.join("cuttle-router.json");
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&router_cfg).unwrap()).unwrap();
+    if let Some(url) = cfg.get_mut("router_url").and_then(|u| u.as_str()) {
+        let stale = url.replace(":4000", ":4999");
+        cfg["router_url"] = json!(stale);
+    }
+    std::fs::write(&router_cfg, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let settings_path = agent_dir.join("settings.json");
+    let mut settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    settings["defaultModel"] = json!("my-own-model");
+    std::fs::write(&settings_path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+    // Sync through the CLI against the same site under an isolated HOME.
+    let out = Command::new(cuttle_bin())
+        .args([
+            "harness",
+            "sync",
+            "--site",
+            cluster.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("CUTTLE_RUN_DIR", home.join("run"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "sync must succeed:\n{stdout}");
+
+    let after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&router_cfg).unwrap()).unwrap();
+    let url = after.get("router_url").and_then(|u| u.as_str()).unwrap_or("");
+    assert!(
+        url.contains(":4000"),
+        "sync must re-point the drifted port: {url}"
+    );
+    assert!(
+        !url.contains(":4999"),
+        "stale port must be gone: {url}"
+    );
+
+    let settings_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        settings_after.get("defaultModel").and_then(|v| v.as_str()),
+        Some("my-own-model"),
+        "user model must survive sync"
+    );
+}
+
+#[test]
+fn harness_sync_dry_run_writes_nothing() {
+    let (dir, cluster) = site_with_gateway(4000, "sk-test", None);
+    let home = dir.path().join("home");
+    let agent_dir = home.join(".pi").join("agent");
+    std::fs::create_dir_all(agent_dir.join("extensions")).unwrap();
+    let site = load_and_validate(&cluster).unwrap();
+    cuttle::harness::install_pi(&site, Some(&agent_dir), true, false).unwrap();
+
+    // Drift the port, then dry-run sync: the file must stay drifted.
+    let router_cfg = agent_dir.join("cuttle-router.json");
+    let text = std::fs::read_to_string(&router_cfg).unwrap().replace(":4000", ":4999");
+    std::fs::write(&router_cfg, &text).unwrap();
+
+    let out = Command::new(cuttle_bin())
+        .args(["harness", "sync", "--dry-run", "--site", cluster.to_str().unwrap()])
+        .env("HOME", &home)
+        .env("CUTTLE_RUN_DIR", home.join("run"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let after = std::fs::read_to_string(&router_cfg).unwrap();
+    assert!(after.contains(":4999"), "dry-run must not rewrite the config");
+}

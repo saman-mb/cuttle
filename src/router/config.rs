@@ -332,3 +332,60 @@ pub fn routing_config(site: &Site) -> Value {
         "routing": Value::Object(tuning),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::routing_config;
+    use crate::render::render_controller;
+    use crate::schema::{validate_site, Site};
+
+    // Issue #66: `routing.policy.preflight` had no consumer — preflight is
+    // controlled by the wait_ms budget (0 skips) and the controller's
+    // /ensure call. Clusters that still carry the key must validate cleanly
+    // (ignored, not rejected) and the rendered configs must not carry it.
+    fn site_with_dead_preflight_key() -> Site {
+        let yaml = r#"
+name: test-cluster
+models:
+  m1:
+    memory_gb: 8
+routing:
+  tiers:
+    trivial: [m1]
+  policy:
+    preflight:
+      trivial: ensure
+      heavy: skip
+    wait_ms:
+      default: 1500
+      trivial: 2500
+"#;
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+        Site::from_value("test-cluster.yaml", raw).unwrap()
+    }
+
+    #[test]
+    fn dead_preflight_policy_key_is_ignored_not_rejected() {
+        let site = site_with_dead_preflight_key();
+        let errs = validate_site(&site);
+        assert!(
+            !errs.iter().any(|e| e.contains("preflight")),
+            "preflight key must not produce schema errors: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_configs_carry_no_preflight_key_but_keep_wait_ms() {
+        let site = site_with_dead_preflight_key();
+
+        let router_cfg = routing_config(&site);
+        assert!(router_cfg.get("preflight").is_none());
+        assert_eq!(router_cfg["wait_ms"]["default"], serde_json::json!(1500));
+        assert_eq!(router_cfg["wait_ms"]["trivial"], serde_json::json!(2500));
+
+        let ctl = render_controller(&site).unwrap();
+        assert!(ctl.get("preflight").is_none());
+        assert_eq!(ctl["wait_ms"]["default"], serde_json::json!(1500));
+        assert_eq!(ctl["wait_ms"]["trivial"], serde_json::json!(2500));
+    }
+}

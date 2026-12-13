@@ -727,6 +727,16 @@ pub enum HarnessCmd {
         #[arg(long)]
         site: Option<PathBuf>,
     },
+    /// Re-point detected harness configs to the current gateway (port, key,
+    /// URL) without touching user model choices (issue #69)
+    Sync {
+        /// cluster.yaml
+        #[arg(long)]
+        site: Option<PathBuf>,
+        /// Print what would change; write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn advertise_base() -> String {
@@ -1780,6 +1790,23 @@ async fn dispatch(cmd: Commands) -> i32 {
                     }
                 }
                 code
+            }
+            HarnessCmd::Sync { site, dry_run } => {
+                let site_path = match site_or_default(site) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                let s = match load_and_validate(&site_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                harness_sync(&s, dry_run)
             }
             HarnessCmd::Status { site } => {
                 let site_path = match site_or_default(site) {
@@ -3039,6 +3066,68 @@ fn cmd_tier(tier: &str, model: &str, present: bool, explicit: Option<PathBuf>) -
     }
 }
 
+/// Re-point detected harness configs to the current gateway (issue #69).
+/// User model choices are never touched: the per-harness installers merge
+/// only their managed keys/sections, and pi is called with set_default=false
+/// so an existing default model survives. Byte-compare before/after decides
+/// the honest one-liner.
+fn harness_sync(site: &crate::schema::Site, dry_run: bool) -> i32 {
+    use crate::harness;
+    let mut code = 0;
+    let home = crate::proc::home_dir();
+    let sentinels: Vec<(&str, std::path::PathBuf)> = vec![
+        ("pi", home.join(".pi/agent/cuttle-router.json")),
+        (
+            "opencode",
+            harness::opencode::config_path(),
+        ),
+        ("claude", home.join(".claude/settings.json")),
+        ("codex", home.join(".codex/config.toml")),
+    ];
+    for (name, path) in &sentinels {
+        let present = match *name {
+            "pi" => home.join(".pi/agent").exists(),
+            "opencode" => harness::opencode::detected(),
+            "claude" => harness::claude::detected(),
+            _ => harness::codex::detected(),
+        };
+        if !present {
+            println!("{name:<9} not detected, skipped");
+            continue;
+        }
+        let before = std::fs::read(path).ok();
+        let res = match *name {
+            "pi" => harness::install_pi(site, None, false, dry_run).map(|r| (r.actions, r.backups.iter().map(std::path::PathBuf::from).collect())),
+            "opencode" => harness::opencode::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
+            "claude" => harness::claude::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
+            _ => harness::codex::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
+        };
+        match res {
+            Ok((actions, _backups)) => {
+                let after = std::fs::read(path).ok();
+                let drifted = if dry_run {
+                    actions.iter().any(|a| a.starts_with("wrote") || a.starts_with("replace"))
+                } else {
+                    before != after
+                };
+                if drifted {
+                    println!("{name:<9} re-synced ({} action(s))", actions.len());
+                    for a in actions.iter().filter(|a| !a.starts_with("backup")) {
+                        println!("          {a}");
+                    }
+                } else {
+                    println!("{name:<9} in sync");
+                }
+            }
+            Err(e) => {
+                eprintln!("{name:<9} error: {e}");
+                code = 1;
+            }
+        }
+    }
+    code
+}
+
 async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32 {
     let Some(cluster) = explicit.or_else(resolve_cluster_path) else {
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
@@ -3047,7 +3136,15 @@ async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32 {
     let daemon = Daemon::new(&cluster, None, "rendered");
     let _ = daemon.stop_children();
     println!("applying {}…", cluster.display());
-    cmd_up(false, false, no_daemon, true, false, false, Some(cluster)).await
+    let up_code = cmd_up(false, false, no_daemon, true, false, false, Some(cluster.clone())).await;
+    // Issue #69: after a stack restart, re-point detected harness configs
+    // to the gateway the stack now serves (user model choices untouched).
+    if up_code == 0 {
+        if let Ok(s) = load_and_validate(&cluster) {
+            let _ = harness_sync(&s, false);
+        }
+    }
+    up_code
 }
 
 async fn sync_enrolled_nodes_via_controller_or_local(

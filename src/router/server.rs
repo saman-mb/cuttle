@@ -609,8 +609,10 @@ impl RouterService {
     }
 
     /// Issue #40: classify a whole conversation, honoring an explicit tier
-    /// header, sticky-tier continuation stubs, monotonic upward sticky
-    /// upgrades, and agentic/context floors (including top-level `tools`).
+    /// header and agentic/context floors (including top-level `tools`).
+    /// Issue #88: a sticky cache hit rides the conversation tier at zero
+    /// round-trips; the decisioning model is only called on conversation
+    /// start or after a classification failure.
     pub async fn classify_for_request(
         &self,
         messages: &[Value],
@@ -629,10 +631,10 @@ impl RouterService {
         self.classify_with_cfg(&cfg, messages, has_body_tools).await
     }
 
-    /// Issue #40: classify a whole conversation. A stub last message ("continue")
-    /// reuses the stored tier for its conversation; anything else classifies the
-    /// bounded transcript and refreshes the sticky entry. Within the TTL the
-    /// stored tier is raised but never lowered.
+    /// Issue #40 / #88: classify a whole conversation. Any turn whose
+    /// conversation already has a sticky tier reuses it without contacting the
+    /// decisioning model; a conversation with no (unexpired, non-failed) entry
+    /// classifies the bounded transcript and stores the result.
     pub async fn classify_for(&self, messages: &[Value]) -> ClassifyHit {
         let cfg = self.config.read().await.clone();
         self.classify_with_cfg(&cfg, messages, false).await
@@ -667,7 +669,10 @@ impl RouterService {
                         })
             });
 
-        // Stub continuation: reuse the sticky tier when present (floors still apply).
+        // Issue #88: ANY cache hit rides the conversation tier at zero
+        // round-trips — the decisioning model is only called on conversation
+        // start or after a classification failure. Floors still apply on the
+        // ride path (stub continuations included).
         let last_user = messages
             .iter()
             .rev()
@@ -678,28 +683,26 @@ impl RouterService {
             .sticky
             .get(&key)
             .or_else(|| prompt_key.as_deref().and_then(|pk| self.sticky.get(pk)));
-        if is_stub_message(&last_user) {
-            if let Some((stored, hhmm)) = cached_sticky.clone() {
-                let (tier, floor_reason) = apply_floors(cfg, need_tokens, has_tools, stored);
-                if let Some(r) = floor_reason {
-                    self.sticky.set(key.clone(), tier.clone());
-                    if let Some(pk) = prompt_key.clone() {
-                        self.sticky.set(pk, tier.clone());
-                    }
-                    return ClassifyHit {
-                        tier,
-                        reason: format!("sticky, first set {hhmm} ({r})"),
-                    };
+        if let Some((stored, hhmm)) = cached_sticky {
+            let (tier, floor_reason) = apply_floors(cfg, need_tokens, has_tools, stored);
+            if let Some(r) = floor_reason {
+                self.sticky.set(key.clone(), tier.clone());
+                if let Some(pk) = prompt_key.clone() {
+                    self.sticky.set(pk, tier.clone());
                 }
                 return ClassifyHit {
                     tier,
-                    reason: format!("sticky, first set {hhmm}"),
+                    reason: format!("sticky, first set {hhmm} ({r})"),
                 };
             }
+            return ClassifyHit {
+                tier,
+                reason: format!("sticky, first set {hhmm}"),
+            };
         }
 
         let transcript = build_session_classify_context(messages);
-        let (tier, _conf) = self.classify(&transcript).await;
+        let (tier, _conf, classify_failed) = self.classify_tracked(&transcript).await;
 
         // If a continuation nudge ("ok", "go ahead", ...) missed sticky cache
         // (e.g. cold cache across machines) in a substantial existing session,
@@ -727,17 +730,15 @@ impl RouterService {
             stub_floor_applied = true;
         }
 
-        // Monotonic upgrade within TTL: keep the higher of stored and fresh.
-        let base_tier = match cached_sticky {
-            Some((stored, _)) if tier_rank(cfg, &evaluated_tier) < tier_rank(cfg, &stored) => stored,
-            _ => evaluated_tier,
-        };
-
-        // Floors only raise, never lower; persist post-floor tier in sticky.
-        let (final_tier, reason) = apply_floors(cfg, need_tokens, has_tools, base_tier);
-        self.sticky.set(key, final_tier.clone());
-        if let Some(pk) = prompt_key {
-            self.sticky.set(pk, final_tier.clone());
+        // Floors only raise, never lower; persist the post-floor tier in
+        // sticky — but never a failed classification: a heuristic fallback
+        // must not poison the session, so the next turn retries (issue #88).
+        let (final_tier, reason) = apply_floors(cfg, need_tokens, has_tools, evaluated_tier);
+        if !classify_failed {
+            self.sticky.set(key, final_tier.clone());
+            if let Some(pk) = prompt_key {
+                self.sticky.set(pk, final_tier.clone());
+            }
         }
         ClassifyHit {
             tier: final_tier,
@@ -750,22 +751,33 @@ impl RouterService {
     }
 
     pub async fn classify(&self, prompt: &str) -> (String, f64) {
+        let (tier, confidence, _) = self.classify_tracked(prompt).await;
+        (tier, confidence)
+    }
+
+    /// Issue #88: like [`classify`], but the third element reports whether the
+    /// decisioning model was configured and the structured classification
+    /// failed (down, evicted, or unparseable). In that case the returned tier
+    /// is only a heuristic fallback and must not be cached as a real
+    /// classification.
+    async fn classify_tracked(&self, prompt: &str) -> (String, f64, bool) {
         let cfg = self.config.read().await.clone();
         // Local-only mode: a cloud classifier would leak the prompt, which is
         // exactly what the mode forbids. Degrade to the heuristic.
         if cfg.local_only && !crate::render::host_is_local(&cfg.decisioning_url) {
-            return (Self::heuristic(&cfg, prompt), 0.5);
+            return (Self::heuristic(&cfg, prompt), 0.5, false);
         }
         if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {
             // Issue #29: never load an unloaded classifier over a tight or actively
             // serving host (e.g. solo GLM-5.3) where doing so could trigger eviction.
             if self.decisioning_fits_without_eviction(&cfg).await {
                 if let Some(hit) = self.classify_structured(&cfg, prompt).await {
-                    return hit;
+                    return (hit.0, hit.1, false);
                 }
             }
+            return (Self::heuristic(&cfg, prompt), 0.5, true);
         }
-        (Self::heuristic(&cfg, prompt), 0.5)
+        (Self::heuristic(&cfg, prompt), 0.5, false)
     }
 
     async fn decisioning_fits_without_eviction(&self, cfg: &RouterConfig) -> bool {
@@ -2865,6 +2877,63 @@ async fn handle_messages(
     handle_model_request(st, headers, body, "/v1/messages", prompt).await
 }
 
+/// Issue #75: `POST /v1/messages/count_tokens` is pure local arithmetic.
+/// It estimates input tokens with the same extraction the classifier uses
+/// (`message_text` per message) plus the Anthropic top-level `system` field
+/// and tool definitions, then answers `{"input_tokens": n}`. It never
+/// resolves `model: auto`, never ensures/loads a model, and never forwards
+/// upstream or to the cloud. The response carries `x-cuttle-estimate: true`
+/// so consumers can tell the estimate from an engine tokenizer.
+async fn handle_count_tokens(Json(body): Json<Value>) -> Response {
+    let invalid = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": message},
+            })),
+        )
+            .into_response()
+    };
+    let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) else {
+        return invalid("messages: field is required and must be an array");
+    };
+    if msgs.is_empty() {
+        return invalid("messages: at least one message is required");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    // Anthropic carries `system` outside `messages`; message_text flattens
+    // both the string and the text-block-array forms.
+    if let Some(sys) = body.get("system") {
+        let text = message_text(Some(sys));
+        if !text.trim().is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.extend(msgs.iter().map(|m| message_text(m.get("content"))));
+    // Tool definitions count as prompt text: name, description, schema.
+    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
+        for tool in tools {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = tool.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let schema = tool
+                .get("input_schema")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            parts.push(format!("{name} {desc} {schema}"));
+        }
+    }
+    // `model` is deliberately ignored: any string, including "auto" or a
+    // deployment alias, counts identically.
+    let input_tokens = estimate_tokens(&parts.join("\n"));
+    let mut resp = (StatusCode::OK, Json(json!({"input_tokens": input_tokens}))).into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-cuttle-estimate"),
+        HeaderValue::from_static("true"),
+    );
+    resp
+}
+
 async fn handle_responses(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -2932,6 +3001,7 @@ pub fn create_app(
         .route("/reload", post(handle_reload))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/messages", post(handle_messages))
+        .route("/v1/messages/count_tokens", post(handle_count_tokens))
         .route("/v1/responses", post(handle_responses))
         .route("/{*tail}", any(handle_passthrough))
         .with_state(state);
@@ -3699,5 +3769,332 @@ mod issue26_tests {
             quota_lines(dir.path()).is_empty(),
             "local 429 must never reach the quota-events file"
         );
+    }
+}
+
+#[cfg(test)]
+mod issue75_tests {
+    //! Issue #75: `POST /v1/messages/count_tokens` answers with a local
+    //! estimate and never touches the controller, the engine, or the cloud.
+    //! Every test below points both the controller and the litellm upstream
+    //! at a mock that PANICS on any request, so a successful 200 proves the
+    //! endpoint did pure local arithmetic.
+    use super::*;
+
+    /// Mock controller/upstream that panics if it is ever hit. A panic in an
+    /// axum handler kills the connection task, so the client sees a transport
+    /// error instead of a response — the 200 assertions below are the proof.
+    fn panic_handler() -> Response {
+        panic!("issue75: count_tokens must never contact controller or upstream")
+    }
+
+    async fn panic_on_any_request() -> String {
+        let app = AxumRouter::new().fallback(|| async move { panic_handler() });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Full router app whose controller_url and litellm_url both point at the
+    /// panic mock; the app is served on an ephemeral port.
+    async fn served_count_tokens_app() -> String {
+        let mock = panic_on_any_request().await;
+        let cfg = json!({
+            "controller_url": mock,
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+        });
+        let (app, _) = create_app(cfg, mock, 0, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn sample_body(model: &str) -> Value {
+        json!({
+            "model": model,
+            "system": "You are a concise assistant.",
+            "messages": [
+                {"role": "user", "content": "Summarize the tradeoffs of SQLite vs Postgres."},
+                {"role": "assistant", "content": [{"type": "text", "text": "SQLite embeds; Postgres serves."}]},
+            ],
+            "tools": [{
+                "name": "get_weather",
+                "description": "Fetch current weather for a city.",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn counts_system_messages_and_tools_with_estimate_header() {
+        let base = served_count_tokens_app().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("{base}/v1/messages/count_tokens"))
+            .json(&sample_body("claude-sonnet-4-5"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-cuttle-estimate")
+                .and_then(|v| v.to_str().ok()),
+            Some("true"),
+            "estimate responses must be flagged so consumers can tell them from an engine tokenizer"
+        );
+        let body: Value = resp.json().await.unwrap();
+        let tokens = body["input_tokens"].as_u64().expect("input_tokens field");
+        assert!(tokens > 0, "system + messages + tools must count: {body}");
+    }
+
+    #[tokio::test]
+    async fn invalid_body_is_400() {
+        let base = served_count_tokens_app().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for bad in [
+            json!({"model": "auto"}),
+            json!({"model": "auto", "messages": "nope"}),
+        ] {
+            let resp = client
+                .post(format!("{base}/v1/messages/count_tokens"))
+                .json(&bad)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "body {bad}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_auto_counts_identically_to_a_named_model() {
+        let base = served_count_tokens_app().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let extra = json!({
+            "role": "user",
+            "content": "And which should I pick for a local-first app?",
+        });
+        let mut auto = sample_body("auto");
+        auto["messages"].as_array_mut().unwrap().push(extra.clone());
+        let mut named = sample_body("claude-sonnet-4-5");
+        named["messages"].as_array_mut().unwrap().push(extra);
+        let a: Value = client
+            .post(format!("{base}/v1/messages/count_tokens"))
+            .json(&auto)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let n: Value = client
+            .post(format!("{base}/v1/messages/count_tokens"))
+            .json(&named)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(a["input_tokens"], n["input_tokens"], "`model` must not affect the count");
+    }
+}
+
+#[cfg(test)]
+mod issue88_tests {
+    //! Issue #88: `model: auto` must not pay a decisioning-model round-trip on
+    //! every turn of a conversation. The first successful classification is
+    //! sticky for the whole conversation and continuations ride it at zero
+    //! round-trips. A failed classification (decisioning down or unparseable)
+    //! falls back to the heuristic but must never be cached as if the
+    //! classifier had agreed — that would poison the session.
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn config_fixture(dec_url: &str) -> Value {
+        json!({
+            "decisioning_url": dec_url,
+            "decisioning_model": "decider",
+            "tier_order": ["trivial", "normal", "heavy"],
+            "tiers": {
+                "trivial": ["small"],
+                "normal": ["mid"],
+                "heavy": ["big"],
+            },
+            "criteria": {
+                "trivial": "small fast answers",
+                "normal": "routine coding",
+                "heavy": "frontier judgment",
+            },
+            "default_tier": "normal",
+        })
+    }
+
+    /// Counting mock decisioning endpoint: counts every POST and answers the
+    /// given tier while `healthy`, otherwise unparseable garbage that forces
+    /// the heuristic fallback.
+    async fn counting_decider(
+        healthy_tier: &'static str,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let c = Arc::clone(&calls);
+        let h = Arc::clone(&healthy);
+        let app = AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = Arc::clone(&c);
+                let h = Arc::clone(&h);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let content = if h.load(Ordering::SeqCst) {
+                        format!(r#"{{"tier": "{healthy_tier}", "confidence": 0.9}}"#)
+                    } else {
+                        "sorry, I cannot answer that".to_string()
+                    };
+                    Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": content}}]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}/v1"), calls, healthy)
+    }
+
+    fn router_for(dec_url: String) -> RouterService {
+        RouterService::with_sticky_path(
+            config_fixture(&dec_url),
+            "http://127.0.0.1:1/v1",
+            4000,
+            None,
+        )
+    }
+
+    fn msg(role: &str, content: &str) -> Value {
+        json!({"role": role, "content": content})
+    }
+
+    #[tokio::test]
+    async fn two_turns_of_one_conversation_call_decisioning_exactly_once() {
+        let (url, calls, _healthy) = counting_decider("heavy").await;
+        let service = router_for(url);
+        let turn1 = vec![msg(
+            "user",
+            "Design and architect a cross-repo migration strategy for the cluster controller.",
+        )];
+        let hit1 = service.classify_for_request(&turn1, false, None).await;
+        assert_eq!(hit1.tier, "heavy");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "conversation start classifies once"
+        );
+
+        // A substantive (non-stub) continuation of the SAME conversation.
+        let turn2 = vec![
+            msg(
+                "user",
+                "Design and architect a cross-repo migration strategy for the cluster controller.",
+            ),
+            msg("assistant", "Here is the migration plan..."),
+            msg(
+                "user",
+                "Now add rollout tests for each phase of that plan.",
+            ),
+        ];
+        let hit2 = service.classify_for_request(&turn2, false, None).await;
+        assert_eq!(hit2.tier, "heavy", "continuation rides the conversation tier");
+        assert!(
+            hit2.reason.starts_with("sticky"),
+            "reason must name sticky reuse: {}",
+            hit2.reason
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "continuation must not pay a classifier round-trip"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_conversation_classifies_again() {
+        let (url, calls, _healthy) = counting_decider("heavy").await;
+        let service = router_for(url);
+        let conv_a = vec![msg(
+            "user",
+            "Design and architect a cross-repo migration strategy for the cluster controller.",
+        )];
+        service.classify_for_request(&conv_a, false, None).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let conv_b = vec![msg(
+            "user",
+            "Summarise yesterday's standup notes into three bullet points.",
+        )];
+        let hit_b = service.classify_for_request(&conv_b, false, None).await;
+        assert_eq!(hit_b.tier, "heavy");
+        assert!(
+            !hit_b.reason.starts_with("sticky"),
+            "new conversation must not ride a stale tier: {}",
+            hit_b.reason
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a new conversation must classify"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_classification_falls_back_without_poisoning_the_next_turn() {
+        let (url, calls, healthy) = counting_decider("heavy").await;
+        healthy.store(false, Ordering::SeqCst);
+        let service = router_for(url);
+        let turn1 = vec![msg("user", "fix the typo in readme")];
+        let hit1 = service.classify_for_request(&turn1, false, None).await;
+        assert_eq!(
+            hit1.tier, "normal",
+            "failed classification falls back to the heuristic (default tier), \n             not the classifier's answer"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Decisioning recovers. The failed turn must NOT have cached its
+        // heuristic tier, so the next turn reclassifies for real.
+        healthy.store(true, Ordering::SeqCst);
+        let turn2 = vec![
+            msg("user", "fix the typo in readme"),
+            msg("assistant", "fixed"),
+            msg(
+                "user",
+                "also update the changelog entry for today's release",
+            ),
+        ];
+        let hit2 = service.classify_for_request(&turn2, false, None).await;
+        assert_eq!(
+            hit2.tier, "heavy",
+            "recovered classifier must win on the next turn"
+        );
+        assert!(
+            !hit2.reason.starts_with("sticky"),
+            "a poisoned cache would ride a stale tier: {}",
+            hit2.reason
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

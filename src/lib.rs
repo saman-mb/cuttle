@@ -15,6 +15,7 @@ pub mod engine_autostart;
 pub mod errors;
 pub mod fit;
 pub mod harness;
+pub mod model_families;
 pub mod model_get;
 pub mod netcheck;
 pub mod nodes;

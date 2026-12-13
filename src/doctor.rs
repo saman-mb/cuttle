@@ -111,6 +111,14 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     }
     rows.push(DoctorRow::new(format!("gateway :{port}"), ok, detail));
 
+    // Issue #89: a deployment whose slots litellm reports fully held with
+    // zero in-flight must not hide behind a green gateway. Router
+    // unreachable → no row at all; the `gateway :{port}` row above already
+    // reports the outage (same semantics as the served-context rows).
+    if let Some(wedged) = crate::status::fetch_wedged_deployments(&client, port as u16).await {
+        rows.push(wedged_row(&wedged));
+    }
+
     if let Some(hosts) = site.hosts_map() {
         for (h_key, h_val) in hosts {
             let Some(host) = h_key.as_str() else { continue };
@@ -353,6 +361,31 @@ async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow
 
     let _ = client;
     out
+}
+
+/// Issue #89: one row for the router `/telemetry` wedged list — deployments
+/// with all slots stuck and 0 in flight. A live router reporting nothing
+/// wedged proves it with an explicit OK row rather than silence.
+fn wedged_row(wedged: &[String]) -> DoctorRow {
+    if wedged.is_empty() {
+        return DoctorRow::new(
+            "gateway wedged",
+            true,
+            "no deployments with all slots stuck",
+        );
+    }
+    DoctorRow {
+        consequence: Some("requests to that placement fail and silently fall back".into()),
+        ..DoctorRow::new(
+            "gateway wedged",
+            false,
+            format!(
+                "{} deployment(s) have all slots stuck, 0 in flight: {}",
+                wedged.len(),
+                wedged.join(", ")
+            ),
+        )
+    }
 }
 
 /// Backends whose listing endpoint reports (or can reveal) the context the
@@ -950,5 +983,29 @@ mod context_tests {
         }
         assert!(!supports_context_check("ollama"));
         assert!(!supports_context_check("supervised"));
+    }
+}
+
+#[cfg(test)]
+mod wedged_row_tests {
+    use super::*;
+
+    #[test]
+    fn wedged_deployment_fails_the_row_naming_it() {
+        let row = wedged_row(&["qwen4-35b@framework".to_string()]);
+        assert!(!row.ok);
+        assert_eq!(row.name, "gateway wedged");
+        assert!(row.detail.contains("qwen4-35b@framework"), "{row:?}");
+        assert!(
+            row.detail.contains("all slots stuck") && row.detail.contains("0 in flight"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn no_wedged_deployments_is_an_explicit_ok_row() {
+        let row = wedged_row(&[]);
+        assert!(row.ok);
+        assert_eq!(row.name, "gateway wedged");
     }
 }

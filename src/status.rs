@@ -131,6 +131,13 @@ pub struct StatusSnapshot {
     pub decisioning: DecisioningStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<StatusSource>,
+    /// Issue #89: deployments whose concurrency slots litellm reports fully
+    /// held while the router tracks zero in-flight streams for them — the
+    /// wedged list from the local router's `/telemetry`. Empty when nothing
+    /// is wedged, when the router is unreachable, or on remote snapshots from
+    /// a coordinator that does not populate it.
+    #[serde(default)]
+    pub wedged: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -327,21 +334,29 @@ pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSna
     let state = daemon.status();
     let children: BTreeMap<String, ChildStatus> = state.children.into_iter().collect();
 
-    let (cluster_name, site_hosts, policy) = match load_site(cluster) {
-        Ok(site) => {
+    let site = load_site(cluster).ok();
+    let (cluster_name, site_hosts, policy) = match &site {
+        Some(site) => {
             let cname = site
                 .raw
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
-            let hosts = render_controller(&site)
+            let hosts = render_controller(site)
                 .ok()
                 .and_then(|v| v.get("hosts").and_then(|h| h.as_object()).cloned());
-            let policy = policy_from_site(&site);
+            let policy = policy_from_site(site);
             (cname, hosts, policy)
         }
-        Err(_) => (None, None, (false, DecisioningStatus::default())),
+        None => (None, None, (false, DecisioningStatus::default())),
     };
+
+    let wedged = fetch_wedged_blocking(
+        site.as_ref()
+            .map(gateway_port_from_site)
+            .unwrap_or(DEFAULT_GATEWAY_PORT),
+    )
+    .unwrap_or_default();
 
     let coordinator = site_hosts
         .as_ref()
@@ -358,6 +373,7 @@ pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSna
         controller: ctl_state,
         local_only: policy.0,
         decisioning: policy.1,
+        wedged,
         source: Some(StatusSource {
             mode: "local".to_string(),
             coordinator: Some(coordinator),
@@ -413,6 +429,23 @@ pub async fn build_controller_status(
     let coordinator = coordinator_name_from_config(&cfg);
     let hosts = hosts_from_state(Some(&cfg.hosts), Some(&ctl_state));
 
+    // Issue #89: the coordinator's own router reports wedged deployments;
+    // surface them here so remote `cuttle status` sees the same list.
+    let wedged_port = site
+        .as_ref()
+        .map(gateway_port_from_site)
+        .unwrap_or_else(|| {
+            cfg.raw
+                .get("gateway")
+                .and_then(|g| g.get("port"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(DEFAULT_GATEWAY_PORT as u64) as u16
+        });
+    let wedged = match reqwest::Client::builder().no_proxy().build() {
+        Ok(client) => fetch_wedged_deployments(&client, wedged_port).await.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
     StatusSnapshot {
         cluster,
         cluster_name,
@@ -422,6 +455,7 @@ pub async fn build_controller_status(
         controller: Some(ctl_state),
         local_only,
         decisioning,
+        wedged,
         source: None,
     }
 }
@@ -506,6 +540,7 @@ pub async fn fetch_coordinator_status(
             controller: Some(ctl_state),
             local_only: false,
             decisioning: DecisioningStatus::default(),
+            wedged: Vec::new(),
             source: Some(StatusSource {
                 mode: "remote".to_string(),
                 coordinator: None,
@@ -604,6 +639,79 @@ pub async fn fetch_worker_status(
             detail: e.to_string(),
         })?;
     fetch_coordinator_status(&client, &base, &q_from, "direct").await
+}
+
+/// Gateway port default shared with the doctor probes (`gateway.port`).
+const DEFAULT_GATEWAY_PORT: u16 = 4000;
+
+/// Gateway port from the site config, derived the same way the doctor
+/// `gateway :port` probe does.
+fn gateway_port_from_site(site: &Site) -> u16 {
+    site.gateway_map()
+        .and_then(|g| g.get(serde_yaml_ng::Value::from("port")))
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
+        .unwrap_or(DEFAULT_GATEWAY_PORT as u64) as u16
+}
+
+/// Deployment names from a router `/telemetry` payload. An absent `wedged`
+/// field means an older router with nothing wedged — not an error (#89).
+fn wedged_from_telemetry(json: &Value) -> Vec<String> {
+    json.get("wedged")
+        .and_then(|v| v.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| e.get("deployment").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Issue #89: best-effort fetch of the router's `/telemetry` wedged list.
+/// `None` covers unreachable, non-success, or non-JSON — the caller then
+/// emits no wedged output at all: not a false all-clear (the doctor
+/// `gateway :port` row already reports the outage) and not a false alarm,
+/// matching the served-context rows' unreachable semantics. A reachable
+/// router with no `wedged` field yields `Some(vec![])`.
+pub(crate) async fn fetch_wedged_deployments(
+    client: &reqwest::Client,
+    port: u16,
+) -> Option<Vec<String>> {
+    let url = format!("http://127.0.0.1:{port}/telemetry");
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    Some(wedged_from_telemetry(&json))
+}
+
+/// Sync wrapper for `build_local_status`: the status CLI may already be
+/// inside a tokio runtime, and reqwest futures need one, so the probe runs
+/// on its own thread with a single-thread runtime. The 2-second request
+/// timeout bounds how long the join can wait.
+fn fetch_wedged_blocking(port: u16) -> Option<Vec<String>> {
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return None;
+        };
+        let Ok(client) = reqwest::Client::builder().no_proxy().build() else {
+            return None;
+        };
+        rt.block_on(fetch_wedged_deployments(&client, port))
+    })
+    .join()
+    .unwrap_or(None)
 }
 
 fn format_gb(gb: f64) -> String {
@@ -773,6 +881,14 @@ pub fn render_status_human(snapshot: &StatusSnapshot) -> String {
         }
     }
 
+    // Issue #89: a wedged deployment is the "one machine silently stops being
+    // used" failure — surface it instead of reporting green.
+    for deployment in &snapshot.wedged {
+        lines.push(format!(
+            "  wedged: {deployment} — slots stuck, 0 in flight"
+        ));
+    }
+
     lines.join("\n")
 }
 
@@ -818,5 +934,99 @@ pub fn render_status_json(snapshot: &StatusSnapshot) -> Value {
         "decisioning".into(),
         serde_json::to_value(&snapshot.decisioning).unwrap_or(Value::Null),
     );
+    out.insert("wedged".into(), json!(snapshot.wedged));
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod wedged_tests {
+    use super::*;
+
+    fn snapshot_with_wedged(wedged: Vec<String>) -> StatusSnapshot {
+        StatusSnapshot {
+            cluster: "c".to_string(),
+            cluster_name: None,
+            coordinator: None,
+            children: BTreeMap::new(),
+            hosts: vec![],
+            controller: None,
+            local_only: false,
+            decisioning: DecisioningStatus::default(),
+            source: None,
+            wedged,
+        }
+    }
+
+    #[test]
+    fn fabricated_telemetry_with_one_wedged_entry_renders_human_line_and_json_array() {
+        let payload = serde_json::json!({
+            "active_count": 0,
+            "wedged": [
+                {"model": "qwen4-35b", "host": "framework", "deployment": "qwen4-35b@framework",
+                 "slots_exhausted_errors": 3, "seconds_since_last_error": 12.0}
+            ]
+        });
+        assert_eq!(
+            wedged_from_telemetry(&payload),
+            vec!["qwen4-35b@framework".to_string()]
+        );
+        let snap = snapshot_with_wedged(wedged_from_telemetry(&payload));
+        let human = render_status_human(&snap);
+        assert!(
+            human.contains("wedged: qwen4-35b@framework — slots stuck, 0 in flight"),
+            "{human}"
+        );
+        assert_eq!(
+            render_status_json(&snap)["wedged"],
+            serde_json::json!(["qwen4-35b@framework"])
+        );
+    }
+
+    #[test]
+    fn empty_wedged_renders_no_line_and_json_empty_array() {
+        let payload = serde_json::json!({"active_count": 0, "wedged": []});
+        assert!(wedged_from_telemetry(&payload).is_empty());
+        // An older router without the wedged field at all: not an error.
+        assert!(wedged_from_telemetry(&serde_json::json!({})).is_empty());
+        let snap = snapshot_with_wedged(Vec::new());
+        assert!(!render_status_human(&snap).contains("wedged"));
+        assert_eq!(render_status_json(&snap)["wedged"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn refused_endpoint_is_none_not_a_false_all_clear_or_alarm() {
+        // Bind then release a port: connecting is refused, matching how an
+        // unreachable router probe must yield no wedged data at all.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(fetch_wedged_deployments(&client, port).await, None);
+    }
+
+    #[tokio::test]
+    async fn fake_telemetry_server_yields_wedged_deployments() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"wedged":[{"deployment":"qwen4-35b@framework"}]}"#;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            fetch_wedged_deployments(&client, port).await,
+            Some(vec!["qwen4-35b@framework".to_string()])
+        );
+        server.await.unwrap();
+    }
 }

@@ -28,7 +28,7 @@ You never write what the system can derive from your models.
 |---|---|---|
 | Tier membership | model `memory_gb` + cloud flag | you disagree with the bucketing |
 | Criteria prose | model names/sizes in each tier | `route` misroutes |
-| Preflight mode | backend type (oMLX→ensure, llama-swap→check, cloud→skip) | never |
+| Preflight | controller `/ensure`, bounded by the model's `wait_ms` budget (0 skips it) | `wait_ms`, below |
 | `wait_ms` | model memory (34 GB→6s, 181 GB→60s, cloud→0) | a model needs more |
 | Overflow model | last tier's last model | never |
 | LiteLLM fallbacks | tier chain order | never |
@@ -66,6 +66,12 @@ Send `model: "auto"` to the gateway and the router:
 3. Walks the tier's chain until a model passes preflight
 4. Forwards to LiteLLM with the resolved model name (transparent streaming)
 5. Returns the response with an **`x-served-model`** header
+
+Preflight has no mode map. The router resolves a wait budget for the chosen
+model — per-model `wait_ms`, then the tier's, then `default` — and calls the
+controller's `/ensure` with it; a `0` budget skips the ensure call. The
+historical `routing.policy.preflight` key does nothing and is ignored if
+present (issue #66).
 
 ## `cuttle route`
 

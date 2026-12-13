@@ -1288,17 +1288,24 @@ routing:
     state.handle_key(key(KeyCode::Enter)); // stage model into draft_value
     state.validate_draft();
     assert!(
-        !state.validation_errors.is_empty(),
-        "expected fit::preflight_check_site to catch ceiling/headroom OOM"
+        state.validation_errors.is_empty(),
+        "schema stays valid; preflight OOM must not count as a schema error (#46), got: {:?}",
+        state.validation_errors
+    );
+    assert!(
+        !state.preflight_findings.is_empty(),
+        "expected fit::preflight_check_site to catch ceiling/headroom OOM as a fit warning"
     );
 
-    // Pressing 'p' opens diff preview, and confirming ('y') stays blocked when validation_errors exist.
+    // Pressing 'p' opens diff preview, and confirming ('y') stays blocked while
+    // fit preflight findings exist (the write path would refuse anyway).
     state.handle_key(key(KeyCode::Char('p')));
     assert!(matches!(state.stage, AuthorStage::DiffPreview));
     let cmd = state.handle_key(key(KeyCode::Char('y')));
     assert!(cmd.is_none());
     assert!(matches!(state.stage, AuthorStage::DiffPreview));
-    assert!(!state.validation_errors.is_empty());
+    assert!(!state.preflight_findings.is_empty());
+    assert!(state.save_error.is_some());
 }
 
 #[tokio::test]
@@ -1549,4 +1556,117 @@ fn browser_download_progress_survives_esc_and_resumes_on_reopen() {
         app.modal,
         Some(Modal::Browser(ref st)) if matches!(st.stage, BrowserStage::Search)
     ));
+}
+
+/// Fixture that passes schema validation (`cuttle validate` OK) but fails the
+/// fit preflight (model + headroom exceeds the host ceiling). Issue #46: the
+/// Author modal must NOT count such preflight findings as "schema err".
+const VALID_BUT_TIGHT_FIT_YAML: &str = r#"version: 2
+name: tight-fit
+hosts:
+  studio:
+    os: macos
+    chip: Apple M5 Ultra
+    memory_gb: 64
+    ceiling_gb: 16
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+        control_url: http://127.0.0.1:8000
+models:
+  small:
+    memory_gb: 8
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: Small-4bit
+routing:
+  tiers:
+    fast: [small]
+    mid: []
+    heavy: []
+  policy:
+    headroom_gb: 12
+"#;
+
+#[test]
+fn author_modal_schema_valid_fixture_shows_no_schema_error() {
+    let tmp = TempDir::new().unwrap();
+    let cpath = tmp.path().join("cluster.yaml");
+    std::fs::write(&cpath, VALID_BUT_TIGHT_FIT_YAML).unwrap();
+
+    // The fixture must be schema-valid by the same bar `cuttle validate` uses,
+    // otherwise this test proves nothing about issue #46.
+    let raw: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(&cpath).unwrap()).unwrap();
+    cuttle::cluster_edit::validate_yaml_value(&cpath, &raw)
+        .expect("fixture must pass schema validation");
+
+    let view = cuttle::tui::state::summarize(&json!({}), &json!({}));
+    let state = cuttle::tui::author::AuthorState::open(
+        Some(cpath.clone()),
+        &view,
+        None,
+        AuthorFocus::Tiers,
+    );
+    assert!(
+        state.validation_errors.is_empty(),
+        "a schema-valid cluster.yaml must show zero schema errors, got: {:?}",
+        state.validation_errors
+    );
+    assert!(
+        !state.preflight_findings.is_empty(),
+        "the tight-fit fixture must surface its TooTight finding as a fit warning"
+    );
+
+    // Render through the real modal path and assert the header/footer wording.
+    let mut app = CuttleApp::new("tight-fit", false);
+    app.set_cluster_context(Some(cpath.clone()), 8099, 4000, None);
+    app.handle_key(key(KeyCode::Char('a')));
+    assert!(matches!(app.modal, Some(Modal::Author(_))));
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    term.draw(|f| app.render(f, Duration::from_millis(33)))
+        .unwrap();
+    let txt = buffer_text(&term);
+    assert!(
+        txt.contains("schema valid"),
+        "header should say 'schema valid' for a valid cluster.yaml:\n{txt}"
+    );
+    assert!(
+        !txt.contains("schema err"),
+        "header must not label preflight findings as schema errors:\n{txt}"
+    );
+}
+
+#[test]
+fn author_modal_esc_closes_without_writing_and_f_reopens_browser() {
+    let tmp = TempDir::new().unwrap();
+    let cpath = tmp.path().join("cluster.yaml");
+    std::fs::write(&cpath, VALID_BUT_TIGHT_FIT_YAML).unwrap();
+
+    let mut app = CuttleApp::new("tight-fit", false);
+    app.set_cluster_context(Some(cpath.clone()), 8099, 4000, None);
+
+    app.handle_key(key(KeyCode::Char('a')));
+    assert!(matches!(app.modal, Some(Modal::Author(_))));
+
+    // Esc inside the Author modal closes it back to the main screen (issue #46).
+    app.handle_key(key(KeyCode::Esc));
+    assert!(
+        app.modal.is_none(),
+        "Esc must close the Author modal, still open: {:?}",
+        app.modal.map(|m| format!("{m:?}"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cpath).unwrap(),
+        VALID_BUT_TIGHT_FIT_YAML,
+        "Esc must not write cluster.yaml"
+    );
+
+    // The main screen stays responsive: 'f' opens the HF browser afterwards.
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('f'))),
+        Some(AppAction::BrowserSearch(_))
+    ));
+    assert!(matches!(app.modal, Some(Modal::Browser(_))));
 }

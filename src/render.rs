@@ -892,11 +892,10 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
         .and_then(|p| p.get(YamlValue::from("sweep_seconds")))
         .and_then(|v| v.as_f64())
         .unwrap_or(60.0);
-    let preflight = policy
-        .and_then(|p| p.get(YamlValue::from("preflight")))
-        .map(yaml_to_json)
-        .filter(|v| !v.is_null())
-        .unwrap_or_else(|| json!({}));
+    // Issue #66: `routing.policy.preflight` is deliberately not read — preflight
+    // behaviour is controlled by the wait_ms budget (0 skips) and the
+    // controller's /ensure call. Existing cluster.yaml files that still carry
+    // the key are ignored, not rejected.
     let wait_ms = policy
         .and_then(|p| p.get(YamlValue::from("wait_ms")))
         .map(yaml_to_json)
@@ -1006,7 +1005,6 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
     out.insert("headroom_gb".into(), json!(headroom_gb));
     out.insert("max_host_memory_pct".into(), json!(max_host_memory_pct));
     out.insert("sweep_seconds".into(), json!(sweep_seconds));
-    out.insert("preflight".into(), preflight);
     out.insert("wait_ms".into(), wait_ms);
     out.insert("tiers".into(), tiers);
     out.insert("hosts".into(), JsonValue::Object(hosts_out));

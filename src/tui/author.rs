@@ -125,6 +125,9 @@ pub struct AuthorState {
     pub stage: AuthorStage,
     pub diff_scroll: usize,
     pub validation_errors: Vec<String>,
+    /// Fit-preflight findings (e.g. TooTight) — capacity advice, not schema
+    /// errors. Kept separate so the header never labels them "schema err" (#46).
+    pub preflight_findings: Vec<String>,
     pub loading_discovery: bool,
     pub status_msg: Option<String>,
     pub save_error: Option<String>,
@@ -171,6 +174,7 @@ impl AuthorState {
             stage: AuthorStage::Workspace,
             diff_scroll: 0,
             validation_errors: Vec::new(),
+            preflight_findings: Vec::new(),
             loading_discovery: false,
             status_msg: None,
             save_error: None,
@@ -279,13 +283,14 @@ impl AuthorState {
             .cluster_path
             .clone()
             .unwrap_or_else(|| PathBuf::from("cluster.yaml"));
+        self.preflight_findings.clear();
         match validate_yaml_value(&path, &self.draft_value) {
             Ok(()) => {
                 self.validation_errors.clear();
                 if let Ok(site) = Site::from_value(path, self.draft_value.clone()) {
                     let report = crate::fit::preflight_check_site(&site, None);
                     if !report.ok {
-                        self.validation_errors = report.errors;
+                        self.preflight_findings = report.errors;
                     }
                 }
             }
@@ -607,6 +612,12 @@ impl AuthorState {
                     self.validate_draft();
                     if !self.validation_errors.is_empty() {
                         self.save_error = Some("Fix validation errors before saving".into());
+                        return None;
+                    }
+                    if !self.preflight_findings.is_empty() {
+                        self.save_error = Some(
+                            "Resolve fit warnings (preflight failed) before saving".into(),
+                        );
                         return None;
                     }
                     let Some(path) = self.cluster_path.clone() else {
@@ -1342,6 +1353,14 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
                 .add_modifier(Modifier::BOLD),
         )
     };
+    let fit_span = if state.preflight_findings.is_empty() {
+        Span::raw("")
+    } else {
+        Span::styled(
+            format!(" ⚠ {} fit warn ", state.preflight_findings.len()),
+            Style::default().fg(color_or_reset(Token::Gold, depth)),
+        )
+    };
     let path_str = state
         .cluster_path
         .as_ref()
@@ -1355,6 +1374,7 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
             ),
             dirty_span,
             valid_span,
+            fit_span,
         ])),
         chunks[0],
     );
@@ -1391,6 +1411,11 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
         Line::from(Span::styled(
             format!(" ✕ {}", state.validation_errors[0]),
             Style::default().fg(color_or_reset(Token::Magma, depth)),
+        ))
+    } else if let Some(finding) = state.preflight_findings.first() {
+        Line::from(Span::styled(
+            format!(" ⚠ {finding}"),
+            Style::default().fg(color_or_reset(Token::Gold, depth)),
         ))
     } else if let Some(msg) = &state.status_msg {
         Line::from(Span::styled(

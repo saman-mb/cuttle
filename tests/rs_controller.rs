@@ -2415,6 +2415,7 @@ fn status_render_passes_host_health_through() {
         local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
+        wedged: Vec::new(),
     };
 
     let human = render_status_human(&snap);
