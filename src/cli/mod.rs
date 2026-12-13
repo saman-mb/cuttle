@@ -39,6 +39,7 @@ mod harness;
 mod misc;
 mod model;
 mod node;
+mod swarm;
 mod up;
 
 use harness::harness_sync;
@@ -195,6 +196,11 @@ pub enum Commands {
         /// Do not install the cuttled user service
         #[arg(long)]
         no_daemon: bool,
+    },
+    /// Work-stealing parallel swarm backlog engine
+    Swarm {
+        #[command(subcommand)]
+        cmd: swarm::SwarmCmd,
     },
     /// Node agent: enroll and serve
     Agent {
@@ -1145,6 +1151,13 @@ async fn dispatch(cmd: Commands) -> i32 {
             no_prompt,
             no_service,
         } => cmd_join(&code, name, port, coordinator, &host, no_prompt, no_service).await,
+        Commands::Swarm { cmd } => match swarm::cmd_swarm(cmd).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         Commands::Agent { cmd } => match cmd {
             AgentCmd::Join {
                 coordinator,
