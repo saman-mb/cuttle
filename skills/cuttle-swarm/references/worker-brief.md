@@ -1,0 +1,26 @@
+# Worker Brief Template (Doer)
+
+Give every local Doer subagent this exact structure. Workers cannot see your conversation history.
+
+```text
+GOAL: <one sentence: exact change to make>
+
+WORKTREE & OWNED FILES:
+- WORKTREE: <absolute path to this slice's worktree, or "shared cwd">
+- OWNED FILES (edit ONLY these paths):
+  - <path/to/file>
+  - <path/to/test_file>
+
+INSTRUCTIONS:
+- <exact files/symbols/lines to modify and what to implement>
+- Reuse existing helpers; do not duplicate logic or touch unrelated files.
+- Begin editing promptly; do not run repo-wide surveys or full test suites.
+
+VERIFY:
+- Run ONLY: `<scoped test/check command for this slice>`
+
+HANDOFF & ESCALATE:
+- If WORKTREE is a path: commit ONLY your OWNED FILES on your slice branch and report the commit SHA, changed files, and verify output.
+- If WORKTREE is "shared cwd": do not commit; report changed files and verify output.
+- If blocked by missing context, a contradictory requirement, or repeated test failure, stop immediately and report `ESCALATE: <exact blocker>`.
+```

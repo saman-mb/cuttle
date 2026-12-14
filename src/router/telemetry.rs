@@ -125,6 +125,7 @@ pub struct NodeHistoricStats {
     pub ttft_sum_ms: f64,
     pub ttft_count: u64,
     pub avg_ttft_ms: Option<f64>,
+    pub avg_prefill_tps: Option<f64>,
     pub last_active_ts: f64,
     pub tps_history: VecDeque<f64>,
     #[serde(skip)]
@@ -412,17 +413,22 @@ impl TelemetryStore {
 
     pub fn measured_prefill_tps(&self) -> HashMap<(String, String), f64> {
         let guard = self.inner.lock().unwrap();
-        guard
-            .prefill_tps_by_placement
-            .iter()
-            .filter_map(|(k, v)| {
-                if v.is_empty() {
-                    None
-                } else {
-                    Some((k.clone(), v.iter().sum::<f64>() / v.len() as f64))
+        let mut out = HashMap::new();
+        for (model, node_map) in &guard.historic.models {
+            for (node, stats) in node_map {
+                if let Some(ptps) = stats.avg_prefill_tps {
+                    if ptps > 0.0 {
+                        out.insert((model.clone(), node.clone()), ptps);
+                    }
                 }
-            })
-            .collect()
+            }
+        }
+        for (k, v) in &guard.prefill_tps_by_placement {
+            if !v.is_empty() {
+                out.insert(k.clone(), v.iter().sum::<f64>() / v.len() as f64);
+            }
+        }
+        out
     }
 
     pub fn avg_output_tokens(&self) -> HashMap<(String, String), f64> {
@@ -694,13 +700,24 @@ impl TelemetryStore {
             }
             if status < 400 {
                 if let Some(ptps) = prefill_tps(st.prompt_tokens, st.cached_tokens, ttft_ms) {
-                    let pf_q = guard
-                        .prefill_tps_by_placement
-                        .entry((st.model.clone(), st.node.clone()))
-                        .or_default();
-                    pf_q.push_back(ptps);
-                    while pf_q.len() > 16 {
-                        pf_q.pop_front();
+                    let avg_ptps = {
+                        let pf_q = guard
+                            .prefill_tps_by_placement
+                            .entry((st.model.clone(), st.node.clone()))
+                            .or_default();
+                        pf_q.push_back(ptps);
+                        while pf_q.len() > 16 {
+                            pf_q.pop_front();
+                        }
+                        pf_q.iter().sum::<f64>() / pf_q.len() as f64
+                    };
+                    if let Some(node_stats) = guard
+                        .historic
+                        .models
+                        .get_mut(&st.model)
+                        .and_then(|m| m.get_mut(&st.node))
+                    {
+                        node_stats.avg_prefill_tps = Some(avg_ptps);
                     }
                 }
             }
@@ -1595,5 +1612,25 @@ mod tests {
         let snap = store.snapshot();
         let recent = snap["recent_requests"].as_array().unwrap();
         assert!(recent[0]["ttft_ms"].as_f64().is_some(), "expected ttft_ms from delta.reasoning");
+    }
+
+    #[test]
+    fn avg_prefill_tps_persists_and_seeds_measured_prefill_tps() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stats_path = dir.path().join("stats.json");
+        {
+            let store = Arc::new(TelemetryStore::with_stats_path(Some(stats_path.clone())));
+            let mut tracker = store.begin_stream("qwen4-35b", "framework", None);
+            tracker.set_sse(true);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            tracker.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n");
+            tracker.finish(200);
+        }
+        let reloaded = TelemetryStore::with_stats_path(Some(stats_path));
+        let map = reloaded.measured_prefill_tps();
+        assert!(
+            map.get(&("qwen4-35b".into(), "framework".into())).copied().unwrap_or(0.0) > 0.0,
+            "expected avg_prefill_tps to persist and seed measured_prefill_tps: {map:?}"
+        );
     }
 }

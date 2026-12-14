@@ -18,10 +18,10 @@ fn default_true() -> bool {
 
 fn default_decay(backend: &str) -> f64 {
     match backend {
-        "omlx" => 0.15,
-        "mtplx" => 0.25,
-        "llama_swap" | "llama_cpp" => 0.30,
-        _ => 0.40,
+        "omlx" => 0.50,
+        "mtplx" => 0.35,
+        "llama_swap" | "llama_cpp" => 0.40,
+        _ => 0.45,
     }
 }
 
@@ -48,7 +48,7 @@ fn default_prefill_tps(backend: &str) -> f64 {
         "omlx" => 2500.0,
         "mtplx" => 2000.0,
         "lmstudio" => 1200.0,
-        "llama_swap" | "llama_cpp" => 550.0,
+        "llama_swap" | "llama_cpp" => 1000.0,
         _ => 1000.0,
     }
 }
@@ -1154,9 +1154,9 @@ mod tests {
             .iter()
             .filter(|(h, b, _)| h == "framework" && b == "llama_swap")
             .count();
-        assert_eq!(studio_omlx, 5, "{picks:?}");
+        assert_eq!(studio_omlx, 4, "{picks:?}");
         assert_eq!(studio_mtplx, 1, "{picks:?}");
-        assert_eq!(fw_swap, 0, "{picks:?}");
+        assert_eq!(fw_swap, 1, "{picks:?}");
         // 7th & 8th workers overflow onto framework/llama_swap.
         for i in 6..8 {
             let req = ScheduleRequest {
@@ -1534,5 +1534,129 @@ mod tests {
         let cap = sched.capacity_snapshot(&snap);
         assert_eq!(cap["pools"]["local-coder"]["hardware_slots"], 8);
         assert_eq!(cap["pools"]["local-coder"]["recommended_workers"], 16);
+    }
+
+    fn heterogeneous_scheduler() -> Arc<ClusterScheduler> {
+        let cfg = json!({
+            "placements": [
+                {
+                    "model": "qwen4-35b",
+                    "host": "studio",
+                    "backend": "omlx",
+                    "model_id": "Qwen4-35B",
+                    "max_parallel": 8,
+                    "context": 131072,
+                    "memory_gb": 34.0,
+                    "family": "qwen"
+                },
+                {
+                    "model": "qwen4-35b",
+                    "host": "framework",
+                    "backend": "llama_swap",
+                    "model_id": "qwen4-35b",
+                    "max_parallel": 3,
+                    "context": 131072,
+                    "memory_gb": 34.0,
+                    "family": "qwen"
+                }
+            ],
+            "pools": {
+                "local-coder": { "models": ["qwen4-35b"], "local_only": true }
+            }
+        });
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        let mut loaded = HashSet::new();
+        loaded.insert("Qwen4-35B".to_string());
+        loaded.insert("qwen4-35b".to_string());
+        {
+            let mut st = sched.inner.lock().unwrap();
+            st.backends.insert(
+                ("studio".into(), "omlx".into()),
+                BackendLiveState {
+                    loaded_models: loaded.clone(),
+                    healthy: true,
+                    pressure_stressed: false,
+                    prefill_tps_by_model: HashMap::new(),
+                },
+            );
+            st.backends.insert(
+                ("framework".into(), "llama_swap".into()),
+                BackendLiveState {
+                    loaded_models: loaded,
+                    healthy: true,
+                    pressure_stressed: false,
+                    prefill_tps_by_model: HashMap::new(),
+                },
+            );
+        }
+        sched
+    }
+
+    #[test]
+    fn scheduler_spreads_across_heterogeneous_nodes() {
+        let sched = heterogeneous_scheduler();
+        let snap = TelemetrySnapshot {
+            measured_tps: HashMap::from([
+                (("qwen4-35b".into(), "studio".into()), 75.8),
+                (("qwen4-35b".into(), "framework".into()), 44.1),
+            ]),
+            measured_prefill_tps: HashMap::from([(("qwen4-35b".into(), "studio".into()), 1372.4)]),
+            ..Default::default()
+        };
+
+        let mut guards = Vec::new();
+        let mut hosts = Vec::new();
+        for i in 0..7 {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some(format!("worker-{i}")),
+                need_tokens: 8000,
+                has_tools: true,
+                ..Default::default()
+            };
+            let (dec, guard) = {
+                let mut st = sched.inner.lock().unwrap();
+                sched.try_acquire_locked(&mut st, &req, &snap, true, 0).unwrap()
+            };
+            hosts.push(dec.host);
+            guards.push(guard);
+        }
+        let framework_count = hosts.iter().filter(|h| h.as_str() == "framework").count();
+        assert!(
+            framework_count >= 2,
+            "expected >=2 of 7 concurrent leases on framework, got hosts={hosts:?}"
+        );
+    }
+
+    #[test]
+    fn scheduler_does_not_starve_idle_node_on_cold_restart() {
+        let sched = heterogeneous_scheduler();
+        let snap = TelemetrySnapshot {
+            measured_tps: HashMap::from([(("qwen4-35b".into(), "studio".into()), 75.8)]),
+            measured_prefill_tps: HashMap::from([(("qwen4-35b".into(), "studio".into()), 1372.4)]),
+            ..Default::default()
+        };
+
+        let mut guards = Vec::new();
+        let mut hosts = Vec::new();
+        for i in 0..4 {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some(format!("cold-worker-{i}")),
+                need_tokens: 8000,
+                has_tools: true,
+                ..Default::default()
+            };
+            let (dec, guard) = {
+                let mut st = sched.inner.lock().unwrap();
+                sched.try_acquire_locked(&mut st, &req, &snap, true, 0).unwrap()
+            };
+            hosts.push(dec.host);
+            guards.push(guard);
+        }
+        assert!(
+            hosts.iter().any(|h| h == "framework"),
+            "expected idle framework node to receive traffic by 4th lease, got hosts={hosts:?}"
+        );
     }
 }
