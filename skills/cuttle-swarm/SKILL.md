@@ -21,16 +21,20 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 4. **Target `hardware_slots` with continuous rolling refill (refill first, review second).**
    - Target the live `hardware_slots` count from the cluster's capacity (never 2× oversubscription, never a hardcoded cap).
    - On **every** single subagent completion, dispatch the next independent queued slice into the freed slot FIRST (if one exists) BEFORE running tests or reviewing/merging the finished slice, keeping the cluster continuously saturated.
-5. **Disjoint ownership & worktrees.**
+5. **Disjoint ownership, dependencies & worktrees.**
    - Two concurrent writers must never own the same file. List exact `OWNED FILES` (including test files) in every brief.
+   - Never dispatch a dependent slice before its prerequisite is merged.
    - In a clean git repo, give each concurrent writer its own isolated git worktree (`git worktree add`). Never touch pre-existing worktrees from other sessions.
    - If a repo cannot use worktrees (dirty tree or non-git), fall back to shared cwd with strictly disjoint `OWNED FILES`.
-6. **Respect Cuttle guards.** Never bypass 409 busy, memory ceiling, or context-window errors by killing, unloading, or restarting backends. Report blockers cleanly.
+6. **Active supervision (check, steer, unblock).**
+   - While Doers are in flight, periodically check active workers (~every 2–3 minutes via your harness's native status/inspect tool + non-blocking timer if supported, and on every completion wakeup — never a blocking bash `sleep` loop).
+   - Leave workers making real progress alone; steer off-track or looping workers via your harness's native message/steer tool; unblock any waiting on a merge or decision; cancel and re-dispatch stalled workers with a tighter brief.
+7. **Respect Cuttle guards.** Never bypass 409 busy, memory ceiling, or context-window errors by killing, unloading, or restarting backends. Report blockers cleanly.
 
 ## Workflow
 
 1. **Discover capacity:** Run `cuttle status --json` and `cuttle model list` (plus `cuttle top --plain` for live slot counts). Note `hardware_slots` and healthy hosts.
-2. **Read & slice (Brain):** Read the target files directly (only use read-only local subagents if surveying an unusually large unfamiliar codebase would bloat your context). Split work into disjoint slices up to `hardware_slots`, ordered by dependencies.
+2. **Read & slice (Brain):** Read the target files directly (only use read-only local subagents if surveying an unusually large unfamiliar codebase would bloat your context). Split work into disjoint slices up to `hardware_slots`, ordered by dependencies (never dispatch a dependent slice until its prerequisite is merged).
 3. **Dispatch rolling Doers:** Fill up to `hardware_slots` using [references/worker-brief.md](references/worker-brief.md) verbatim. Launch individual async subagents so each completion wakes you immediately.
 4. **Refill, review & integrate on every completion:**
    - First, if an independent queued slice is waiting, dispatch it into the freed slot immediately.

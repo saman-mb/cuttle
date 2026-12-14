@@ -15,6 +15,7 @@ INSTRUCTIONS:
 - <exact files/symbols/lines to modify and what to implement>
 - Reuse existing helpers; do not duplicate logic or touch unrelated files.
 - Begin editing promptly; do not run repo-wide surveys or full test suites.
+- Never `sleep` or poll waiting on another branch or merge — if a prerequisite is missing or you are blocked, stop immediately and report `ESCALATE: <exact blocker>`.
 
 VERIFY:
 - Run ONLY: `<scoped test/check command for this slice>`
