@@ -265,32 +265,51 @@ async fn vllm_mtplx_llama_swap_omlx_generic_capabilities_and_models() {
 // reports, None when it cannot. No live servers; fake HTTP bodies only.
 
 #[tokio::test]
-async fn llama_swap_activity_reports_slot_load_from_slots_endpoint() {
-    let (base, _state) = start_mock(vec![(
-        "GET",
-        "/slots",
-        StatusCode::OK,
-        json!([
-            {"id": 0, "task": [{"id": 0, "question": "hi"}]},
-            {"id": 1, "task": []},
-            {"id": 2, "is_processing": true},
-        ]),
-    )])
+async fn llama_swap_activity_reports_slot_load_from_upstream_slots() {
+    // llama-swap has no /slots route (#99); per-model slots live under
+    // /upstream/<model_id>/slots. The second running model's upstream probe
+    // 404s and must be skipped, not counted.
+    let (base, _state) = start_mock(vec![
+        (
+            "GET",
+            "/running",
+            StatusCode::OK,
+            json!({"running": [
+                {"model": "qwen4-35b", "state": "ready"},
+                {"model": "ghost-7b", "state": "ready"},
+            ]}),
+        ),
+        (
+            "GET",
+            "/upstream/qwen4-35b/slots",
+            StatusCode::OK,
+            json!([
+                {"id": 0, "task": [{"id": 0, "question": "hi"}]},
+                {"id": 1, "task": []},
+                {"id": 2, "is_processing": true},
+            ]),
+        ),
+        // /upstream/ghost-7b/slots intentionally absent -> 404 -> skipped.
+    ])
     .await;
     let act = adapter_for("llama_swap")
         .activity(&client(), &base)
         .await
         .unwrap()
-        .expect("slots endpoint reported — must not degrade to None");
+        .expect("upstream slots reported — must not degrade to None");
     assert_eq!(act.active_requests, 2);
-    assert_eq!(act.raw["slots_total"], 3);
     assert_eq!(act.raw["slots_busy"], 2);
+    assert_eq!(
+        act.raw["models"],
+        json!([{"id": "qwen4-35b", "active_requests": 2}])
+    );
 }
 
 #[tokio::test]
 async fn llama_swap_activity_is_none_when_engine_cannot_report() {
-    // No /slots route → mock answers 404. llama_swap decisions never depend
-    // on this figure, so it must degrade to None, never error or fabricate.
+    // No /running route -> mock answers 404. llama_swap decisions never
+    // depend on this figure, so it must degrade to None, never error or
+    // fabricate.
     let (base, _state) = start_mock(vec![]).await;
     let act = adapter_for("llama_swap")
         .activity(&client(), &base)
@@ -300,7 +319,10 @@ async fn llama_swap_activity_is_none_when_engine_cannot_report() {
 }
 
 #[tokio::test]
-async fn lmstudio_activity_reports_loaded_over_total_from_models() {
+async fn lmstudio_activity_is_none_even_when_models_report() {
+    // LM Studio has no request counters or memory pressure (#100): even a
+    // healthy /api/v0/models response must not fabricate an idle-healthy
+    // activity signal.
     let (base, _state) = start_mock(vec![(
         "GET",
         "/api/v0/models",
@@ -308,17 +330,14 @@ async fn lmstudio_activity_reports_loaded_over_total_from_models() {
         json!({"data": [
             {"id": "a", "state": {"loaded": true}},
             {"id": "b", "state": {"loaded": false}},
-            {"id": "c", "loaded_instances": [{"ttl": 60}]},
         ]}),
     )])
     .await;
     let act = adapter_for("lmstudio")
         .activity(&client(), &base)
         .await
-        .unwrap()
-        .expect("models endpoint reported — must not degrade to None");
-    assert_eq!(act.raw["loaded_models"], 2);
-    assert_eq!(act.raw["total_models"], 3);
+        .unwrap();
+    assert!(act.is_none(), "lmstudio must report no activity");
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
 
 use super::{
@@ -62,25 +62,12 @@ impl Adapter for LmStudioAdapter {
         Ok(out)
     }
 
-    /// LM Studio reports no request counters or memory pressure; the only
-    /// honest activity signal `/api/v0/models` carries is how many of its
-    /// models are loaded. Counts go to `raw`; the request/pressure fields
-    /// stay at their no-signal defaults. Probe failures degrade to `Ok(None)`
-    /// — lmstudio decisions never depend on this figure.
-    async fn activity(&self, client: &reqwest::Client, base: &str) -> Result<Option<BackendActivity>> {
-        let url = format!("{}/api/v0/models", strip_v1(base));
-        let Ok(data) = get_json(client, &url, Duration::from_secs(3)).await else {
-            return Ok(None);
-        };
-        let Some(arr) = data.get("data").and_then(|v| v.as_array()) else {
-            return Ok(None);
-        };
-        let total = arr.len();
-        let loaded = arr.iter().filter(|m| entry_is_loaded(m)).count();
-        Ok(Some(BackendActivity {
-            raw: json!({ "loaded_models": loaded, "total_models": total }),
-            ..Default::default()
-        }))
+    /// LM Studio exposes no request counters and no memory pressure (#100),
+    /// so any `BackendActivity` would fabricate `active_requests: 0` /
+    /// `pressure: "ok"` that sweep and runtime treat as a real idle-healthy
+    /// signal. There is no honest signal — always report `Ok(None)`.
+    async fn activity(&self, _client: &reqwest::Client, _base: &str) -> Result<Option<BackendActivity>> {
+        Ok(None)
     }
 
     async fn unload(&self, client: &reqwest::Client, base: &str, model_id: &str) -> Result<()> {

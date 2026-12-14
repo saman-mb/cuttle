@@ -59,32 +59,57 @@ impl Adapter for LlamaSwapAdapter {
             .unwrap_or_default())
     }
 
-    /// llama.cpp slot load: `GET /slots` lists the server's slots; a slot is
-    /// busy when it carries a `task` (older servers report `is_processing`).
-    /// llama_swap placement decisions never depend on this figure, so any
-    /// probe failure — including a server without the endpoint — degrades to
-    /// `Ok(None)` rather than an error.
+    /// llama-swap load: the proxy itself has no `/slots` route (#99); each
+    /// running model's upstream llama-server is probed at
+    /// `GET /upstream/<model_id>/slots`. A slot is busy when it carries a
+    /// non-empty `task` (older servers report `is_processing`).
+    /// `raw["models"][*].id` / `active_requests` is load-bearing: sweep and
+    /// runtime (`active_model_ids`) read it to find busy models. A failed
+    /// per-model probe skips that model (unknown, not counted); if every
+    /// probe fails or nothing is running, degrade to `Ok(None)`.
     async fn activity(&self, client: &reqwest::Client, base: &str) -> Result<Option<BackendActivity>> {
-        let url = format!("{}/slots", base.trim_end_matches('/'));
-        let Ok(data) = get_json(client, &url, Duration::from_secs(2)).await else {
+        let base = base.trim_end_matches('/');
+        let Ok(data) = get_json(client, &format!("{base}/running"), Duration::from_secs(2)).await
+        else {
             return Ok(None);
         };
-        let Some(arr) = data.as_array() else {
+        let Some(running) = data.get("running").and_then(|v| v.as_array()) else {
             return Ok(None);
         };
-        let busy = arr
-            .iter()
-            .filter(|slot| {
-                slot.get("task").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty())
-                    || slot
-                        .get("is_processing")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-            })
-            .count();
+        let mut models = Vec::new();
+        let mut total_busy = 0u64;
+        for m in running {
+            let Some(id) = m.get("model").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(slots) =
+                get_json(client, &format!("{base}/upstream/{id}/slots"), Duration::from_secs(2))
+                    .await
+            else {
+                continue;
+            };
+            let Some(arr) = slots.as_array() else {
+                continue;
+            };
+            let busy = arr
+                .iter()
+                .filter(|slot| {
+                    slot.get("task").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty())
+                        || slot
+                            .get("is_processing")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                })
+                .count() as u64;
+            total_busy += busy;
+            models.push(json!({ "id": id, "active_requests": busy }));
+        }
+        if models.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(BackendActivity {
-            active_requests: busy as u64,
-            raw: json!({ "slots_total": arr.len(), "slots_busy": busy }),
+            active_requests: total_busy,
+            raw: json!({ "slots_busy": total_busy, "models": models }),
             ..Default::default()
         }))
     }
