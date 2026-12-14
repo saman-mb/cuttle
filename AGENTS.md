@@ -1,5 +1,7 @@
 # Repository Rules
 
+- **Read `.agents/wiki/PITFALLS.md` before dispatching swarm workers or editing under a worktree** — it lists audited failure patterns for this repo.
+
 - **Trunk-based development on `main`:** `main` is trunk. No long-lived branches, no pull requests — every change lands as a fast-forward merge into `main`.
 - **Work in a worktree, never in place:** Create a short-lived worktree and throwaway branch for each task (`git worktree add .worktrees/<slug> -b <type>/<slug> main`), do the work there, and remove it once merged. Keep `.worktrees/` out of git via `.git/info/exclude`, not a committed `.gitignore` entry.
 - **Verify in the worktree before merging to trunk:** `cargo test --all-targets && cargo clippy --all-targets -- -D warnings` must pass cleanly before `git merge --ff-only <branch>` into `main`. Then `git worktree remove <path> && git branch -d <branch>`.

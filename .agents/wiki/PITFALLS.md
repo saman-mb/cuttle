@@ -1,0 +1,107 @@
+# PITFALLS — lessons for agents working on cuttle
+
+Distilled 2026-12-14 from an audit of all cuttle-related Langfuse sessions
+(~4.6k traces, 2026-10-18 → 2026-12-14), `.agents/runs/*.json` swarm records,
+and `git log --since=2026-11-30`. Each entry cites its evidence. Workers and
+coordinators should read this before dispatching or editing. Keep the live file
+at ≤ 30 entries; replace same-key entries, never stack duplicates.
+
+## Tools & editing
+
+**[tools/edit] Never batch overlapping edits, never guess oldText.** Rule:
+read the file region immediately before editing; if an edit fails to match,
+re-read and re-derive — never re-submit the same oldText.
+Evidence: session `01a26459` — 7+ `edit` failures in worktrees `o1`/`m1`
+("edits[2] and edits[3] overlap", "Could not find edits[1]", "oldText must match
+exactly") before success.
+
+**[tools/bash] Never re-run an identical failing command.** Rule: after a
+failure, diagnose with a *different* command (ls the parent dir, check flags)
+before retrying anything similar.
+Evidence: session `01a228ab` — repeat-guard fired twice ("this exact bash call
+has already failed 2/3 times in a row"); the agent was retrying `ls` on a
+nonexistent temp dir it had just created and lost.
+
+**[tools/bash] Never compose multi-line shell with raw backticks or open
+heredocs inline.** Rule: write the script to a file in the worktree and execute
+it. Inline quoting burned a coordinator session three times ("unexpected EOF
+while looking for matching \`").
+Evidence: session `01a26459`, Dec 11–13.
+
+**[tools/scratch] Never rely on `/tmp` or macOS `$TMPDIR` across tool calls.** Rule:
+scratch files live inside the worktree or a dir you `mkdir` yourself in the same
+command. Temporary dirs vanish between calls and `write` can hit EACCES creating
+them.
+Evidence: session `01a228ab` — EACCES mkdir under `/var/folders/...`, ENOENT on
+`/tmp/notes.md`, `tmp.*/convert/` gone between calls.
+
+**[tools/memory] `memory_search` requires `qmd`; check before relying on it.** Rule:
+fall back to `read`/`grep` of project files if the tool errors with "requires qmd".
+Evidence: session `01a228ab`, 3× failures.
+
+**[tools/supervisor] Never block a worker loop on `contact_supervisor`.** Rule:
+treat supervisor timeout as "proceed with best judgment, note it in the
+handoff". Evidence: session `01a26459`, 5× "Timed out waiting for supervisor
+reply" during swarm wave execution.
+
+## Swarm dispatch & slicing
+
+**[swarm/dispatch] Never hand a worker a slice without verified anchors.** Rule:
+the coordinator quotes the exact current file:line text for every edit point at
+dispatch time. Workers dispatched without anchors timed out at 30 min with zero
+file changes; the same slices succeeded immediately once re-dispatched with
+verified anchors.
+Evidence: run `20261212-2145-g-wave2` checkpoint 22:30 — "B and C timed out at
+30min with zero file changes; re-dispatched once with verified anchors… handed
+off green."
+
+**[swarm/slicing] Never assign two live tickets that touch the same hot file to
+different workers.** Rule: serialize behind the owning worker or bundle them
+into one slice. Evidence: wave planning notes across runs — "#61 waits on
+controller/runtime.rs (#24)", "#63's cli.rs split waits on #56" (runs
+`20261213-0900-o-bundle`, `20261213-1500-p-bundle`).
+
+**[swarm/fix-rounds] After two exhausted fix rounds, finish the slice
+in-coordinator.** Rule: a third dispatch of the same stuck worker wastes the
+slot; the coordinator completes it directly. Evidence: run
+`20261213-0200-h-bundle` — worker B exhausted two fix rounds (timeout,
+truncation); coordinator finished the slice.
+
+**[swarm/writeback] Fix clippy/warnings inside your own slice before handoff.**
+Rule: coordinator may only patch cross-slice gate breaks (e.g. async test lock);
+per-slice warnings are the worker's debt. Evidence: run `20261213-0045-g-wave4`
+checkpoint 01:30.
+
+## Cluster & gateway behavior (cuttle as a product)
+
+**[cluster/routing] 409 / "No deployments available … all in cooldown" →
+re-dispatch that task elsewhere once, never poll.** Evidence: 96 occurrences
+Dec 1–12 in Langfuse, peak 66 on Dec 1 (session-NULL gateway traces); the swarm
+skill now treats this as skip-not-retry.
+
+**[cluster/models] Never route through a model whose backend needs speculative
+decoding without a draft model.** Rule: capability-check the adapter (or the
+engine) before binding a worker. Evidence: 60× `Failed to load model
+"meta/muse-glimmer". Error: simple speculative decoding requires a draft
+model`; fixed product-side by adapter capabilities replacing oMLX
+special-casing (#63, commit `d825979`).
+
+**[gateway/auth] Always send the gateway API key, even to backends that ignore
+it.** Evidence: 611× `Authentication Error, No api key passed in.` — the single
+largest error class in the window; caused by keyless clients hitting
+middleware that requires one.
+
+**[context/fit] Bound the worker's input to the bound model.** Rule: summarize
+large inputs per run; never re-read whole files into context. Evidence: 80×
+`ContextWindowExceededError` in the Dec window, plus worker truncation failures
+recorded in run `20261213-0200-h-bundle`.
+
+**[ci/flaky] macOS CI: python `http.server` + `getfqdn` startup races block
+daemon health tests.** Rule: when a daemon/health test fails only on macOS CI,
+suspect this first. Evidence: commit `c0c0ad2` (outlast `getfqdn` startup block).
+
+**[telemetry/false-signals] Don't trust a single 4xx/health blip as a real
+failure.** Rule: correlate across traces before declaring a node down; probe
+error causes were being swallowed into false "unreachable" hints. Evidence:
+commits `9f039c0` (false 499 telemetry), `9c48e6b` (false unreachable/privacy
+hints, Closes #106).
