@@ -19,16 +19,31 @@ use super::apply::hub_http_client;
 use super::download::download_plan_weights;
 use super::hub::resolve_model;
 use super::plan::{build_install_plan, repo_dest_dir};
+use super::quant::normalize_ollama_tag;
 use super::types::*;
 
+/// True for ids the pull path can actually resolve/download: HF `org/repo`
+/// names (contain '/') and explicit Ollama forms (`ollama:...`, `library/...`,
+/// or bare `<name>:<tag>`, mirroring `normalize_ollama_tag`). Bare local
+/// engine ids from cluster placement (e.g. `qwen4-35b`) are NOT downloadable
+/// and must never be re-queried as HF repos (issue #103).
+pub fn is_downloadable_id(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.contains('/') || normalize_ollama_tag(trimmed).is_some()
+}
+
 /// Pure planning seam: which expected models still need pulling. Blanks and
-/// duplicates are dropped, and anything the presence oracle already has on
-/// disk is skipped, so each surviving name gets exactly one pull attempt.
+/// duplicates are dropped, non-downloadable local-only ids are excluded
+/// (issue #103), and anything the presence oracle already has on disk is
+/// skipped, so each surviving name gets exactly one pull attempt.
 pub fn plan_join_pulls(expected: &[String], present: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     for name in expected {
         let trimmed = name.trim();
-        if trimmed.is_empty() || out.iter().any(|m| m == trimmed) {
+        if trimmed.is_empty()
+            || !is_downloadable_id(trimmed)
+            || out.iter().any(|m| m == trimmed)
+        {
             continue;
         }
         if !present(trimmed) {
@@ -101,27 +116,48 @@ pub async fn warm_join_models(
     }
 
     let to_pull = plan_join_pulls(&expected, |m| join_model_present(cfg, m));
+    // Deduped local-only ids dropped by plan_join_pulls, for the diagnostic (issue #103).
+    let mut skipped: Vec<String> = Vec::new();
+    for name in &expected {
+        let trimmed = name.trim();
+        if !is_downloadable_id(trimmed) && !skipped.iter().any(|m| m == trimmed) {
+            skipped.push(trimmed.to_string());
+        }
+    }
+    let mut lines = Vec::new();
+    if !skipped.is_empty() {
+        lines.push(format!(
+            "model warm-up: skipped {} local-only id(s) — not HF org/repo or ollama tag, \
+             never re-queried: {}",
+            skipped.len(),
+            skipped.join(", ")
+        ));
+    }
     if to_pull.is_empty() {
-        return vec![format!(
-            "model warm-up: all {} expected model(s) already on this worker",
-            expected.len()
-        )];
+        if lines.is_empty() {
+            lines.push(format!(
+                "model warm-up: all {} expected model(s) already on this worker",
+                expected.len()
+            ));
+        }
+        return lines;
     }
 
     let client = match hub_http_client(cfg) {
         Ok(c) => c,
         Err(e) => {
-            return vec![format!(
+            lines.push(format!(
                 "warning: model warm-up skipped ({e}) — join succeeded"
-            )]
+            ));
+            return lines;
         }
     };
 
-    let mut lines = vec![format!(
+    lines.push(format!(
         "model warm-up: pulling {} expected model(s) onto this worker: {}",
         to_pull.len(),
         to_pull.join(", ")
-    )];
+    ));
     for name in &to_pull {
         let (tx, rx) = mpsc::unbounded_channel::<DownloadProgress>();
         let printer = tokio::spawn(stderr_progress_printer(rx));

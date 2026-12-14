@@ -12,7 +12,9 @@ use axum::{
     routing::get,
     Router,
 };
-use cuttle::model_get::{join_model_present, plan_join_pulls, warm_join_models, HubConfig};
+use cuttle::model_get::{
+    is_downloadable_id, join_model_present, plan_join_pulls, warm_join_models, HubConfig,
+};
 use serde_json::{json, Value};
 use std::net::TcpListener as StdTcpListener;
 use std::sync::{Arc, Mutex};
@@ -59,12 +61,83 @@ async fn counting_hf_base() -> (String, Arc<Mutex<Vec<String>>>) {
 // blanks dropped, duplicates collapsed.
 #[test]
 fn plan_join_pulls_selects_exactly_the_missing_models() {
-    let expected: Vec<String> = ["missing-a", "present-b", "missing-a", "  "]
+    let expected: Vec<String> = ["TestOrg/missing-a", "TestOrg/present-b", "TestOrg/missing-a", "  "]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let pulls = plan_join_pulls(&expected, |m| m == "present-b");
-    assert_eq!(pulls, vec!["missing-a".to_string()]);
+    let pulls = plan_join_pulls(&expected, |m| m == "TestOrg/present-b");
+    assert_eq!(pulls, vec!["TestOrg/missing-a".to_string()]);
+}
+
+// Issue #103: bare local engine ids are never re-queried as HF downloads.
+// plan_join_pulls keeps HF org/repo and explicit Ollama forms, drops local-only
+// bare names; blanks/dupes behavior is unchanged.
+#[test]
+fn plan_join_pulls_drops_local_only_ids_and_keeps_downloadable_ones() {
+    let expected: Vec<String> = [
+        "prism-ml/bonsai-27b",
+        "ollama:qwen:14b",
+        "library/llama:13b",
+        "qwen:14b",
+        "qwen4-35b",
+        "Qwen4-35B-A3B-oQ4e-mtp",
+        "mtplx-inkling-2-mini-optimized-quality",
+        "qwen4-35b",
+        "  ",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let pulls = plan_join_pulls(&expected, |_| false);
+    assert_eq!(
+        pulls,
+        vec![
+            "prism-ml/bonsai-27b".to_string(),
+            "ollama:qwen:14b".to_string(),
+            "library/llama:13b".to_string(),
+            "qwen:14b".to_string(),
+        ]
+    );
+}
+
+// Issue #103: the downloadable predicate itself — HF org/repo and explicit
+// Ollama syntax are downloadable; bare local engine ids are not.
+#[test]
+fn is_downloadable_id_accepts_hf_and_ollama_forms_only() {
+    assert!(is_downloadable_id("prism-ml/bonsai-27b"));
+    assert!(is_downloadable_id("ollama:qwen:14b"));
+    assert!(is_downloadable_id("library/llama:13b"));
+    assert!(is_downloadable_id("qwen:14b"));
+    assert!(!is_downloadable_id("qwen4-35b"));
+    assert!(!is_downloadable_id("Qwen4-35B-A3B-oQ4e-mtp"));
+    assert!(!is_downloadable_id("mtplx-inkling-2-mini-optimized-quality"));
+    assert!(!is_downloadable_id("   "));
+}
+
+// Issue #103: warm_join_models emits one skip diagnostic naming the local-only
+// ids and makes no download attempts for them.
+#[tokio::test]
+async fn warm_skip_diagnostic_names_local_only_ids_and_pulls_nothing_for_them() {
+    let (base, hits) = counting_hf_base().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = HubConfig::with_base_url(base, dir.path());
+    let lines = warm_join_models(
+        &payload_with(&["qwen4-35b", "mtplx-inkling-2-mini-optimized-quality", "qwen4-35b"]),
+        &cfg,
+        false,
+    )
+    .await;
+    assert_eq!(hits.lock().unwrap().len(), 0, "local-only ids must not be re-queried");
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("model warm-up: skipped 2 local-only id(s)"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("qwen4-35b") && lines[0].contains("mtplx-inkling-2-mini-optimized-quality"),
+        "{lines:?}"
+    );
 }
 
 // (b) A model already on disk is skipped by the presence oracle: HF repo dirs
