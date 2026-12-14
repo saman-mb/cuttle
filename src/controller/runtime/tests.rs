@@ -423,18 +423,28 @@ async fn collect_all_vitals_hot_path_skips_ssh_for_dead_hosts() {
 }
 
 // #63: scoring must take a non-oMLX engine's in-flight load through the
-// adapter's activity() trait method. A llama_swap host whose /slots
-// endpoint reports a busy slot must score below an otherwise identical
-// idle host — the engine name is not special-cased in the scoring path,
-// and the figure comes from the adapter, not a hardcoded omlx client.
+// adapter's activity() trait method. A llama_swap host whose running
+// model's `/upstream/<id>/slots` endpoint reports a busy slot must score
+// below an otherwise identical idle host — the engine name is not
+// special-cased in the scoring path, and the figure comes from the adapter,
+// not a hardcoded omlx client (#99 probe shape).
 #[tokio::test]
 async fn llama_swap_busy_slots_score_below_idle_via_adapter_activity() {
     let idle_base = start_mock(llama_swap_mock()).await;
     let busy_base = start_mock(
-        llama_swap_mock().route(
-            "/slots",
-            any(|| async { axum::Json(json!([{"id": 0, "task": [{"id": 0, "question": "hi"}]}])) }),
-        ),
+        Router::new()
+            .route(
+                "/v1/models",
+                any(|| async { axum::Json(json!({"data": [{"id": "m"}]})) }),
+            )
+            .route(
+                "/running",
+                any(|| async { axum::Json(json!({"running": [{"model": "m", "state": "ready"}]})) }),
+            )
+            .route(
+                "/upstream/m/slots",
+                any(|| async { axum::Json(json!([{"id": 0, "task": [{"id": 0, "question": "hi"}]}])) }),
+            ),
     )
     .await;
     let busy_p = json!({"host": "busy", "backend": "llama_swap", "model_id": "m", "control_url": busy_base});

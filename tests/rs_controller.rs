@@ -2416,9 +2416,10 @@ async fn state_reports_live_backend_figures_not_stale_vitals_cache() {
 }
 
 /// #63: the state probe takes activity from the placement's adapter for
-/// every engine, not just oMLX. A llama_swap backend whose /slots endpoint
-/// reports a busy slot must carry active_requests in its state entry —
-/// through the adapter trait, with the engine name as data.
+/// every engine, not just oMLX. A llama_swap backend whose running model
+/// reports a busy upstream slot (`/upstream/<id>/slots`, #99 probe shape)
+/// must carry active_requests in its state entry — through the adapter
+/// trait, with the engine name as data.
 #[tokio::test]
 async fn state_reports_adapter_activity_for_non_omlx_engines() {
     let st = Arc::new(Mutex::new(MockEngine::default()));
@@ -2426,10 +2427,10 @@ async fn state_reports_adapter_activity_for_non_omlx_engines() {
         let mut g = st.lock().unwrap();
         g.routes.insert(
             ("GET".into(), "/running".into()),
-            (StatusCode::OK, json!({"running": [{"name": "qwen", "state": "ready"}]})),
+            (StatusCode::OK, json!({"running": [{"model": "qwen", "state": "ready"}]})),
         );
         g.routes.insert(
-            ("GET".into(), "/slots".into()),
+            ("GET".into(), "/upstream/qwen/slots".into()),
             (
                 StatusCode::OK,
                 json!([{"id": 0, "task": [{"id": 0}]}, {"id": 1, "task": []}]),
