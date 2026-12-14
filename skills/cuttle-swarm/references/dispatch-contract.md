@@ -5,8 +5,77 @@ failure was a dispatch-shape error; the cluster served fine. Get the shape right
 
 ## The shapes
 
+### 1. Event-Driven Async Slots (default for interactive Brain↔Workers)
+
+Launch up to `recommended_workers` **separate** `async: true` `subagent` calls in one
+turn. `pi-subagents` natively wakes the Brain the instant *any* worker completes (zero
+cron/polling, zero wave barrier), and `timeoutMs` + `checkpointBeforeDeadlineMs`
+guarantee stalled workers checkpoint and wake the Brain automatically:
+
 ```js
-// parallel wave (pool/local-coder required when pools are configured; Cuttle's deterministic scheduler spreads load across hosts/backends)
+// Issue up to recommended_workers parallel calls in one turn:
+subagent({
+  agent: "worker",
+  task: "<6-field brief or path>",
+  model: "gateway/pool/local-coder",
+  async: true,
+  cwd: "/abs/worktree",
+  options: { timeoutMs: 600000, checkpointBeforeDeadlineMs: 60000 },
+})
+```
+
+### 2. Scripted Rolling Pool (`workflow: true` with `runs.run` + `Promise.race`)
+
+When running a scripted workflow (`workflow: true`, chunked under 48 spawns), use
+`runs.run` + `Promise.race` with plain helper functions (no nested `async` arrows) so
+finished slots immediately pull the next queued or backfill task. For self-contained
+`writer → review` pipelines, `runs.lanes([...])` is also supported:
+
+```js workflow
+const maxParallel = Math.max(1, args.maxParallel || 1);
+const queue = [...args.tasks];
+const pending = [];
+const results = [];
+
+function launchNext() {
+  if (queue.length === 0) return false;
+  const item = queue.shift();
+  const key = item.key || ("slice-" + results.length + "-" + pending.length);
+  const p = runs.run(key, {
+    agent: item.agent || "worker",
+    task: item.task,
+    model: item.model || "gateway/pool/local-coder",
+    label: item.label || key,
+  }).then((res) => ({ key, res }));
+  pending.push({ key, promise: p });
+  return true;
+}
+
+while (pending.length < maxParallel && launchNext()) {}
+while (pending.length > 0) {
+  const done = await Promise.race(pending.map((c) => c.promise));
+  const idx = pending.findIndex((c) => c.key === done.key);
+  if (idx >= 0) pending.splice(idx, 1);
+  results.push(done.res);
+  launchNext();
+}
+return results;
+```
+
+### 3. Unattended Backlog (>4 tickets)
+
+Use `cuttle swarm init` + `cuttle swarm run` (Rust work-stealing runner with AIMD
+concurrency scaling against `/capacity`, reusable warm worktrees, and 5m/8-turn
+zero-edit circuit breaker).
+
+### 4. One-shot parallel wave (tiny batches only)
+
+Reserve `workflow: "parallel"` strictly for small one-shot waves where total tasks ≤
+`max_parallel` and no follow-up or backfill work exists (it suppresses Brain wakeups
+until every child finishes):
+
+```js
+// one-shot wave (pool/local-coder required when pools are configured; Cuttle's deterministic scheduler spreads load across hosts/backends)
 subagent({
   workflow: "parallel",
   args: { tasks: [

@@ -1,6 +1,6 @@
 ---
 name: cuttle-swarm
-description: Orchestrate parallel local workers on the live cuttle cluster. Two modes — light ("/delegate", "delegate this", "use local workers", "let the local models do the work") for bounded tasks with a cloud planner and self-checking local workers; full ("/swarm", "swarm this", "run a swarm", "use the hive") for multi-file feature delivery that locks a spec, fans out authors bound to distinct cluster models, and gates on a cross-family adversarial review.
+description: Orchestrate parallel local workers on the live cuttle cluster. Three modes — light ("/delegate", "delegate this", "use local workers", "let the local models do the work"), full ("/swarm", "swarm this", "run a swarm", "use the hive"), and backlog ("cuttle swarm run") — driven by a continuous rolling worker pool where the Brain plans, reviews, merges, and continuously refills cluster capacity without wave barriers.
 ---
 
 # cuttle-swarm — cluster-bound parallel delivery
@@ -58,6 +58,24 @@ paid for in real runs are in `references/dispatch-contract.md` and
    workers write files and those preconditions hold.
 7. **Check who actually answered.** A local worker can fall back to a cloud model. Report
    any result served by a different model; do not count it as local work.
+8. **Maximize cluster capacity continuously (Brain vs. Workers).**
+   - **Never sit at 1 active worker while parallelizable work exists.** Target
+     `recommended_workers` from `GET http://127.0.0.1:4000/capacity` continuously — not
+     just at wave start.
+   - **Zero wave barriers (rolling refill):** Never wait for an entire wave to drain
+     before reviewing, merging, or dispatching the next slice. As soon as any worker
+     finishes, immediately hand its output to review/merge and backfill the freed slot
+     with the next ready slice.
+   - **Brain vs. Workers:** The Brain (coordinator) exclusively plans, slices, reviews,
+     merges, triages failures, and refills slots *while workers are active*; local
+     workers execute scoped slices in parallel.
+   - **Tail-drain backfill:** When the critical path narrows below `recommended_workers`,
+     backfill idle slots with independent high-value work (unit tests for
+     already-merged slices, cross-family reviews of landed commits, docs/changelog
+     updates, or pre-scouting the next backlog item) instead of idling at 1/N.
+   - **Merge-queue backpressure:** If trunk verification fails on a merged slice, pause
+     *merges* (not read-only scouts/reviews) while the Brain fixes or reverts so active
+     workers never rebase onto a broken trunk.
 
 ## Run state
 
@@ -124,6 +142,9 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
 
 1. Run `cuttle local`, `cuttle status --json`, and `cuttle model list`. These bind the
    workers only. Note which models are loaded and on which backend/host each lives.
+   When pools are configured, fire `POST http://127.0.0.1:4000/pools/local-coder/warm`
+   asynchronously right away so cold remote backends warm in parallel while you plan
+   and slice.
 2. If `~/.cuttle/swarm-roles.json` exists, it wins. Schema (all optional; light mode reads
    only the first five keys):
 
@@ -214,15 +235,24 @@ line replaced by the concrete inputs it needs (it cannot see your history).
   | Claude Code | subagent definition naming the local cuttle pool or model explicitly |
   | No per-subagent model | headless worker or `POST /v1/chat/completions` with `model: "pool/local-coder"`, all context in the brief |
 
-- Run at most `max_parallel` at once — and actually run that many when the work
-  splits (see L1). Agents are turn-bound (generate → tool → generate), so wall-clock
-  cluster throughput scales with worker count, not with per-call speed.
-- **Pool-engagement gate, before the wave (pools configured):** snapshot
-  `GET http://127.0.0.1:4000/healthz`, send ONE tiny probe worker bound to the pool,
-  then re-read. Proceed only if the probe response carries `x-cuttle-pool` AND
-  `passthrough` did not increment. Either failing means workers are on the
-  explicit-model path (named model, affinity-pinned, no ETC spread): rebind the
-  dispatch to the pool id verbatim and re-probe. Never fan out on a failed gate.
+- Run up to `max_parallel` concurrently via **event-driven individual `async: true`
+  slot launches** (up to `recommended_workers` separate `subagent` calls in one turn,
+  with `options: { timeoutMs: 600000, checkpointBeforeDeadlineMs: 60000 }`) — never
+  bundle a full batch inside one `workflow: "parallel"` call, which suppresses Brain
+  wakeups until the slowest straggler finishes. No cron or polling is needed:
+  `pi-subagents` natively wakes the Brain the instant *any* individual async worker
+  completes, and `timeoutMs` + `checkpointBeforeDeadlineMs` guarantee stalled workers
+  checkpoint and wake the Brain automatically. On each wakeup, immediately review/merge
+  the finished slice and dispatch the next queued or backfill slice into the freed
+  slot. (For >4 tickets or unattended backlogs, use `cuttle swarm run`.)
+  Agents are turn-bound (generate → tool → generate), so wall-clock cluster throughput
+  scales with active worker count, not per-call speed.
+- **Pool-engagement gate (pools configured):** snapshot
+  `GET http://127.0.0.1:4000/healthz`, verify on the first worker response(s) that
+  `x-cuttle-pool` is present AND `passthrough` did not increment (without serially
+  stalling the entire cluster behind a single slow probe on warm pools). Either
+  failing means workers are on the explicit-model path (named model, affinity-pinned,
+  no ETC spread): rebind the dispatch to the pool id verbatim and re-probe.
   (A named model serving a probe is a FAIL under this gate, not a pass — do not
   accept `model@host` in the body as evidence of correct routing.)
 - A result served by a different model than bound is labelled "served by <model>",
@@ -273,13 +303,16 @@ null until Phase 2.
 Follow `references/worker-briefs.md`: every child gets the 6-field brief verbatim
 (JOB / INPUT & OWNED FILES / REUSE & NEVER / DONE WELL / HANDOFF / ESCALATE IF), with its
 OWNED FILES disjoint from every other author's. The INPUT block includes a
-`WORKTREE:` line. Dispatch all authors in one parallel workflow. If the spec's
-slices number fewer than `max_parallel`, split slices finer along the spec's own
-surfaces (module/test-group boundaries) and/or add scout/verification authors to
-fill the slots — state `<slices>/<max_parallel>` in the binding statement, with a
-one-line reason for any under-fill. Runs the L2 pool-engagement gate before the
-wave. Authors run only
-their domain's local tests with a hard ≤30s timeout; they never run full builds or
+`WORKTREE:` line. Dispatch authors via **event-driven individual `async: true` slot
+launches** (up to `recommended_workers` separate `subagent` calls in one turn, with
+`timeoutMs` + `checkpointBeforeDeadlineMs`, never bundled in `workflow: "parallel"`),
+or `cuttle swarm run` for >4 tickets, so each completion wakes the Brain immediately
+without cron/polling and freed slots pull the next ready or backfill slice. If the
+spec's slices number fewer than `max_parallel`, split slices finer along the spec's own surfaces (module/test-group boundaries) and/or add
+scout/verification/test-backfill authors to fill the slots — state
+`<slices>/<max_parallel>` in the binding statement, with a one-line reason for any
+under-fill. Verify the L2 pool-engagement gate on the first response(s). Authors run
+only their domain's local tests with a hard ≤30s timeout; they never run full builds or
 the full suite.
 
 **Worktrees.** Before dispatch, set `base_commit` to the current HEAD sha and
@@ -321,9 +354,10 @@ Model loading is the router's job: name the bound pool per child (verbatim pool 
 non-negotiable 3) and let cuttle's ensure path load it (respect `wait_ms`). A refusal
 is reported, not routed around.
 
-## Phase 3 — one bounded integration run + cross-family review
+## Phase 3 — pipelined integration + cross-family review
 
-After authors hand off:
+Pipeline each slice as soon as its author hands off — do not idle the cluster waiting
+for the slowest straggler before starting integration and review:
 
 1. **Integrate.** When `isolation.mode` is `worktree` and every slice is
    `handed_off`, merge from the main working tree on `target_branch`. Check that
