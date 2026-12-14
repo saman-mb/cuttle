@@ -196,14 +196,79 @@ async fn llama_swap_unload_sweep_and_generic_ensure() {
     let sw_skip = ctl_active.sweep(None).await;
     assert!(sw_skip["unloaded"].as_array().unwrap().is_empty(), "must not unload active llama_swap: {sw_skip}");
 
-    // sweep evicts untouched swappable
+    // sweep evicts swappable models once their touch record has aged past
+    // the idle window (#101: a first-seen model is no longer evicted on the
+    // first sweep — it must earn one full idle window first).
     st.lock().unwrap().unloads.clear();
     st.lock().unwrap().routes.insert(
         ("GET".into(), "/running".into()),
         (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
     );
-    let sw = make("llama_swap", false).sweep(None).await;
+    let ctl_aged = make("llama_swap", false);
+    let (c, _) = ctl_aged.ensure("m", None, false).await;
+    assert_eq!(c, 200);
+    ctl_aged
+        .age_last_touched("llama_swap", &base, "m", Duration::from_secs(960))
+        .await;
+    let sw = ctl_aged.sweep(None).await;
     assert_eq!(sw["unloaded"][0]["model"], "m");
+    assert_eq!(st.lock().unwrap().unloads, vec!["m"]);
+}
+
+/// #101: a first-seen loaded llama_swap model — one this controller has never
+/// touched — is never unloaded by the first sweep; it becomes sweepable only
+/// after its touch record ages past the idle window.
+#[tokio::test]
+async fn llama_swap_sweep_protects_first_seen_model_until_idle_window_elapses() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": base,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    // First sweep: no touch history exists yet — the model must survive and
+    // gain a fresh touch record instead of being unloaded mid-flight.
+    let sw1 = ctl.sweep(None).await;
+    assert!(
+        sw1["unloaded"].as_array().unwrap().is_empty(),
+        "first-seen model must never be unloaded by the first sweep: {sw1}"
+    );
+    assert!(st.lock().unwrap().unloads.is_empty());
+
+    // Second sweep: the touch recorded moments ago is still inside the idle
+    // window — still protected.
+    let sw2 = ctl.sweep(None).await;
+    assert!(
+        sw2["unloaded"].as_array().unwrap().is_empty(),
+        "freshly touched model must stay hot inside the idle window: {sw2}"
+    );
+    assert!(st.lock().unwrap().unloads.is_empty());
+
+    // Age the touch past the 15-minute idle window: now legitimately sweepable.
+    ctl.age_last_touched("llama_swap", &base, "m", Duration::from_secs(960))
+        .await;
+    let sw3 = ctl.sweep(None).await;
+    assert_eq!(sw3["unloaded"][0]["model"], "m", "{sw3}");
     assert_eq!(st.lock().unwrap().unloads, vec!["m"]);
 }
 

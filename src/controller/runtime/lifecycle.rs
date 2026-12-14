@@ -270,6 +270,13 @@ impl Controller {
                 }
 
                 if backend == "llama_swap" {
+                    // #101: fetch activity once per (backend, base) so the
+                    // per-model loop can skip models with live requests.
+                    // An engine that cannot report degrades to empty busy_ids;
+                    // empty does NOT mean safe — first-seen protection below
+                    // still guards models with no touch history.
+                    let act = adapter.activity(&self.client, base).await.ok().flatten();
+                    let busy_ids = act.as_ref().map(active_model_ids).unwrap_or_default();
                     match adapter.models(&self.client, base).await {
                         Ok(ms) => {
                             let idle_secs = (idle.max(0.0)) * 60.0;
@@ -283,16 +290,35 @@ impl Controller {
                                     // Issue #24: warm-standby stays hot.
                                     continue;
                                 }
-                                if idle_secs > 0.0 {
-                                    if let Some(last) = touched.get(&(
-                                        backend.to_string(),
-                                        base.to_string(),
-                                        m.id.clone(),
-                                    )) {
-                                        if last.elapsed().as_secs_f64() < idle_secs {
-                                            continue;
-                                        }
+                                if busy_ids.iter().any(|b| b == &m.id) {
+                                    // #101: actively serving — never idle-unloaded.
+                                    continue;
+                                }
+                                let key = (
+                                    backend.to_string(),
+                                    base.to_string(),
+                                    m.id.clone(),
+                                );
+                                match touched.get(&key) {
+                                    Some(last)
+                                        if idle_secs > 0.0
+                                            && last.elapsed().as_secs_f64() < idle_secs =>
+                                    {
+                                        continue;
                                     }
+                                    None => {
+                                        // #101: first sighting of this model —
+                                        // record a fresh touch now so it earns
+                                        // one full idle window before it is ever
+                                        // sweepable. A brand-new or never-touched
+                                        // model is never unloaded mid-flight.
+                                        self.last_touched
+                                            .lock()
+                                            .await
+                                            .insert(key, Instant::now());
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
                                 match adapter.unload(&self.client, base, &m.id).await {
                                     Ok(()) => {
@@ -451,6 +477,29 @@ impl Controller {
             out["wedged_recovery"] = json!(wedged_recovery);
         }
         out
+    }
+
+    /// Test seam (#101): backdate the touch record for one
+    /// (backend, control_url, model_id) so the next sweep treats it as
+    /// idle-expired. Hidden from docs; production code never ages touches.
+    #[doc(hidden)]
+    pub async fn age_last_touched(
+        &self,
+        backend: &str,
+        control_url: &str,
+        model_id: &str,
+        age: Duration,
+    ) {
+        let key = (
+            backend.to_string(),
+            control_url.to_string(),
+            model_id.to_string(),
+        );
+        if let Some(last) = self.last_touched.lock().await.get_mut(&key) {
+            *last = Instant::now()
+                .checked_sub(age)
+                .unwrap_or_else(Instant::now);
+        }
     }
 
     /// Issue #24: keep warm-standby models resident. Each standby model that
