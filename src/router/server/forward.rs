@@ -350,6 +350,7 @@ pub(crate) async fn stream_upstream_response(
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     if let Some(t) = tracker.as_mut() {
         t.set_sse(is_sse);
+        t.set_upstream_status(status.as_u16());
     }
     // Issue #89: litellm signals a wedged deployment with 429 plus a
     // slot-exhaustion error body. Buffer that small JSON error, record the
@@ -484,6 +485,11 @@ pub(crate) async fn stream_upstream_response(
                 Some(Ok(bytes)) => {
                     if let Some(t) = trk.as_mut() {
                         t.on_chunk(&bytes);
+                    }
+                    if trk.as_ref().is_some_and(|t| t.saw_done()) {
+                        if let Some(t) = trk.take() {
+                            t.finish(st);
+                        }
                     }
                     let out = match model.as_deref() {
                         None => bytes,

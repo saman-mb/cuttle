@@ -167,16 +167,41 @@ pub async fn run_integrator(
 
         let verify_passed = matches!(verify_ok, Ok(Ok(ref o)) if o.status.success());
         if !verify_passed {
+            let detail = match &verify_ok {
+                Err(_) => "verify_cmd timed out after 90s".to_string(),
+                Ok(Err(e)) => format!("verify_cmd spawn failed: {e}"),
+                Ok(Ok(out)) => {
+                    let combined = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stderr),
+                        String::from_utf8_lossy(&out.stdout)
+                    );
+                    let trimmed = combined.trim();
+                    if trimmed.is_empty() {
+                        format!("verify_cmd exited with {}", out.status)
+                    } else {
+                        let tail: String = trimmed
+                            .chars()
+                            .rev()
+                            .take(1500)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        tail
+                    }
+                }
+            };
             let _ = with_locked_ledger(&ledger_path, |l| {
                 if let Some(t) = l.tickets.iter_mut().find(|t| t.id == ticket.id) {
                     if t.attempts < t.max_attempts {
                         t.status = TicketStatus::Queued;
                         t.assigned_slot = None;
-                        t.last_error = Some("verify_cmd failed; re-queued".into());
+                        t.last_error = Some(format!("verify_cmd failed; re-queued:\n{detail}"));
                         l.push_event(Some(&ticket.id), "re-queued: verify_cmd failed");
                     } else {
                         t.status = TicketStatus::Escalated;
-                        t.last_error = Some("verify_cmd failed after max_attempts".into());
+                        t.last_error = Some(format!("verify_cmd failed after max_attempts:\n{detail}"));
                         l.push_event(Some(&ticket.id), "escalated: verify_cmd failed");
                     }
                 }

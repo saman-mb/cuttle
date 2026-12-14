@@ -48,7 +48,7 @@ impl Default for SwarmRunConfig {
             fixed_slots: None,
             circuit_breaker_turns: 8,
             circuit_breaker_secs: 300,
-            ticket_timeout_secs: 900,
+            ticket_timeout_secs: 1200,
         }
     }
 }
@@ -124,8 +124,18 @@ async fn run_one_worker(
         repo_root.join(&ticket.brief_path)
     };
     let brief_body = std::fs::read_to_string(&bpath).unwrap_or_default();
+    let retry_prefix = if ticket.attempts > 1 {
+        ticket
+            .last_error
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|err| format!("PREVIOUS ATTEMPT FAILED (fix this exact issue):\n{err}\n\n"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let prompt = format!(
-        "WORKTREE: {}\nOWNED FILES: {}\nVERIFY CMD: {}\n\n{}",
+        "{retry_prefix}WORKTREE: {}\nOWNED FILES: {}\nVERIFY CMD: {}\n\n{}",
         slot.worktree_path.display(),
         ticket.owned_files.join(", "),
         ticket.verify_cmd,
@@ -235,7 +245,7 @@ async fn run_one_worker(
                                 if matches!(tname, "edit" | "write") {
                                     edits += 1;
                                 }
-                            } else if ev_type == "turn_end" || ev_type == "message_end" {
+                            } else if ev_type == "turn_end" {
                                 turns += 1;
                                 if edits == 0 && turns >= cfg.circuit_breaker_turns {
                                     breaker_reason = Some(format!(

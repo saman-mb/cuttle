@@ -1284,6 +1284,9 @@ pub fn render_pi(site: &Site) -> JsonValue {
                 .filter_map(|m| declared_context(site, m))
                 .min()
                 .unwrap_or(131_072);
+            let tb = pools[pool_name].get("thinking_budget").and_then(|v| v.as_u64());
+            let re = pools[pool_name].get("reasoning_effort").and_then(|v| v.as_str());
+            let reasoning = !(tb == Some(0) || re == Some("none"));
             let pool_id = format!("pool/{pool_name}");
             models.push(json!({
                 "id": pool_id,
@@ -1291,7 +1294,7 @@ pub fn render_pi(site: &Site) -> JsonValue {
                 "contextWindow": min_cw,
                 "maxTokens": 32768,
                 "input": ["text", "image"],
-                "reasoning": true,
+                "reasoning": reasoning,
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             }));
         }

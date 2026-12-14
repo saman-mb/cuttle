@@ -9,66 +9,47 @@ failure was a dispatch-shape error; the cluster served fine. Get the shape right
 
 Launch up to `recommended_workers` **separate** `async: true` `subagent` calls in one
 turn. `pi-subagents` natively wakes the Brain the instant *any* worker completes (zero
-cron/polling, zero wave barrier), and `timeoutMs` + `checkpointBeforeDeadlineMs`
-guarantee stalled workers checkpoint and wake the Brain automatically:
+cron/polling, zero wave barrier). Use the 3 role presets below:
 
 ```js
-// Issue up to recommended_workers parallel calls in one turn:
+// Scout (read-only recon — fast, bounded by toolBudget, never killed at 5m):
+subagent({
+  agent: "scout",
+  task: "<6-field brief; no cargo test/builds>",
+  model: "gateway/pool/local-fast:off",
+  async: true,
+  cwd: "/abs/repo",
+  options: { toolBudget: { soft: 8, hard: 12 }, timeoutMs: 1200000 },
+})
+
+// Author / Doer (writer — generous 30m backstop, 2m checkpoint, no hard toolBudget):
 subagent({
   agent: "worker",
   task: "<6-field brief or path>",
-  model: "gateway/pool/local-coder",
+  model: "gateway/pool/local-coder:low",
   async: true,
   cwd: "/abs/worktree",
-  options: { timeoutMs: 600000, checkpointBeforeDeadlineMs: 60000 },
+  options: { timeoutMs: 1800000, checkpointBeforeDeadlineMs: 120000 },
+})
+
+// Reviewer (cross-family gate — bounded by toolBudget):
+subagent({
+  agent: "reviewer",
+  task: "<review brief>",
+  model: "gateway/pool/local-review:medium",
+  async: true,
+  cwd: "/abs/repo",
+  options: { toolBudget: { soft: 10, hard: 16 }, timeoutMs: 1200000 },
 })
 ```
 
-### 2. Scripted Rolling Pool (`workflow: true` with `runs.run` + `Promise.race`)
+### 2. Unattended Headless Batch (`cuttle swarm run`)
 
-When running a scripted workflow (`workflow: true`, chunked under 48 spawns), use
-`runs.run` + `Promise.race` with plain helper functions (no nested `async` arrows) so
-finished slots immediately pull the next queued or backfill task. For self-contained
-`writer → review` pipelines, `runs.lanes([...])` is also supported:
+For unattended overnight batches, use `cuttle swarm init` + `cuttle swarm run` (Rust
+work-stealing runner with AIMD concurrency scaling against `/capacity`, reusable warm
+worktrees, and 5m/8-turn zero-edit circuit breaker).
 
-```js workflow
-const maxParallel = Math.max(1, args.maxParallel || 1);
-const queue = [...args.tasks];
-const pending = [];
-const results = [];
-
-function launchNext() {
-  if (queue.length === 0) return false;
-  const item = queue.shift();
-  const key = item.key || ("slice-" + results.length + "-" + pending.length);
-  const p = runs.run(key, {
-    agent: item.agent || "worker",
-    task: item.task,
-    model: item.model || "gateway/pool/local-coder",
-    label: item.label || key,
-  }).then((res) => ({ key, res }));
-  pending.push({ key, promise: p });
-  return true;
-}
-
-while (pending.length < maxParallel && launchNext()) {}
-while (pending.length > 0) {
-  const done = await Promise.race(pending.map((c) => c.promise));
-  const idx = pending.findIndex((c) => c.key === done.key);
-  if (idx >= 0) pending.splice(idx, 1);
-  results.push(done.res);
-  launchNext();
-}
-return results;
-```
-
-### 3. Unattended Backlog (>4 tickets)
-
-Use `cuttle swarm init` + `cuttle swarm run` (Rust work-stealing runner with AIMD
-concurrency scaling against `/capacity`, reusable warm worktrees, and 5m/8-turn
-zero-edit circuit breaker).
-
-### 4. One-shot parallel wave (tiny batches only)
+### 3. One-shot parallel wave (tiny batches only)
 
 Reserve `workflow: "parallel"` strictly for small one-shot waves where total tasks ≤
 `max_parallel` and no follow-up or backfill work exists (it suppresses Brain wakeups

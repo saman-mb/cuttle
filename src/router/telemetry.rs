@@ -544,6 +544,8 @@ impl TelemetryStore {
             line_buf: Vec::new(),
             json_buf: Vec::new(),
             is_sse: None,
+            upstream_status: 200,
+            saw_done: false,
             finished: false,
         }
     }
@@ -1077,12 +1079,22 @@ pub struct StreamTracker {
     line_buf: Vec<u8>,
     json_buf: Vec<u8>,
     is_sse: Option<bool>,
+    upstream_status: u16,
+    saw_done: bool,
     finished: bool,
 }
 
 impl StreamTracker {
     pub fn set_sse(&mut self, sse: bool) {
         self.is_sse = Some(sse);
+    }
+
+    pub fn set_upstream_status(&mut self, status: u16) {
+        self.upstream_status = status;
+    }
+
+    pub fn saw_done(&self) -> bool {
+        self.saw_done
     }
 
     pub fn on_chunk(&mut self, chunk: &[u8]) {
@@ -1122,7 +1134,11 @@ impl StreamTracker {
             return;
         };
         let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload == "[DONE]" {
+            self.saw_done = true;
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
         let Ok(val) = serde_json::from_str::<Value>(payload) else {
@@ -1139,6 +1155,11 @@ impl StreamTracker {
                     .unwrap_or(0)
                     + delta
                         .get("reasoning_content")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0)
+                    + delta
+                        .get("reasoning")
                         .and_then(|v| v.as_str())
                         .map(|s| s.chars().count())
                         .unwrap_or(0);
@@ -1198,7 +1219,8 @@ impl StreamTracker {
 impl Drop for StreamTracker {
     fn drop(&mut self) {
         if !self.finished {
-            self.finalize(499);
+            let st = if self.saw_done { self.upstream_status } else { 499 };
+            self.finalize(st);
         }
     }
 }
@@ -1531,5 +1553,47 @@ mod tests {
         std::env::set_var("CUTTLE_LOG_CAP_MB", "not-a-number");
         assert_eq!(log_cap_bytes(), 50 * 1024 * 1024);
         std::env::remove_var("CUTTLE_LOG_CAP_MB");
+    }
+
+    #[test]
+    fn sse_drop_after_done_records_200_not_499() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        let mut tracker = store.begin_stream("qwen4-35b", "studio", None);
+        tracker.set_sse(true);
+        tracker.set_upstream_status(200);
+        tracker.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hello world\"}}]}\n\n");
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        tracker.on_chunk(b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":20,\"prompt_tokens\":40}}\n\ndata: [DONE]\n\n");
+        drop(tracker);
+        let snap = store.snapshot();
+        let recent = snap["recent_requests"].as_array().unwrap();
+        assert_eq!(recent[0]["status"].as_u64(), Some(200));
+        assert!(recent[0]["tps"].as_f64().is_some(), "expected tps on 200 after [DONE]");
+    }
+
+    #[test]
+    fn sse_drop_before_done_records_499() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        let mut tracker = store.begin_stream("qwen4-35b", "studio", None);
+        tracker.set_sse(true);
+        tracker.set_upstream_status(200);
+        tracker.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
+        drop(tracker);
+        let snap = store.snapshot();
+        let recent = snap["recent_requests"].as_array().unwrap();
+        assert_eq!(recent[0]["status"].as_u64(), Some(499));
+    }
+
+    #[test]
+    fn sse_reasoning_delta_sets_first_token() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        let mut tracker = store.begin_stream("qwen4-35b", "studio", None);
+        tracker.set_sse(true);
+        tracker.on_chunk(b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking...\"}}]}\n\n");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        tracker.finish(200);
+        let snap = store.snapshot();
+        let recent = snap["recent_requests"].as_array().unwrap();
+        assert!(recent[0]["ttft_ms"].as_f64().is_some(), "expected ttft_ms from delta.reasoning");
     }
 }

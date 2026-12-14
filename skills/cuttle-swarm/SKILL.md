@@ -235,16 +235,18 @@ line replaced by the concrete inputs it needs (it cannot see your history).
   | Claude Code | subagent definition naming the local cuttle pool or model explicitly |
   | No per-subagent model | headless worker or `POST /v1/chat/completions` with `model: "pool/local-coder"`, all context in the brief |
 
+- **Role-specific dispatch profiles (never kill productive writers at 5m):**
+  - **Scouts (read-only):** `agent: "scout"`, `model: "gateway/pool/local-fast:off"`, `options: { toolBudget: { soft: 8, hard: 12 }, timeoutMs: 1200000 }`. Forbid `cargo test` / builds inside scouts; batch reads and write facts cleanly.
+  - **Authors / Doers (writers):** `agent: "worker"`, `model: "gateway/pool/local-coder:low"`, `worktree: true` (when git allows) + disjoint `owned_files`, `options: { timeoutMs: 1800000, checkpointBeforeDeadlineMs: 120000 }` (never a tight 5m kill; never a hard `toolBudget` on writers).
+  - **Reviewers (optional cross-family gate):** `agent: "reviewer"`, `model: "gateway/pool/local-review:medium"`, `options: { toolBudget: { soft: 10, hard: 16 }, timeoutMs: 1200000 }`.
 - Run up to `max_parallel` concurrently via **event-driven individual `async: true`
-  slot launches** (up to `recommended_workers` separate `subagent` calls in one turn,
-  with `options: { timeoutMs: 600000, checkpointBeforeDeadlineMs: 60000 }`) — never
-  bundle a full batch inside one `workflow: "parallel"` call, which suppresses Brain
-  wakeups until the slowest straggler finishes. No cron or polling is needed:
+  slot launches** (up to `recommended_workers` separate `subagent` calls in one turn) —
+  never bundle a full batch inside one `workflow: "parallel"` call, which suppresses
+  Brain wakeups until the slowest straggler finishes. No cron or polling is needed:
   `pi-subagents` natively wakes the Brain the instant *any* individual async worker
-  completes, and `timeoutMs` + `checkpointBeforeDeadlineMs` guarantee stalled workers
-  checkpoint and wake the Brain automatically. On each wakeup, immediately review/merge
-  the finished slice and dispatch the next queued or backfill slice into the freed
-  slot. (For >4 tickets or unattended backlogs, use `cuttle swarm run`.)
+  completes. On each wakeup, immediately review/merge the finished slice and dispatch
+  the next queued or backfill slice into the freed slot. (For unattended overnight
+  batches, use `cuttle swarm run`.)
   Agents are turn-bound (generate → tool → generate), so wall-clock cluster throughput
   scales with active worker count, not per-call speed.
 - **Pool-engagement gate (pools configured):** snapshot
