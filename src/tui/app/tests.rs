@@ -238,6 +238,114 @@ mod measured_window_tests {
 }
 
 #[cfg(test)]
+mod vitals_hysteresis_tests {
+    //! Issue #102: the #97 MissTracker hysteresis is wired into the app and
+    //! vitals rendering. One missed sample must not flip a host to offline.
+    use super::super::*;
+    use crate::tui::vitals::{HostState, MissTracker, DEGRADED_MARK};
+    use ratatui::backend::TestBackend;
+
+    fn render_text(app: &mut CuttleApp, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| app.render(f, Duration::from_millis(16))).unwrap();
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn app_with_threshold(threshold: u32) -> CuttleApp {
+        let mut app = CuttleApp::new("t", true);
+        app.vitals_misses = MissTracker::with_threshold(threshold);
+        app
+    }
+
+    /// Controller `/state` payload with one node; `online` is the reported flag.
+    fn node_poll(ts: f64, online: bool) -> Value {
+        json!({
+            "ts": ts,
+            "backends": {},
+            "models": {},
+            "nodes": {
+                "studio": {
+                    "host": "studio",
+                    "online": online,
+                    "os": "macOS",
+                    "source": "local",
+                    "mem_total_gb": 256.0,
+                }
+            },
+        })
+    }
+
+    #[test]
+    fn single_missed_sample_renders_degraded_not_offline() {
+        let mut app = app_with_threshold(3);
+        app.apply_poll(node_poll(now_epoch_secs(), true), json!({}), vec![]);
+        app.apply_poll(node_poll(now_epoch_secs(), false), json!({}), vec![]);
+        assert_eq!(app.vitals_misses.state("studio"), HostState::Degraded);
+        let text = render_text(&mut app, 160, 30);
+        assert!(text.contains(DEGRADED_MARK), "text: {text}");
+        assert!(!text.contains("offline"), "text: {text}");
+        // Degraded still counts online in the Machines header.
+        assert!(text.contains("Machines (1/1)"), "text: {text}");
+    }
+
+    #[test]
+    fn threshold_consecutive_misses_flip_host_offline() {
+        let mut app = app_with_threshold(3);
+        for _ in 0..3 {
+            app.apply_poll(node_poll(now_epoch_secs(), false), json!({}), vec![]);
+        }
+        assert_eq!(app.vitals_misses.state("studio"), HostState::Offline);
+        let text = render_text(&mut app, 160, 30);
+        assert!(text.contains("offline"), "text: {text}");
+        assert!(text.contains("Machines (0/1)"), "text: {text}");
+    }
+
+    #[test]
+    fn one_good_sample_resets_to_healthy() {
+        let mut app = app_with_threshold(3);
+        app.apply_poll(node_poll(now_epoch_secs(), false), json!({}), vec![]);
+        app.apply_poll(node_poll(now_epoch_secs(), false), json!({}), vec![]);
+        assert_eq!(app.vitals_misses.state("studio"), HostState::Degraded);
+        app.apply_poll(node_poll(now_epoch_secs(), true), json!({}), vec![]);
+        assert_eq!(app.vitals_misses.state("studio"), HostState::Healthy);
+        let text = render_text(&mut app, 160, 30);
+        assert!(!text.contains(DEGRADED_MARK), "text: {text}");
+        assert!(!text.contains("offline"), "text: {text}");
+    }
+
+    #[test]
+    fn vanished_host_counts_as_missed_sample() {
+        let mut app = app_with_threshold(3);
+        let mut poll = node_poll(now_epoch_secs(), true);
+        // Second host goes missing from the next round's nodes entirely.
+        poll["nodes"]["mini"] = json!({"host": "mini", "online": true, "os": "macOS"});
+        app.apply_poll(poll, json!({}), vec![]);
+        let poll = node_poll(now_epoch_secs(), true);
+        app.apply_poll(poll, json!({}), vec![]);
+        assert_eq!(app.vitals_misses.misses("mini"), 1);
+        assert_eq!(app.vitals_misses.state("mini"), HostState::Degraded);
+    }
+
+    #[test]
+    fn telemetry_refresh_counts_each_host_once_per_call() {
+        let mut app = app_with_threshold(3);
+        app.apply_poll(node_poll(now_epoch_secs(), true), json!({}), vec![]);
+        // Telemetry-only refresh over the same nodes must not add misses.
+        app.apply_telemetry_json(json!({"recent_requests": []}));
+        assert_eq!(app.vitals_misses.misses("studio"), 0);
+        assert_eq!(app.vitals_misses.state("studio"), HostState::Healthy);
+    }
+}
+
+#[cfg(test)]
 mod fleet_fit_tests {
     use super::super::*;
     use ratatui::backend::TestBackend;

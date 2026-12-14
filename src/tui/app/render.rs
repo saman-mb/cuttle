@@ -813,7 +813,7 @@ impl CuttleApp {
                         ),
                     ]));
                 }
-                if nv.online {
+                if self.vitals_misses.state(&nv.host) != HostState::Offline {
                     let mut gpu_parts = Vec::new();
                     if let Some(gpu) = nv.gpu_util_pct {
                         gpu_parts.push(format!("{gpu:.0}%"));
@@ -1510,10 +1510,12 @@ impl CuttleApp {
 
     fn node_card_lines(&self, nv: &crate::vitals::NodeVitals, d: ColorDepth) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        let (glyph, col, state_txt) = if nv.online {
-            ("●", Token::Chroma, nv.source.as_str())
-        } else {
-            ("○", Token::Magma, "offline")
+        // Hysteresis (#97): only Offline renders the offline glyph; Degraded
+        // keeps a distinct mark so one missed sample cannot flip the card.
+        let (glyph, col, state_txt) = match self.vitals_misses.state(&nv.host) {
+            HostState::Healthy => ("●", Token::Chroma, nv.source.as_str()),
+            HostState::Degraded => (crate::tui::vitals::DEGRADED_MARK, Token::Gold, "degraded"),
+            HostState::Offline => ("○", Token::Magma, "offline"),
         };
         let chip_s = nv
             .chip
@@ -1542,7 +1544,7 @@ impl CuttleApp {
                 )),
             ),
         ]));
-        if !nv.online {
+        if self.vitals_misses.state(&nv.host) == HostState::Offline {
             if let Some(mem) = nv.mem_total_gb {
                 lines.push(Line::from(Span::styled(
                     format!("   configured {:.0} GB · {} · offline", mem, nv.os),
@@ -1623,13 +1625,22 @@ impl CuttleApp {
             .avg_gpu_pct
             .map(|g| format!(" · GPU {g:.0}%"))
             .unwrap_or_default();
+        // Hysteresis (#97): once node samples are flowing, the online count is
+        // the tracker's — degraded hosts still count online until the miss
+        // threshold flips them offline.
+        let (machines_online, machines_total) = if self.view.nodes.is_empty() {
+            (cv.nodes_online, cv.nodes_total)
+        } else {
+            let (o, t) = self.vitals_misses.machines_count(cv.nodes_total as u32);
+            (o as usize, t as usize)
+        };
         let title = if cv.mem_total_gb > 0.0 {
             format!(
                 " Machines ({}/{}) · Cluster · RAM {:.0}/{:.0}G{gpu_hdr} ",
-                cv.nodes_online, cv.nodes_total, cv.mem_used_gb, cv.mem_total_gb
+                machines_online, machines_total, cv.mem_used_gb, cv.mem_total_gb
             )
         } else {
-            format!(" Machines ({}/{}) · Cluster ", cv.nodes_online, cv.nodes_total)
+            format!(" Machines ({}/{}) · Cluster ", machines_online, machines_total)
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1737,6 +1748,13 @@ impl CuttleApp {
         let cv = &self.view.cluster_vitals;
         let mut lines = Vec::new();
 
+        // Same tracker-backed online count as the vitals pane header (#97).
+        let (online, total) = if self.view.nodes.is_empty() {
+            (cv.nodes_online as u32, cv.nodes_total as u32)
+        } else {
+            self.vitals_misses.machines_count(cv.nodes_total as u32)
+        };
+
         lines.push(Line::from(vec![
             Span::styled(
                 " Cluster: ",
@@ -1745,11 +1763,11 @@ impl CuttleApp {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{}/{} nodes online", cv.nodes_online, cv.nodes_total),
+                format!("{online}/{total} nodes online"),
                 Style::default().fg(color_or_reset(
-                    if cv.nodes_online == cv.nodes_total && cv.nodes_total > 0 {
+                    if online == total && total > 0 {
                         Token::Chroma
-                    } else if cv.nodes_online > 0 {
+                    } else if online > 0 {
                         Token::Gold
                     } else {
                         Token::Magma

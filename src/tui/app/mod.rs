@@ -42,6 +42,7 @@ use crate::tui::palette;
 use crate::tui::state::{
     apply_telemetry, summarize, BackendRow, ModelRow, RecentRequestRow, ViewState,
 };
+use crate::tui::vitals::{HostState, MissTracker};
 use crate::tui::theme::{
     color_or_reset, detect_depth, state_glyph, state_token, ColorDepth, Token,
 };
@@ -262,6 +263,13 @@ pub struct CuttleApp {
     pub gateway_key: Option<String>,
     pub worker: bool,
     pub coordinator_label: Option<String>,
+    /// Hysteresis for node vitals (#97/#102): a single missed sample marks a
+    /// host degraded; only consecutive misses past the threshold flip it offline.
+    pub vitals_misses: MissTracker,
+    /// Hosts recorded by `vitals_misses` in previous rounds, so a host that
+    /// vanished from view.nodes still counts as a missed sample. MissTracker
+    /// does not expose its key set (vitals.rs is read-only for this change).
+    pub vitals_known_hosts: Vec<String>,
 }
 
 impl CuttleApp {
@@ -309,6 +317,8 @@ impl CuttleApp {
             gateway_key: None,
             worker: false,
             coordinator_label: None,
+            vitals_misses: MissTracker::new(),
+            vitals_known_hosts: Vec::new(),
         }
     }
 
@@ -467,6 +477,7 @@ impl CuttleApp {
         if telemetry.as_object().is_some_and(|o| !o.is_empty()) {
             self.last_telemetry = telemetry;
             apply_telemetry(&mut self.view, &self.last_telemetry);
+            self.record_vitals_samples();
         }
     }
 
@@ -527,6 +538,29 @@ impl CuttleApp {
         self.view = new_view;
         self.restore_selections();
         self.swarm.ingest(&swarm_rows);
+        self.record_vitals_samples();
+    }
+
+    /// Feed every view refresh into the vitals miss tracker (#97): each node's
+    /// controller-reported online flag is one sample, and a tracked host that
+    /// vanished from this round's nodes counts as a missed sample.
+    fn record_vitals_samples(&mut self) {
+        for n in &self.view.nodes {
+            self.vitals_misses.record(&n.host, n.online);
+            if !self.vitals_known_hosts.contains(&n.host) {
+                self.vitals_known_hosts.push(n.host.clone());
+            }
+        }
+        // Hosts tracked but absent this round missed their sample.
+        let absent: Vec<String> = self
+            .vitals_known_hosts
+            .iter()
+            .filter(|host| !self.view.nodes.iter().any(|n| &n.host == *host))
+            .cloned()
+            .collect();
+        for host in absent {
+            self.vitals_misses.record(&host, false);
+        }
     }
 
     fn restore_selections(&mut self) {
