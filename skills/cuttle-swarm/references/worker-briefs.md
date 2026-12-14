@@ -45,7 +45,7 @@ ESCALATE IF:
 - The contract contradicts itself, the architecture sketch cannot hold, or you have
   failed the same review round twice. Then stop blind-patching, output ESCALATE +
   the exact conflict, and let the coordinator arbitrate.
-- `contact_supervisor` times out once: do NOT retry — output ESCALATE with the exact blocker and stop immediately.
+- Escalating to the coordinator times out once: do NOT retry — output ESCALATE with the exact blocker and stop immediately.
 ```
 
 ## Ownership rules

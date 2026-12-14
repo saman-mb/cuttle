@@ -17,7 +17,7 @@ ceremony the work justifies.
 | **full** (swarm) | single multi-file feature, needs spec + review gate | 0 → 1 → 2 → 3 → 4 |
 | **backlog** (work-stealing) | >4 tickets or "finish N tickets until done"; zero wave barriers | 0 → Scout → Brain → `cuttle swarm run` |
 
-Requires the `pi-subagents` tool (parallel workflow fanout with per-child model routing).
+Requires a harness with parallel subagent / background-task dispatch (or `cuttle swarm run` for unattended backlog batches). See [references/dispatch-contract.md](references/dispatch-contract.md) for per-harness adapters.
 In harnesses without it, follow the same phases manually and say so.
 
 The dispatch shape, the 16 KiB `args` ceiling, and the brief/ownership mistakes already
@@ -31,10 +31,10 @@ paid for in real runs are in `references/dispatch-contract.md` and
 2. **Cluster state binds the workers.** Scout, authors, and the reviewer bind to models
    discovered at runtime from `cuttle status --json` and `cuttle model list`. Never
    hardcode model ids into dispatches; never assume a worker model is loaded.
-3. **Workers use local capability pools, never `auto`,** a tier name, or `cuttle/auto` — `auto`
+3. **Workers use local capability pools, never `auto`** or a tier name — `auto`
    can route a hard subtask to the cloud. When capability pools (`pool/local-coder`, `pool/local-fast`) are configured in
-   `GET http://127.0.0.1:4000/schedule` or `~/.pi/agent/models.json`, **workers bind the pool**
-   (`gateway/pool/local-coder` for authors/implementation, `gateway/pool/local-fast` for scout/fast tasks) —
+   `GET http://127.0.0.1:4000/schedule` or `cuttle model list`, **workers bind the pool**
+   (`pool/local-coder` for authors/implementation, `pool/local-fast` for scout/fast tasks) —
    a named local model is only for when **no pool is configured**: Cuttle's deterministic physics-ETC lease scheduler (`:4000`) automatically
    spreads concurrent workers across all healthy hosts/backends (`studio/omlx`, `studio/mtplx`, `framework/llama_swap`) with
    per-session KV-cache affinity, so you do not hand-balance models/hosts.
@@ -169,13 +169,13 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
    - **solo-model host constraint** → never schedule smaller parallel subagents onto a host actively serving a solo model (>60% host RAM, e.g. a 181 GB model on a 256 GB host) or they will evict each other. Keep parallel local authors/reviewers on non-solo hosts or secondary engines.
    - **families**: infer from model-id prefixes (e.g. `glm-*` → glm family, `qwen*` → qwen,
      `inkling*` → inkling, `muse*` → muse, `bonsai*` → bonsai). Two models share a family when their prefixes match.
-   - **scout / wiki** → `gateway/pool/local-fast` when pools are configured; otherwise the smallest/fastest local model (fewest GB in `cuttle model list`, e.g. on an auxiliary engine so it never evicts authors).
-   - **author-\<slice\>** → `gateway/pool/local-coder` when pools are configured (the scheduler spreads authors across hosts/backends — do not hand-pick a named model per author, that bypasses it). No pool configured → a strong local coder, spread across distinct backends/hosts so parallel authors don't stack on one GPU.
-   - **author-\<core\>** → `gateway/pool/local-coder` when pools are configured; otherwise the strongest non-solo local coder available (or strongest coder on a dedicated host).
+   - **scout / wiki** → `pool/local-fast` when pools are configured; otherwise the smallest/fastest local model (fewest GB in `cuttle model list`, e.g. on an auxiliary engine so it never evicts authors).
+   - **author-\<slice\>** → `pool/local-coder` when pools are configured (the scheduler spreads authors across hosts/backends — do not hand-pick a named model per author, that bypasses it). No pool configured → a strong local coder, spread across distinct backends/hosts so parallel authors don't stack on one GPU.
+   - **author-\<core\>** → `pool/local-coder` when pools are configured; otherwise the strongest non-solo local coder available (or strongest coder on a dedicated host).
    - **reviewer** → a model from a **different family than the authors**. This is the whole
      point: same-family self-review has blind spots. If a bound local model is currently idle/unloaded and fits within host headroom, load it via `cuttle model load` (or let router auto-ensure load it); never silently review with a same-family model.
 4. **Gate a cloud-bound reviewer on a live WAN probe.** The coordinator never comes from
-   the gateway, but the reviewer can be bound to a `gateway/cloud-*` model. Before that,
+   the gateway, but the reviewer can be bound to a cloud model. Before that,
    verify the path is healthy: `ping -c 3 <default gateway>` (LAN hop) and
    `ping -c 3 <provider host>` (WAN hop). Both should be well under 100 ms; seconds mean
    the link is degraded, and a 10 s provider connect timeout will then kill the run
@@ -193,7 +193,7 @@ approved (Phase 1). A Phase 0 write happens only when resuming, and only to reco
    block when Cuttle has none. **Local-only mode does not block a provider-bound
    reviewer:** it removes cloud models from the *gateway*, while a reviewer on the harness
    provider (`xai/…`, `opencode-go/…`) never touches the gateway. With local-only on, bind
-   such a reviewer to a **provider-qualified** model, never a `gateway/cloud-*` name — the
+   such a reviewer to a **provider-qualified** cloud model, never a gateway-local pool name — the
    gateway rejects it.
    Defaults: `max_parallel` = `pools.local-coder.recommended_workers` from `GET http://127.0.0.1:4000/capacity` (oversubscribed ~1.5x–2x over `hardware_slots` backed by Cuttle's work-conserving KV-warm priority queue, floor `hardware_slots`, never capped at a flat 6), `max_self_checks` 2, `max_fix_rounds` 2.
 
@@ -205,7 +205,7 @@ Use **backlog** mode whenever the goal has >4 tickets or asks to work through a 
 3. **Brain (Coordinator):** Read the compact Scout facts and write **Execution-Ready Work Orders** (verified paths, exact signatures or line-range split maps, exact `<30s` `verify_cmd`, disjoint `owned_files`, `depends_on`) plus a DAG JSON file. Never punt `gh issue view` or open-ended design questions to Doers.
 4. **Doer (`cuttle swarm run`):** Initialize and run the deterministic Rust work-stealing engine:
    - `cuttle swarm init --run-id <run-id> --tickets <dag.json>` (lints work orders and rejects vague briefs)
-   - `cuttle swarm run <run-id>` (headless `pi -p -ne --no-mcp --thinking low`, reusable warm worktrees with per-slot `CARGO_TARGET_DIR`, AIMD concurrency scaling against `/capacity`, 5m/8-turn zero-edit circuit breaker, automatic multi-turn straggler migration, pipelined fast-forward merge).
+   - `cuttle swarm run <run-id>` (headless worker CLI at low thinking, reusable warm worktrees with per-slot `CARGO_TARGET_DIR`, AIMD concurrency scaling against `/capacity`, 5m/8-turn zero-edit circuit breaker, automatic multi-turn straggler migration, pipelined fast-forward merge).
    - Monitor or resume with `cuttle swarm status <run-id>`, `cuttle swarm resume <run-id>`, and `cuttle swarm clean <run-id>`.
 
 ## Light path — bounded tasks, no gate
@@ -225,25 +225,19 @@ Every worker gets the `references/worker-briefs.md` template verbatim, with the 
 line replaced by the concrete inputs it needs (it cannot see your history).
 
 **L2 — dispatch, check, verify.**
-- Pin each worker to `gateway/pool/local-coder` (required when pools are configured;
-  a named local model only when no pool is configured):
-
-  | Harness | How |
-  |---|---|
-  | Pi with `pi-subagents` | per-child `model`: `gateway/pool/local-coder` (or `gateway/<local model name>`) |
-  | OpenCode | subagent `model`: `litellm/pool/local-coder` (or `litellm/<local model name>`) |
-  | Claude Code | subagent definition naming the local cuttle pool or model explicitly |
-  | No per-subagent model | headless worker or `POST /v1/chat/completions` with `model: "pool/local-coder"`, all context in the brief |
+- Pin each worker to `pool/local-coder` (required when pools are configured;
+  a named local model only when no pool is configured). Translate the bare pool ID
+  using your harness adapter in [references/dispatch-contract.md](references/dispatch-contract.md).
 
 - **Role-specific dispatch profiles (never kill productive writers at 5m):**
-  - **Scouts (read-only):** `agent: "scout"`, `model: "gateway/pool/local-fast:off"`, `options: { toolBudget: { soft: 8, hard: 12 }, timeoutMs: 1200000 }`. Forbid `cargo test` / builds inside scouts; batch reads and write facts cleanly.
-  - **Authors / Doers (writers):** `agent: "worker"`, `model: "gateway/pool/local-coder:low"`, `worktree: true` (when git allows) + disjoint `owned_files`, `options: { timeoutMs: 1800000, checkpointBeforeDeadlineMs: 120000 }` (never a tight 5m kill; never a hard `toolBudget` on writers).
-  - **Reviewers (optional cross-family gate):** `agent: "reviewer"`, `model: "gateway/pool/local-review:medium"`, `options: { toolBudget: { soft: 10, hard: 16 }, timeoutMs: 1200000 }`.
-- Run up to `max_parallel` concurrently via **event-driven individual `async: true`
-  slot launches** (up to `recommended_workers` separate `subagent` calls in one turn) —
-  never bundle a full batch inside one `workflow: "parallel"` call, which suppresses
+  - **Scouts (read-only):** `pool/local-fast`, `thinking: off`, soft/hard tool-call cap (~8–12 calls), 20m timeout. Forbid `cargo test` / builds inside scouts; batch reads and write facts cleanly.
+  - **Authors / Doers (writers):** `pool/local-coder`, `thinking: low`, isolated worktree + disjoint `owned_files`, generous timeout (30m) + checkpoint before deadline (never a tight 5m kill; never a hard tool-call cap on writers).
+  - **Reviewers (optional cross-family gate):** `pool/local-review`, `thinking: medium`, soft/hard tool-call cap (~10–16 calls), 20m timeout.
+- Run up to `max_parallel` concurrently via **event-driven individual async
+  slot launches** (up to `recommended_workers` separate async worker calls in one turn) —
+  never bundle a full batch inside one blocking parallel barrier, which suppresses
   Brain wakeups until the slowest straggler finishes. No cron or polling is needed:
-  `pi-subagents` natively wakes the Brain the instant *any* individual async worker
+  the harness wakes the Brain the instant *any* individual async worker
   completes. On each wakeup, immediately review/merge the finished slice and dispatch
   the next queued or backfill slice into the freed slot. (For unattended overnight
   batches, use `cuttle swarm run`.)
@@ -307,7 +301,7 @@ Follow `references/worker-briefs.md`: every child gets the 6-field brief verbati
 OWNED FILES disjoint from every other author's. The INPUT block includes a
 `WORKTREE:` line. Dispatch authors via **event-driven individual `async: true` slot
 launches** (up to `recommended_workers` separate `subagent` calls in one turn, with
-`timeoutMs` + `checkpointBeforeDeadlineMs`, never bundled in `workflow: "parallel"`),
+generous timeout + pre-deadline checkpoint, never bundled in a blocking parallel barrier),
 or `cuttle swarm run` for >4 tickets, so each completion wakes the Brain immediately
 without cron/polling and freed slots pull the next ready or backfill slice. If the
 spec's slices number fewer than `max_parallel`, split slices finer along the spec's own surfaces (module/test-group boundaries) and/or add

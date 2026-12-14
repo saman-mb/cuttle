@@ -136,7 +136,7 @@ Install → `cuttle up --init` → `cuttle join <code>` (optional extra machines
    up existing configs only when changed, verifies the gateway, and is strictly
    idempotent. Pass a target (`claude`, `codex`, `opencode`, `pi`) to scope to
    one harness, or `--dry-run` to preview. Restart the harness and select model
-   `auto` (or `cuttle/auto` in Pi).
+   `auto` (or `<provider>/auto` depending on harness).
 
 7. **Verify, then report.** No paths, no raw HTTP probes:
    ```bash

@@ -25,7 +25,7 @@ happens only when it is explicitly enabled.
 ## Hard rules
 
 1. **The dreamer is a named local model.** Never `auto`, a tier name,
-   `cuttle/auto`, or a cloud model. Dreaming is local-only, whatever provider
+   or a cloud model. Dreaming is local-only, whatever provider
    the coordinator session uses.
 2. **Never work around a guard.** A 409, a memory ceiling, or no eligible
    local model is a skip, not a retry. Never unload, kill, or restart
