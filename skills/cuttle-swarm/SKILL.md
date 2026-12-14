@@ -11,16 +11,16 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 
 ## Core Rules
 
-1. **Brain plans & reviews; Doers execute.** Never push open-ended design, repo surveys, or issue-tracker lookups onto local workers. Write execution-ready briefs with exact file paths, symbols, and scoped test commands.
+1. **Brain plans & reviews; Doers execute.** Never push open-ended design, repo surveys, or issue-tracker lookups onto local workers. Write execution-ready briefs with exact file paths, symbols, and scoped test commands. If verification fails or a bug surfaces, take at most 2 quick inspection turns to identify the root cause, then dispatch a Doer subagent to fix it — never disappear into multi-turn hand-debugging while queued work waits.
 2. **Use your harness's native async subagent tool.** Always dispatch workers as individual async/background subagents in your active harness. Never launch a blocking all-or-nothing parallel barrier, and never use bash `sleep` polling loops.
 3. **Bind workers to Cuttle's local pool — never `auto`.**
    - Discover live cluster state first via `cuttle status --json`, `cuttle model list`, and `cuttle top --plain`.
    - Bind workers to `pool/local-coder` (using whatever Cuttle provider prefix your harness exposes) when pools are configured; otherwise bind to discovered loaded local models spread across healthy hosts.
    - Never bind workers to `auto` or cloud models, and never hardcode host names, model names, or slot counts.
    - Keep worker thinking **low** (and read-only research subagents, if ever needed, at **off** on `pool/local-fast`).
-4. **Target `hardware_slots` with continuous rolling refill.**
+4. **Target `hardware_slots` with continuous rolling refill (refill first, review second).**
    - Target the live `hardware_slots` count from the cluster's capacity (never 2× oversubscription, never a hardcoded cap).
-   - As soon as **any** single subagent finishes, immediately review its diff, integrate/merge per the repo's git rules, and dispatch the next queued slice into the freed slot.
+   - On **every** single subagent completion, dispatch the next independent queued slice into the freed slot FIRST (if one exists) BEFORE running tests or reviewing/merging the finished slice, keeping the cluster continuously saturated.
 5. **Disjoint ownership & worktrees.**
    - Two concurrent writers must never own the same file. List exact `OWNED FILES` (including test files) in every brief.
    - In a clean git repo, give each concurrent writer its own isolated git worktree (`git worktree add`). Never touch pre-existing worktrees from other sessions.
@@ -32,8 +32,8 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 1. **Discover capacity:** Run `cuttle status --json` and `cuttle model list` (plus `cuttle top --plain` for live slot counts). Note `hardware_slots` and healthy hosts.
 2. **Read & slice (Brain):** Read the target files directly (only use read-only local subagents if surveying an unusually large unfamiliar codebase would bloat your context). Split work into disjoint slices up to `hardware_slots`, ordered by dependencies.
 3. **Dispatch rolling Doers:** Fill up to `hardware_slots` using [references/worker-brief.md](references/worker-brief.md) verbatim. Launch individual async subagents so each completion wakes you immediately.
-4. **Review & integrate on every completion:**
-   - Check the diff against `OWNED FILES` and run/verify the slice's scoped test command.
-   - Integrate/merge according to the repo's `AGENTS.md` (default: clean fast-forward merge when linear history is required), clean up the finished worktree, and immediately refill the freed slot with the next queued slice.
+4. **Refill, review & integrate on every completion:**
+   - First, if an independent queued slice is waiting, dispatch it into the freed slot immediately.
+   - Then check the finished slice's diff against `OWNED FILES`, run/verify its scoped test command, integrate/merge according to the repo's `AGENTS.md` (default: clean fast-forward merge when linear history is required), and clean up the finished worktree.
    - If a worker fails or stalls, retry once with tighter instructions; if it fails twice, finish the slice yourself or escalate to the user.
 5. **Final report:** Summarize what landed, verification results, any failed/escalated slices, and which cluster hosts served the work.
