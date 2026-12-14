@@ -2469,21 +2469,26 @@ fn count_button_rows(buttons: &[(AppAction, &str, Token)], start_x: u16, right_x
     rows
 }
 
-fn diagnose_backend_error(b: &BackendRow) -> &'static str {
+fn diagnose_backend_error(b: &BackendRow) -> &str {
     if b.state_word == "on demand" {
         return "Supervised backend — starts on first request";
     }
-    let err = b.error.as_deref().unwrap_or("");
-    if err.contains("refused") || err.contains("Couldn't connect") {
-        "Host reachable, engine stopped — start engine on host or check port"
-    } else if err.contains("Host is down")
-        || err.contains("No route")
-        || err.contains("unreachable")
-        || err.contains("error sending request")
+    if let Some(hint) = b.hint.as_deref().filter(|h| !h.is_empty()) {
+        return hint;
+    }
+    let lower = b.error.as_deref().unwrap_or("").to_ascii_lowercase();
+    if lower.contains("refused") || lower.contains("couldn't connect") {
+        "Host reachable, engine not listening — starting up or stopped (auto-retrying)"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "Connection timed out — host booting, Wi-Fi flapping, or firewall (auto-retrying)"
+    } else if lower.contains("operation not permitted") || lower.contains("permission denied") {
+        "Permission denied — check macOS Local Network privacy or firewall"
+    } else if lower.contains("host is down")
+        || lower.contains("no route")
+        || lower.contains("unreachable")
+        || lower.contains("error sending request")
     {
-        "Host unreachable — verify power/LAN IP, Tailscale, or update cluster.yaml"
-    } else if err.contains("timed out") || err.contains("timeout") {
-        "Timed out — check firewall, Tailscale, or host load"
+        "Host unreachable — verify power/LAN IP, Tailscale, or update cluster.yaml (auto-retrying)"
     } else {
         "Run cuttle doctor or inspect engine logs"
     }

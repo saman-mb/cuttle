@@ -102,6 +102,7 @@ pub struct BackendRow {
     pub loaded_models: Vec<String>,
     pub pid: Option<u64>,
     pub error: Option<String>,
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -299,6 +300,11 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
                 pid: entry.get("pid").and_then(|v| v.as_u64()),
                 error: entry
                     .get("error")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                hint: entry
+                    .get("hint")
                     .filter(|v| !v.is_null())
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),

@@ -253,6 +253,53 @@ pub fn derive_host_health(
     out
 }
 
+/// Format an `anyhow::Error` with its full source chain (`{err:#}`) so
+/// `reqwest::Error` retains the underlying OS cause (e.g. `Connection refused`,
+/// `operation timed out`, `No route to host`) instead of stopping at
+/// `"error sending request for url (...)"`.
+pub(crate) fn format_probe_error(err: &anyhow::Error) -> String {
+    format!("{err:#}")
+}
+
+/// Remove `hint` from any backend entry whose `control_url` resolves to an IP
+/// where at least one other backend probe succeeded (`error` is null/absent).
+/// macOS Local Network Privacy is per-process, so a reachable port on the same
+/// IP disproves a privacy block.
+pub(crate) fn strip_disproven_lan_privacy_hints(backends_map: &mut Map<String, Value>) {
+    let reachable_ips: HashSet<std::net::IpAddr> = backends_map
+        .values()
+        .filter(|entry| entry.get("error").map(|v| v.is_null()).unwrap_or(true))
+        .filter_map(|entry| entry.get("control_url").and_then(|v| v.as_str()))
+        .filter_map(|url| crate::netcheck::parse_target(url, None, None).ok())
+        .filter_map(|target| target.host.parse::<std::net::IpAddr>().ok())
+        .collect();
+
+    if reachable_ips.is_empty() {
+        return;
+    }
+
+    for entry in backends_map.values_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        if !obj.contains_key("hint") {
+            continue;
+        }
+        let Some(url) = obj.get("control_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(ip) = crate::netcheck::parse_target(url, None, None)
+            .ok()
+            .and_then(|t| t.host.parse::<std::net::IpAddr>().ok())
+        else {
+            continue;
+        };
+        if reachable_ips.contains(&ip) {
+            obj.remove("hint");
+        }
+    }
+}
+
 /// Idle term for a placement that cannot report byte headroom.
 ///
 /// `unobservable_score` is `IDLE_UNOBSERVABLE_SCORE - load_penalty - host_penalty`.
@@ -809,7 +856,7 @@ impl Controller {
                         entry.insert("models".into(), Value::Array(loaded));
                     }
                     Err(err) => {
-                        let msg = err.to_string();
+                        let msg = format_probe_error(&err);
                         if let Some(hint) = crate::netcheck::lan_privacy_hint(
                             &control_url,
                             &msg,
@@ -887,7 +934,7 @@ impl Controller {
                     Err(err) => {
                         entry.insert("used_gb".into(), Value::Null);
                         entry.insert("max_gb".into(), Value::Null);
-                        entry.insert("activity_error".into(), json!(err.to_string()));
+                        entry.insert("activity_error".into(), json!(format_probe_error(&err)));
                     }
                 }
 
@@ -940,6 +987,7 @@ impl Controller {
         for (k, v) in results {
             backends_map.insert(k, v);
         }
+        strip_disproven_lan_privacy_hints(&mut backends_map);
 
         let mut models_out = Map::new();
         for (name, m) in &cfg.models {
@@ -2116,7 +2164,7 @@ impl Controller {
                     "backend": backend,
                     "status": "failed",
                     "evicted": evicted,
-                    "error": e.to_string(),
+                    "error": format_probe_error(&e),
                 }),
             );
         }

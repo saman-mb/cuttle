@@ -291,4 +291,85 @@ mod fleet_fit_tests {
         let text = render_text(&mut app, 240, 30);
         assert!(!text.contains("fit ▸"), "text: {text}");
     }
+
+    fn make_backend_row(error: Option<&str>, hint: Option<&str>) -> BackendRow {
+        BackendRow {
+            key: "framework/lmstudio".to_string(),
+            host: "framework".to_string(),
+            backend: "lmstudio".to_string(),
+            state_word: "down".to_string(),
+            loaded_gb: 0.0,
+            used_gb: None,
+            max_gb: None,
+            soft_gb: None,
+            hard_gb: None,
+            pressure: None,
+            headroom_gb: None,
+            active_requests: 0,
+            live_tps: 0.0,
+            loaded_models: vec![],
+            pid: None,
+            error: error.map(ToString::to_string),
+            hint: hint.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn diagnose_backend_error_classifies_os_causes_and_respects_hint() {
+        let refused = make_backend_row(
+            Some("error sending request for url (http://10.0.0.50:1235/api/v0/models): client error (Connect): tcp connect error: Connection refused (os error 61)"),
+            None,
+        );
+        let msg = diagnose_backend_error(&refused);
+        assert!(msg.contains("not listening"), "got: {msg}");
+        assert!(!msg.contains("Host unreachable"), "got: {msg}");
+
+        let timed_out = make_backend_row(
+            Some("error sending request for url (http://10.0.0.50:1235/api/v0/models): operation timed out"),
+            None,
+        );
+        let msg = diagnose_backend_error(&timed_out);
+        assert!(msg.contains("timed out"), "got: {msg}");
+        assert!(!msg.contains("Host unreachable"), "got: {msg}");
+
+        let unreachable = make_backend_row(
+            Some("error sending request for url (http://10.0.0.50:1235/api/v0/models): No route to host (os error 65)"),
+            None,
+        );
+        assert!(diagnose_backend_error(&unreachable).contains("Host unreachable"));
+
+        let eperm = make_backend_row(
+            Some("error sending request for url (http://10.0.0.50:1235/api/v0/models): Operation not permitted (os error 1)"),
+            None,
+        );
+        assert!(diagnose_backend_error(&eperm).contains("Local Network"));
+
+        let with_hint = make_backend_row(
+            Some("error sending request for url (http://10.0.0.50:1235/api/v0/models)"),
+            Some("possible macOS Local Network Privacy block"),
+        );
+        assert_eq!(
+            diagnose_backend_error(&with_hint),
+            "possible macOS Local Network Privacy block"
+        );
+    }
+
+    #[test]
+    fn backend_row_parses_hint_from_controller_json() {
+        let mut app = CuttleApp::new("t", true);
+        let mut poll = two_host_poll(now_epoch_secs());
+        poll["backends"]["studio/omlx"]["error"] = json!("error sending request");
+        poll["backends"]["studio/omlx"]["hint"] = json!("possible macOS Local Network Privacy block");
+        app.apply_poll(poll, json!({}), vec![]);
+        let row = app
+            .view
+            .backends
+            .iter()
+            .find(|b| b.key == "studio/omlx")
+            .expect("studio/omlx row");
+        assert_eq!(
+            row.hint.as_deref(),
+            Some("possible macOS Local Network Privacy block")
+        );
+    }
 }

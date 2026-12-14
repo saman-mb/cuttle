@@ -471,3 +471,66 @@ async fn llama_swap_busy_slots_score_below_idle_via_adapter_activity() {
         score_of("idle")
     );
 }
+
+#[test]
+fn format_probe_error_preserves_os_cause_chain() {
+    for (kind, needle) in [
+        (std::io::ErrorKind::ConnectionRefused, "refused"),
+        (std::io::ErrorKind::TimedOut, "timed out"),
+        (std::io::ErrorKind::PermissionDenied, "permission"),
+    ] {
+        let io_err = std::io::Error::new(kind, format!("mock {needle}"));
+        let err = anyhow::Error::new(io_err)
+            .context("error sending request for url (http://10.0.0.50:1235/api/v0/models)");
+        let formatted = format_probe_error(&err);
+        assert!(
+            formatted.contains("error sending request for url"),
+            "missing outer context: {formatted}"
+        );
+        assert!(
+            formatted.to_ascii_lowercase().contains(needle),
+            "missing inner OS cause '{needle}': {formatted}"
+        );
+    }
+}
+
+#[test]
+fn strip_disproven_lan_privacy_hints_removes_hint_when_same_ip_is_reachable() {
+    let mut map = Map::new();
+    map.insert(
+        "framework/llama_swap".into(),
+        json!({
+            "control_url": "http://10.0.0.50:8080",
+            "error": null,
+        }),
+    );
+    map.insert(
+        "framework/lmstudio".into(),
+        json!({
+            "control_url": "http://10.0.0.50:1235",
+            "error": "error sending request for url (http://10.0.0.50:1235/api/v0/models): operation timed out",
+            "hint": "possible macOS Local Network Privacy block",
+        }),
+    );
+    strip_disproven_lan_privacy_hints(&mut map);
+    assert!(
+        map["framework/lmstudio"].get("hint").is_none(),
+        "hint must be stripped when another port on 10.0.0.50 succeeded"
+    );
+
+    // When all backends on that IP failed, keep the hint.
+    let mut all_down = Map::new();
+    all_down.insert(
+        "framework/lmstudio".into(),
+        json!({
+            "control_url": "http://10.0.0.50:1235",
+            "error": "error sending request for url (http://10.0.0.50:1235/api/v0/models): operation timed out",
+            "hint": "possible macOS Local Network Privacy block",
+        }),
+    );
+    strip_disproven_lan_privacy_hints(&mut all_down);
+    assert!(
+        all_down["framework/lmstudio"].get("hint").is_some(),
+        "hint must remain when no backend on 10.0.0.50 succeeded"
+    );
+}

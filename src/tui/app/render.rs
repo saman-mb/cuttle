@@ -871,7 +871,7 @@ impl CuttleApp {
                 lines.push(Line::from(vec![
                     Span::styled("Hint:      ", Style::default().fg(color_or_reset(Token::Muted, d))),
                     Span::styled(
-                        diagnose_backend_error(b),
+                        diagnose_backend_error(b).to_string(),
                         Style::default().fg(color_or_reset(Token::Gold, d)),
                     ),
                 ]));
@@ -1092,7 +1092,7 @@ impl CuttleApp {
                                 Style::default().fg(color_or_reset(Token::Muted, d)),
                             ),
                             Span::styled(
-                                diagnose_backend_error(b),
+                                diagnose_backend_error(b).to_string(),
                                 Style::default().fg(color_or_reset(Token::Gold, d)),
                             ),
                         ]));

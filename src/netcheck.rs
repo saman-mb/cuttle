@@ -243,10 +243,19 @@ pub fn lan_privacy_hint(control_url: &str, err: &str, launchd_managed: bool) -> 
         return None;
     }
     let e = err.to_ascii_lowercase();
+    // TCP RST (`Connection refused`) proves LAN packets reached the host, so it
+    // is never a macOS Local Network Privacy block.
+    if e.contains("connection refused") || e.contains("refused") {
+        return None;
+    }
     let connect_level = e.contains("error sending request")
         || e.contains("timed out")
         || e.contains("timeout")
         || e.contains("unreachable")
+        || e.contains("host is down")
+        || e.contains("no route")
+        || e.contains("operation not permitted")
+        || e.contains("permission denied")
         || e.contains("connect error");
     if !connect_level {
         return None;
@@ -1509,6 +1518,21 @@ mod tests {
         assert!(lan_privacy_hint("http://127.0.0.1:1235", err, true).is_none());
         // HTTP-level errors mean the connection worked.
         assert!(lan_privacy_hint("http://10.0.0.50:8080", "HTTP 404 Not Found", true).is_none());
+        // TCP RST (Connection refused) proves LAN packets reached the host.
+        let refused = "error sending request for url (http://10.0.0.50:1235/api/v0/models): client error (Connect): tcp connect error: Connection refused (os error 61)";
+        assert!(lan_privacy_hint("http://10.0.0.50:1235", refused, true).is_none());
+        // Connect-level OS causes under launchd should still hint privacy.
+        for os_err in [
+            "error sending request for url (http://10.0.0.50:1235/api/v0/models): Operation not permitted (os error 1)",
+            "error sending request for url (http://10.0.0.50:1235/api/v0/models): Host is down (os error 64)",
+            "error sending request for url (http://10.0.0.50:1235/api/v0/models): No route to host (os error 65)",
+            "error sending request for url (http://10.0.0.50:1235/api/v0/models): operation timed out",
+        ] {
+            assert!(
+                lan_privacy_hint("http://10.0.0.50:1235", os_err, true).is_some(),
+                "expected privacy hint for: {os_err}"
+            );
+        }
     }
 
     #[test]
