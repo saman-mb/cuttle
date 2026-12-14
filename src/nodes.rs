@@ -1006,8 +1006,13 @@ mod tests {
     use tempfile::TempDir;
 
     /// `issue_join_token`/`verify_join_token` resolve through HOME; tests that
-    /// point HOME at a TempDir must not run concurrently with each other.
-    static HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// point HOME at a TempDir must not run concurrently with each other,
+    /// nor with any other HOME-mutating lib test (shared cross-module lock).
+    fn lock_home_env() -> std::sync::MutexGuard<'static, ()> {
+        crate::daemon::master_key_tests::MASTER_KEY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     const VALID_CLUSTER: &str = "\
 version: 2
@@ -1059,9 +1064,10 @@ routing:
         );
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn handle_join_reports_the_coordinator_version_for_the_mixed_version_check() {
-        let _home = HOME_LOCK.lock().await;
+        let _home = lock_home_env();
 
                 let dir = TempDir::new().unwrap();
         std::env::set_var("HOME", dir.path());
@@ -1085,9 +1091,10 @@ routing:
         );
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn join_payload_lists_expected_models_matching_the_enrolled_node() {
-        let _home = HOME_LOCK.lock().await;
+        let _home = lock_home_env();
         let dir = TempDir::new().unwrap();
         std::env::set_var("HOME", dir.path());
         let cluster = dir.path().join("cluster.yaml");

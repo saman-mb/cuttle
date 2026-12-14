@@ -1330,15 +1330,17 @@ mod tests {
 
     // ---- Issue #60: agent data-plane proxy (/proxy/<host>/<backend>/<tail>) ----
 
-    // Tests mutate process-wide HOME, so serialize them (same discipline as tests/rs_proc.rs).
-    static PROXY_HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn lock_proxy_home() -> tokio::sync::MutexGuard<'static, ()> {
-        PROXY_HOME_LOCK.lock().await
+    // Tests mutate process-wide HOME, so serialize them — and share the
+    // cross-module HOME lock (daemon master_key_tests, nodes join tests also
+    // mutate HOME; cargo runs lib tests on parallel threads).
+    fn lock_proxy_home() -> std::sync::MutexGuard<'static, ()> {
+        crate::daemon::master_key_tests::MASTER_KEY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Point HOME at `home` and write it a slice.json with the given content.
-    /// Must be called while holding PROXY_HOME_LOCK; slice_path() is resolved
+    /// Must be called while holding the HOME lock; slice_path() is resolved
     /// after HOME is set.
     fn install_fake_slice(home: &Path, slice: &Value) {
         std::env::set_var("HOME", home);
@@ -1415,9 +1417,10 @@ mod tests {
         })
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn proxy_reaches_a_loopback_engine_through_the_agent_with_the_token() {
-        let _guard = lock_proxy_home().await;
+        let _guard = lock_proxy_home();
         let hits = Arc::new(AtomicUsize::new(0));
         let engine_port = spawn_mock_engine(hits.clone()).await;
         let dir = tempfile::TempDir::new().unwrap();
@@ -1436,9 +1439,10 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn proxy_without_the_token_is_401_and_never_reaches_the_engine() {
-        let _guard = lock_proxy_home().await;
+        let _guard = lock_proxy_home();
         let hits = Arc::new(AtomicUsize::new(0));
         let engine_port = spawn_mock_engine(hits.clone()).await;
         let dir = tempfile::TempDir::new().unwrap();
@@ -1454,9 +1458,10 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn proxy_unknown_host_or_backend_pair_is_404_no_open_relay() {
-        let _guard = lock_proxy_home().await;
+        let _guard = lock_proxy_home();
         let hits = Arc::new(AtomicUsize::new(0));
         let engine_port = spawn_mock_engine(hits.clone()).await;
         let dir = tempfile::TempDir::new().unwrap();
@@ -1483,9 +1488,10 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn proxy_forwards_post_body_and_content_type_verbatim() {
-        let _guard = lock_proxy_home().await;
+        let _guard = lock_proxy_home();
         let hits = Arc::new(AtomicUsize::new(0));
         let engine_port = spawn_mock_engine(hits.clone()).await;
         let dir = tempfile::TempDir::new().unwrap();

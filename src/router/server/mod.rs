@@ -2343,8 +2343,14 @@ mod issue26_tests {
     use axum::{routing::post, Router};
     use std::path::Path;
 
-    /// Serializes tests that mutate CUTTLE_RUN_DIR (process-global env).
-    static RUN_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Serializes tests that mutate CUTTLE_RUN_DIR (process-global env) —
+    /// shares the cross-module env lock: daemon orphan tests remove
+    /// CUTTLE_RUN_DIR while holding it, and lib tests run in parallel.
+    fn lock_run_dir_env() -> std::sync::MutexGuard<'static, ()> {
+        crate::daemon::master_key_tests::MASTER_KEY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Mock upstream that answers every chat completion with `status`.
     async fn mock_status_upstream(status: u16) -> String {
@@ -2394,9 +2400,10 @@ mod issue26_tests {
         }
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn cloud_402_writes_one_quota_line_under_the_run_dir() {
-        let _guard = RUN_DIR_LOCK.lock().await;
+        let _guard = lock_run_dir_env();
         let dir = tempfile::TempDir::new().unwrap();
         std::env::set_var("CUTTLE_RUN_DIR", dir.path());
         let url = mock_status_upstream(402).await;
@@ -2424,9 +2431,10 @@ mod issue26_tests {
         assert!(events[0]["ts"].as_f64().is_some());
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn second_402_within_throttle_window_writes_nothing() {
-        let _guard = RUN_DIR_LOCK.lock().await;
+        let _guard = lock_run_dir_env();
         let dir = tempfile::TempDir::new().unwrap();
         std::env::set_var("CUTTLE_RUN_DIR", dir.path());
         let url = mock_status_upstream(402).await;
@@ -2449,9 +2457,10 @@ mod issue26_tests {
         assert_eq!(quota_lines(dir.path()).len(), 1);
     }
 
+    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
     #[tokio::test]
     async fn local_429_is_not_a_quota_event() {
-        let _guard = RUN_DIR_LOCK.lock().await;
+        let _guard = lock_run_dir_env();
         let dir = tempfile::TempDir::new().unwrap();
         std::env::set_var("CUTTLE_RUN_DIR", dir.path());
         let url = mock_status_upstream(429).await;

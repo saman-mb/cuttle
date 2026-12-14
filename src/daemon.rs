@@ -1265,13 +1265,23 @@ pub(crate) mod master_key_tests {
         }
     }
 
-    pub(crate) fn setup_env() -> (EnvRestore, std::sync::MutexGuard<'static, ()>, TempDir) {
-        let g = MASTER_KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    /// Test env held under MASTER_KEY_ENV_LOCK. Field order is load-bearing:
+    /// EnvRestore drops while the guard is still held, so a finishing test
+    /// can never restore HOME into the middle of the next lock-holder's run
+    /// (tuple destructuring could not guarantee this drop order).
+    pub(crate) struct LockedEnv {
+        _restore: EnvRestore,
+        _guard: std::sync::MutexGuard<'static, ()>,
+        pub dir: TempDir,
+    }
+
+    pub(crate) fn setup_env() -> LockedEnv {
+        let guard = MASTER_KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let restore = EnvRestore(std::env::var_os("HOME"));
         let dir = TempDir::new().unwrap();
         std::env::set_var("HOME", dir.path());
         std::env::remove_var("CUTTLE_MASTER_KEY");
-        (restore, g, dir)
+        LockedEnv { _restore: restore, _guard: guard, dir }
     }
 
     pub(crate) fn cluster_yaml(dir: &Path, master_key: Option<&str>) -> PathBuf {
@@ -1304,39 +1314,39 @@ pub(crate) mod master_key_tests {
     #[test]
     fn env_key_wins_over_file_and_yaml_for_litellm() {
 
-                let (_r, _g, dir) = setup_env();
-        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
-        write_key_file(dir.path(), "sk-file");
+                let env = setup_env();
+        let path = cluster_yaml(env.dir.path(), Some("sk-yaml"));
+        write_key_file(env.dir.path(), "sk-file");
         std::env::set_var("CUTTLE_MASTER_KEY", "sk-env");
-        let children = default_children(&path, dir.path(), 4000, 4001, 4002);
+        let children = default_children(&path, env.dir.path(), 4000, 4001, 4002);
         assert_eq!(litellm_master_key(&children).as_deref(), Some("sk-env"));
     }
 
     #[test]
     fn key_file_wins_over_yaml_for_litellm() {
-        let (_r, _g, dir) = setup_env();
-        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
-        write_key_file(dir.path(), "sk-file");
-        let children = default_children(&path, dir.path(), 4000, 4001, 4002);
+        let env = setup_env();
+        let path = cluster_yaml(env.dir.path(), Some("sk-yaml"));
+        write_key_file(env.dir.path(), "sk-file");
+        let children = default_children(&path, env.dir.path(), 4000, 4001, 4002);
         assert_eq!(litellm_master_key(&children).as_deref(), Some("sk-file"));
     }
 
     #[test]
     fn yaml_key_used_when_no_env_or_file() {
-        let (_r, _g, dir) = setup_env();
-        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
-        let children = default_children(&path, dir.path(), 4000, 4001, 4002);
+        let env = setup_env();
+        let path = cluster_yaml(env.dir.path(), Some("sk-yaml"));
+        let children = default_children(&path, env.dir.path(), 4000, 4001, 4002);
         assert_eq!(litellm_master_key(&children).as_deref(), Some("sk-yaml"));
     }
 
     #[test]
     fn ensure_master_key_writes_file_not_yaml_when_nothing_resolves() {
-        let (_r, _g, dir) = setup_env();
-        let path = cluster_yaml(dir.path(), None);
+        let env = setup_env();
+        let path = cluster_yaml(env.dir.path(), None);
         let before = fs::read_to_string(&path).unwrap();
         let key = ensure_master_key(&path).unwrap();
         assert!(key.starts_with("sk-cuttle-"));
-        let kf = dir.path().join(".cuttle").join("master.key");
+        let kf = env.dir.path().join(".cuttle").join("master.key");
         assert_eq!(fs::read_to_string(&kf).unwrap(), key);
         #[cfg(unix)]
         {
@@ -1354,12 +1364,12 @@ pub(crate) mod master_key_tests {
 
     #[test]
     fn ensure_master_key_reuses_resolved_key_without_writing() {
-        let (_r, _g, dir) = setup_env();
-        let path = cluster_yaml(dir.path(), Some("sk-yaml"));
+        let env = setup_env();
+        let path = cluster_yaml(env.dir.path(), Some("sk-yaml"));
         let before = fs::read_to_string(&path).unwrap();
         assert_eq!(ensure_master_key(&path).unwrap(), "sk-yaml");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
-        assert!(!dir.path().join(".cuttle").join("master.key").exists());
+        assert!(!env.dir.path().join(".cuttle").join("master.key").exists());
     }
 }
 
@@ -1371,7 +1381,9 @@ mod orphan_and_first_run_tests {
 
     /// Serialises HOME / PATH / CUTTLE_RUN_DIR / CUTTLE_NO_AUTO_INSTALL
     /// mutation: these are process-wide and cargo runs lib tests in parallel.
-    /// Shares the master-key lock — `master_key_tests` also mutates HOME.
+    /// Every env-mutating lib test shares MASTER_KEY_ENV_LOCK — a local
+    /// "take both locks" guard was dropped at lock_env() return, which let
+    /// orphan tests race the other families for years.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct EnvRestore {
@@ -1396,13 +1408,24 @@ mod orphan_and_first_run_tests {
         }
     }
 
-    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
-        // Take both locks: master_key_tests holds its own while it mutates
-        // HOME, and both modules run under the same `daemon` test filter.
-        let _mk = super::master_key_tests::MASTER_KEY_ENV_LOCK
+    /// Both guards, in one value the caller holds for the whole test. Field
+    /// order is load-bearing: ENV_LOCK releases first, the cross-module
+    /// MASTER_KEY_ENV_LOCK last, so env restoration (EnvRestore drops before
+    /// the guards) always happens while both locks are held.
+    struct BothEnvLocks {
+        _env: std::sync::MutexGuard<'static, ()>,
+        _master: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn lock_env() -> BothEnvLocks {
+        // Hold the cross-module lock for the CALLER's scope, not this fn's:
+        // agent/nodes/router/doctor/master_key tests all mutate HOME/CUTTLE_*
+        // under MASTER_KEY_ENV_LOCK, and lib tests run in parallel threads.
+        let master = super::master_key_tests::MASTER_KEY_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        BothEnvLocks { _env: env, _master: master }
     }
 
     fn exe() -> String {
