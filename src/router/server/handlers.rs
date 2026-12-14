@@ -5,10 +5,10 @@
 
 use anyhow::Result;
 use axum::extract::{OriginalUri, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use axum::{Json, Router as AxumRouter};
+use axum::{body::Body, Json, Router as AxumRouter};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -778,6 +778,111 @@ async fn handle_passthrough(
     stream_upstream_response(req.send().await, None, None, None, None, None).await
 }
 
+/// Issue #105 data-plane proxy consumer: `/proxy/<host>/<backend>/<tail>`.
+/// An enrolled agent's engines are loopback-bound on its own box, so the
+/// coordinator dials `http://<worker>:<port>/proxy/<host>/<backend>/<tail>`
+/// with the enrolled agent token; a host declared in the site's `hosts`
+/// mapping resolves locally against that entry's backends. Closed set only —
+/// anything else 404s, so the route is never an open relay.
+async fn handle_coordinator_proxy(
+    State(st): State<AppState>,
+    uri: Uri,
+    method: Method,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown host/backend — the proxy only resolves enrolled agents and the site's declared hosts" })),
+        )
+            .into_response()
+    };
+    let rest = uri.path().strip_prefix("/proxy/").unwrap_or("");
+    let mut parts = rest.splitn(3, '/');
+    let host = parts.next().unwrap_or("");
+    let backend = parts.next().unwrap_or("");
+    let tail = parts.next().unwrap_or("");
+    if host.is_empty() || backend.is_empty() || tail.is_empty() {
+        return not_found();
+    }
+
+    // (a) Enrolled agent: hop through its worker proxy with its token.
+    let mut target = String::new();
+    let mut agent_token: Option<String> = None;
+    if let Some(agent) = crate::nodes::load_enrolled_agents().get(host) {
+        let base = agent.agent_url.trim_end_matches('/');
+        target = format!("{base}/proxy/{host}/{backend}/{tail}");
+        agent_token = Some(agent.agent_token.clone());
+    } else if let Some(site_path) = &st.site_path {
+        // (b) Site-declared host: resolve only that host's own backends entry,
+        // same closed-set rule the worker's resolve_proxy_target uses.
+        if let Ok(site) = load_and_validate(site_path) {
+            if let Some(entry) = site.host_backend(host, backend) {
+                let url = entry
+                    .get("gateway_url")
+                    .or_else(|| entry.get("control_url"))
+                    .and_then(|v| v.as_str());
+                if let Some(url) = url {
+                    let trimmed = url.trim_end_matches('/');
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        target = format!("{trimmed}/{tail}");
+                    }
+                }
+            }
+        }
+    }
+    if target.is_empty() {
+        return not_found();
+    }
+    if let Some(q) = uri.query() {
+        target.push('?');
+        target.push_str(q);
+    }
+
+    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+    let mut req = st.router.proxy_client.request(req_method, &target);
+    // Forward content-type only: relaying arbitrary client headers would leak
+    // them to engines the caller never named (same rule as the worker proxy).
+    if let Some(ct) = headers.get("content-type") {
+        req = req.header("content-type", ct);
+    }
+    if let Some(token) = agent_token {
+        req = req.header("X-Cuttle-Token", token);
+    }
+    if !body.is_empty() {
+        req = req.body(body.to_vec());
+    }
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("agent at {target} unreachable: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    let status = upstream.status();
+    let mut out_headers = HeaderMap::new();
+    for (k, v) in upstream.headers() {
+        // Connection-framing headers belong to the upstream hop, not the
+        // proxied response (same skip list the router's passthrough uses).
+        if matches!(
+            k.as_str(),
+            "connection" | "transfer-encoding" | "keep-alive" | "content-length"
+        ) {
+            continue;
+        }
+        out_headers.append(k.clone(), v.clone());
+    }
+    let mut resp = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = out_headers;
+    resp
+}
+
 pub fn create_app(
     config: Value,
     litellm_url: impl Into<String>,
@@ -806,6 +911,7 @@ pub fn create_app(
         .route("/v1/messages", post(handle_messages))
         .route("/v1/messages/count_tokens", post(handle_count_tokens))
         .route("/v1/responses", post(handle_responses))
+        .route("/proxy/{*rest}", any(handle_coordinator_proxy))
         .route("/{*tail}", any(handle_passthrough))
         .with_state(state);
     (app, router)

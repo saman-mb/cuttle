@@ -1441,3 +1441,244 @@ fn router_fails_closed_by_default_when_controller_is_unreachable() {
     let opted_in = RouterConfig::from_value(&serde_json::json!({ "fail_open": true }));
     assert!(opted_in.fail_open, "explicit opt-in still works");
 }
+
+// --- issue #105: coordinator /proxy/<host>/<backend>/<tail> consumer -----
+
+fn proxy_site_yaml(gateway_port: u16) -> String {
+    format!(
+        r#"version: 2
+hosts:
+  studio:
+    os: macos
+    memory_gb: 64
+    backend:
+      llama_swap: {{gateway_url: "http://127.0.0.1:{gateway_port}/v1"}}
+models:
+  workhorse:
+    memory_gb: 20
+    placements:
+      - host: studio
+        backend: llama_swap
+        model_id: workhorse
+        model_file: /models/w.gguf
+routing:
+  tiers: {{normal: [workhorse]}}
+"#
+    )
+}
+
+/// Serve `create_app` on a loopback port with HOME pinned to a temp dir (so
+/// the enrolled-agent registry under ~/.cuttle is test-controlled). Returns
+/// the port; the caller holds ENV_LOCK until done.
+async fn spawn_coordinator_proxy_app(
+    home: &TempDir,
+    site_path: Option<std::path::PathBuf>,
+) -> u16 {
+    std::env::set_var("CUTTLE_DECISION_LOG", home.path().join("decisions.jsonl"));
+    std::env::set_var("CUTTLE_STATS_PATH", "none");
+    std::env::set_var("HOME", home.path());
+    let (app, _svc) = create_app(router_config_fixture("", ""), "http://127.0.0.1:9", 0, site_path);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+/// A loopback-only "engine": /v1/models lists models, /v1/chat/completions
+/// echoes the request body and content-type back, and every hit is counted.
+async fn spawn_mock_engine(hits: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
+    let get_hits = hits.clone();
+    let post_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let hits = get_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({ "object": "list", "data": [] }))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let hits = post_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = axum::response::Response::new(axum::body::Body::from(body));
+                    *resp.status_mut() = StatusCode::OK;
+                    if let Some(ct) = headers.get("content-type") {
+                        if let Ok(v) = ct.to_str() {
+                            if let Ok(hv) = v.parse() {
+                                resp.headers_mut().insert("content-type", hv);
+                            }
+                        }
+                    }
+                    resp
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+/// A mock enrolled worker agent: /proxy/{*rest} requires X-Cuttle-Token,
+/// records the token and path, and answers /v1/models like the engine.
+async fn spawn_mock_agent(token: &str, seen_token: Arc<std::sync::Mutex<Option<String>>>) -> u16 {
+    let token = token.to_string();
+    let app = axum::Router::new().route(
+        "/proxy/{*rest}",
+        axum::routing::any(move |headers: HeaderMap, uri: axum::http::Uri| {
+            let seen_token = seen_token.clone();
+            async move {
+                let got = headers
+                    .get("x-cuttle-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                *seen_token.lock().unwrap() = Some(got.clone());
+                if got != token {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })))
+                        .into_response();
+                }
+                let path = uri.path().to_string();
+                if path.ends_with("/v1/models") {
+                    (StatusCode::OK, Json(json!({ "object": "list", "data": [], "via": path })))
+                        .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn coordinator_proxy_reaches_enrolled_agent_with_its_token() {
+    let _g = ENV_LOCK.lock().await;
+    let home = TempDir::new().unwrap();
+    let seen_token = Arc::new(std::sync::Mutex::new(None));
+    let agent_port = spawn_mock_agent("agent-tok", seen_token.clone()).await;
+    // Enroll the mock agent under ~/.cuttle/agents.json (registry format).
+    let cuttle_dir = home.path().join(".cuttle");
+    std::fs::create_dir_all(&cuttle_dir).unwrap();
+    std::fs::write(
+        cuttle_dir.join("agents.json"),
+        json!({ "worker": { "agent_url": format!("http://127.0.0.1:{agent_port}"), "agent_token": "agent-tok" } }).to_string(),
+    )
+    .unwrap();
+    let port = spawn_coordinator_proxy_app(&home, None).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/proxy/worker/omlx/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "body: {}", resp.text().await.unwrap());
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["object"], json!("list"));
+    assert_eq!(
+        v["via"], json!("/proxy/worker/omlx/v1/models"),
+        "agent must receive the full /proxy path"
+    );
+    assert_eq!(
+        seen_token.lock().unwrap().as_deref(),
+        Some("agent-tok"),
+        "hop to the worker must carry X-Cuttle-Token"
+    );
+}
+
+#[tokio::test]
+async fn coordinator_proxy_unknown_host_or_backend_is_404_no_open_relay() {
+    let _g = ENV_LOCK.lock().await;
+    let home = TempDir::new().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine_port = spawn_mock_engine(hits.clone()).await;
+    let site_path = home.path().join("cluster.yaml");
+    std::fs::write(&site_path, proxy_site_yaml(engine_port)).unwrap();
+    let port = spawn_coordinator_proxy_app(&home, Some(site_path)).await;
+    let client = reqwest::Client::new();
+
+    // Host is neither enrolled nor declared in the site.
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/proxy/other/llama_swap/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    // Backend is unknown on the declared local host.
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/proxy/studio/nosuch/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn coordinator_proxy_forwards_post_body_and_content_type_to_local_backend() {
+    let _g = ENV_LOCK.lock().await;
+    let home = TempDir::new().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine_port = spawn_mock_engine(hits.clone()).await;
+    let site_path = home.path().join("cluster.yaml");
+    std::fs::write(&site_path, proxy_site_yaml(engine_port)).unwrap();
+    let port = spawn_coordinator_proxy_app(&home, Some(site_path)).await;
+
+    let payload = json!({
+        "model": "workhorse",
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{port}/proxy/studio/llama_swap/chat/completions"
+        ))
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let echoed: Value = resp.json().await.unwrap();
+    assert_eq!(echoed, payload, "body must be forwarded verbatim");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn coordinator_proxy_empty_tail_is_404() {
+    let _g = ENV_LOCK.lock().await;
+    let home = TempDir::new().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine_port = spawn_mock_engine(hits.clone()).await;
+    let site_path = home.path().join("cluster.yaml");
+    std::fs::write(&site_path, proxy_site_yaml(engine_port)).unwrap();
+    let port = spawn_coordinator_proxy_app(&home, Some(site_path)).await;
+
+    for path in [
+        format!("http://127.0.0.1:{port}/proxy/studio/llama_swap/"),
+        format!("http://127.0.0.1:{port}/proxy/studio/llama_swap"),
+        format!("http://127.0.0.1:{port}/proxy//llama_swap/v1/models"),
+    ] {
+        let resp = reqwest::Client::new().get(&path).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "path {path} must 404");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
