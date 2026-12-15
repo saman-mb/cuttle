@@ -1,5 +1,6 @@
 use cuttle::render::{
     render_all, render_controller, render_litellm, render_llama_swap, render_opencode, render_pi,
+    LLAMA_SWAP_ADVISORY,
 };
 use cuttle::schema::{load_and_validate, load_site, validate_site};
 use serde_yaml_ng::Value as YamlValue;
@@ -91,6 +92,26 @@ fn render_llama_swap_matches_python_contract() {
         .unwrap()
         .contains("--spec-type draft-mtp"));
     assert!(doc["groups"]["embeddings"]["persistent"].as_bool() == Some(true));
+}
+
+// #34/#110: the rendered llama-swap.<host>.yaml must open with the advisory
+// header — llm-host owns the live config and this file is never applied over it.
+#[test]
+fn rendered_llama_swap_yaml_carries_the_advisory_header() {
+    let site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
+    let dir = TempDir::new().unwrap();
+    let written = render_all(&site, dir.path()).unwrap();
+    let path = dir.path().join("llama-swap.framework.yaml");
+    assert!(written.iter().any(|p| p == &path), "{written:?}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.starts_with(LLAMA_SWAP_ADVISORY),
+        "llama-swap.yaml must start with the advisory header: {text}"
+    );
+    assert!(
+        text.contains("qwen4-35b"),
+        "the config body must follow the header"
+    );
 }
 
 #[test]

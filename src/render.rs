@@ -1314,18 +1314,19 @@ pub fn render_pi(site: &Site) -> JsonValue {
     })
 }
 
+/// #34 decision preamble for llama-swap.<host>.yaml: the live config is owned
+/// by llm-host (config.sh + scripts/gen-swap-config.sh + systemd), so the
+/// rendered file must say it is advisory and never applied over the live one.
+pub const LLAMA_SWAP_ADVISORY: &str = "\
+# ADVISORY ONLY — the live llama-swap config is owned by llm-host
+# (config.sh + scripts/gen-swap-config.sh + systemd). Never apply this
+# file over it. See GitHub issue #34.
+";
+
 pub fn render_all(site: &Site, outdir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let out = outdir.as_ref();
     fs::create_dir_all(out)?;
     let mut written = Vec::new();
-
-    let write_yaml = |name: &str, val: &JsonValue, written: &mut Vec<PathBuf>| -> Result<()> {
-        let path = out.join(name);
-        let text = serde_yaml_ng::to_string(val)?;
-        fs::write(&path, text)?;
-        written.push(path);
-        Ok(())
-    };
 
     let write_json = |name: &str, val: &JsonValue, written: &mut Vec<PathBuf>| -> Result<()> {
         let path = out.join(name);
@@ -1349,7 +1350,15 @@ pub fn render_all(site: &Site, outdir: impl AsRef<Path>) -> Result<Vec<PathBuf>>
         for (h_key, _) in hosts {
             if let Some(host) = h_key.as_str() {
                 if let Some(doc) = render_llama_swap(site, host)? {
-                    write_yaml(&format!("llama-swap.{host}.yaml"), &doc, &mut written)?;
+                    // #34: llm-host owns the live llama-swap config; the
+                    // rendered file is advisory only, never applied over it.
+                    let path = out.join(format!("llama-swap.{host}.yaml"));
+                    let text = format!(
+                        "{LLAMA_SWAP_ADVISORY}{}",
+                        serde_yaml_ng::to_string(&doc)?
+                    );
+                    fs::write(&path, text)?;
+                    written.push(path);
                 }
             }
         }
