@@ -18,7 +18,7 @@ use tar::Archive;
 pub const DEFAULT_REPO: &str = "saman-mb/cuttle";
 pub const DEFAULT_API: &str = "https://api.github.com";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const SUMS_ASSET: &str = "SHA256SUMS";
+pub const SUMS_ASSET: &str = "SHA256SUMS";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReleaseAsset {
@@ -101,6 +101,18 @@ pub fn target_triple() -> Option<&'static str> {
 
 pub fn asset_name(version: &str, triple: &str) -> String {
     format!("cuttle-{}-{triple}.tar.gz", version.trim_start_matches('v'))
+}
+
+/// Direct release download URL for a pinned asset (issue #104: the
+/// coordinator's `/bootstrap.sh` embeds it; the API-based `fetch_release`
+/// path is not usable from a plain shell script). GitHub redirects release
+/// asset URLs to the CDN.
+pub fn release_download_url(version: &str, asset: &str) -> String {
+    format!(
+        "https://github.com/{DEFAULT_REPO}/releases/download/v{}/{}",
+        version.trim_start_matches('v'),
+        asset
+    )
 }
 
 pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {

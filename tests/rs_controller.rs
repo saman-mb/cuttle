@@ -3760,3 +3760,124 @@ async fn download_cancel_unknown_id_is_404() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #104 part 1: coordinator-served /bootstrap.sh install script.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bootstrap_script_pins_release_and_guards_platform() {
+    let script = cuttle::controller::server::render_bootstrap_sh("http://10.0.0.9:8099");
+    let version = cuttle::upgrade::VERSION;
+    // Pinned to the coordinator's own version and the repo's release asset
+    // naming (src/upgrade.rs).
+    assert!(script.contains(&format!("VERSION=\"{version}\"")), "{script}");
+    assert!(
+        script.contains(&format!(
+            "https://github.com/{}/releases/download/v{version}",
+            cuttle::upgrade::DEFAULT_REPO
+        )),
+        "{script}"
+    );
+    assert!(script.contains("cuttle-${VERSION}-${TRIPLE}.tar.gz"), "{script}");
+    // Checksum path mirrors the release SHA256SUMS the upgrade flow verifies.
+    assert!(script.contains("SHA256SUMS"), "{script}");
+    // OS/arch guard: the exact release triples upgrade::target_triple uses.
+    assert!(script.contains("aarch64-apple-darwin"), "{script}");
+    assert!(script.contains("x86_64-unknown-linux-gnu"), "{script}");
+    assert!(script.contains("aarch64-unknown-linux-gnu"), "{script}");
+    assert!(script.contains("unsupported platform"), "{script}");
+    // Install location + PATH note, never destructive.
+    assert!(script.contains(".local/bin"), "{script}");
+    assert!(script.contains("PATH"), "{script}");
+    // Non-interactive join invocation with the positional pairing code.
+    assert!(
+        script.contains("\"$INSTALL_DIR/cuttle\" join \"$1\" --coordinator \"$COORDINATOR_URL\" --no-prompt"),
+        "{script}"
+    );
+    // COORDINATOR_URL env override with the request-host default.
+    assert!(script.contains("http://10.0.0.9:8099"), "{script}");
+
+    // The generated script must be valid POSIX sh.
+    let tmp = std::env::temp_dir().join(format!("cuttle-bootstrap-{}.sh", std::process::id()));
+    std::fs::write(&tmp, &script).unwrap();
+    let out = std::process::Command::new("sh")
+        .arg("-n")
+        .arg(&tmp)
+        .output()
+        .expect("sh available for syntax check");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        out.status.success(),
+        "sh -n failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_sh_endpoint_serves_script_without_master_key() {
+    // Issue #104: the endpoint is unauthenticated (like /node/join) even
+    // when the gateway master key gate is active — enrollment still needs
+    // the pairing code, checked at join time.
+    let dir = TempDir::new().unwrap();
+    let site = dir.path().join("cluster.yaml");
+    std::fs::write(
+        &site,
+        r#"
+version: 2
+gateway:
+  port: 4000
+  master_key: sk-secret
+hosts:
+  h:
+    os: linux
+    memory_gb: 64
+    backend:
+      omlx:
+        control_url: "http://127.0.0.1:8000"
+        gateway_url: "http://127.0.0.1:8000/v1"
+models:
+  m:
+    memory_gb: 1
+    placements:
+      - host: h
+        backend: omlx
+        model_id: m
+routing:
+  tiers:
+    normal: [m]
+"#,
+    )
+    .unwrap();
+    let ctl = Controller::new(json!({ "models": {}, "idle_minutes": 15, "headroom_gb": 8, "wait_ms": {"normal": 50} }));
+    let app = make_router(std::sync::Arc::new(ctl), Some(site))
+        .layer(axum::middleware::from_fn(|mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([10, 0, 0, 99], 5555)),
+            ));
+            next.run(req).await
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = client.get(format!("{base}/bootstrap.sh")).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+        "text/x-shellscript; charset=utf-8"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains(&format!("VERSION=\"{}\"", cuttle::upgrade::VERSION)),
+        "script must pin the coordinator version: {body}"
+    );
+    assert!(body.contains("/releases/download/v"), "{body}");
+    assert!(body.contains(r#"join "$1" --coordinator"#), "{body}");
+    assert!(body.contains("unsupported platform"), "{body}");
+    // Default coordinator comes from the request Host header.
+    assert!(body.contains(&base), "{body}");
+}
