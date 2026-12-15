@@ -1331,3 +1331,144 @@ routing:
     .to_string();
     assert!(err.contains("ceiling"), "unexpected error: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// #104: remote model get over ssh
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remote_model_get_argv_round_trips_flags_with_proper_quoting() {
+    use cuttle::model_get::remote_model_get_argv;
+
+    // Bare id: no flags appended.
+    assert_eq!(
+        remote_model_get_argv("Qwen/Qwen2.5-0.5B-Instruct-GGUF", None, None, None, None, None),
+        vec![
+            "cuttle",
+            "model",
+            "get",
+            "'Qwen/Qwen2.5-0.5B-Instruct-GGUF'"
+        ]
+    );
+
+    // Every flag the user passed survives, in order, shell-quoted.
+    let argv = remote_model_get_argv(
+        "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        Some("llama_cpp"),
+        Some("Q4_K_M"),
+        Some("my model"),
+        Some(8192),
+        Some("normal"),
+    );
+    assert_eq!(
+        argv,
+        vec![
+            "cuttle",
+            "model",
+            "get",
+            "'Qwen/Qwen2.5-0.5B-Instruct-GGUF'",
+            "--engine 'llama_cpp'",
+            "--quant 'Q4_K_M'",
+            "--name 'my model'",
+            "--context 8192",
+            "--tier 'normal'",
+        ]
+    );
+
+    // Single quotes inside values are escaped so the remote shell cannot
+    // inject: 'a' becomes '\'a\''.
+    let argv = remote_model_get_argv("repo'id", None, None, Some("a'b"), None, None);
+    assert!(
+        argv.contains(&"--name 'a'\\''b'".to_string()),
+        "{argv:?}"
+    );
+    assert_eq!(argv[3], "'repo'\\''id'");
+
+    // A joined command line re-parses to the original arguments under a
+    // POSIX shell (round-trip proof, no ssh involved).
+    let joined = remote_model_get_argv(
+        "o'repo/m'y",
+        Some("llama_cpp"),
+        Some("Q4_K_M"),
+        Some("a b'c"),
+        Some(4096),
+        Some("heavy"),
+    )
+    .join(" ");
+    let script = format!("printf '%s\\n' {joined}");
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let args: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        args,
+        vec![
+            "cuttle",
+            "model",
+            "get",
+            "o'repo/m'y",
+            "--engine",
+            "llama_cpp",
+            "--quant",
+            "Q4_K_M",
+            "--name",
+            "a b'c",
+            "--context",
+            "4096",
+            "--tier",
+            "heavy",
+        ]
+    );
+}
+
+#[test]
+fn model_get_target_host_decision_is_local_vs_remote_from_site_fixture() {
+    // #104: cmd_model_get switches to ssh delivery when the resolved target
+    // host is remote. The decision comes from the plan's target_host_is_local,
+    // driven by a site fixture with one local and one remote host.
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cluster.yaml");
+    write_scoring_cluster(&path, 110.0);
+    let site = load_and_validate(&path).unwrap();
+    let summary = gguf_summary("test/Big-14B-GGUF", "Q4_K_M", 8_600_000_000);
+    let resolved = resolved_from_summary("test/Big-14B-GGUF", &summary, Some("Q4_K_M")).unwrap();
+    let cfg = HubConfig::with_base_url("http://127.0.0.1:1", tmp.path());
+
+    // Explicit local host -> local path (unchanged).
+    let plan = build_install_plan(
+        &cfg,
+        &resolved,
+        Some(&site),
+        &PlanOptions {
+            target_host: Some("small_local".to_string()),
+            engine: None,
+            model_name: None,
+            context: None,
+            tier: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.target_host, "small_local");
+    assert!(plan.target_host_is_local);
+
+    // Explicit remote host -> ssh delivery path.
+    let plan = build_install_plan(
+        &cfg,
+        &resolved,
+        Some(&site),
+        &PlanOptions {
+            target_host: Some("big_remote".to_string()),
+            engine: None,
+            model_name: None,
+            context: None,
+            tier: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.target_host, "big_remote");
+    assert!(!plan.target_host_is_local);
+}

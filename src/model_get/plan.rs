@@ -535,7 +535,6 @@ where
             dest_path.display()
         ));
     }
-
     Ok(InstallPlan {
         model_name,
         model_id,
@@ -618,6 +617,91 @@ pub fn format_install_plan(plan: &InstallPlan) -> String {
         lines.push(format!("  warning:  {w}"));
     }
     lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Remote delivery over ssh (#104)
+// ---------------------------------------------------------------------------
+
+/// Single-quote one argument for a POSIX shell command line.
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+/// Build the remote `cuttle model get` argv delivered over ssh: the id plus
+/// the engine/quant/name/context/tier flags the user passed, each quoted for
+/// the remote shell. Pure seam — no ssh here (see [`run_remote_model_get`]).
+pub fn remote_model_get_argv(
+    id: &str,
+    engine: Option<&str>,
+    quant: Option<&str>,
+    name: Option<&str>,
+    context: Option<u64>,
+    tier: Option<&str>,
+) -> Vec<String> {
+    let mut argv = vec!["cuttle".to_string(), "model".to_string(), "get".to_string()];
+    argv.push(shell_quote(id));
+    if let Some(e) = engine {
+        argv.push(format!("--engine {}", shell_quote(e)));
+    }
+    if let Some(q) = quant {
+        argv.push(format!("--quant {}", shell_quote(q)));
+    }
+    if let Some(n) = name {
+        argv.push(format!("--name {}", shell_quote(n)));
+    }
+    if let Some(c) = context {
+        argv.push(format!("--context {c}"));
+    }
+    if let Some(t) = tier {
+        argv.push(format!("--tier {}", shell_quote(t)));
+    }
+    argv
+}
+
+/// #104: run the remote `cuttle model get` on `host` over BatchMode ssh with
+/// inherited stdio so download progress streams live, like `node install`.
+/// Fails with a `cuttle node install <host>` hint when the remote binary or
+/// the ssh connection is unavailable.
+pub fn run_remote_model_get(host: &str, remote_argv: &[String]) -> Result<(), String> {
+    use std::process::Stdio;
+    let remote_command = remote_argv.join(" ");
+    let mut child = std::process::Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            host,
+            &remote_command,
+        ])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "ssh binary not found; install OpenSSH client".to_string()
+            } else {
+                format!("ssh spawn failed: {e}")
+            }
+        })?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("ssh wait failed: {e}"))?;
+    if !status.success() {
+        let code = status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
+        return Err(format!(
+            "remote model get failed on {host} (ssh exit {code}); \
+             if the remote cuttle is missing or unreachable, run `cuttle node install {host}`"
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

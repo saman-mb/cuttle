@@ -17,9 +17,9 @@ use crate::fit::{
 use crate::model_get::{
     build_install_plan, check_missing_engine_guidance, download_plan_weights,
     ensure_engine_installed, format_bytes, format_install_plan, hub_http_client,
-    init_minimal_cluster_for_plan, load_and_verify, place_and_apply, resolve_model,
-    search_models, ApplyOptions, DownloadProgress, DownloadStatus, EngineEnsureOutcome, HubConfig,
-    PlanOptions, TargetEngine,
+    init_minimal_cluster_for_plan, load_and_verify, place_and_apply, remote_model_get_argv,
+    resolve_model, run_remote_model_get, search_models, ApplyOptions, DownloadProgress,
+    DownloadStatus, EngineEnsureOutcome, HubConfig, PlanOptions, TargetEngine,
 };
 use crate::router::telemetry::{load_persisted_stats, PersistedStats};
 use crate::schema::load_and_validate;
@@ -1139,6 +1139,25 @@ pub(crate) async fn cmd_model_get(
             return 1;
         }
     };
+
+    // #104: remote target host — deliver the weights over ssh instead of
+    // downloading locally. The remote cuttle (installed by `cuttle node
+    // install`) runs its own resolve/plan/download against its ~/.cuttle/models.
+    if !plan.target_host_is_local {
+        let host = plan.target_host.as_str();
+        let remote_argv = remote_model_get_argv(id, engine, quant, name, context, tier);
+        println!("delivering {id} to {host} over ssh");
+        if dry_run {
+            println!("ssh {host} {}", remote_argv.join(" "));
+            return 0;
+        }
+        if let Err(e) = run_remote_model_get(host, &remote_argv) {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        println!("delivered {id} to {host}");
+        return 0;
+    }
 
     if plan.engine == TargetEngine::Ollama {
         if let Some(s) = site.as_ref() {
