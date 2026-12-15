@@ -1426,6 +1426,62 @@ fn remote_model_get_argv_round_trips_flags_with_proper_quoting() {
 }
 
 #[test]
+fn classify_preflight_maps_exit_codes_and_stderr_to_actionable_classes() {
+    // #120: the preflight probe result classifies into distinct, actionable
+    // failure classes; the ssh invocation is a thin shell around this seam.
+    use cuttle::model_get::{classify_preflight, PreflightFailure};
+
+    // ssh exit 255 -> host unreachable, naming the host and the fix.
+    assert!(matches!(
+        classify_preflight(Some(255), "ssh: connect to host port 22: Connection refused"),
+        PreflightFailure::HostUnreachable
+    ));
+    let msg = PreflightFailure::HostUnreachable.message("gpu-box");
+    assert!(msg.contains("gpu-box"), "{msg}");
+    assert!(msg.contains("ssh gpu-box"), "{msg}");
+
+    // Remote exit 127 -> remote cuttle missing.
+    assert!(matches!(
+        classify_preflight(Some(127), "sh: 1: cuttle: not found"),
+        PreflightFailure::RemoteCuttleMissing
+    ));
+
+    // Any nonzero exit whose stderr says "command not found" -> remote cuttle
+    // missing even without the 127 code.
+    assert!(matches!(
+        classify_preflight(
+            Some(1),
+            "bash: line 1: cuttle: command not found"
+        ),
+        PreflightFailure::RemoteCuttleMissing
+    ));
+
+    // The RemoteCuttleMissing message names the host and the install command
+    // in the exact positional form `cuttle node install <host>`.
+    let msg = PreflightFailure::RemoteCuttleMissing.message("gpu-box");
+    assert!(msg.contains("gpu-box"), "{msg}");
+    assert!(msg.contains("cuttle node install gpu-box"), "{msg}");
+
+    // Other nonzero exits stay in the Other class and carry the code.
+    assert!(matches!(
+        classify_preflight(Some(254), "host key verification failed"),
+        PreflightFailure::Other(254)
+    ));
+    let msg = PreflightFailure::Other(254).message("gpu-box");
+    assert!(msg.contains("gpu-box"), "{msg}");
+    assert!(msg.contains("254"), "{msg}");
+
+    // Missing ssh binary is its own class with its own fix.
+    let msg = PreflightFailure::SshMissing.message("gpu-box");
+    assert!(msg.contains("ssh binary not found"), "{msg}");
+
+    // Success (probe exit 0) never reaches the classifier — the caller only
+    // classifies nonzero exits. A killed-by-signal probe (status None) is
+    // Other, not a false "unreachable".
+    assert!(matches!(classify_preflight(None, ""), PreflightFailure::Other(_)));
+}
+
+#[test]
 fn model_get_target_host_decision_is_local_vs_remote_from_site_fixture() {
     // #104: cmd_model_get switches to ssh delivery when the resolved target
     // host is remote. The decision comes from the plan's target_host_is_local,

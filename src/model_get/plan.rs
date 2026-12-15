@@ -659,12 +659,90 @@ pub fn remote_model_get_argv(
     argv
 }
 
+/// #120: failure classes of the cheap preflight probe run before the long
+/// `cuttle model get` hop over ssh. Each class carries its own actionable fix.
+pub enum PreflightFailure {
+    /// The `ssh` binary is missing on the local machine (spawn NotFound).
+    SshMissing,
+    /// ssh itself failed (exit 255 or other spawn/wait error): host unreachable.
+    HostUnreachable,
+    /// The host answered, but `cuttle` is missing on its PATH.
+    RemoteCuttleMissing,
+    /// The probe exited nonzero for any other reason.
+    Other(i32),
+}
+
+impl PreflightFailure {
+    /// Actionable, class-specific error message. `RemoteCuttleMissing` keeps the
+    /// positional `cuttle node install <host>` form used by `cmd_node_install`.
+    pub fn message(&self, host: &str) -> String {
+        match self {
+            PreflightFailure::SshMissing => "ssh binary not found; install OpenSSH client".to_string(),
+            PreflightFailure::HostUnreachable => format!(
+                "cannot reach {host} over ssh; check network / try `ssh {host}`"
+            ),
+            PreflightFailure::RemoteCuttleMissing => format!(
+                "cuttle is not installed on {host}; run `cuttle node install {host}`"
+            ),
+            PreflightFailure::Other(code) => {
+                format!("preflight `cuttle --version` failed on {host} (ssh exit {code})")
+            }
+        }
+    }
+}
+
+/// #120: pure classification of the preflight probe outcome. `status` is the
+/// ssh child exit code (None when killed by a signal), `stderr` its captured
+/// stderr. Kept pure so the classes are unit-testable; the ssh invocation in
+/// [`run_remote_model_get`] is a thin untested shell around it.
+pub fn classify_preflight(status: Option<i32>, stderr: &str) -> PreflightFailure {
+    match status {
+        None => PreflightFailure::Other(-1),
+        Some(255) => PreflightFailure::HostUnreachable,
+        Some(127) => PreflightFailure::RemoteCuttleMissing,
+        Some(_) if stderr.contains("command not found") => PreflightFailure::RemoteCuttleMissing,
+        Some(code) => PreflightFailure::Other(code),
+    }
+}
+
 /// #104: run the remote `cuttle model get` on `host` over BatchMode ssh with
 /// inherited stdio so download progress streams live, like `node install`.
-/// Fails with a `cuttle node install <host>` hint when the remote binary or
-/// the ssh connection is unavailable.
+/// #120: first probes the host with a cheap `cuttle --version` (captured, not
+/// streamed) and fails with a class-specific, actionable message instead of a
+/// raw ssh exit code.
 pub fn run_remote_model_get(host: &str, remote_argv: &[String]) -> Result<(), String> {
     use std::process::Stdio;
+    // Cheap preflight: a remote `cuttle --version` with captured output decides
+    // whether the long download hop is worth starting.
+    let probe = std::process::Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            host,
+            "cuttle --version",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                PreflightFailure::SshMissing.message(host)
+            } else {
+                PreflightFailure::HostUnreachable.message(host)
+            }
+        })?;
+    if !probe.status.success() {
+        return Err(classify_preflight(
+            probe.status.code(),
+            &String::from_utf8_lossy(&probe.stderr),
+        )
+        .message(host));
+    }
     let remote_command = remote_argv.join(" ");
     let mut child = std::process::Command::new("ssh")
         .args([
@@ -683,7 +761,7 @@ pub fn run_remote_model_get(host: &str, remote_argv: &[String]) -> Result<(), St
         .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                "ssh binary not found; install OpenSSH client".to_string()
+                PreflightFailure::SshMissing.message(host)
             } else {
                 format!("ssh spawn failed: {e}")
             }
