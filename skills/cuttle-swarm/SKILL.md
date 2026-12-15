@@ -12,7 +12,7 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 ## Core Rules
 
 1. **Brain plans & reviews; Doers execute.** Never push open-ended design, repo surveys, or issue-tracker lookups onto local workers. Write execution-ready briefs with exact file paths, symbols, and scoped test commands. If verification fails or a bug surfaces, take at most 2 quick inspection turns to identify the root cause, then dispatch a Doer subagent to fix it — never disappear into multi-turn hand-debugging while queued work waits.
-2. **Use your harness's native async subagent tool.** Always dispatch workers as individual async/background subagents in your active harness. Never launch a blocking all-or-nothing parallel barrier, and never use bash `sleep` polling loops.
+2. **Use your harness's native async subagent tool.** Make N separate async subagent tool calls in one turn (one call per worker) — never bundle multiple workers as a list/array inside a single batch or parallel-workflow call, which suppresses per-worker wakeups until the slowest worker finishes, and never use bash `sleep` polling loops.
 3. **Bind workers to Cuttle's local pool — never `auto`.**
    - Discover live cluster state first via `cuttle status --json`, `cuttle model list`, and `cuttle top --plain`.
    - Bind workers to `pool/local-coder` (using whatever Cuttle provider prefix your harness exposes) when pools are configured; otherwise bind to discovered loaded local models spread across healthy hosts.
