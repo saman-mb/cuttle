@@ -8,12 +8,72 @@
     use llmfit_core::hwprofile::{ProfileHardware, ProfileMatch, ProfileOrigin};
     use std::io::Cursor;
 
+    #[test]
+    fn inventory_cpu_model_is_never_a_gpu() {
+        for chip in ["Intel Xeon", "AMD Ryzen 9", "Ampere Altra"] {
+            let mut host = studio_host(None, None);
+            host.os = "linux".into();
+            host.chip = Some(chip.into());
+            host.gpu_backend = None;
+            host.unified_memory = None;
+            let bw = resolve_host_bandwidth(&host);
+            for engine in [None, Some("llama_cpp"), Some("omlx")] {
+                let specs = build_system_specs(&host, &bw, engine);
+                assert!(!specs.has_gpu, "{chip}: {specs:?}");
+                assert!(specs.gpus.is_empty());
+                assert_eq!(specs.gpu_name, None);
+                assert_eq!(specs.total_gpu_vram_gb, None);
+            }
+        }
+    }
+
+    #[test]
+    fn inventory_keeps_dedicated_vram_separate_and_limits_unified_memory() {
+        let site = Site::from_value("test", serde_yaml_ng::from_str(r#"
+hosts:
+  gpu: {os: linux, chip: AMD Ryzen, cpu_cores: 8, gpu: NVIDIA RTX 4090, gpu_backend: cuda, memory_gb: 128, gpu_vram_gb: 24}
+  mac: {os: macos, chip: Apple M3, memory_gb: 24, ceiling_gb: 18}
+  unknown: {os: linux, gpu: NVIDIA RTX 4090, memory_gb: 128}
+"#).unwrap()).unwrap();
+        let specs = |name| {
+            let host = host_spec_from_site(&site, name).unwrap();
+            build_system_specs(&host, &resolve_host_bandwidth(&host), None)
+        };
+        let gpu = specs("gpu");
+        assert_eq!(gpu.gpu_vram_gb, Some(24.0));
+        assert_eq!(gpu.total_ram_gb, 128.0);
+        assert_eq!(gpu.available_ram_gb, 128.0);
+        let discrete = host_spec_from_site(&site, "gpu").unwrap();
+        let fleet = recommend_fleet_fits("medium", 20.0, &[discrete], &HashMap::new());
+        assert!(!fleet[0].fits, "20 GiB plus headroom exceeds dedicated VRAM");
+        assert_eq!(gpu.total_cpu_cores, 8);
+        assert!(!gpu.unified_memory);
+        assert_eq!(specs("unknown").total_gpu_vram_gb, None);
+        let mac = specs("mac");
+        assert!(mac.unified_memory);
+        assert_eq!(mac.gpus[0].vram_gb, Some(18.0));
+    }
+
+    #[test]
+    fn inventory_ignores_invalid_and_operator_only_fingerprint_fields() {
+        let mut host = serde_json::json!({"gpu": "existing", "unified_memory": false});
+        merge_hardware(&mut host, &serde_json::json!({
+            "gpu": "wrong", "gpu_backend": "cuda", "gpu_vram_gb": -1,
+            "unified_memory": true, "cpu_cores": 0, "ceiling_gb": 999
+        }));
+        assert_eq!(host, serde_json::json!({
+            "gpu": "existing", "unified_memory": false, "gpu_backend": "cuda"
+        }));
+    }
+
     fn studio_host(bw: Option<f64>, profile: Option<&str>) -> HostHardwareSpec {
         HostHardwareSpec {
             name: "studio".to_string(),
             os: "macos".to_string(),
             chip: Some("Apple M5 Ultra".to_string()),
             gpu: None,
+            gpu_vram_gb: None,
+            cpu_cores: None,
             memory_gb: 256.0,
             ceiling_gb: None,
             memory_bandwidth_gbps: bw,
@@ -30,6 +90,8 @@
             os: "linux".to_string(),
             chip: Some("AMD Ryzen AI MAX+ 395".to_string()),
             gpu: Some("gfx1151".to_string()),
+            gpu_vram_gb: None,
+            cpu_cores: None,
             memory_gb: 124.0,
             ceiling_gb: Some(110.0),
             memory_bandwidth_gbps: None,
@@ -808,6 +870,8 @@ routing:
             os: "macos".to_string(),
             chip: None,
             gpu: None,
+            gpu_vram_gb: None,
+            cpu_cores: None,
             memory_gb,
             ceiling_gb,
             memory_bandwidth_gbps: None,

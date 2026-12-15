@@ -3,7 +3,6 @@
 use crate::fit::CalcConfig;
 use crate::fit::DEFAULT_MIN_MEASURED_SAMPLES;
 use crate::fit::DEFAULT_PLACEMENT_CONTEXT;
-use crate::fit::GpuBackend;
 use crate::fit::InferenceRuntime;
 use crate::fit::KvQuant;
 use crate::fit::LlmModel;
@@ -22,7 +21,6 @@ use crate::fit::hardware::HostBandwidth;
 use crate::fit::hardware::HostHardwareSpec;
 use crate::fit::hardware::build_system_specs;
 use crate::fit::hardware::check_bandwidth_gate;
-use crate::fit::hardware::host_gpu_backend;
 use crate::fit::hardware::resolve_host_bandwidth_with_profiles;
 use crate::fit::hardware_profile_catalog;
 use serde::Deserialize;
@@ -202,13 +200,10 @@ pub(super) fn engine_is_viable_for_host_and_model(
     model: &LlmModel,
 ) -> (bool, Option<String>) {
     let eng = engine.to_lowercase();
-    let os = host.os.to_lowercase();
-    let unified = host.unified();
-    let host_backend = host_gpu_backend(host);
 
     match eng.as_str() {
         "omlx" | "mlx" => {
-            if os != "macos" || !unified {
+            if !host.supports_mlx() {
                 return (
                     false,
                     Some("omlx/MLX requires macOS Apple Silicon unified memory".to_string()),
@@ -223,7 +218,7 @@ pub(super) fn engine_is_viable_for_host_and_model(
             (true, None)
         }
         "mtplx" => {
-            if os != "macos" || !unified {
+            if !host.supports_mlx() {
                 return (
                     false,
                     Some("mtplx requires macOS Apple Silicon".to_string()),
@@ -240,7 +235,7 @@ pub(super) fn engine_is_viable_for_host_and_model(
             (true, None)
         }
         "vllm" => {
-            if !matches!(host_backend, GpuBackend::Cuda | GpuBackend::Rocm) {
+            if !host.supports_vllm() {
                 return (
                     false,
                     Some("vllm requires CUDA or ROCm GPU host".to_string()),

@@ -141,22 +141,84 @@ fn read_cluster(path: &Path) -> Result<Value> {
 
 pub fn apply_node(cluster_path: impl AsRef<Path>, name: &str, entry: &JsonValue) -> Result<()> {
     let path = cluster_path.as_ref();
-    let mut data = read_cluster(path)?;
-    let root = data
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
-    let hosts_val = root
-        .entry(Value::from("hosts"))
-        .or_insert_with(|| Value::Mapping(Mapping::new()));
-    let hosts = hosts_val
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow!("hosts must be a mapping"))?;
-    let yaml_entry: Value = serde_json::from_value(entry.clone())?;
-    hosts.insert(Value::from(name), yaml_entry);
+    cluster_edit::update_yaml(path, &format!("node {name} enrolled"), |data| {
+        let hosts = data
+            .as_mapping_mut()
+            .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?
+            .entry(Value::from("hosts"))
+            .or_insert_with(|| Value::Mapping(Mapping::new()))
+            .as_mapping_mut()
+            .ok_or_else(|| anyhow!("hosts must be a mapping"))?;
+        let host = hosts
+            .entry(Value::from(name))
+            .or_insert_with(|| Value::Mapping(Mapping::new()))
+            .as_mapping_mut()
+            .ok_or_else(|| anyhow!("hosts.{name} must be a mapping"))?;
+        let incoming: Mapping = serde_json::from_value(entry.clone())?;
+        if let (Some(old), Some(new)) = (
+            host.get("agent_url")
+                .and_then(Value::as_str)
+                .and_then(url_host),
+            incoming
+                .get("agent_url")
+                .and_then(Value::as_str)
+                .and_then(url_host),
+        ) {
+            if old != new {
+                refresh_worker_urls(host, &old, &new);
+            }
+        }
+        for (key, val) in incoming {
+            match key.as_str() {
+                Some("agent_url") => {
+                    host.insert(key, val);
+                }
+                Some("backend" | "labels") if host.contains_key(&key) => {
+                    if let (Some(existing), Some(new)) =
+                        (host[&key].as_mapping_mut(), val.as_mapping())
+                    {
+                        for (k, v) in new {
+                            existing.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+                _ => {
+                    host.entry(key).or_insert(val);
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| anyhow!("failed to update {}: {e}", path.display()))
+}
 
-    // Single lock -> validate -> backup -> atomic write path (issue #80).
-    cluster_edit::apply_yaml_value(path, data, format!("node {name} enrolled"))?;
-    Ok(())
+/// Only migrate endpoints that followed the old worker IP. Keep custom
+/// addresses, ports and paths configured by the operator.
+fn refresh_worker_urls(host: &mut Mapping, old: &str, new: &str) {
+    let Some(backends) = host.get_mut("backend").and_then(Value::as_mapping_mut) else {
+        return;
+    };
+    for backend in backends.values_mut() {
+        for key in ["control_url", "gateway_url"] {
+            let Some(value) = backend.get_mut(key) else {
+                continue;
+            };
+            let Some(raw) = value.as_str() else { continue };
+            if url_host(raw).as_deref() != Some(old) {
+                continue;
+            }
+            if let Ok(mut url) = reqwest::Url::parse(raw) {
+                let new_host = if new.contains(':') {
+                    format!("[{new}]")
+                } else {
+                    new.into()
+                };
+                if url.set_host(Some(&new_host)).is_ok() {
+                    *value = Value::from(url.as_str().trim_end_matches('/'));
+                }
+            }
+        }
+    }
 }
 
 /// Issue #56 join-time model warm-up: the model IDs the cluster config
@@ -742,8 +804,10 @@ where
     let backends_found: Vec<String> = bmap.keys().cloned().collect();
     host_entry.insert("backend".into(), JsonValue::Object(bmap));
 
+    let mut host_entry = JsonValue::Object(host_entry);
+    crate::fit::merge_hardware(&mut host_entry, &merged_fp);
     let cpath = cluster_path.as_ref();
-    if let Err(e) = apply_node(cpath, name, &JsonValue::Object(host_entry)) {
+    if let Err(e) = apply_node(cpath, name, &host_entry) {
         return (
             500,
             json!({ "error": format!("failed to write node into config: {e}") }),
@@ -830,7 +894,7 @@ fn models_from_fingerprint(fp: &JsonValue, backend_name: &str) -> Option<Vec<Pro
     Some(out)
 }
 
-/// Re-probe enrolled agent nodes and write any newly discovered backends
+/// Re-probe enrolled agent nodes and write missing hardware and backends
 /// (including odd/non-default ports) into `cluster.yaml`, preserving existing
 /// backends and creating a timestamped backup before writing.
 pub async fn probe_enrolled_nodes(
@@ -850,7 +914,7 @@ where
     PFut: Future<Output = Option<JsonValue>>,
 {
     let path = cluster_path.as_ref();
-    let mut data = read_cluster(path)?;
+    let data = read_cluster(path)?;
 
     let agents = load_enrolled_agents();
     let mut targets: Vec<(String, String, String)> = Vec::new();
@@ -902,7 +966,7 @@ where
         .timeout(Duration::from_secs(2))
         .build()
         .ok();
-    let mut dirty = false;
+    let mut observations = Vec::new();
 
     for (node_name, agent_url, agent_token) in targets {
         result.probed_nodes.push(node_name.clone());
@@ -912,21 +976,7 @@ where
         };
 
         let discovered_map = backend_entries_from_fingerprint(&fp, &agent_url);
-        let mut node_changed = false;
-
-        let mut existing_backends = data
-            .as_mapping_mut()
-            .and_then(|root| root.get_mut(Value::from("hosts")))
-            .and_then(|h| h.as_mapping_mut())
-            .and_then(|hosts| hosts.get_mut(Value::from(node_name.as_str())))
-            .and_then(|host| host.as_mapping_mut())
-            .map(|host_map| {
-                host_map
-                    .entry(Value::from("backend"))
-                    .or_insert_with(|| Value::Mapping(Mapping::new()))
-            })
-            .and_then(|b| b.as_mapping_mut());
-
+        let start = result.discovered_backends.len();
         for (bname, bval) in &discovered_map {
             let control_url = bval
                 .get("control_url")
@@ -938,17 +988,6 @@ where
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-
-            let mut newly_added = false;
-            if let Some(ref mut bmap) = existing_backends {
-                if !bmap.contains_key(Value::from(bname.as_str())) {
-                    if let Ok(yaml_entry) = serde_json::from_value::<Value>(bval.clone()) {
-                        bmap.insert(Value::from(bname.as_str()), yaml_entry);
-                        newly_added = true;
-                        node_changed = true;
-                    }
-                }
-            }
 
             let models = match models_from_fingerprint(&fp, bname) {
                 Some(m) => m,
@@ -975,25 +1014,63 @@ where
                 backend: bname.clone(),
                 control_url,
                 gateway_url,
-                newly_added,
+                newly_added: false,
                 models,
             };
-            if newly_added {
-                result.added_backends.push(disc_backend.clone());
-            }
             result.discovered_backends.push(disc_backend);
         }
 
-        if node_changed {
-            dirty = true;
-            result.updated_nodes.push(node_name);
-        }
+        let mut inventory = json!({});
+        crate::fit::merge_hardware(&mut inventory, &fp);
+        let range = start..result.discovered_backends.len();
+        observations.push((node_name, agent_url, inventory, range));
     }
 
-    if dirty {
-        cluster_edit::apply_yaml_value(path, data, "probe: enroll discovered backends")?;
-        load_and_validate(path)?;
-    }
+    // Never hold the edit lock during network I/O or write the pre-probe snapshot.
+    cluster_edit::update_yaml(path, "probe: record hardware and backends", |raw| {
+        for (name, url, inventory, range) in observations {
+            let Some(host) = raw
+                .get_mut("hosts")
+                .and_then(|h| h.get_mut(name.as_str()))
+                .and_then(Value::as_mapping_mut)
+            else {
+                continue;
+            };
+            if host
+                .get("agent_url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != url)
+            {
+                continue;
+            }
+            let before = host.clone();
+            let fields: Mapping = serde_json::from_value(inventory)?;
+            for (key, value) in fields {
+                host.entry(key).or_insert(value);
+            }
+            for backend in &mut result.discovered_backends[range] {
+                let backends = host
+                    .entry(Value::from("backend"))
+                    .or_insert_with(|| Value::Mapping(Mapping::new()))
+                    .as_mapping_mut()
+                    .ok_or_else(|| anyhow!("hosts.{name}.backend must be a mapping"))?;
+                if !backends.contains_key(backend.backend.as_str()) {
+                    backends.insert(
+                        Value::from(backend.backend.as_str()),
+                        serde_yaml_ng::to_value(json!({
+                            "control_url": backend.control_url, "gateway_url": backend.gateway_url
+                        }))?,
+                    );
+                    backend.newly_added = true;
+                    result.added_backends.push(backend.clone());
+                }
+            }
+            if *host != before {
+                result.updated_nodes.push(name);
+            }
+        }
+        Ok(())
+    })?;
 
     Ok(result)
 }
@@ -1197,5 +1274,94 @@ routing:
             backups, 1,
             "the atomic edit path must leave a backup before writing"
         );
+    }
+
+    #[tokio::test]
+    async fn inventory_join_fills_missing_fields_without_replacing_host_settings() {
+        let home = crate::daemon::master_key_tests::setup_env();
+        let path = home.dir.path().join("cluster.yaml");
+        std::fs::write(&path, VALID_CLUSTER).unwrap();
+        let body = json!({
+            "name": "seed", "token": issue_join_token(600).unwrap(),
+            "advertise_url": "http://10.0.0.2:8100",
+            "entry": {"gpu_vram_gb": 8}, "fingerprint": {"gpu": "RTX 3060", "memory_gb": 64}
+        });
+        let (status, _) = super::handle_join_with_probe(
+            &path,
+            &body,
+            |_| async { true },
+            |_, _| async {
+                Some(json!({"gpu_backend": "cuda", "cpu_cores": 6, "gpu_vram_gb": 12}))
+            },
+        )
+        .await;
+        assert_eq!(status, 200);
+        let data = super::read_cluster(&path).unwrap();
+        let seed = &data["hosts"]["seed"];
+        assert_eq!(seed["memory_gb"], 16);
+        assert_eq!(seed["gpu"], "RTX 3060");
+        assert_eq!(seed["gpu_vram_gb"], 8);
+        assert_eq!(seed["gpu_backend"], "cuda");
+        assert_eq!(seed["cpu_cores"], 6);
+        assert!(seed["backend"]["ollama"].is_mapping());
+    }
+
+    #[tokio::test]
+    async fn inventory_probe_preserves_operator_changes_made_during_network_io() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cluster.yaml");
+        let initial = VALID_CLUSTER.replace(
+            "os: linux",
+            "os: linux\n    agent_url: http://10.0.0.2:8100",
+        );
+        std::fs::write(&path, &initial).unwrap();
+        let result = super::probe_enrolled_nodes_with(&path, Some("seed"), |_, _| {
+            let changed = initial.replace("os: linux", "os: linux\n    gpu_vram_gb: 12");
+            std::fs::write(&path, changed).unwrap();
+            async {
+                Some(json!({
+                    "gpu": "NVIDIA RTX 4090", "gpu_vram_gb": 24, "cpu_cores": 12,
+                    "gpu_backend": "cuda", "unified_memory": false, "memory_gb": 64,
+                    "backends": {"llama_cpp": "http://localhost:8989"},
+                    "models": {"llama_cpp": []}
+                }))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.updated_nodes, ["seed"]);
+        let data = super::read_cluster(&path).unwrap();
+        let seed = &data["hosts"]["seed"];
+        assert_eq!(seed["gpu_vram_gb"], 12);
+        assert_eq!(seed["memory_gb"], 16);
+        assert_eq!(seed["cpu_cores"], 12);
+        assert_eq!(seed["gpu_backend"], "cuda");
+        assert_eq!(seed["unified_memory"], false);
+        assert!(seed["backend"]["llama_cpp"].is_mapping());
+    }
+
+    #[test]
+    fn inventory_rejoin_updates_the_worker_address_but_keeps_custom_endpoints() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cluster.yaml");
+        let initial = VALID_CLUSTER
+            .replace(
+                "os: linux",
+                "os: linux\n    agent_url: http://10.0.0.2:8100",
+            )
+            .replace("127.0.0.1:11434", "10.0.0.2:11434")
+            .replace(
+                "gateway_url:",
+                "control_url: \"https://custom.example:1234\", gateway_url:",
+            );
+        std::fs::write(&path, initial).unwrap();
+        apply_node(&path, "seed", &json!({
+            "agent_url":"http://10.0.0.3:8100",
+            "backend":{"ollama":{"gateway_url":"http://10.0.0.3:11434/v1", "control_url":"http://10.0.0.3:11434"}}
+        })).unwrap();
+        let data = super::read_cluster(&path).unwrap();
+        let backend = &data["hosts"]["seed"]["backend"]["ollama"];
+        assert_eq!(backend["gateway_url"], "http://10.0.0.3:11434/v1");
+        assert_eq!(backend["control_url"], "https://custom.example:1234");
     }
 }

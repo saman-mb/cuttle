@@ -16,28 +16,50 @@ use super::types::*;
 // Install Plan & Confirmation Preview
 // ---------------------------------------------------------------------------
 
-fn host_is_local_in_site(site: &Site, host: &str) -> bool {
-    let Some(hmap) = site
-        .hosts_map()
-        .and_then(|h| h.get(YamlValue::from(host)))
+pub fn host_is_local_in_site(site: &Site, host: &str) -> bool {
+    host_is_local_in_yaml(&site.raw, host)
+}
+
+pub fn host_is_local_in_yaml(raw: &YamlValue, host: &str) -> bool {
+    let Some(hmap) = raw
+        .get("hosts")
+        .and_then(|h| h.get(host))
         .and_then(|v| v.as_mapping())
     else {
-        return true;
+        return false;
     };
+    if hmap
+        .get("agent_url")
+        .and_then(YamlValue::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
     let Some(backends) = hmap
         .get(YamlValue::from("backend"))
         .and_then(|v| v.as_mapping())
     else {
         return true;
     };
+    if backends.is_empty() {
+        return true;
+    }
     for bv in backends.values() {
         let Some(bm) = bv.as_mapping() else { continue };
         for key in ["control_url", "gateway_url"] {
             if let Some(u) = bm.get(YamlValue::from(key)).and_then(|v| v.as_str()) {
-                if u.contains("127.0.0.1")
-                    || u.contains("localhost")
-                    || u.contains("host.docker.internal")
-                {
+                if reqwest::Url::parse(u).ok().is_some_and(|url| {
+                    matches!(
+                        url.host_str(),
+                        Some(
+                            "127.0.0.1"
+                                | "localhost"
+                                | "[::1]"
+                                | "0.0.0.0"
+                                | "host.docker.internal"
+                        )
+                    )
+                }) {
                     return true;
                 }
             }
@@ -46,147 +68,174 @@ fn host_is_local_in_site(site: &Site, host: &str) -> bool {
     false
 }
 
-fn host_mem_and_ceiling(site: &Site, host: &str) -> (Option<f64>, Option<f64>) {
-    let Some(hmap) = site
-        .hosts_map()
-        .and_then(|h| h.get(YamlValue::from(host)))
-        .and_then(|v| v.as_mapping())
-    else {
-        return (None, None);
-    };
-    let mem = hmap.get(YamlValue::from("memory_gb")).and_then(|v| v.as_f64());
-    let ceil = hmap
-        .get(YamlValue::from("ceiling_gb"))
-        .and_then(|v| v.as_f64())
-        .or(mem);
-    (mem, ceil)
+struct InstallTarget {
+    host: String,
+    local: bool,
+    engine: TargetEngine,
+    backend_key: String,
+    memory_gb: Option<f64>,
+    ceiling_gb: Option<f64>,
+    context: u64,
+    estimated_memory_gb: f64,
 }
 
-fn host_has_backend(site: &Site, host: &str, name: &str) -> bool {
-    site.host_backend(host, name).is_some()
+#[derive(Debug, thiserror::Error)]
+#[error("estimated memory {needed:.2} GiB plus {headroom:.1} GiB headroom exceeds host '{host}' ceiling {ceiling:.1} GiB. Lower --context, choose a smaller quant, or pick another host")]
+struct OverCapacity {
+    host: String,
+    needed: f64,
+    ceiling: f64,
+    headroom: f64,
 }
 
 fn choose_target_host(
     site: Option<&Site>,
-    explicit_host: Option<&str>,
-    needed_gb: f64,
-    preferred_engine: Option<TargetEngine>,
-) -> Result<(String, bool, Option<f64>, Option<f64>)> {
-    let Some(site) = site else {
-        let host = explicit_host.unwrap_or("primary").to_string();
-        return Ok((host, true, None, None));
+    resolved: &ResolvedModel,
+    opts: &PlanOptions,
+    model_name: &str,
+) -> Result<InstallTarget> {
+    use TargetEngine::*;
+    let engines: &[TargetEngine] = if let Some(ref engine) = opts.engine {
+        format_engine_compatible(resolved.format, *engine)?;
+        std::slice::from_ref(engine)
+    } else {
+        match resolved.format {
+            ModelFormat::Gguf => &[LlamaCpp, LlamaSwap, LmStudio],
+            ModelFormat::Mlx => &[Omlx, LmStudio],
+            ModelFormat::Safetensors => &[Vllm, Omlx],
+            ModelFormat::Ollama => &[Ollama],
+        }
     };
-    let hosts = site
-        .hosts_map()
-        .ok_or_else(|| anyhow!("cluster.yaml has no hosts"))?;
-    if let Some(h) = explicit_host {
-        if !hosts.contains_key(YamlValue::from(h)) {
-            let names: Vec<&str> = hosts.keys().filter_map(|k| k.as_str()).collect();
-            bail!("unknown host '{h}' (available: {})", names.join(", "));
+    let hosts = if let Some(site) = site {
+        crate::fit::cluster_hosts_from_site(site)
+    } else {
+        let mut host = crate::fit::local_hardware().clone();
+        if let Some(name) = &opts.target_host {
+            host.name.clone_from(name);
         }
-        let is_local = host_is_local_in_site(site, h);
-        let (mem, ceil) = host_mem_and_ceiling(site, h);
-        return Ok((h.to_string(), is_local, mem, ceil));
-    }
-
-    struct HostCandidate {
-        score: i32,
-        name: String,
-        is_local: bool,
-        mem: Option<f64>,
-        ceil: Option<f64>,
-    }
-
-    let mut candidates: Vec<HostCandidate> = Vec::new();
-    for hk in hosts.keys() {
-        let Some(hname) = hk.as_str() else { continue };
-        let is_local = host_is_local_in_site(site, hname);
-        let (mem, ceil) = host_mem_and_ceiling(site, hname);
-        let fits = ceil.is_none_or(|c| needed_gb <= c);
-        let has_engine = preferred_engine
-            .map(|e| host_has_backend(site, hname, e.backend_name()))
-            .unwrap_or(false);
-
-        // A host that can actually hold the model beats a local host that cannot:
-        // fitting is the primary criterion, locality only breaks ties.
-        let mut score = 0i32;
-        if fits {
-            score += 200;
-        }
-        if is_local {
-            score += 100;
-        }
-        if has_engine {
-            score += 20;
-        }
-        candidates.push(HostCandidate {
-            score,
-            name: hname.to_string(),
-            is_local,
-            mem,
-            ceil,
-        });
-    }
-    candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
-    let best = candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("cluster.yaml has no usable hosts"))?;
-    Ok((best.name, best.is_local, best.mem, best.ceil))
-}
-
-fn choose_engine_for_plan(
-    format: ModelFormat,
-    explicit_engine: Option<TargetEngine>,
-    site: Option<&Site>,
-    target_host: &str,
-) -> (TargetEngine, String) {
-    if let Some(eng) = explicit_engine {
-        return (eng, eng.backend_name().to_string());
-    }
-    if let Some(site) = site {
-        match format {
-            ModelFormat::Ollama => return (TargetEngine::Ollama, "ollama".to_string()),
-            ModelFormat::Gguf => {
-                if host_has_backend(site, target_host, "llama_cpp") {
-                    return (TargetEngine::LlamaCpp, "llama_cpp".to_string());
-                }
-                if host_has_backend(site, target_host, "llama_swap") {
-                    return (TargetEngine::LlamaSwap, "llama_swap".to_string());
-                }
-                if host_has_backend(site, target_host, "lmstudio") {
-                    return (TargetEngine::LmStudio, "lmstudio".to_string());
-                }
-                return (TargetEngine::LlamaCpp, "llama_cpp".to_string());
-            }
-            ModelFormat::Mlx => {
-                if host_has_backend(site, target_host, "omlx") {
-                    return (TargetEngine::Omlx, "omlx".to_string());
-                }
-                if host_has_backend(site, target_host, "lmstudio") {
-                    return (TargetEngine::LmStudio, "lmstudio".to_string());
-                }
-                return (TargetEngine::Omlx, "omlx".to_string());
-            }
-            ModelFormat::Safetensors => {
-                if host_has_backend(site, target_host, "vllm") {
-                    return (TargetEngine::Vllm, "vllm".to_string());
-                }
-                if host_has_backend(site, target_host, "omlx") {
-                    return (TargetEngine::Omlx, "omlx".to_string());
-                }
-                return (TargetEngine::Vllm, "vllm".to_string());
-            }
-        }
-    }
-
-    let eng = match format {
-        ModelFormat::Gguf => TargetEngine::LlamaCpp,
-        ModelFormat::Mlx => TargetEngine::Omlx,
-        ModelFormat::Safetensors => TargetEngine::Vllm,
-        ModelFormat::Ollama => TargetEngine::Ollama,
+        vec![host]
     };
-    (eng, eng.backend_name().to_string())
+    if let Some(name) = &opts.target_host {
+        if !hosts.iter().any(|h| &h.name == name) {
+            let names: Vec<_> = hosts.iter().map(|h| h.name.as_str()).collect();
+            bail!("unknown host '{name}' (available: {})", names.join(", "));
+        }
+    }
+
+    let model =
+        crate::fit::placement_catalog_model(model_name, opts.context.unwrap_or(resolved.context));
+    let mut candidates = Vec::new();
+    let mut over_capacity = None;
+    let mut rejected = Vec::new();
+    for host in hosts {
+        if opts
+            .target_host
+            .as_ref()
+            .is_some_and(|name| name != &host.name)
+        {
+            continue;
+        }
+        let local = site.is_none_or(|s| host_is_local_in_site(s, &host.name));
+        let ceiling = host.effective_ceiling_gb();
+        if !ceiling.is_finite()
+            || ceiling <= 0.0
+            || !host.memory_gb.is_finite()
+            || host.memory_gb <= 0.0
+        {
+            rejected.push(format!(
+                "{} needs a valid memory_gb and ceiling_gb",
+                host.name
+            ));
+            continue;
+        }
+        let headroom = site.map_or_else(
+            || crate::fit::starter_headroom_gb(ceiling),
+            |s| {
+                s.routing_map()
+                    .and_then(|r| r.get("policy")?.get("headroom_gb")?.as_f64())
+                    .unwrap_or(0.0)
+            },
+        );
+        let budget = (ceiling - headroom).max(0.0);
+        let (context, estimated_memory_gb, needed) =
+            fit_context_to_ceiling(resolved, opts.context, model, budget);
+        for (priority, &engine) in engines.iter().enumerate() {
+            let kind = engine.backend_name();
+            let existing = host
+                .backends
+                .iter()
+                .filter(|key| crate::probe::backend_kind(key) == kind)
+                .filter(|key| site.and_then(|s| s.host_backend(&host.name, key)).is_some())
+                .min();
+            let auto_add = site.is_none() || (local && matches!(engine, LlamaCpp | Ollama));
+            if existing.is_none() && !auto_add {
+                rejected.push(format!(
+                    "host '{}' has no '{kind}' backend in cluster.yaml",
+                    host.name
+                ));
+                continue;
+            }
+            if (engine == Omlx || resolved.format == ModelFormat::Mlx) && !host.supports_mlx() {
+                rejected.push(format!(
+                    "{kind} on '{}' needs Apple Silicon with unified memory",
+                    host.name
+                ));
+                continue;
+            }
+            if engine == Vllm
+                && (!host.supports_vllm() || (!host.unified() && host.gpu_vram_gb.is_none()))
+            {
+                rejected.push(format!(
+                    "vllm on '{}' needs a CUDA or ROCm GPU with known memory",
+                    host.name
+                ));
+                continue;
+            }
+            if needed > budget {
+                over_capacity = Some(OverCapacity {
+                    host: host.name.clone(),
+                    needed,
+                    ceiling,
+                    headroom,
+                });
+                break;
+            }
+            // Prefer a configured engine with room for the requested context.
+            // Locality only breaks ties between otherwise suitable targets.
+            let score = (
+                existing.is_some(),
+                context,
+                host.unified() || host.gpu_vram_gb.is_some(),
+                local,
+                std::cmp::Reverse(priority),
+            );
+            candidates.push((
+                score,
+                InstallTarget {
+                    host: host.name.clone(),
+                    local,
+                    engine,
+                    backend_key: existing.cloned().unwrap_or_else(|| kind.into()),
+                    memory_gb: Some(host.memory_gb),
+                    ceiling_gb: Some(ceiling),
+                    context,
+                    estimated_memory_gb,
+                },
+            ));
+        }
+    }
+    candidates.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| left.host.cmp(&right.host)));
+    if let Some((_, target)) = candidates.into_iter().next() {
+        return Ok(target);
+    }
+    if let Some(reason) = over_capacity {
+        return Err(reason.into());
+    }
+    bail!(
+        "no compatible host for {} in cluster.yaml: {}",
+        resolved.format,
+        rejected.join(", ")
+    )
 }
 
 pub fn format_engine_compatible(format: ModelFormat, engine: TargetEngine) -> Result<()> {
@@ -229,44 +278,31 @@ pub(crate) fn repo_dest_dir(models_dir: &Path, repo_id: &str) -> Result<PathBuf>
 fn fit_context_to_ceiling(
     resolved: &ResolvedModel,
     explicit_ctx: Option<u64>,
-    host_ceiling_gb: Option<f64>,
-) -> (u64, f64) {
-    if let Some(ctx) = explicit_ctx {
+    model: Option<&crate::fit::LlmModel>,
+    budget: f64,
+) -> (u64, f64, f64) {
+    let estimate = |ctx| {
         let mem = estimate_memory_gb(
             resolved.download_bytes,
             ctx,
             resolved.parameters_raw,
             resolved.quant.as_deref(),
         );
-        return (ctx, mem);
-    }
-    let mut ctx = resolved.context.max(1024);
-    let mut mem = estimate_memory_gb(
-        resolved.download_bytes,
-        ctx,
-        resolved.parameters_raw,
-        resolved.quant.as_deref(),
-    );
-    if let Some(ceiling) = host_ceiling_gb {
-        if mem > ceiling {
-            for candidate in [131_072u64, 65_536, 32_768, 16_384, 8_192, 4_096] {
-                if candidate < ctx {
-                    let candidate_mem = estimate_memory_gb(
-                        resolved.download_bytes,
-                        candidate,
-                        resolved.parameters_raw,
-                        resolved.quant.as_deref(),
-                    );
-                    ctx = candidate;
-                    mem = candidate_mem;
-                    if mem <= ceiling {
-                        break;
-                    }
-                }
+        let extra = crate::fit::placement_kv_delta_gb(model, mem, ctx.min(u32::MAX as u64) as u32);
+        (ctx, mem, mem + extra)
+    };
+    let mut fit = estimate(explicit_ctx.unwrap_or_else(|| resolved.context.max(1024)));
+    if explicit_ctx.is_none() {
+        for candidate in [131_072, 65_536, 32_768, 16_384, 8_192, 4_096] {
+            if fit.2 <= budget {
+                break;
+            }
+            if candidate < fit.0 {
+                fit = estimate(candidate);
             }
         }
     }
-    (ctx, mem)
+    fit
 }
 
 /// Return available free bytes on the filesystem containing `path` (or its nearest existing parent).
@@ -318,6 +354,7 @@ fn detect_engine_with_probe<F>(
     engine: TargetEngine,
     site: Option<&Site>,
     host: &str,
+    backend_key: &str,
     probe_bin: &F,
 ) -> (Option<PathBuf>, Option<MissingEngineInfo>)
 where
@@ -330,7 +367,7 @@ where
                 return (Some(managed), None);
             }
             if let Some(site) = site {
-                if let Some(b) = site.host_backend(host, "llama_cpp") {
+                if let Some(b) = site.host_backend(host, backend_key) {
                     if let Some(cmd) = b.get(YamlValue::from("command")).and_then(|v| v.as_str()) {
                         if let Some(found) = extract_binary_from_command(cmd) {
                             return (Some(found), None);
@@ -364,7 +401,7 @@ where
                 return (Some(mac_app), None);
             }
             // If cluster.yaml points at an already-configured Ollama URL, treat engine as externally managed.
-            if site.is_some_and(|s| s.host_backend(host, "ollama").is_some()) {
+            if site.is_some_and(|s| s.host_backend(host, backend_key).is_some()) {
                 return (None, None);
             }
             let guidance = if cfg!(target_os = "macos") {
@@ -388,7 +425,7 @@ where
             if let Some(on_path) = probe_bin(bin) {
                 return (Some(on_path), None);
             }
-            if site.is_some_and(|s| s.host_backend(host, other.backend_name()).is_some()) {
+            if site.is_some_and(|s| s.host_backend(host, backend_key).is_some()) {
                 return (None, None);
             }
             (
@@ -414,7 +451,7 @@ pub fn detect_existing_llama_server(
     site: Option<&Site>,
     host: &str,
 ) -> Option<PathBuf> {
-    detect_engine_with_probe(cfg, TargetEngine::LlamaCpp, site, host, &default_which_probe).0
+    detect_engine_with_probe(cfg, TargetEngine::LlamaCpp, site, host, "llama_cpp", &default_which_probe).0
 }
 
 /// Build an `InstallPlan` using default system binary lookup on `PATH`.
@@ -425,6 +462,48 @@ pub fn build_install_plan(
     opts: &PlanOptions,
 ) -> Result<InstallPlan> {
     build_install_plan_with_engine_probe(cfg, resolved, site, opts, default_which_probe)
+}
+
+/// For unpinned GGUF requests only. Keep the resolver's preferred quant
+/// unless no compatible host can fit it, then try smaller variants in order.
+pub fn build_auto_install_plan(
+    cfg: &HubConfig,
+    resolved: &ResolvedModel,
+    site: Option<&Site>,
+    opts: &PlanOptions,
+) -> Result<InstallPlan> {
+    let mut plan = build_install_plan(cfg, resolved, site, opts);
+    if resolved.format != ModelFormat::Gguf {
+        return plan;
+    }
+    for variant in &resolved.available_quants {
+        if !matches!(&plan, Err(e) if e.is::<OverCapacity>()) {
+            break;
+        }
+        if variant.total_bytes == 0 || variant.total_bytes >= resolved.download_bytes {
+            continue;
+        }
+        let Some(first) = variant.files.first() else {
+            continue;
+        };
+        let mut model = resolved.clone();
+        let ModelSource::HuggingFace {
+            files,
+            primary_file,
+            ..
+        } = &mut model.source
+        else {
+            break;
+        };
+        files.clone_from(&variant.files);
+        primary_file.clone_from(&first.path);
+        model.download_bytes = variant.total_bytes;
+        model.quant = Some(variant.quant.clone());
+        model.logical_name =
+            super::quant::derive_logical_model_name(&model.display_id, model.quant.as_deref());
+        plan = build_install_plan(cfg, &model, site, opts);
+    }
+    plan
 }
 
 /// Build an `InstallPlan` with an injectable binary-probe function (for deterministic tests).
@@ -438,19 +517,6 @@ pub fn build_install_plan_with_engine_probe<F>(
 where
     F: Fn(&str) -> Option<PathBuf>,
 {
-    let (target_host, target_host_is_local, host_memory_gb, host_ceiling_gb) = choose_target_host(
-        site,
-        opts.target_host.as_deref(),
-        resolved.estimated_memory_gb,
-        opts.engine,
-    )?;
-
-    let (engine, backend_key) =
-        choose_engine_for_plan(resolved.format, opts.engine, site, &target_host);
-    format_engine_compatible(resolved.format, engine)?;
-
-    let (context, estimated_memory_gb) =
-        fit_context_to_ceiling(resolved, opts.context, host_ceiling_gb);
     let model_name = opts
         .model_name
         .as_deref()
@@ -458,6 +524,16 @@ where
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| resolved.logical_name.clone());
+    let InstallTarget {
+        host: target_host,
+        local: target_host_is_local,
+        engine,
+        backend_key,
+        memory_gb: host_memory_gb,
+        ceiling_gb: host_ceiling_gb,
+        context,
+        estimated_memory_gb,
+    } = choose_target_host(site, resolved, opts, &model_name)?;
 
     let (dest_path, files, model_id) = match &resolved.source {
         ModelSource::HuggingFace {
@@ -482,36 +558,10 @@ where
     };
 
     let (existing_engine_path, missing_engine) = if target_host_is_local {
-        detect_engine_with_probe(cfg, engine, site, &target_host, &probe_bin)
+        detect_engine_with_probe(cfg, engine, site, &target_host, &backend_key, &probe_bin)
     } else {
         (None, None)
     };
-
-    // Refuse pre-download when the placement provably cannot be applied later.
-    // `place_and_apply` only auto-adds a backend for a local llama.cpp/ollama
-    // target; every other engine needs its backend to exist in cluster.yaml.
-    if let Some(site) = site {
-        let backend_present = site.host_backend(&target_host, &backend_key).is_some();
-        let auto_added = target_host_is_local
-            && matches!(engine, TargetEngine::LlamaCpp | TargetEngine::Ollama);
-        if !backend_present && !auto_added {
-            bail!(
-                "host '{target_host}' has no '{backend_key}' backend in cluster.yaml, so the \
-                 placement would fail after downloading; add the backend or pick another \
-                 host/engine"
-            );
-        }
-    }
-
-    if let Some(ceiling) = host_ceiling_gb {
-        if estimated_memory_gb > ceiling {
-            bail!(
-                "estimated memory {estimated_memory_gb:.2} GiB exceeds host '{target_host}' \
-                 ceiling {ceiling:.1} GiB; lower --context, choose a smaller quant, or pick \
-                 another host"
-            );
-        }
-    }
 
     let available_disk_bytes = if target_host_is_local {
         available_disk_bytes(&cfg.models_dir)
@@ -528,12 +578,6 @@ where
                 format_bytes(avail)
             ));
         }
-    }
-    if !target_host_is_local && matches!(resolved.format, ModelFormat::Gguf | ModelFormat::Mlx) {
-        warnings.push(format!(
-            "target host '{target_host}' appears remote; weights download locally to {}",
-            dest_path.display()
-        ));
     }
     Ok(InstallPlan {
         model_name,
@@ -628,9 +672,8 @@ fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
-/// Build the remote `cuttle model get` argv delivered over ssh: the id plus
-/// the engine/quant/name/context/tier flags the user passed, each quoted for
-/// the remote shell. Pure seam — no ssh here (see [`run_remote_model_get`]).
+/// Build a non-interactive remote install command. Only execute it after
+/// confirmation on the coordinator. See [`run_remote_model_get`].
 pub fn remote_model_get_argv(
     id: &str,
     engine: Option<&str>,
@@ -656,6 +699,7 @@ pub fn remote_model_get_argv(
     if let Some(t) = tier {
         argv.push(format!("--tier {}", shell_quote(t)));
     }
+    argv.push("--yes".to_string());
     argv
 }
 
@@ -845,7 +889,7 @@ pub async fn check_missing_engine_guidance(
     }
     if plan.engine == TargetEngine::Ollama && plan.target_host_is_local {
         let api_base = site
-            .and_then(|s| s.host_backend(&plan.target_host, "ollama"))
+            .and_then(|s| s.host_backend(&plan.target_host, &plan.backend_key))
             .and_then(|b| b.get(YamlValue::from("control_url")).and_then(|v| v.as_str()))
             .unwrap_or(&cfg.ollama_api_base);
         let tags_url = format!("{}/api/tags", strip_v1(api_base));
@@ -884,6 +928,7 @@ pub async fn ensure_engine_installed(
         plan.engine,
         site,
         &plan.target_host,
+        &plan.backend_key,
         &default_which_probe,
     )
     .0
@@ -917,7 +962,7 @@ pub async fn ensure_engine_installed(
         TargetEngine::Ollama => {
             // Even if `ollama` binary isn't on default PATH, check if the API daemon answers.
             let api_base = site
-                .and_then(|s| s.host_backend(&plan.target_host, "ollama"))
+                .and_then(|s| s.host_backend(&plan.target_host, &plan.backend_key))
                 .and_then(|b| b.get(YamlValue::from("control_url")).and_then(|v| v.as_str()))
                 .unwrap_or(&cfg.ollama_api_base);
             let tags_url = format!("{}/api/tags", strip_v1(api_base));
@@ -940,6 +985,7 @@ pub async fn ensure_engine_installed(
                 TargetEngine::Ollama,
                 site,
                 &plan.target_host,
+                &plan.backend_key,
                 &default_which_probe,
             );
             let info = missing.unwrap_or_else(|| MissingEngineInfo {

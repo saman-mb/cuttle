@@ -191,7 +191,15 @@ pub fn estimate_kv_cache_gb_for(
     if ctx == 0 {
         return 0.0;
     }
-    if let Some(m) = resolve_model_in_catalog(catalog, model_query) {
+    estimated_cache_gb(
+        resolve_model_in_catalog(catalog, model_query),
+        declared_weights_gb,
+        ctx,
+    )
+}
+
+fn estimated_cache_gb(model: Option<&LlmModel>, declared_weights_gb: f64, ctx: u32) -> f64 {
+    if let Some(m) = model {
         return m.kv_cache_gb(ctx, KvQuant::Fp16);
     }
     // Conservative GQA fp16 fallback when absent from catalog:
@@ -515,6 +523,23 @@ pub fn preflight_check_site_with_catalog(
     }
 }
 
+/// Resolve at most once across all context and host candidates.
+pub(crate) fn placement_catalog_model(name: &str, max_context: u64) -> Option<&'static LlmModel> {
+    if max_context <= u64::from(DEFAULT_PLACEMENT_CONTEXT) {
+        return None;
+    }
+    resolve_model_in_catalog(cached_model_catalog(), name)
+}
+
+/// The additional context budget used both before downloading and before applying.
+pub(crate) fn placement_kv_delta_gb(model: Option<&LlmModel>, declared_gb: f64, ctx: u32) -> f64 {
+    if ctx <= DEFAULT_PLACEMENT_CONTEXT {
+        return 0.0;
+    }
+    let base = estimated_cache_gb(model, declared_gb, DEFAULT_PLACEMENT_CONTEXT);
+    (estimated_cache_gb(model, declared_gb, ctx) - base).max(0.0)
+}
+
 /// Pre-flight check for a single candidate placement before `cluster_edit` writes it.
 pub fn preflight_check_placement(
     site: &Site,
@@ -529,19 +554,8 @@ pub fn preflight_check_placement(
     let ctx = context
         .and_then(|c| u32::try_from(c).ok())
         .unwrap_or(DEFAULT_PLACEMENT_CONTEXT);
-    let catalog = cached_model_catalog();
-    let kv_gb = if context.is_some() {
-        let at_ctx = estimate_kv_cache_gb_for(model_name, declared_memory_gb, ctx, catalog);
-        let at_base = estimate_kv_cache_gb_for(
-            model_name,
-            declared_memory_gb,
-            DEFAULT_PLACEMENT_CONTEXT,
-            catalog,
-        );
-        (at_ctx - at_base).max(0.0)
-    } else {
-        0.0
-    };
+    let model = placement_catalog_model(model_name, u64::from(ctx));
+    let kv_gb = placement_kv_delta_gb(model, declared_memory_gb, ctx);
     let total_req = declared_memory_gb + kv_gb;
     let ceiling = host.effective_ceiling_gb();
     let explicit_headroom = site

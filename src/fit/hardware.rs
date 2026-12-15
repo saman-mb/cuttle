@@ -11,6 +11,7 @@ use crate::fit::hardware_profile_catalog;
 use crate::schema::Site;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 use serde_yaml_ng::Value as YamlValue;
 use std::path::Path;
 
@@ -73,6 +74,9 @@ pub struct HostHardwareSpec {
     pub os: String,
     pub chip: Option<String>,
     pub gpu: Option<String>,
+    /// Dedicated VRAM on the primary GPU. Unified GPUs use the shared pool.
+    pub gpu_vram_gb: Option<f64>,
+    pub cpu_cores: Option<usize>,
     pub memory_gb: f64,
     pub ceiling_gb: Option<f64>,
     pub memory_bandwidth_gbps: Option<f64>,
@@ -83,9 +87,25 @@ pub struct HostHardwareSpec {
 }
 
 impl HostHardwareSpec {
-    /// Effective usable memory ceiling in GB (`ceiling_gb` if set, else `memory_gb`).
+    /// Limit GPU placement by both the operator's budget and dedicated VRAM.
+    /// CPU-only and unified systems have a single pool.
     pub fn effective_ceiling_gb(&self) -> f64 {
-        self.ceiling_gb.unwrap_or(self.memory_gb)
+        let ceiling = self.ceiling_gb.unwrap_or(self.memory_gb);
+        if self.unified() {
+            ceiling
+        } else {
+            self.gpu_vram_gb.map_or(ceiling, |v| v.min(ceiling))
+        }
+    }
+
+    pub(crate) fn supports_mlx(&self) -> bool {
+        self.os.eq_ignore_ascii_case("macos")
+            && self.unified()
+            && host_gpu_backend(self) == GpuBackend::Metal
+    }
+
+    pub(crate) fn supports_vllm(&self) -> bool {
+        matches!(host_gpu_backend(self), GpuBackend::Cuda | GpuBackend::Rocm)
     }
 
     pub fn unified(&self) -> bool {
@@ -137,6 +157,12 @@ pub fn host_spec_from_site(site: &Site, host_name: &str) -> Option<HostHardwareS
         os: opt_str("os").unwrap_or_else(|| "unknown".to_string()),
         chip: opt_str("chip"),
         gpu: opt_str("gpu"),
+        gpu_vram_gb: opt_f64("gpu_vram_gb").filter(|v| v.is_finite() && *v > 0.0),
+        cpu_cores: host_map
+            .get("cpu_cores")
+            .and_then(YamlValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0),
         memory_gb: opt_f64("memory_gb").unwrap_or(0.0),
         ceiling_gb: opt_f64("ceiling_gb"),
         memory_bandwidth_gbps: opt_f64("memory_bandwidth_gbps"),
@@ -521,6 +547,8 @@ pub fn resolve_local_bandwidth(chip: &str, gpu: Option<&str>, memory_gb: f64) ->
         os,
         chip: (!chip.trim().is_empty()).then(|| chip.to_string()),
         gpu: gpu.map(ToString::to_string),
+        gpu_vram_gb: None,
+        cpu_cores: None,
         memory_gb,
         ceiling_gb: None,
         memory_bandwidth_gbps: None,
@@ -551,7 +579,75 @@ pub fn check_bandwidth_gate(bw: &HostBandwidth) -> Result<f64, FitRefusal> {
     })
 }
 
-pub(super) fn host_gpu_backend(host: &HostHardwareSpec) -> GpuBackend {
+/// Fill only missing inventory keys. A worker cannot set operator controls
+/// (such as the host ceiling, profile or labels) through its fingerprint.
+pub fn merge_hardware(host: &mut JsonValue, fingerprint: &JsonValue) {
+    let Some(host) = host.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "gpu",
+        "gpu_backend",
+        "gpu_vram_gb",
+        "unified_memory",
+        "cpu_cores",
+    ] {
+        let Some(value) = fingerprint.get(key) else {
+            continue;
+        };
+        let valid = match key {
+            "gpu_vram_gb" => value.as_f64().is_some_and(|n| n > 0.0),
+            "cpu_cores" => value.as_u64().is_some_and(|n| n > 0),
+            "unified_memory" => value.is_boolean(),
+            _ => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+        };
+        if valid && host.get(key).is_none_or(JsonValue::is_null) {
+            host.insert(key.into(), value.clone());
+        }
+    }
+}
+
+/// Keep the existing default on large hosts without reserving an entire small machine.
+pub fn starter_headroom_gb(ceiling_gb: f64) -> f64 {
+    (ceiling_gb * 0.25).min(crate::fit::DEFAULT_HEADROOM_GB)
+}
+
+/// Probe static hardware once per process, including on headless workers.
+pub(crate) fn local_hardware() -> &'static HostHardwareSpec {
+    static LOCAL: std::sync::OnceLock<HostHardwareSpec> = std::sync::OnceLock::new();
+    LOCAL.get_or_init(|| {
+        let specs = SystemSpecs::detect();
+        let backend = match specs.backend {
+            GpuBackend::CpuArm => "cpu_arm".to_string(),
+            GpuBackend::CpuX86 => "cpu_x86".to_string(),
+            GpuBackend::Ascend => "ascend".to_string(),
+            other => other.label().to_ascii_lowercase(),
+        };
+        HostHardwareSpec {
+            name: "primary".into(),
+            os: std::env::consts::OS.into(),
+            chip: Some(specs.cpu_name),
+            gpu: specs.gpu_name,
+            gpu_vram_gb: specs
+                .gpu_vram_gb
+                .filter(|v| specs.has_gpu && !specs.unified_memory && *v > 0.0),
+            gpu_backend: Some(backend),
+            unified_memory: Some(specs.unified_memory),
+            cpu_cores: Some(specs.total_cpu_cores),
+            memory_gb: specs.total_ram_gb,
+            ceiling_gb: None,
+            memory_bandwidth_gbps: None,
+            hardware_profile: None,
+            backends: Vec::new(),
+        }
+    })
+}
+
+pub fn enrich_local_hardware(host: &mut JsonValue) {
+    merge_hardware(host, &serde_json::json!(local_hardware()));
+}
+
+fn host_gpu_backend(host: &HostHardwareSpec) -> GpuBackend {
     if let Some(ref b) = host.gpu_backend {
         match b.to_lowercase().as_str() {
             "metal" => return GpuBackend::Metal,
@@ -559,6 +655,9 @@ pub(super) fn host_gpu_backend(host: &HostHardwareSpec) -> GpuBackend {
             "rocm" | "hip" => return GpuBackend::Rocm,
             "vulkan" => return GpuBackend::Vulkan,
             "sycl" => return GpuBackend::Sycl,
+            "cpu_arm" => return GpuBackend::CpuArm,
+            "cpu" | "cpu_x86" => return GpuBackend::CpuX86,
+            "ascend" => return GpuBackend::Ascend,
             _ => {}
         }
     }
@@ -569,15 +668,31 @@ pub(super) fn host_gpu_backend(host: &HostHardwareSpec) -> GpuBackend {
         host.gpu.as_deref().unwrap_or("")
     )
     .to_lowercase();
-    if os == "macos" {
+    if os == "macos" && host.unified() {
         GpuBackend::Metal
-    } else if hw.contains("nvidia") || hw.contains("rtx") || hw.contains("h100") || hw.contains("a100") || hw.contains("l40") {
+    } else if hw.contains("nvidia")
+        || hw.contains("rtx")
+        || hw.contains("h100")
+        || hw.contains("a100")
+        || hw.contains("l40")
+    {
         GpuBackend::Cuda
-    } else if hw.contains("gfx1151") || hw.contains("8060s") || hw.contains("strix halo") || hw.contains("radeon") {
+    } else if hw.contains("gfx1151")
+        || hw.contains("8060s")
+        || hw.contains("strix halo")
+        || hw.contains("radeon")
+    {
         GpuBackend::Vulkan
-    } else if hw.contains("amd") || hw.contains("instinct") || hw.contains("mi") {
+    } else if hw.contains("instinct")
+        || host
+            .gpu
+            .as_deref()
+            .is_some_and(|g| g.to_lowercase().contains("amd"))
+    {
         GpuBackend::Rocm
-    } else if std::env::consts::ARCH == "aarch64" {
+    } else if host.gpu.is_some() || host.gpu_vram_gb.is_some() {
+        GpuBackend::Vulkan
+    } else if hw.contains("arm") || hw.contains("ampere") || hw.contains("apple") {
         GpuBackend::CpuArm
     } else {
         GpuBackend::CpuX86
@@ -592,8 +707,17 @@ pub fn build_system_specs(
     engine: Option<&str>,
 ) -> SystemSpecs {
     let ceiling = host.effective_ceiling_gb();
-    let unified = bw.unified_memory || host.unified();
     let default_backend = host_gpu_backend(host);
+    let has_gpu = !matches!(default_backend, GpuBackend::CpuArm | GpuBackend::CpuX86);
+    let unified = has_gpu
+        && host
+            .unified_memory
+            .unwrap_or(bw.unified_memory || host.unified());
+    let vram = if unified {
+        Some(ceiling)
+    } else {
+        host.gpu_vram_gb.filter(|_| has_gpu)
+    };
 
     // llmfit-core's `analyze_with_config` picks MLX automatically when
     // `backend == GpuBackend::Metal && unified_memory`. When evaluating a
@@ -603,6 +727,7 @@ pub fn build_system_specs(
     // `MLX_QUANT_HIERARCHY` while preserving the real bandwidth roofline.
     let engine_lower = engine.unwrap_or("").to_lowercase();
     let backend = match engine_lower.as_str() {
+        _ if !has_gpu => default_backend,
         "omlx" | "mlx" => GpuBackend::Metal,
         "llama_swap" | "llama_cpp" | "llamacpp" | "ollama" | "supervised" => {
             if default_backend == GpuBackend::Metal {
@@ -626,18 +751,14 @@ pub fn build_system_specs(
     let gpu_name = host
         .gpu
         .as_deref()
-        .or(host.chip.as_deref())
+        .or(host.chip.as_deref().filter(|_| unified))
+        .filter(|_| has_gpu)
         .map(canonical_gpu_lookup_name);
-    let has_gpu = gpu_name.is_some()
-        || matches!(
-            backend,
-            GpuBackend::Metal | GpuBackend::Cuda | GpuBackend::Rocm | GpuBackend::Vulkan | GpuBackend::Sycl
-        );
 
     let gpus = if has_gpu {
         vec![GpuInfo {
             name: gpu_name.clone().unwrap_or_else(|| "Host GPU".to_string()),
-            vram_gb: Some(ceiling),
+            vram_gb: vram,
             backend,
             count: 1,
             unified_memory: unified,
@@ -651,15 +772,15 @@ pub fn build_system_specs(
 
     SystemSpecs {
         total_ram_gb: host.memory_gb,
-        available_ram_gb: ceiling,
-        total_cpu_cores: 16,
+        available_ram_gb: host.ceiling_gb.unwrap_or(host.memory_gb),
+        total_cpu_cores: host.cpu_cores.unwrap_or(1),
         cpu_name: host
             .chip
             .clone()
             .unwrap_or_else(|| format!("{} host", host.os)),
         has_gpu,
-        gpu_vram_gb: has_gpu.then_some(ceiling),
-        total_gpu_vram_gb: has_gpu.then_some(ceiling),
+        gpu_vram_gb: vram,
+        total_gpu_vram_gb: vram,
         gpu_available_gb: None,
         gpu_name,
         gpu_count: u32::from(has_gpu),

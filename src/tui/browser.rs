@@ -1210,17 +1210,15 @@ impl BrowserState {
             .filter(|(_, c)| *c)
             .map(|(k, _)| k.clone())
             .collect();
-        let resolved = crate::model_get::resolved_from_summary(
+        let mut resolved = crate::model_get::resolved_from_summary(
             &cand.catalog.id,
             &summary,
             Some(&cand.effective_quant),
         )
         .map_err(|e| e.to_string())?;
 
-        let ctx_req = cand
-            .catalog
-            .context_length
-            .clamp(4096, 131_072);
+        // The catalog window is an upper bound. Let the planner fit it to the host.
+        resolved.context = cand.catalog.context_length.clamp(4096, 131_072);
         let hub_plan = crate::model_get::build_install_plan(
             &cfg,
             &resolved,
@@ -1229,7 +1227,7 @@ impl BrowserState {
                 target_host: Some(host.host.clone()),
                 engine: Some(target_engine),
                 model_name: None,
-                context: Some(ctx_req),
+                context: None,
                 tier: tiers.first().cloned(),
             },
         )

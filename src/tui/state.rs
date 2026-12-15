@@ -832,6 +832,8 @@ impl HostProfile {
             os: self.os.clone(),
             chip: self.chip.clone(),
             gpu: None,
+            gpu_vram_gb: None,
+            cpu_cores: None,
             memory_gb: self.memory_gb,
             ceiling_gb: self.ceiling_gb,
             memory_bandwidth_gbps: if self.bandwidth_is_fallback {
@@ -957,6 +959,8 @@ pub fn build_host_profiles(
                         os: std::env::consts::OS.to_string(),
                         chip: None,
                         gpu: None,
+                        gpu_vram_gb: None,
+                        cpu_cores: None,
                         memory_gb: 32.0,
                         ceiling_gb: None,
                         memory_bandwidth_gbps: None,
@@ -1010,10 +1014,13 @@ pub fn build_host_profiles(
 
                 out.push(HostProfile {
                     host: host_name.to_string(),
+                    ceiling_gb: spec
+                        .gpu_vram_gb
+                        .map(|_| spec.effective_ceiling_gb())
+                        .or(spec.ceiling_gb),
                     os: spec.os,
                     chip: spec.chip,
                     memory_gb: spec.memory_gb,
-                    ceiling_gb: spec.ceiling_gb,
                     bandwidth_gbps: bw.gbps,
                     bandwidth_is_fallback,
                     bandwidth_source,
@@ -1060,6 +1067,8 @@ pub fn build_host_profiles(
                 os: os.clone(),
                 chip: chip.clone(),
                 gpu: None,
+                gpu_vram_gb: None,
+                cpu_cores: None,
                 memory_gb: mem,
                 ceiling_gb: None,
                 memory_bandwidth_gbps: None,
@@ -1219,6 +1228,18 @@ pub fn yaml_from_view(view: &ViewState) -> YamlValue {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inventory_browser_preserves_discrete_gpu_budget() {
+        let hosts = serde_yaml_ng::to_value(json!({
+            "hosts": {"worker": {"os": "linux", "memory_gb": 128, "gpu_vram_gb": 12}}
+        })).unwrap();
+        let site = Site::from_value("test", hosts).unwrap();
+        let view = summarize(&json!({}), &json!({}));
+        let profiles = build_host_profiles(Some(&site), &view, &[]);
+        assert_eq!(profiles[0].to_fit_spec().effective_ceiling_gb(), 12.0);
+        assert_eq!(profiles[0].memory_gb, 128.0);
+    }
 
     #[test]
     fn summarize_prefers_controller_fleet_truth_without_router_health() {

@@ -1244,6 +1244,203 @@ fn host_scoring_prefers_a_fitting_host_over_a_local_one_that_cannot_hold_it() {
 }
 
 #[test]
+fn inventory_prioritizes_a_compatible_backend_before_locality() {
+    let site = cuttle::schema::Site::from_value(
+        "cluster.yaml",
+        serde_yaml_ng::from_str(
+            r#"
+hosts:
+  local:
+    os: linux
+    memory_gb: 128
+    backend: {ollama: {control_url: "http://127.0.0.1:11434"}}
+  worker:
+    os: linux
+    memory_gb: 32
+    agent_url: "http://10.0.0.2:8100"
+    backend: {llama_cpp: {control_url: "http://127.0.0.1:8899"}}
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let summary = gguf_summary("test/M-14B-GGUF", "Q4_K_M", 8_600_000_000);
+    let model = resolved_from_summary("test/M-14B-GGUF", &summary, None).unwrap();
+    let plan = build_install_plan(
+        &HubConfig::default(),
+        &model,
+        Some(&site),
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.target_host, "worker");
+    assert!(!plan.target_host_is_local);
+    assert!(plan.warnings.is_empty());
+}
+
+#[test]
+fn inventory_uses_the_selected_numbered_backend_for_engine_checks() {
+    let hosts = serde_yaml_ng::to_value(json!({
+        "hosts": {"studio": {"os": "linux", "memory_gb": 32,
+            "backend": {"lmstudio_2": {"control_url": "http://127.0.0.1:1456"}}
+        }}
+    })).unwrap();
+    let site = cuttle::schema::Site::from_value("cluster.yaml", hosts).unwrap();
+    let summary = gguf_summary("test/M-14B-GGUF", "Q4_K_M", 8_600_000_000);
+    let model = resolved_from_summary("test/M-14B-GGUF", &summary, None).unwrap();
+    let plan = build_install_plan_with_engine_probe(
+        &HubConfig::default(), &model, Some(&site), &PlanOptions::default(), |_| None,
+    ).unwrap();
+    assert_eq!(plan.backend_key, "lmstudio_2");
+    assert!(plan.missing_engine.is_none());
+}
+
+#[test]
+fn inventory_small_starter_models_pass_the_same_preflight_as_apply() {
+    for (capacity, billions, weight_bytes) in
+        [(8.0, 1.5, 1_100_000_000), (16.0, 7.0, 4_700_000_000)]
+    {
+        let site = cuttle::schema::Site::from_value(
+            "cluster.yaml",
+            serde_yaml_ng::to_value(json!({
+                "hosts": {"primary": {"os": "linux", "memory_gb": capacity, "backend": {}}},
+                "routing": {"policy": {"headroom_gb": cuttle::fit::starter_headroom_gb(capacity)}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let id = format!("Qwen/Qwen2.5-{billions}B-Instruct-GGUF");
+        let mut summary = gguf_summary(&id, "Q4_K_M", weight_bytes);
+        summary.parameters_raw = Some((billions * 1e9) as u64);
+        summary.context_length = Some(131072);
+        let model = resolved_from_summary(&id, &summary, None).unwrap();
+        let plan = build_install_plan(
+            &HubConfig::default(),
+            &model,
+            Some(&site),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        cuttle::fit::preflight_check_placement(
+            &site,
+            &plan.model_name,
+            &plan.target_host,
+            &plan.backend_key,
+            plan.estimated_memory_gb,
+            Some(plan.context),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn inventory_reserves_headroom_before_downloading_even_when_weights_fit() {
+    let site = cuttle::schema::Site::from_value(
+        "cluster.yaml",
+        serde_yaml_ng::from_str(
+            r#"
+hosts:
+  local: {os: linux, memory_gb: 8, backend: {}}
+routing:
+  policy: {headroom_gb: 4}
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let summary = gguf_summary("test/M-7B-GGUF", "Q4_K_M", 4_500_000_000);
+    let model = resolved_from_summary("test/M-7B-GGUF", &summary, None).unwrap();
+    let result = build_install_plan(
+        &HubConfig::default(),
+        &model,
+        Some(&site),
+        &PlanOptions::default(),
+    );
+    assert!(result.unwrap_err().to_string().contains("headroom"));
+}
+
+#[test]
+fn inventory_automatic_quant_changes_files_together_and_respects_pins() {
+    let site = cuttle::schema::Site::from_value(
+        "cluster.yaml",
+        serde_yaml_ng::from_str(
+            r#"
+hosts:
+  local:
+    os: linux
+    memory_gb: 64
+    gpu_backend: cuda
+    gpu_vram_gb: 8
+    backend: {llama_cpp: {control_url: "http://127.0.0.1:8081"}}
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut summary = gguf_summary("test/M-14B-GGUF", "Q4_K_M", 8_600_000_000);
+    summary
+        .quant_variants
+        .extend(gguf_summary("test/M-14B-GGUF", "Q3_K_M", 6_000_000_000).quant_variants);
+    let model = resolved_from_summary("test/M-14B-GGUF", &summary, None).unwrap();
+    let cfg = HubConfig::default();
+    let opts = PlanOptions::default();
+    assert!(build_install_plan(&cfg, &model, Some(&site), &opts).is_err());
+    let plan =
+        cuttle::model_get::build_auto_install_plan(&cfg, &model, Some(&site), &opts).unwrap();
+    assert_eq!(plan.quant.as_deref(), Some("Q3_K_M"));
+    assert_eq!(plan.download_bytes, 6_000_000_000);
+    assert_eq!(plan.files[0].path, "model-q3_k_m.gguf");
+    assert!(plan.dest_path.ends_with("model-q3_k_m.gguf"));
+    assert!(plan.estimated_memory_gb <= 8.0);
+}
+
+#[test]
+fn inventory_checks_engine_hardware_and_vram_for_all_hosts() {
+    let site = cuttle::schema::Site::from_value(
+        "cluster.yaml",
+        serde_yaml_ng::from_str(
+            r#"
+hosts:
+  local:
+    os: linux
+    chip: AMD Ryzen 9
+    memory_gb: 128
+    backend: {vllm: {control_url: "http://127.0.0.1:8000"}, omlx: {}}
+  small:
+    os: linux
+    memory_gb: 128
+    gpu_backend: cuda
+    gpu_vram_gb: 8
+    backend: {vllm: {control_url: "http://10.0.0.2:8000"}}
+  worker:
+    os: linux
+    memory_gb: 64
+    gpu_backend: cuda
+    gpu_vram_gb: 24
+    backend: {vllm: {control_url: "http://10.0.0.3:8000"}}
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let summary = gguf_summary("test/M-14B-GGUF", "Q4_K_M", 8_600_000_000);
+    let mut model = resolved_from_summary("test/M-14B-GGUF", &summary, None).unwrap();
+    model.format = ModelFormat::Safetensors;
+    let cfg = HubConfig::default();
+    let plan = build_install_plan(&cfg, &model, Some(&site), &PlanOptions::default()).unwrap();
+    assert_eq!(plan.target_host, "worker");
+    assert_eq!(plan.host_ceiling_gb, Some(24.0));
+    assert_eq!(plan.host_memory_gb, Some(64.0));
+    let opts = PlanOptions {
+        target_host: Some("small".into()),
+        ..Default::default()
+    };
+    assert!(build_install_plan(&cfg, &model, Some(&site), &opts).is_err());
+    model.format = ModelFormat::Mlx;
+    assert!(build_install_plan(&cfg, &model, Some(&site), &PlanOptions::default()).is_err());
+}
+
+#[test]
 fn plan_refuses_before_download_when_cluster_lacks_the_engine_backend() {
     let tmp = TempDir::new().unwrap();
     let path = sample_cluster(
@@ -1340,14 +1537,15 @@ routing:
 fn remote_model_get_argv_round_trips_flags_with_proper_quoting() {
     use cuttle::model_get::remote_model_get_argv;
 
-    // Bare id: no flags appended.
+    // The calling coordinator has already confirmed the install.
     assert_eq!(
         remote_model_get_argv("Qwen/Qwen2.5-0.5B-Instruct-GGUF", None, None, None, None, None),
         vec![
             "cuttle",
             "model",
             "get",
-            "'Qwen/Qwen2.5-0.5B-Instruct-GGUF'"
+            "'Qwen/Qwen2.5-0.5B-Instruct-GGUF'",
+            "--yes"
         ]
     );
 
@@ -1372,6 +1570,7 @@ fn remote_model_get_argv_round_trips_flags_with_proper_quoting() {
             "--name 'my model'",
             "--context 8192",
             "--tier 'normal'",
+            "--yes",
         ]
     );
 
@@ -1421,6 +1620,7 @@ fn remote_model_get_argv_round_trips_flags_with_proper_quoting() {
             "4096",
             "--tier",
             "heavy",
+            "--yes",
         ]
     );
 }
