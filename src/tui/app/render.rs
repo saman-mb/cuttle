@@ -32,6 +32,17 @@ impl CuttleApp {
             return;
         }
 
+        if self.admin_mode {
+            admin::render_admin(self, frame, area);
+            if self.modal.is_some() {
+                self.render_modal(frame, area);
+            }
+            if let Some(toast) = &self.toast {
+                self.render_toast(frame, area, toast.clone());
+            }
+            return;
+        }
+
         let fleet_height = (self.view.backends.len() as u16 + 3).clamp(4, 8);
         let narrow = area.width < RAIL_MIN_WIDTH;
 

@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 use crate::daemon::{cluster_ports, load_env_file, resolve_cluster_path};
+use crate::schema::load_and_validate;
+use crate::tui::admin;
 use crate::tui::author::{
     self, discover_untracked_models, execute_save_to_disk, AuthorApplyOutcome, AuthorCommand,
     AuthorFocus, AuthorStage, AuthorState, DiscoveredModel,
@@ -253,6 +255,12 @@ pub struct CuttleApp {
     pub metrics_display_tps: f64,
     pub swarm_mode: bool,
     pub swarm: crate::tui::swarm::SwarmState,
+    /// Admin screen (`A`): harness sync panel + gateway key management (#115).
+    pub admin_mode: bool,
+    /// Whether the gateway key pane shows the unmasked key.
+    pub admin_key_revealed: bool,
+    /// Selected harness card index in the admin sync pane.
+    pub admin_harness_idx: usize,
 
     pub cluster_path: Option<PathBuf>,
     /// Cached host -> routing-tiers map for the fleet fit catalog (#64).
@@ -311,6 +319,9 @@ impl CuttleApp {
             metrics_display_tps: 0.0,
             swarm_mode: false,
             swarm: crate::tui::swarm::SwarmState::new(reduced_motion),
+            admin_mode: false,
+            admin_key_revealed: false,
+            admin_harness_idx: 0,
             cluster_path: None,
             controller_port: 8099,
             router_port: 4000,
@@ -417,6 +428,48 @@ impl CuttleApp {
         self.swarm_mode = !self.swarm_mode;
         if self.swarm_mode {
             self.metrics_mode = false;
+        }
+    }
+
+    fn toggle_admin(&mut self) {
+        self.admin_mode = !self.admin_mode;
+        if self.admin_mode {
+            self.metrics_mode = false;
+            self.swarm_mode = false;
+        }
+    }
+
+    /// Sync the selected harness: rewrite only its rendered slice (never the
+    /// litellm/controller files) and toast the result.
+    fn sync_selected_harness(&mut self) {
+        let Some(cluster_path) = self.cluster_path.clone() else {
+            self.set_toast(ToastLevel::Warn, "no cluster context — sync unavailable");
+            return;
+        };
+        let harness = crate::tui::admin::Harness::ALL
+            .get(self.admin_harness_idx)
+            .copied()
+            .unwrap_or(crate::tui::admin::Harness::Pi);
+        let site = match load_and_validate(&cluster_path) {
+            Ok(site) => site,
+            Err(err) => {
+                self.set_toast(ToastLevel::Err, format!("cluster.yaml invalid: {err}"));
+                return;
+            }
+        };
+        match crate::tui::admin::sync_harness(
+            &site,
+            harness,
+            &crate::tui::admin::rendered_dir(&cluster_path),
+        ) {
+            Ok(path) => self.set_toast(
+                ToastLevel::Ok,
+                format!("synced {} → {}", harness.name(), path.display()),
+            ),
+            Err(err) => self.set_toast(
+                ToastLevel::Err,
+                format!("sync {} failed: {err}", harness.name()),
+            ),
         }
     }
 
@@ -981,6 +1034,36 @@ impl CuttleApp {
             }
         }
 
+        if key.code == KeyCode::Char('A') {
+            self.toggle_admin();
+            return None;
+        }
+        if self.admin_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    self.admin_mode = false;
+                    return None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.admin_harness_idx = self.admin_harness_idx.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let n = crate::tui::admin::Harness::ALL.len();
+                    self.admin_harness_idx = (self.admin_harness_idx + 1) % n;
+                    return None;
+                }
+                KeyCode::Char('s') => {
+                    self.sync_selected_harness();
+                    return None;
+                }
+                KeyCode::Char('v') => {
+                    self.admin_key_revealed = !self.admin_key_revealed;
+                    return None;
+                }
+                _ => return None,
+            }
+        }
         if key.code == KeyCode::Char('m') {
             self.toggle_metrics();
             if self.metrics_mode {
@@ -1201,7 +1284,7 @@ impl CuttleApp {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<AppAction> {
-        if self.modal.is_some() || self.metrics_mode || self.swarm_mode {
+        if self.modal.is_some() || self.metrics_mode || self.swarm_mode || self.admin_mode {
             return None;
         }
         let col = mouse.column;
@@ -3050,5 +3133,7 @@ pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
 
 mod render;
 
+#[cfg(test)]
+mod admin_tests;
 #[cfg(test)]
 mod tests;
