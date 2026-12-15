@@ -53,6 +53,59 @@ fn busy_omlx_mock() -> Router {
         )
 }
 
+#[tokio::test]
+async fn managed_workers_recover_and_respect_router_inflight_before_engine_stats_catch_up() {
+    let online = Arc::new(AtomicBool::new(false));
+    let engine = |up: Arc<AtomicBool>| {
+        Router::new()
+            .route(
+                "/admin/api/models",
+                any(move || {
+                    let up = up.load(Ordering::SeqCst);
+                    async move {
+                        if !up {
+                            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                        }
+                        Ok(axum::Json(
+                            json!({"models":[{"id":"m","loaded":true,"actual_size":gib(1)}]}),
+                        ))
+                    }
+                }),
+            )
+            .route(
+                "/admin/api/activity",
+                any(|| async {
+                    axum::Json(json!({"active_models": {
+                        "model_memory_used": gib(1),
+                        "model_memory_max": gib(32),
+                        "total_active_requests": 0,
+                        "models": []
+                    }}))
+                }),
+            )
+    };
+    let a = start_mock(engine(online.clone())).await;
+    let b = start_mock(engine(Arc::new(AtomicBool::new(true)))).await;
+    let ctl = Controller::new(json!({"models":{"m":{"placements":[
+        {"host":"a","backend":"omlx","model_id":"m","control_url":a,"max_parallel":1},
+        {"host":"b","backend":"omlx","model_id":"m","control_url":b,"max_parallel":1}
+    ]}}}));
+    for (up, active, expected) in [
+        (false, 0, "b"),
+        (true, 0, "a"),
+        (true, 1, "b"),
+        (false, 0, "b"),
+    ] {
+        online.store(up, Ordering::SeqCst);
+        let inflight = HashMap::from([("a".into(), active)]);
+        let (status, decision) = ctl
+            .ensure_with_affinity("m", None, true, true, &inflight, Some("a"))
+            .await;
+        assert_eq!(status, 200, "{decision}");
+        assert_eq!(decision["host"], expected, "online={up} inflight={active}");
+    }
+}
+
 fn vitals(host: &str, used_gb: f64, total_gb: f64) -> HashMap<String, NodeVitals> {
     HashMap::from([(
         host.to_string(),

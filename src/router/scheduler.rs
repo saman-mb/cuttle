@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+use crate::controller::runtime::{now_ts, HEALTH_UP_WINDOW_S};
+
 const DEFAULT_EXPECTED_OUT_TOKENS: f64 = 1200.0;
 const COLD_LOAD_PENALTY_MS: f64 = 25_000.0;
 const QUEUE_SLOT_PENALTY_MS: f64 = 35_000.0;
@@ -180,6 +182,7 @@ struct SchedulerState {
     placements: Vec<PlacementSpec>,
     pools: HashMap<String, PoolSpec>,
     backends: HashMap<(String, String), BackendLiveState>,
+    last_refresh: Option<Instant>,
     active_leases: HashMap<u64, ActiveLease>,
     session_kv: HashMap<String, SessionKv>,
     next_lease_id: u64,
@@ -190,6 +193,28 @@ struct SchedulerState {
     migration_hysteresis: f64,
     migration_cooldown_s: u64,
     migration_horizon_turns: u64,
+}
+
+impl SchedulerState {
+    // A full /state snapshot is authoritative. Before the first one, allow
+    // cold placement through /ensure, but never assume a model is loaded.
+    fn healthy(&self, backend: Option<&BackendLiveState>) -> bool {
+        match self.last_refresh {
+            Some(at) => {
+                at.elapsed().as_secs_f64() < HEALTH_UP_WINDOW_S
+                    && backend.is_some_and(|b| b.healthy)
+            }
+            None => backend.is_none_or(|b| b.healthy),
+        }
+    }
+}
+
+impl PlacementSpec {
+    fn loaded_on(&self, backend: Option<&BackendLiveState>) -> bool {
+        backend.is_some_and(|b| {
+            b.loaded_models.contains(&self.model_id) || b.loaded_models.contains(&self.model)
+        })
+    }
 }
 
 pub struct LeaseGuard {
@@ -296,13 +321,20 @@ impl ClusterScheduler {
             return;
         };
         let mut next_backends = HashMap::new();
+        let now = now_ts();
         for (_bk_key, bv) in backends_obj {
             let host = bv.get("host").and_then(|v| v.as_str()).unwrap_or("");
             let backend = bv.get("backend").and_then(|v| v.as_str()).unwrap_or("");
             if host.is_empty() || backend.is_empty() {
                 continue;
             }
-            let healthy = bv.get("error").is_none_or(|e| e.is_null());
+            let healthy = bv.get("error").is_none_or(|e| e.is_null())
+                && !bv.get("models").is_some_and(Value::is_null)
+                && bv
+                    .get("probed_at")
+                    .and_then(Value::as_f64)
+                    .is_none_or(|ts| now - ts < HEALTH_UP_WINDOW_S)
+                && state_json["nodes"][host]["health"] != "down";
             let pressure_stressed = bv
                 .get("pressure")
                 .and_then(|v| v.as_str())
@@ -339,7 +371,18 @@ impl ClusterScheduler {
             );
         }
         let mut st = self.inner.lock().unwrap();
+        // A returning worker creates slots even if no active lease ends.
+        let changed = st.placements.iter().any(|p| {
+            let key = (p.host.clone(), p.backend.clone());
+            st.healthy(st.backends.get(&key)) != next_backends.get(&key).is_some_and(|b| b.healthy)
+        });
         st.backends = next_backends;
+        st.last_refresh = Some(Instant::now());
+        if changed {
+            for waiter in &st.waiters {
+                waiter.woken.notify_one();
+            }
+        }
     }
 
     pub async fn refresh_from_controller(
@@ -348,7 +391,13 @@ impl ClusterScheduler {
         controller_url: &str,
     ) {
         let url = format!("{}/state", controller_url.trim_end_matches('/'));
-        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(2)).send().await {
+        // /state may wait for both a sleeping engine and remote vitals probes.
+        if let Ok(resp) = client
+            .get(&url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(json) = resp.json::<Value>().await {
                     self.update_cluster_state(&json);
@@ -521,10 +570,8 @@ impl ClusterScheduler {
                 continue;
             }
             let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
-            if let Some(bs) = b_state {
-                if !bs.healthy {
-                    continue;
-                }
+            if !st.healthy(b_state) {
+                continue;
             }
             if let Some(grp) = p.exclusive_group.as_deref() {
                 if let Some(active_models) =
@@ -540,12 +587,7 @@ impl ClusterScheduler {
             let k = active_counts.get(&key).copied().unwrap_or(0);
             let m = p.max_parallel.max(1);
 
-            let loaded = match b_state {
-                Some(bs) => {
-                    bs.loaded_models.contains(&p.model_id) || bs.loaded_models.contains(&p.model)
-                }
-                None => true,
-            };
+            let loaded = p.loaded_on(b_state);
             let t_load = if loaded { 0.0 } else { COLD_LOAD_PENALTY_MS };
             let t_queue = if k < m {
                 0.0
@@ -679,6 +721,38 @@ impl ClusterScheduler {
         scored
     }
 
+    pub(super) fn available_host(
+        &self,
+        req: &ScheduleRequest,
+        snap: &TelemetrySnapshot,
+        host: Option<&str>,
+    ) -> Option<String> {
+        let st = self.inner.lock().unwrap();
+        Self::score_candidates(&st, req, snap)
+            .into_iter()
+            .find(|(_, p, _, k, _)| host.is_none_or(|h| h == p.host) && *k < p.max_parallel.max(1))
+            .map(|(_, p, _, _, _)| p.host)
+    }
+
+    /// Reserve exactly the placement approved by /ensure, subject to the
+    /// same health, compatibility and slot checks as the original request.
+    pub(super) fn reserve_approved(
+        self: &Arc<Self>,
+        req: &ScheduleRequest,
+        snap: &TelemetrySnapshot,
+        host: Option<&str>,
+        backend: Option<&str>,
+        queued_ms: u64,
+    ) -> Option<(LeaseDecision, LeaseGuard)> {
+        let mut st = self.inner.lock().unwrap();
+        let mut scored = Self::score_candidates(&st, req, snap);
+        scored.retain(|(_, p, _, _, _)| {
+            host.is_none_or(|h| h == p.host) && backend.is_none_or(|b| b == p.backend)
+        });
+        self.reserve_locked(&mut st, req, scored, true, queued_ms)
+            .ok()
+    }
+
     fn try_acquire_locked(
         self: &Arc<Self>,
         st: &mut SchedulerState,
@@ -688,6 +762,17 @@ impl ClusterScheduler {
         queued_ms: u64,
     ) -> Result<(LeaseDecision, LeaseGuard), bool> {
         let scored = Self::score_candidates(st, req, snap);
+        self.reserve_locked(st, req, scored, strict_capacity, queued_ms)
+    }
+
+    fn reserve_locked(
+        self: &Arc<Self>,
+        st: &mut SchedulerState,
+        req: &ScheduleRequest,
+        scored: Vec<(u64, PlacementSpec, bool, u64, bool)>,
+        strict_capacity: bool,
+        queued_ms: u64,
+    ) -> Result<(LeaseDecision, LeaseGuard), bool> {
         if scored.is_empty() {
             return Err(false);
         }
@@ -916,7 +1001,7 @@ impl ClusterScheduler {
                 continue;
             }
             let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
-            if b_state.is_some_and(|bs| !bs.healthy) {
+            if !st.healthy(b_state) {
                 continue;
             }
             if let Some(grp) = p.exclusive_group.as_deref() {
@@ -967,10 +1052,9 @@ impl ClusterScheduler {
                     continue;
                 }
                 let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
-                let healthy = b_state.is_none_or(|bs| bs.healthy);
-                let loaded = b_state.is_none_or(|bs| {
-                    bs.loaded_models.contains(&p.model_id) || bs.loaded_models.contains(&p.model)
-                });
+                let healthy = st.healthy(b_state)
+                    && !snap.wedged.contains(&(p.model.clone(), p.host.clone()));
+                let loaded = healthy && p.loaded_on(b_state);
                 let key = (p.model.clone(), p.host.clone(), p.backend.clone());
                 let active = active_counts.get(&key).copied().unwrap_or(0);
                 pool_active += active;
@@ -1001,7 +1085,7 @@ impl ClusterScheduler {
             }
             hardware_slots += excl_max.values().sum::<u64>();
             let rec_workers = ((hardware_slots as f64) / duty).ceil() as u64;
-            let recommended_workers = rec_workers.clamp(hardware_slots.max(1), (hardware_slots * 2).max(2));
+            let recommended_workers = rec_workers.clamp(hardware_slots, hardware_slots * 2);
             pools_out.insert(
                 name.clone(),
                 json!({
@@ -1288,6 +1372,93 @@ mod tests {
         let (dec, _g) = sched.acquire_lease(&req, &HashMap::new(), &wedged).unwrap();
         assert_eq!(dec.host, "framework");
         assert_eq!(dec.backend, "llama_swap");
+    }
+
+    #[test]
+    fn missing_stale_and_down_workers_do_not_count_as_warm_capacity() {
+        let sched = test_scheduler();
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            ..Default::default()
+        };
+        let snapshot = || sched.capacity_snapshot(&TelemetrySnapshot::default());
+        let mut state = json!({
+            "backends": {
+                "studio/omlx": {"host":"studio","backend":"omlx","probed_at":1.0,
+                    "models":[{"id":"Qwen4-35B-A3B-oQ4e-mtp"}]},
+                "framework/llama_swap": {"host":"framework","backend":"llama_swap",
+                    "models":[{"id":"qwen4-35b"}]}
+            }
+        });
+        sched.update_cluster_state(&state);
+        assert_eq!(snapshot()["pools"]["local-coder"]["hardware_slots"], 1);
+        let choice = sched
+            .preview_pool(&req, &HashMap::new(), &HashSet::new())
+            .unwrap();
+        assert_eq!(choice.host, "framework");
+        assert!(choice.loaded);
+
+        // A failed refresh must not preserve a warm route indefinitely.
+        sched.inner.lock().unwrap().last_refresh = Some(Instant::now() - Duration::from_secs(31));
+        assert_eq!(snapshot()["pools"]["local-coder"]["hardware_slots"], 0);
+        sched.update_cluster_state(&state);
+        assert_eq!(snapshot()["pools"]["local-coder"]["hardware_slots"], 1);
+
+        state["nodes"] = json!({"framework":{"health":"down"}});
+        sched.update_cluster_state(&state);
+        assert!(sched
+            .preview_pool(&req, &HashMap::new(), &HashSet::new())
+            .is_none());
+        assert!(sched.warm_candidates_for_pool("local-coder").is_empty());
+        let cap = snapshot();
+        let pool = &cap["pools"]["local-coder"];
+        assert_eq!(pool["hardware_slots"], 0);
+        assert_eq!(pool["recommended_workers"], 0);
+        for placement in pool["placements"].as_array().unwrap() {
+            assert_eq!(placement["loaded"], false);
+            assert_eq!(placement["healthy"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_recovery_wakes_queued_work_without_waiting_for_a_release() {
+        let sched = test_scheduler();
+        let mut state = json!({
+            "backends": {
+                "studio/omlx": {"host":"studio","backend":"omlx","error":"offline","models":null},
+                "studio/mtplx": {"host":"studio","backend":"mtplx","error":"offline","models":null},
+                "framework/llama_swap": {"host":"framework","backend":"llama_swap","models":[]}
+            }
+        });
+        sched.update_cluster_state(&state);
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            ..Default::default()
+        };
+        let snap = TelemetrySnapshot::default();
+        let (first, _held) = sched
+            .acquire_lease_queued(&req, &snap, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(first.host, "framework");
+        let next = sched.acquire_lease_queued(&req, &snap, Duration::from_secs(5));
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(sched.queue_stats().0, 1);
+        state["backends"]["studio/omlx"] = json!({
+            "host":"studio","backend":"omlx","error":null,"models":[]
+        });
+        sched.update_cluster_state(&state);
+        let (second, _returned) = tokio::time::timeout(Duration::from_millis(250), next)
+            .await
+            .expect("new capacity must wake a waiting request")
+            .unwrap();
+        assert_eq!(second.host, "studio");
+        assert!(!second.loaded);
+        assert_eq!(
+            sched.capacity_snapshot(&snap)["pools"]["local-coder"]["hardware_slots"],
+            7
+        );
     }
 
     #[test]

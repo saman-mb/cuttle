@@ -68,7 +68,7 @@ async fn handle_schedule(State(st): State<AppState>) -> impl IntoResponse {
     )
 }
 
-fn telemetry_snapshot(t: &TelemetryStore) -> TelemetrySnapshot {
+pub(super) fn telemetry_snapshot(t: &TelemetryStore) -> TelemetrySnapshot {
     TelemetrySnapshot {
         measured_tps: t.measured_tps_map(),
         measured_tps_by_k: t.measured_tps_by_concurrency(),
@@ -240,7 +240,7 @@ pub(crate) async fn handle_model_request(
         let requires_vision = request_has_vision(&body);
         let has_tools = request_has_tools(&body, body_msgs);
         let snap = telemetry_snapshot(&st.router.telemetry);
-        let sched_req = ScheduleRequest {
+        let mut sched_req = ScheduleRequest {
             pool: pool.clone(),
             explicit_model: (!is_pool).then(|| model.clone()),
             session_key: aff_key.clone(),
@@ -252,7 +252,7 @@ pub(crate) async fn handle_model_request(
         };
         let queue_timeout =
             Duration::from_millis(st.router.config.read().await.queue_timeout_ms.max(1000));
-        let (decision, lease_guard) = match st
+        let (mut decision, mut lease_guard) = match st
             .router
             .scheduler
             .acquire_lease_queued(&sched_req, &snap, queue_timeout)
@@ -293,13 +293,38 @@ pub(crate) async fn handle_model_request(
         };
         if !decision.loaded {
             let cfg = st.router.config.read().await.clone();
-            if let Err(refusal) = st
+            let approved = match st
                 .router
                 .guard_explicit(&cfg, &decision.model, Some(&decision.host))
                 .await
             {
+                Ok(approved) => approved,
+                Err(refusal) => return refusal,
+            };
+            let host = approved.host.as_deref().unwrap_or(&decision.host);
+            let backend = approved.backend.as_deref();
+            if host != decision.host || backend.is_some_and(|b| b != decision.backend) {
+                // preferred_host is a hint. Never send a request to the
+                // original engine after /ensure selected a different one.
                 drop(lease_guard);
-                return refusal;
+                sched_req.explicit_model = Some(decision.model.clone());
+                let Some(updated) = st.router.scheduler.reserve_approved(
+                    &sched_req,
+                    &snap,
+                    Some(host),
+                    backend,
+                    decision.queued_ms,
+                ) else {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": {
+                            "type": "placement_unavailable",
+                            "message": format!("Worker {host} cannot serve {} right now. Retry when capacity is available.", decision.model)
+                        }})),
+                    )
+                        .into_response();
+                };
+                (decision, lease_guard) = updated;
             }
         }
 
@@ -581,9 +606,16 @@ pub(crate) async fn handle_model_request(
     let aff_key = affinity_session_key(&headers, body_msgs);
     let tier_lock = st.router.ensure_lock(&format!("tier:{tier}"));
     let ensure_guard = tier_lock.lock().await;
-    let Some((resolved, host)) = st
+    let req = ScheduleRequest {
+        session_key: aff_key,
+        need_tokens,
+        requires_vision: request_has_vision(&body),
+        has_tools: request_has_tools(&body, body_msgs),
+        ..Default::default()
+    };
+    let Some((resolved, host, lease)) = st
         .router
-        .pick_model_fit_with_host_for_session(&tier, need_tokens, aff_key.as_deref())
+        .reserve_auto(&tier, req)
         .await
     else {
         return (
@@ -640,7 +672,7 @@ pub(crate) async fn handle_model_request(
         Some(resp_headers.as_slice()),
         tracker,
         Some(&watch),
-        None,
+        lease,
     )
     .await
 }

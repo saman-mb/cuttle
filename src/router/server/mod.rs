@@ -6,6 +6,8 @@ mod classify;
 mod forward;
 mod guards;
 mod handlers;
+#[cfg(test)]
+mod recovery_tests;
 mod sticky;
 
 pub use classify::{
@@ -47,7 +49,7 @@ use tokio::net::TcpListener;
 use classify::{apply_floors, message_text, msg_role, tier_rank};
 use guards::{ensure_refusal_is_busy, with_refusal_reason};
 
-use crate::router::scheduler::ClusterScheduler;
+use crate::router::scheduler::{ClusterScheduler, LeaseGuard, ScheduleRequest, TelemetrySnapshot};
 use crate::router::telemetry::TelemetryStore;
 
 pub const HEAVY_KEYWORDS: &[&str] = &[
@@ -1234,7 +1236,7 @@ impl RouterService {
             .tiers
             .values()
             .any(|members| members.iter().any(|m| m == model));
-        if !in_tiers {
+        if !in_tiers && !self.scheduler.has_placements_for(model) {
             return Ok(EnsureOutcome::default());
         }
         let wait = Self::wait_for_cfg(cfg, model);
@@ -1373,12 +1375,20 @@ impl RouterService {
     ) -> (Option<(String, Option<String>)>, Vec<(String, String)>) {
         let cfg = self.config.read().await.clone();
         let mut skipped = Vec::new();
+        let snap = handlers::telemetry_snapshot(&self.telemetry);
+        let mut req = ScheduleRequest {
+            need_tokens,
+            ..Default::default()
+        };
         for model in tier_candidates(&cfg, tier, need_tokens) {
-            let (ok, reason, host) = self.preflight(&cfg, &model, dry_run, None).await;
-            if ok {
-                return (Some((model, host)), skipped);
+            req.explicit_model = Some(model.clone());
+            match self
+                .auto_preflight(&cfg, &model, &req, &snap, dry_run)
+                .await
+            {
+                Ok(host) => return (Some((model, host)), skipped),
+                Err(reason) => skipped.push((model, reason)),
             }
-            skipped.push((model, reason));
         }
         (None, skipped)
     }
@@ -1389,16 +1399,77 @@ impl RouterService {
         need_tokens: u64,
         session_key: Option<&str>,
     ) -> Option<(String, Option<String>)> {
+        let req = ScheduleRequest {
+            need_tokens,
+            session_key: session_key.map(str::to_owned),
+            ..Default::default()
+        };
+        self.reserve_auto(tier, req).await.map(|(m, h, _)| (m, h))
+    }
+
+    async fn auto_preflight(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        req: &ScheduleRequest,
+        snap: &TelemetrySnapshot,
+        dry_run: bool,
+    ) -> Result<Option<String>, String> {
+        let scheduled = self.scheduler.has_placements_for(model);
+        let unavailable = || "no_available_worker".to_string();
+        let pref = if scheduled {
+            Some(
+                self.scheduler
+                    .available_host(req, snap, None)
+                    .ok_or_else(unavailable)?,
+            )
+        } else {
+            req.session_key
+                .as_deref()
+                .and_then(|k| self.preferred_host(k, model))
+        };
+        let (ok, reason, host) = self.preflight(cfg, model, dry_run, pref.as_deref()).await;
+        if !ok {
+            return Err(reason);
+        }
+        if !scheduled {
+            return Ok(host);
+        }
+        if host.is_some() && host != pref {
+            self.scheduler
+                .available_host(req, snap, host.as_deref())
+                .ok_or_else(unavailable)?;
+        }
+        Ok(host.or(pref))
+    }
+
+    async fn reserve_auto(
+        &self,
+        tier: &str,
+        mut req: ScheduleRequest,
+    ) -> Option<(String, Option<String>, Option<LeaseGuard>)> {
         let cfg = self.config.read().await.clone();
-        for model in tier_candidates(&cfg, tier, need_tokens) {
-            let pref = session_key.and_then(|k| self.preferred_host(k, &model));
-            let (ok, _reason, host) = self.preflight(&cfg, &model, false, pref.as_deref()).await;
-            if ok {
-                if let (Some(k), Some(h)) = (session_key, host.as_deref()) {
-                    self.remember_host(k, &model, h);
-                }
-                return Some((model, host));
+        let snap = handlers::telemetry_snapshot(&self.telemetry);
+        for model in tier_candidates(&cfg, tier, req.need_tokens) {
+            req.explicit_model = Some(model.clone());
+            let Ok(host) = self.auto_preflight(&cfg, &model, &req, &snap, false).await else {
+                continue;
+            };
+            let lease = if self.scheduler.has_placements_for(&model) {
+                let Some((_, lease)) =
+                    self.scheduler
+                        .reserve_approved(&req, &snap, host.as_deref(), None, 0)
+                else {
+                    continue;
+                };
+                Some(lease)
+            } else {
+                None
+            };
+            if let (Some(k), Some(h)) = (req.session_key.as_deref(), host.as_deref()) {
+                self.remember_host(k, &model, h);
             }
+            return Some((model, host, lease));
         }
         None
     }
@@ -1627,7 +1698,11 @@ impl RouterService {
         if picked.is_none() {
             if let Some(last_tier) = cfg.tier_order.last() {
                 if let Some(members) = cfg.tiers.get(last_tier) {
-                    picked = members.last().cloned().map(|m| (m, None));
+                    picked = members
+                        .last()
+                        .filter(|m| !self.scheduler.has_placements_for(m))
+                        .cloned()
+                        .map(|m| (m, None));
                 }
             }
         }

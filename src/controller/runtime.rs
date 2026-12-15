@@ -158,7 +158,7 @@ fn default_port_busy(port: u16) -> bool {
     !String::from_utf8_lossy(&out.stdout).trim().is_empty()
 }
 
-fn now_ts() -> f64 {
+pub(crate) fn now_ts() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -186,7 +186,7 @@ pub struct HostHealth {
 
 /// Host is up while a probe succeeded within this window, degraded until the
 /// newest probe is older than this, down beyond it.
-const HEALTH_UP_WINDOW_S: f64 = 30.0;
+pub(crate) const HEALTH_UP_WINDOW_S: f64 = 30.0;
 const HEALTH_DOWN_AFTER_S: f64 = 300.0;
 
 /// Issue #17: pressure-aware preemption ratio. oMLX starts evicting models
@@ -1578,7 +1578,11 @@ impl Controller {
                     }
                     ceiling.saturating_sub(act.used_bytes) as f64
                 };
-                let warm_bonus = if target.loaded && act.active_requests == 0 {
+                // A newly reserved stream can precede the engine's activity sample.
+                let active = act
+                    .active_requests
+                    .max(host_inflight.get(host).copied().unwrap_or(0));
+                let warm_bonus = if target.loaded && active == 0 {
                     LOADED_IDLE_BONUS
                 } else {
                     0.0
@@ -1592,7 +1596,7 @@ impl Controller {
                     + warm_bonus
                     + affinity_bonus
                     - host_penalty
-                    - placement_load_penalty(act.active_requests, p);
+                    - placement_load_penalty(active, p);
                 ranked.push((score, p, Some(target.loaded)));
                 continue;
             }
