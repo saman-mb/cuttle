@@ -38,6 +38,51 @@ fn cli_version_and_no_args_help() {
 }
 
 #[test]
+fn cli_node_install_and_purge_arg_wiring() {
+    // Issue #104: `cuttle node install <host>` / `cuttle node purge <host>`.
+    let help_install = Command::new(cuttle_bin())
+        .args(["node", "install", "--help"])
+        .output()
+        .unwrap();
+    assert_ok(&help_install);
+    let help = String::from_utf8_lossy(&help_install.stdout);
+    assert!(help.contains("--coordinator"), "{help}");
+    assert!(help.contains("--ttl"), "{help}");
+    assert!(help.contains("--json"), "{help}");
+
+    let help_purge = Command::new(cuttle_bin())
+        .args(["node", "purge", "--help"])
+        .output()
+        .unwrap();
+    assert_ok(&help_purge);
+    let help = String::from_utf8_lossy(&help_purge.stdout);
+    assert!(help.contains("--keep-config"), "{help}");
+
+    // --json mode issues a pairing code and returns before any ssh: the token
+    // lands under the isolated HOME and the JSON reports host/code/coordinator.
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(cuttle_bin())
+        .args([
+            "node",
+            "install",
+            "worker@testhost",
+            "--coordinator",
+            "http://10.0.0.30:8099",
+            "--json",
+        ])
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert_ok(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(v["host"], serde_json::json!("worker@testhost"));
+    assert_eq!(v["coordinator_url"], serde_json::json!("http://10.0.0.30:8099"));
+    assert!(v["code"].as_str().is_some_and(|c| !c.is_empty()), "{v}");
+    assert!(dir.path().join(".cuttle").join("join-tokens.json").exists());
+}
+
+#[test]
 fn cli_validate_render_and_dry_run() {
     let ex = example("single-mac");
     let val = Command::new(cuttle_bin())

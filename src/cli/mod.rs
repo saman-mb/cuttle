@@ -652,10 +652,36 @@ pub enum NodeCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Install a cuttle worker on a remote host over SSH: issue a pairing code,
+    /// then run the coordinator's /bootstrap.sh one-liner on the target
+    /// (BatchMode, never interactive remotely)
+    Install {
+        /// SSH target, resolved as-is (user@host or ssh-config alias)
+        host: String,
+        /// Coordinator URL (defaults to this cluster's controller advertise URL)
+        #[arg(long)]
+        coordinator: Option<String>,
+        /// Pairing code lifetime in seconds
+        #[arg(long, default_value_t = 600)]
+        ttl: i64,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// List nodes (hosts) in the cluster
     Ls,
     /// Remove a node from cluster.yaml
     Remove { name: String },
+    /// Uninstall a cuttle worker from a remote host over SSH: stop the agent
+    /// service, remove the binary and ~/.cuttle/agent state, and un-enroll the
+    /// host from cluster.yaml (never touches ~/.cuttle/models)
+    Purge {
+        /// SSH target, resolved as-is (user@host or ssh-config alias)
+        host: String,
+        /// Keep ~/.cuttle/agent (enrollment state) on the remote host
+        #[arg(long)]
+        keep_config: bool,
+    },
     /// Re-probe enrolled node agents for running engines (including odd ports)
     Probe {
         /// Optional node name to probe (defaults to all enrolled nodes)

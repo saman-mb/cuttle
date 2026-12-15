@@ -186,6 +186,10 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     rows.extend(fit_guard_and_audit_rows(site));
     rows.extend(untracked_child_rows(site));
     rows.extend(autostart_rows(site, &engine_autostart_installed));
+    // #104: report worker vs coordinator version drift for every enrolled agent.
+    rows.extend(
+        version_drift_rows(crate::nodes::fetch_agent_fingerprint).await,
+    );
 
     let all_ok = rows.iter().all(|r| r.ok);
     (rows, all_ok)
@@ -894,6 +898,69 @@ fn ssh_read_file(host: &str, path: &str) -> Result<String, String> {
         ));
     }
     String::from_utf8(output.stdout).map_err(|e| e.to_string())
+}
+
+/// #104: classify one agent's fingerprint against the coordinator version.
+/// Pure so tests can drive every branch with mocked payloads: `None` (agent
+/// unreachable), a fingerprint without `version` (pre-#104 worker), and
+/// equal/older/newer versions each get an honest row.
+fn version_drift_row(name: &str, fingerprint: Option<&serde_json::Value>) -> DoctorRow {
+    let row_name = format!("{name} version drift");
+    let Some(fp) = fingerprint else {
+        return DoctorRow::new(
+            row_name,
+            false,
+            "unverifiable: agent unreachable (no fingerprint)",
+        );
+    };
+    let Some(worker) = fp.get("version").and_then(|v| v.as_str()) else {
+        return DoctorRow::new(
+            row_name,
+            false,
+            "unverifiable: worker fingerprint reports no version (pre-#104 worker; upgrade it to compare)",
+        );
+    };
+    let coordinator = crate::upgrade::VERSION;
+    use std::cmp::Ordering;
+    match crate::upgrade::compare_versions(worker, coordinator) {
+        Ordering::Equal => DoctorRow::new(row_name, true, format!("worker {worker} matches coordinator")),
+        Ordering::Less => DoctorRow::new(
+            row_name,
+            false,
+            format!("version drift: worker {worker} vs coordinator {coordinator} — worker is older; re-run `cuttle node install` or upgrade it"),
+        ),
+        Ordering::Greater => DoctorRow::new(
+            row_name,
+            false,
+            format!("version drift: worker {worker} vs coordinator {coordinator} — worker is newer; upgrade the coordinator"),
+        ),
+    }
+}
+
+/// #104: per-enrolled-agent version-drift rows. `fetch` mirrors
+/// [`crate::nodes::fetch_agent_fingerprint`] and is injected so tests can
+/// mock payloads without network access.
+pub(crate) async fn version_drift_rows<F, Fut>(fetch: F) -> Vec<DoctorRow>
+where
+    F: Fn(String, String) -> Fut + Copy,
+    Fut: std::future::Future<Output = Option<serde_json::Value>>,
+{
+    let agents = crate::nodes::load_enrolled_agents();
+    if agents.is_empty() {
+        return Vec::new();
+    }
+    let probes = agents.into_iter().map(|(name, agent)| {
+        // F: Copy, so each async block copies the fetch seam out of scope.
+        async move {
+            let fp = fetch(agent.agent_url.clone(), agent.agent_token.clone()).await;
+            (name, fp)
+        }
+    });
+    let results = futures_util::future::join_all(probes).await;
+    results
+        .into_iter()
+        .map(|(name, fp)| version_drift_row(&name, fp.as_ref()))
+        .collect()
 }
 
 /// Human report: `OK/FAIL name detail` per row, plus a `  fix: <...>` line
@@ -1624,5 +1691,122 @@ mod wedged_row_tests {
         let row = wedged_row(&[]);
         assert!(row.ok);
         assert_eq!(row.name, "gateway wedged");
+    }
+}
+
+#[cfg(test)]
+mod version_drift_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fingerprint(version: Option<&str>) -> serde_json::Value {
+        match version {
+            Some(v) => json!({ "os": "linux", "version": v }),
+            None => json!({ "os": "linux" }),
+        }
+    }
+
+    #[test]
+    fn equal_versions_are_an_ok_row() {
+        let row =
+            version_drift_row("framework", Some(&fingerprint(Some(crate::upgrade::VERSION))));
+        assert!(row.ok, "{row:?}");
+        assert_eq!(row.name, "framework version drift");
+        assert!(row.detail.contains(crate::upgrade::VERSION), "{row:?}");
+    }
+
+    #[test]
+    fn older_worker_warns_naming_both_versions() {
+        let row = version_drift_row("framework", Some(&fingerprint(Some("0.1.0"))));
+        assert!(!row.ok, "{row:?}");
+        assert!(row.detail.contains("worker 0.1.0"), "{row:?}");
+        assert!(
+            row.detail.contains(crate::upgrade::VERSION),
+            "coordinator version must be named: {row:?}"
+        );
+        assert!(row.detail.contains("older"), "{row:?}");
+    }
+
+    #[test]
+    fn newer_worker_warns_naming_both_versions() {
+        let row = version_drift_row("framework", Some(&fingerprint(Some("99.0.0"))));
+        assert!(!row.ok, "{row:?}");
+        assert!(row.detail.contains("worker 99.0.0"), "{row:?}");
+        assert!(
+            row.detail.contains(crate::upgrade::VERSION),
+            "coordinator version must be named: {row:?}"
+        );
+        assert!(row.detail.contains("newer"), "{row:?}");
+    }
+
+    #[test]
+    fn unreachable_agent_is_an_unverifiable_row() {
+        let row = version_drift_row("framework", None);
+        assert!(!row.ok, "{row:?}");
+        assert!(row.detail.contains("unverifiable"), "{row:?}");
+        assert!(row.detail.contains("unreachable"), "{row:?}");
+    }
+
+    #[test]
+    fn fingerprint_without_version_degrades_to_unverifiable() {
+        let row = version_drift_row("framework", Some(&fingerprint(None)));
+        assert!(!row.ok, "{row:?}");
+        assert!(row.detail.contains("unverifiable"), "{row:?}");
+        assert!(row.detail.contains("no version"), "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn enrolled_agents_each_get_a_row_from_the_mocked_fetch() {
+        // Isolated HOME so the agents registry is ours, never the real one.
+        let env = crate::daemon::master_key_tests::setup_env();
+        let registry = env.dir.path().join(".cuttle").join("agents.json");
+        std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        std::fs::write(
+            &registry,
+            serde_json::to_string(&json!({
+                "framework": { "agent_url": "http://10.0.0.50:8100", "agent_token": "t-fw" },
+                "mini": { "agent_url": "http://10.0.0.9:8100", "agent_token": "t-mini" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Mocked fingerprint seam: no test ever hits the network.
+        let rows = version_drift_rows(|url: String, _token: String| async move {
+            match url.as_str() {
+                "http://10.0.0.50:8100" => Some(fingerprint(Some(crate::upgrade::VERSION))),
+                "http://10.0.0.9:8100" => Some(fingerprint(Some("0.1.0"))),
+                _ => None,
+            }
+        })
+        .await;
+
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let fw = rows
+            .iter()
+            .find(|r| r.name == "framework version drift")
+            .unwrap();
+        assert!(fw.ok, "{fw:?}");
+        let mini = rows.iter().find(|r| r.name == "mini version drift").unwrap();
+        assert!(!mini.ok, "{mini:?}");
+        assert!(mini.detail.contains("worker 0.1.0"), "{mini:?}");
+    }
+
+    #[tokio::test]
+    async fn no_enrolled_agents_means_no_rows_and_no_fetches() {
+        // Isolated empty HOME: load_enrolled_agents() finds no registry.
+        let env = crate::daemon::master_key_tests::setup_env();
+        static FETCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let rows = version_drift_rows(|_url: String, _token: String| async move {
+            FETCHED.store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        })
+        .await;
+        assert!(rows.is_empty(), "{rows:?}");
+        assert!(
+            !FETCHED.load(std::sync::atomic::Ordering::SeqCst),
+            "fetch must not run when no agents are enrolled"
+        );
+        let _ = env.dir;
     }
 }

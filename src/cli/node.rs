@@ -1,6 +1,7 @@
 //! Node/join/host family: pairing codes, worker enrollment, join handshake,
 //! node listing/removal/probing, and `cuttle host add`.
 
+use std::fs;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -460,7 +461,12 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
     }
 
     let cluster = resolve_cluster_path();
-    if cluster.is_none() && !matches!(cmd, NodeCmd::Add { .. }) {
+    if cluster.is_none()
+        && !matches!(
+            cmd,
+            NodeCmd::Add { .. } | NodeCmd::Install { .. } | NodeCmd::Purge { .. }
+        )
+    {
         eprintln!("error: no cluster.yaml here and none recorded.");
         return 1;
     }
@@ -583,7 +589,256 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
                 }
             }
         }
+        NodeCmd::Install {
+            host,
+            coordinator,
+            ttl,
+            json: json_out,
+        } => cmd_node_install(&host, coordinator.as_deref(), ttl, json_out),
+        NodeCmd::Purge { host, keep_config } => cmd_node_purge(&host, keep_config, cluster),
     }
+}
+
+/// #104: the remote one-liner `node install` runs over SSH. The coordinator's
+/// `/bootstrap.sh` installs a checksum-verified binary, then joins with `$1`
+/// as the pairing code; the trailing `--` keeps the code from ever being
+/// parsed as an sh option.
+fn render_install_oneliner(coordinator_url: &str, code: &str) -> String {
+    format!("curl -fsSL {coordinator_url}/bootstrap.sh | sh -s -- {code} --")
+}
+
+/// #104: remote uninstall script `node purge` pipes into `sh` over SSH.
+/// Mirrors `crate::agent::uninstall_agent_service_with_ctl` in reverse: stop
+/// the agent service (launchd plist on macOS, systemd user unit elsewhere),
+/// remove the installed binary, and unless `keep_config` remove the
+/// `~/.cuttle/agent` state. Never touches `~/.cuttle/models` or any cluster
+/// file. Exits non-zero when the agent service exists but fails to stop, so
+/// `node purge` reports the failure instead of pretending success.
+fn render_purge_script(keep_config: bool) -> String {
+    let config_step = if keep_config {
+        "echo \"[purge] keeping $STATE (enrollment state preserved)\""
+    } else {
+        "if [ -d \"$STATE\" ]; then rm -rf \"$STATE\"; echo \"[purge] removed $STATE\"; fi"
+    };
+    format!(
+        r#"#!/bin/sh
+set -eu
+# cuttle node --purge remote script (#104). Stops the cuttle-agent service,
+# removes the installed binary and (unless --keep-config) ~/.cuttle/agent.
+# Never touches model caches or cluster files.
+STATE="$HOME/.cuttle/agent"
+BIN="$HOME/.local/bin/cuttle"
+fail=0
+
+stop_darwin() {{
+    PLIST="$HOME/Library/LaunchAgents/com.cuttle.agent.plist"
+    [ -f "$PLIST" ] || {{ echo "[purge] no cuttle-agent service installed"; return 0; }}
+    UID_NUM=$(id -u)
+    if ! launchctl bootout "gui/$UID_NUM" "$PLIST" 2>/dev/null; then
+        # bootout fails when the job is not currently loaded; only a failure
+        # with the job still loaded is a real stop failure.
+        if launchctl print "gui/$UID_NUM/com.cuttle.agent" >/dev/null 2>&1; then
+            echo "[purge] error: could not stop com.cuttle.agent" >&2
+            fail=1
+        fi
+    fi
+    rm -f "$PLIST"
+    echo "[purge] cuttle-agent service removed"
+}}
+
+stop_linux() {{
+    UNIT="$HOME/.config/systemd/user/cuttle-agent.service"
+    [ -f "$UNIT" ] || {{ echo "[purge] no cuttle-agent service installed"; return 0; }}
+    if ! systemctl --user disable --now cuttle-agent.service; then
+        echo "[purge] error: could not stop cuttle-agent.service" >&2
+        fail=1
+    fi
+    rm -f "$UNIT"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    echo "[purge] cuttle-agent service removed"
+}}
+
+echo "[purge] stopping agent service"
+OS=$(uname -s)
+case "$OS" in
+    Darwin) stop_darwin ;;
+    Linux) stop_linux ;;
+    *) echo "[purge] unsupported platform $OS; skipping service stop" >&2; fail=1 ;;
+esac
+
+if [ -x "$BIN" ]; then
+    rm -f "$BIN"
+    echo "[purge] removed $BIN"
+else
+    echo "[purge] no binary at $BIN"
+fi
+
+{config_step}
+
+[ "$fail" -eq 0 ] || exit 1
+echo "[purge] done"
+"#
+    )
+}
+
+/// #104: SSH remote exec (BatchMode, non-interactive). `stdin` is piped to
+/// the remote shell when given. Returns stderr on failure so callers can
+/// surface the remote cause.
+fn ssh_run(host: &str, remote_command: &str, stdin: Option<&str>) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            host,
+            remote_command,
+        ])
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh spawn failed: {e}"))?;
+    if let Some(text) = stdin {
+        child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "ssh stdin unavailable".to_string())?
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("ssh stdin write failed: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("ssh wait failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
+        return Err(format!("ssh exit {code}: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// `cuttle node install <host>`: issue a pairing code, then run the
+/// coordinator's /bootstrap.sh one-liner on the target over SSH.
+fn cmd_node_install(host: &str, coordinator: Option<&str>, ttl: i64, json_out: bool) -> i32 {
+    let coordinator_url = match coordinator {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => {
+            let Some(c) = resolve_cluster_path() else {
+                eprintln!("error: no cluster.yaml here and none recorded — pass --coordinator <url>.");
+                return 1;
+            };
+            let (_, controller_port, _) = cluster_ports(Some(&c));
+            format!("{}:{controller_port}", advertise_base())
+        }
+    };
+
+    let cred = match issue_join_code(ttl) {
+        Ok(cred) => cred,
+        Err(e) => {
+            eprintln!("error: failed to issue pairing code: {e}");
+            return 1;
+        }
+    };
+
+    if json_out {
+        let out = json!({
+            "host": host,
+            "code": cred.code,
+            "coordinator_url": coordinator_url,
+            "expires_in": cred.ttl_seconds,
+        });
+        match serde_json::to_string_pretty(&out) {
+            Ok(s) => {
+                println!("{s}");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        }
+    } else {
+        let mins = (cred.ttl_seconds.max(1) + 59) / 60;
+        println!("pairing code: {} (valid ~{mins} minute{})", cred.code, if mins == 1 { "" } else { "s" });
+        println!("coordinator: {coordinator_url}");
+        println!("installing on {host} via ssh (BatchMode, non-interactive)...");
+        let oneliner = render_install_oneliner(&coordinator_url, &cred.code);
+        if let Err(e) = ssh_run(host, &oneliner, None) {
+            eprintln!("error: remote bootstrap failed on {host}: {e}");
+            eprintln!("the pairing code {0} stays valid — retry with `cuttle node install {host} --coordinator {1}`", cred.code, coordinator_url);
+            return 1;
+        }
+        println!("worker bootstrap finished on {host} (check `cuttle node ls` for enrollment).");
+        0
+    }
+}
+
+/// `cuttle node purge <host>`: uninstall the remote agent over SSH, then
+/// un-enroll the host from cluster.yaml locally. The remote script never
+/// touches ~/.cuttle/models; the local un-enrollment reuses `remove_node`
+/// (which refuses while model placements still reference the host).
+fn cmd_node_purge(host: &str, keep_config: bool, cluster: Option<PathBuf>) -> i32 {
+    println!("purging cuttle worker on {host} via ssh (BatchMode, non-interactive)...");
+    let script = render_purge_script(keep_config);
+    if let Err(e) = ssh_run(host, "sh -s", Some(&script)) {
+        eprintln!("error: remote purge failed on {host}: {e}");
+        return 1;
+    }
+    println!("remote agent removed from {host}.");
+
+    let Some(c) = cluster else {
+        println!("no cluster.yaml here and none recorded — skipping local un-enrollment.");
+        return 0;
+    };
+    match find_node_for_host(&c, host) {
+        Some(name) => match remove_node(&c, &name) {
+            Ok(()) => {
+                println!("un-enrolled {name} from cluster.yaml (agent token is void)");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        None => {
+            println!("{host} is not an enrolled node in cluster.yaml — nothing to un-enroll.");
+            0
+        }
+    }
+}
+
+/// #104: map an ssh target (`user@host`, ssh alias, or bare hostname) to the
+/// cluster node name it refers to. Exact name match wins; otherwise the host
+/// part of a `user@host` target is matched against node names.
+fn find_node_for_host(cluster_path: &Path, host: &str) -> Option<String> {
+    let raw = fs::read_to_string(cluster_path).ok()?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).ok()?;
+    let names: Vec<String> = value
+        .as_mapping()?
+        .get(serde_yaml_ng::Value::from("hosts"))
+        .and_then(|h| h.as_mapping())
+        .map(|table| {
+            table
+                .keys()
+                .filter_map(|k| k.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(name) = names.iter().find(|n| n.as_str() == host) {
+        return Some(name.clone());
+    }
+    let host_part = host.rsplit('@').next().unwrap_or(host);
+    names.into_iter().find(|n| n == host_part)
 }
 
 #[cfg(test)]
@@ -626,5 +881,80 @@ fn join_post_payload_no_bootstrap_emits_skip_line() {
     assert_eq!(lines.len(), 1);
     assert!(lines[0].starts_with("bin bootstrap skipped:"));
     assert!(lines[0].contains("CUTTLE_NO_BOOTSTRAP=1"));
+}
+
+#[test]
+fn install_oneliner_pins_coordinator_code_and_trailing_dash() {
+    let line = render_install_oneliner("http://10.0.0.30:8099", "abcd-1234");
+    assert_eq!(
+        line,
+        "curl -fsSL http://10.0.0.30:8099/bootstrap.sh | sh -s -- abcd-1234 --"
+    );
+}
+
+#[test]
+fn install_oneliner_trims_nothing_but_embeds_url_verbatim() {
+    // Trailing-slash trimming is the caller's job (cmd_node_install);
+    // the generator must not mangle the URL it is given.
+    let line = render_install_oneliner("https://cuttle.example.com/", "CODE");
+    assert!(line.contains("https://cuttle.example.com//bootstrap.sh"), "{line}");
+    assert!(line.ends_with("sh -s -- CODE --"), "{line}");
+}
+
+#[test]
+fn purge_script_stops_service_removes_binary_and_state_by_default() {
+    let script = render_purge_script(false);
+    assert!(script.starts_with("#!/bin/sh"), "{script}");
+    assert!(script.contains("set -eu"), "{script}");
+    // macOS launchd mirror of install_agent_service_with_ctl
+    assert!(script.contains("com.cuttle.agent"), "{script}");
+    assert!(script.contains("launchctl bootout"), "{script}");
+    assert!(
+        script.contains("$HOME/Library/LaunchAgents/com.cuttle.agent.plist"),
+        "{script}"
+    );
+    // Linux systemd mirror
+    assert!(script.contains("cuttle-agent.service"), "{script}");
+    assert!(script.contains("systemctl --user disable --now"), "{script}");
+    // binary + agent state removal
+    assert!(script.contains("$HOME/.local/bin/cuttle"), "{script}");
+    assert!(script.contains("rm -rf \"$STATE\""), "{script}");
+    assert!(script.contains("STATE=\"$HOME/.cuttle/agent\""), "{script}");
+    // never touches models or cluster files
+    assert!(!script.contains(".cuttle/models"), "{script}");
+    assert!(!script.contains("cluster.yaml"), "{script}");
+    // a failed service stop must fail the script
+    assert!(script.contains("fail=1"), "{script}");
+    assert!(script.contains("exit 1"), "{script}");
+}
+
+#[test]
+fn purge_script_keep_config_preserves_agent_state() {
+    let script = render_purge_script(true);
+    assert!(script.contains("keeping $STATE"), "{script}");
+    assert!(!script.contains("rm -rf \"$STATE\""), "{script}");
+    // binary removal still happens even with --keep-config
+    assert!(script.contains("rm -f \"$BIN\""), "{script}");
+}
+
+#[test]
+fn purge_script_is_valid_shell_syntax() {
+    // Same posture as the /bootstrap.sh test in rs_controller.rs: the
+    // rendered script must parse before it is ever piped to a remote sh.
+    for keep_config in [false, true] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("purge.sh");
+        std::fs::write(&path, render_purge_script(keep_config)).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sh -n failed (keep_config={keep_config}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 }

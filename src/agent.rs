@@ -320,6 +320,9 @@ pub async fn default_fingerprint_excluding(exclude_ports: &[u16]) -> Value {
         "os": detect_os(),
         "chip": detect_chip(),
         "memory_gb": agent_memory_gb(),
+        // #104: doctor version-drift rows read this; workers older than this
+        // field report no version and doctor degrades to "unverifiable".
+        "version": upgrade::VERSION,
         "backends": Value::Object(backends_map),
         "models": Value::Object(models_map),
     })
