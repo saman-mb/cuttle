@@ -714,3 +714,384 @@ routing:
         assert_eq!(state.focus, AuthorFocus::Tiers);
     }
 }
+
+#[cfg(test)]
+mod author_routing_tests {
+    //! Issue #112: author-screen routing pools, decisioning, and tier
+    //! priority order (fallback chains). All mutations go through the pure
+    //! cluster_edit functions; the TUI layer only dispatches keys and renders.
+    use crate::cluster_edit::{
+        add_pool_model_from_value, add_tier_model_from_value, create_pool_from_value,
+        delete_pool_from_value, move_tier_model_from_value, remove_pool_model_from_value,
+        remove_tier_model_from_value, set_decisioning_from_value,
+    };
+    use crate::tui::author::{
+        AuthorFocus, AuthorStage, AuthorState, DiffLineKind, TextInputKind,
+    };
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_yaml_ng::Value as YamlValue;
+
+    fn routing_cluster_yaml() -> YamlValue {
+        serde_yaml_ng::from_str(
+            r#"
+version: 2
+hosts:
+  studio:
+    os: macOS
+    memory_gb: 256.0
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+models:
+  qwen:
+    memory_gb: 8.0
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: qwen3:32b
+  llama:
+    memory_gb: 6.0
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: llama3:8b
+  embedder:
+    memory_gb: 1.0
+    embedding: true
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: nomic-embed
+routing:
+  tiers:
+    fast:
+      - qwen
+      - llama
+"#,
+        )
+        .unwrap()
+    }
+
+    fn pool_models(raw: &YamlValue, pool: &str) -> Vec<String> {
+        raw.get("routing")
+            .and_then(|r| r.get("pools"))
+            .and_then(|p| p.get(pool))
+            .and_then(|v| v.get("models"))
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // ---- cluster_edit pure-function coverage: pools ----
+
+    #[test]
+    fn create_and_delete_pool_roundtrip() {
+        let mut raw = routing_cluster_yaml();
+        create_pool_from_value(&mut raw, "local").unwrap();
+        assert!(raw
+            .get("routing")
+            .and_then(|r| r.get("pools"))
+            .and_then(|p| p.as_mapping())
+            .unwrap()
+            .contains_key(YamlValue::from("local")));
+        // Duplicate name is an error.
+        let err = create_pool_from_value(&mut raw, "local").unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        // Whitespace in a pool name is rejected (renders as pool/<name>).
+        let err = create_pool_from_value(&mut raw, "my pool").unwrap_err();
+        assert!(err.to_string().contains("whitespace"));
+        delete_pool_from_value(&mut raw, "local").unwrap();
+        assert!(!raw
+            .get("routing")
+            .and_then(|r| r.get("pools"))
+            .and_then(|p| p.as_mapping())
+            .unwrap()
+            .contains_key(YamlValue::from("local")));
+        // Deleting an unknown pool errors.
+        let err = delete_pool_from_value(&mut raw, "local").unwrap_err();
+        assert!(err.to_string().contains("unknown routing pool"));
+    }
+
+    #[test]
+    fn pool_membership_add_and_remove() {
+        let mut raw = routing_cluster_yaml();
+        create_pool_from_value(&mut raw, "local").unwrap();
+        add_pool_model_from_value(&mut raw, "local", "qwen").unwrap();
+        assert_eq!(pool_models(&raw, "local"), vec!["qwen".to_string()]);
+        // Duplicate membership is an error.
+        let err = add_pool_model_from_value(&mut raw, "local", "qwen").unwrap_err();
+        assert!(err.to_string().contains("already in"));
+        // Unknown model and unknown pool are errors.
+        assert!(add_pool_model_from_value(&mut raw, "local", "nope")
+            .unwrap_err()
+            .to_string()
+            .contains("not configured"));
+        assert!(add_pool_model_from_value(&mut raw, "ghost-pool", "qwen")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown routing pool"));
+        // Removing a non-member errors.
+        assert!(remove_pool_model_from_value(&mut raw, "local", "llama")
+            .unwrap_err()
+            .to_string()
+            .contains("not in routing pool"));
+        // Emptying a pool is refused — the schema requires non-empty pools.
+        let err = remove_pool_model_from_value(&mut raw, "local", "qwen").unwrap_err();
+        assert!(err.to_string().contains("would be empty"));
+        assert_eq!(pool_models(&raw, "local"), vec!["qwen".to_string()]);
+    }
+
+    // ---- cluster_edit pure-function coverage: decisioning ----
+
+    #[test]
+    fn decisioning_set_validate_and_clear() {
+        let mut raw = routing_cluster_yaml();
+        assert!(raw
+            .as_mapping()
+            .unwrap()
+            .get("decisioning")
+            .is_none());
+        set_decisioning_from_value(
+            &mut raw,
+            Some("qwen"),
+            Some("http://127.0.0.1:8000/v1"),
+        )
+        .unwrap();
+        let dec = raw.get("decisioning").and_then(|d| d.as_mapping()).unwrap();
+        assert_eq!(
+            dec.get(YamlValue::from("model")).and_then(|v| v.as_str()),
+            Some("qwen")
+        );
+        // Invalid base_url schemes / hosts are rejected.
+        for bad in ["ftp://x", "not-a-url", "http://", "http://a b"] {
+            assert!(
+                set_decisioning_from_value(&mut raw, Some("qwen"), Some(bad)).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        // Undeclared model is rejected; embedding models cannot decide routes.
+        assert!(set_decisioning_from_value(&mut raw, Some("nope"), Some("http://x:1/v1"))
+            .is_err());
+        assert!(
+            set_decisioning_from_value(&mut raw, Some("embedder"), Some("http://x:1/v1"))
+                .is_err()
+        );
+        // A set requires a base_url.
+        assert!(set_decisioning_from_value(&mut raw, Some("qwen"), None).is_err());
+        // Clearing removes the whole block (back to heuristic-only routing).
+        set_decisioning_from_value(&mut raw, None, None).unwrap();
+        assert!(raw.as_mapping().unwrap().get("decisioning").is_none());
+    }
+
+    // ---- cluster_edit pure-function coverage: tier order ----
+
+    #[test]
+    fn tier_membership_and_priority_order() {
+        let mut raw = routing_cluster_yaml();
+        add_tier_model_from_value(&mut raw, "fast", "qwen").unwrap_err();
+        // (qwen is already in fast — duplicate is an error.)
+        // Unknown tier slot is refused; the author screen does not invent tiers.
+        assert!(add_tier_model_from_value(&mut raw, "extreme", "llama").is_err());
+        // Undeclared model is refused.
+        assert!(add_tier_model_from_value(&mut raw, "fast", "nope").is_err());
+
+        let tier = |raw: &YamlValue| -> Vec<String> {
+            raw.get("routing")
+                .and_then(|r| r.get("tiers"))
+                .and_then(|t| t.get("fast"))
+                .and_then(|v| v.as_sequence())
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        };
+        assert_eq!(tier(&raw), vec!["qwen".to_string(), "llama".to_string()]);
+        // Move llama up: order flips.
+        move_tier_model_from_value(&mut raw, "fast", "llama", true).unwrap();
+        assert_eq!(tier(&raw), vec!["llama".to_string(), "qwen".to_string()]);
+        // Moving past either end is an error, not a silent no-op.
+        assert!(move_tier_model_from_value(&mut raw, "fast", "llama", true).is_err());
+        assert!(move_tier_model_from_value(&mut raw, "fast", "qwen", false).is_err());
+        // Unknown model / tier errors.
+        assert!(move_tier_model_from_value(&mut raw, "fast", "nope", true).is_err());
+        assert!(move_tier_model_from_value(&mut raw, "nope", "qwen", true).is_err());
+        // Removal.
+        remove_tier_model_from_value(&mut raw, "fast", "llama").unwrap();
+        assert_eq!(tier(&raw), vec!["qwen".to_string()]);
+        assert!(remove_tier_model_from_value(&mut raw, "fast", "llama").is_err());
+    }
+
+    // ---- TUI author-screen dispatch ----
+
+    fn author_state(name: &str, selected: Option<&str>, focus: AuthorFocus) -> AuthorState {
+        let dir = std::env::temp_dir().join(format!("cuttle-author-112-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("cluster-{name}.yaml"));
+        std::fs::write(&path, serde_yaml_ng::to_string(&routing_cluster_yaml()).unwrap()).unwrap();
+        AuthorState::open(
+            Some(path),
+            &crate::tui::state::summarize(&serde_json::json!({}), &serde_json::json!({})),
+            selected,
+            focus,
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_text(state: &mut AuthorState, text: &str) {
+        for c in text.chars() {
+            state.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn author_pools_pane_creates_pool_via_text_prompt() {
+        let mut state = author_state("pool-create", Some("qwen"), AuthorFocus::Pools);
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            state.text_input,
+            Some((TextInputKind::PoolName, String::new()))
+        );
+        type_text(&mut state, "local");
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.text_input.is_none());
+        assert_eq!(
+            pool_models(&state.draft_value, "local"),
+            Vec::<String>::new()
+        );
+        assert!(state.has_pending_changes());
+        // Esc cancels the prompt without touching the draft.
+        state.handle_key(key(KeyCode::Char('n')));
+        type_text(&mut state, "junk");
+        state.handle_key(key(KeyCode::Esc));
+        let pools = state
+            .draft_value
+            .get("routing")
+            .and_then(|r| r.get("pools"))
+            .and_then(|p| p.as_mapping());
+        assert!(pools.is_none_or(|m| !m.contains_key(YamlValue::from("junk"))));
+    }
+
+    #[test]
+    fn author_pools_pane_adds_and_deletes_membership() {
+        let mut state = author_state("pool-members", Some("qwen"), AuthorFocus::Pools);
+        state.handle_key(key(KeyCode::Char('n')));
+        type_text(&mut state, "local");
+        state.handle_key(key(KeyCode::Enter));
+        // Enter on the pool row toggles the active model (qwen) into it.
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            pool_models(&state.draft_value, "local"),
+            vec!["qwen".to_string()]
+        );
+        // [R] removes the selected member row.
+        state.handle_key(key(KeyCode::Char('R')));
+        // Removing the last member is refused (schema requires non-empty).
+        assert_eq!(
+            pool_models(&state.draft_value, "local"),
+            vec!["qwen".to_string()]
+        );
+        // [D] deletes the whole pool.
+        state.handle_key(key(KeyCode::Char('D')));
+        let pools = state
+            .draft_value
+            .get("routing")
+            .and_then(|r| r.get("pools"))
+            .and_then(|p| p.as_mapping());
+        assert!(pools.is_none_or(|m| !m.contains_key(YamlValue::from("local"))));
+        assert!(state.has_pending_changes());
+    }
+
+    #[test]
+    fn author_decisioning_pane_sets_model_and_validates_base_url() {
+        let mut state = author_state("decisioning", Some("qwen"), AuthorFocus::Decisioning);
+        // Enter on row 0 sets the decisioning model, base_url from its gateway.
+        state.handle_key(key(KeyCode::Enter));
+        let (model, base_url) = state.decisioning();
+        assert_eq!(model.as_deref(), Some("qwen"));
+        assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
+        // Row 1 + Enter opens the base_url prompt; an invalid URL is refused.
+        state.handle_key(key(KeyCode::Down));
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            state.text_input,
+            Some((TextInputKind::DecisioningBaseUrl, "http://127.0.0.1:8000/v1".to_string()))
+        );
+        type_text(&mut state, "!");
+        state.handle_key(key(KeyCode::Enter));
+        let (_, base_url) = state.decisioning();
+        assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
+        // [C] clears decisioning entirely (the draft started without it, so
+        // clearing after the set round-trip leaves no pending change).
+        state.handle_key(key(KeyCode::Char('C')));
+        assert_eq!(state.decisioning(), (None, None));
+        assert!(!state.has_pending_changes());
+    }
+
+    #[test]
+    fn author_tiers_pane_reorders_and_removes_members() {
+        let mut state = author_state("tier-order", Some("qwen"), AuthorFocus::Tiers);
+        let order = |state: &AuthorState| {
+            state
+                .draft_value
+                .get("routing")
+                .and_then(|r| r.get("tiers"))
+                .and_then(|t| t.get("fast"))
+                .and_then(|v| v.as_sequence())
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(order(&state), vec!["qwen".to_string(), "llama".to_string()]);
+        // [m] picks the second member row (llama); [K] moves it up.
+        state.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(state.tier_member_selected, 1);
+        state.handle_key(key(KeyCode::Char('K')));
+        assert_eq!(order(&state), vec!["llama".to_string(), "qwen".to_string()]);
+        assert!(state.has_pending_changes());
+        // [R] removes the selected member row — after the move-up the
+        // selection sits on index 1 (qwen).
+        state.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(order(&state), vec!["llama".to_string()]);
+        // Diff preview picks every change up, per the existing pipeline.
+        state.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(state.stage, AuthorStage::DiffPreview);
+        let diff = state.compute_diff();
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text.contains("qwen")),
+            "diff must show the tier reorder/removal: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn author_new_panes_back_out_on_esc_and_tab_cycles() {
+        let mut state = author_state("pane-nav", Some("qwen"), AuthorFocus::Tiers);
+        // Esc from the inspection panes backs out to Tiers, never closes.
+        state.focus = AuthorFocus::Pools;
+        assert!(state.handle_key(key(KeyCode::Esc)).is_none());
+        assert_eq!(state.focus, AuthorFocus::Tiers);
+        state.focus = AuthorFocus::Decisioning;
+        assert!(state.handle_key(key(KeyCode::Esc)).is_none());
+        assert_eq!(state.focus, AuthorFocus::Tiers);
+        // Tab reaches both new panes and cycles back to Discovered.
+        state.focus = AuthorFocus::Policy;
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Ghosts);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Pools);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Decisioning);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Discovered);
+    }
+}

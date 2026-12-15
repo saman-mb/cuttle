@@ -750,6 +750,289 @@ pub fn set_tier(path: &Path, tier: &str, model: &str, present: bool) -> Result<C
     )
 }
 
+/// The three tier slots the author screen edits. The schema allows any tier
+/// name, but the TUI deliberately does not invent tier creation (#112).
+pub const TIER_SLOTS: [&str; 3] = ["fast", "mid", "heavy"];
+
+/// Pool name rules (#112): non-empty, no whitespace — it becomes a LiteLLM
+/// deployment id (`pool/<name>`), so spaces would break rendering.
+fn validate_pool_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(anyhow!("pool name must not be empty"));
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err(anyhow!(
+            "pool name '{name}' must not contain whitespace — it renders as pool/{name}"
+        ));
+    }
+    Ok(())
+}
+
+/// The model must be declared under `models` to appear in routing (#112).
+fn require_declared_model(raw: &Value, model: &str) -> Result<()> {
+    if !model_exists(raw, model) {
+        return Err(anyhow!(
+            "model {model} is not configured — add it first with `cuttle model add`"
+        ));
+    }
+    Ok(())
+}
+
+/// Create `routing.pools.<name>` with an empty membership list. Pool scalars
+/// (`local_only`, `thinking_budget`, `reasoning_effort`) are owned by policy
+/// ticket #114 and deliberately not set here. Until the first model is added
+/// the draft carries a schema warning (pools must not be empty). Pure: no disk.
+pub fn create_pool_from_value(raw: &mut Value, name: &str) -> Result<()> {
+    validate_pool_name(name)?;
+    let root = root_mapping(raw)?;
+    let pools = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .and_then(|r| {
+            let entry = r
+                .entry(Value::from("pools"))
+                .or_insert_with(|| Value::Mapping(Mapping::new()));
+            entry.as_mapping_mut()
+        })
+        .ok_or_else(|| anyhow!("'routing.pools' must be a mapping"))?;
+    if pools.contains_key(Value::from(name)) {
+        return Err(anyhow!("routing pool '{name}' already exists"));
+    }
+    let mut pool = Mapping::new();
+    pool.insert(
+        Value::from("models"),
+        Value::Sequence(Vec::new()),
+    );
+    pools.insert(Value::from(name), Value::Mapping(pool));
+    Ok(())
+}
+
+/// Delete `routing.pools.<name>` entirely. Pure: no disk.
+pub fn delete_pool_from_value(raw: &mut Value, name: &str) -> Result<()> {
+    let root = root_mapping(raw)?;
+    let pools = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .and_then(|r| r.get_mut(Value::from("pools")))
+        .and_then(|p| p.as_mapping_mut())
+        .ok_or_else(|| anyhow!("no routing pools are configured"))?;
+    pools
+        .remove(Value::from(name))
+        .map(|_| ())
+        .ok_or_else(|| anyhow!("unknown routing pool '{name}'"))
+}
+
+/// Append `model` to `routing.pools.<name>.models`. Duplicate membership is
+/// an error — the diff preview should show one change at a time. Pure: no disk.
+pub fn add_pool_model_from_value(raw: &mut Value, pool: &str, model: &str) -> Result<()> {
+    require_declared_model(raw, model)?;
+    let root = root_mapping(raw)?;
+    let pools = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .and_then(|r| r.get_mut(Value::from("pools")))
+        .and_then(|p| p.as_mapping_mut())
+        .ok_or_else(|| anyhow!("no routing pools are configured"))?;
+    let pool_map = pools
+        .get_mut(Value::from(pool))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown routing pool '{pool}'"))?;
+    let models = pool_map
+        .get_mut(Value::from("models"))
+        .and_then(|v| v.as_sequence_mut())
+        .ok_or_else(|| anyhow!("routing pool '{pool}'.models must be a list"))?;
+    if models.iter().any(|v| v.as_str() == Some(model)) {
+        return Err(anyhow!(
+            "model {model} is already in routing pool '{pool}'"
+        ));
+    }
+    models.push(Value::from(model));
+    Ok(())
+}
+
+/// Remove `model` from `routing.pools.<name>.models`. The schema requires
+/// non-empty pools, so removals that would empty the pool are rejected —
+/// delete the pool instead. Pure: no disk.
+pub fn remove_pool_model_from_value(raw: &mut Value, pool: &str, model: &str) -> Result<()> {
+    let root = root_mapping(raw)?;
+    let pools = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .and_then(|r| r.get_mut(Value::from("pools")))
+        .and_then(|p| p.as_mapping_mut())
+        .ok_or_else(|| anyhow!("no routing pools are configured"))?;
+    let pool_map = pools
+        .get_mut(Value::from(pool))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown routing pool '{pool}'"))?;
+    let models = pool_map
+        .get_mut(Value::from("models"))
+        .and_then(|v| v.as_sequence_mut())
+        .ok_or_else(|| anyhow!("routing pool '{pool}'.models must be a list"))?;
+    // Check before mutating: a refused edit must leave the tree untouched.
+    let hits = models.iter().filter(|v| v.as_str() == Some(model)).count();
+    if hits == 0 {
+        return Err(anyhow!("model {model} is not in routing pool '{pool}'"));
+    }
+    if models.len() == hits {
+        return Err(anyhow!(
+            "routing pool '{pool}' would be empty — pools must keep at least \
+             one model; delete the pool instead"
+        ));
+    }
+    models.retain(|v| v.as_str() != Some(model));
+    Ok(())
+}
+
+/// Validate `decisioning.base_url`: must be an http(s) URL with a host
+/// (#112). The schema only checks non-emptiness; this is the TUI's stricter
+/// gate before the edit enters the draft.
+fn validate_decisioning_base_url(url: &str) -> Result<()> {
+    // The router appends /chat/completions to base_url, so a path (e.g. /v1)
+    // is legitimate. Validate the authority (host[:port]) strictly and reject
+    // whitespace, userinfo, and control characters anywhere in the URL.
+    let valid = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .is_some_and(|rest| {
+            if rest
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '-' | '_' | ':' | '[' | ']' | '?' | '=' | '&' | '%' | '#')))
+            {
+                return false;
+            }
+            if rest.contains('@') {
+                return false;
+            }
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority);
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+                && authority
+                    .rsplit_once(':')
+                    .is_none_or(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        });
+    if !valid {
+        return Err(anyhow!(
+            "decisioning base_url '{url}' must be an http(s) URL, \
+             e.g. http://127.0.0.1:8000/v1"
+        ));
+    }
+    Ok(())
+}
+
+/// Set or clear the top-level `decisioning` mapping (#112). `model: None`
+/// clears the whole block back to heuristic-only routing (the schema requires
+/// a non-empty model + base_url whenever the key exists). A set requires both
+/// a declared model name and an http(s) base_url. Pure: no disk.
+pub fn set_decisioning_from_value(
+    raw: &mut Value,
+    model: Option<&str>,
+    base_url: Option<&str>,
+) -> Result<()> {
+    let Some(model) = model.filter(|m| !m.trim().is_empty()) else {
+        root_mapping(raw)?.remove(Value::from("decisioning"));
+        return Ok(());
+    };
+    require_declared_model(raw, model)?;
+    if is_embedding(raw, model) {
+        return Err(anyhow!(
+            "{model} is an embedding model and cannot decide routes"
+        ));
+    }
+    let base_url = base_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| anyhow!("decisioning needs a base_url (http(s) URL)"))?;
+    validate_decisioning_base_url(base_url)?;
+    let root = root_mapping(raw)?;
+    let mut dec = Mapping::new();
+    dec.insert(Value::from("model"), Value::from(model));
+    dec.insert(Value::from("base_url"), Value::from(base_url));
+    root.insert(Value::from("decisioning"), Value::Mapping(dec));
+    Ok(())
+}
+
+fn require_known_tier(tier: &str) -> Result<()> {
+    if TIER_SLOTS.contains(&tier) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "unknown tier '{tier}' — the author screen edits {} only",
+            TIER_SLOTS.join(", ")
+        ))
+    }
+}
+
+fn tier_seq_mut<'a>(raw: &'a mut Value, tier: &str) -> Result<&'a mut Vec<Value>> {
+    require_known_tier(tier)?;
+    let root = root_mapping(raw)?;
+    let tiers = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .and_then(|r| r.get_mut(Value::from("tiers")))
+        .and_then(|t| t.as_mapping_mut())
+        .ok_or_else(|| anyhow!("routing.tiers is not configured"))?;
+    let seq = tiers
+        .get_mut(Value::from(tier))
+        .and_then(|v| v.as_sequence_mut())
+        .ok_or_else(|| anyhow!("unknown routing tier '{tier}'"))?;
+    Ok(seq)
+}
+
+/// Append `model` to `routing.tiers.<tier>`. Duplicate membership is an
+/// error; the model must be declared. Tier names are the fixed author-screen
+/// slots — creation of arbitrary tiers is deliberately out of scope (#112).
+pub fn add_tier_model_from_value(raw: &mut Value, tier: &str, model: &str) -> Result<()> {
+    require_declared_model(raw, model)?;
+    let seq = tier_seq_mut(raw, tier)?;
+    if seq.iter().any(|v| v.as_str() == Some(model)) {
+        return Err(anyhow!("model {model} is already in tier {tier}"));
+    }
+    seq.push(Value::from(model));
+    Ok(())
+}
+
+/// Remove `model` from `routing.tiers.<tier>`. Unknown tier/model is an error.
+/// Pure: no disk.
+pub fn remove_tier_model_from_value(raw: &mut Value, tier: &str, model: &str) -> Result<()> {
+    let seq = tier_seq_mut(raw, tier)?;
+    // Check before mutating: a refused edit must leave the tree untouched.
+    if !seq.iter().any(|v| v.as_str() == Some(model)) {
+        return Err(anyhow!("model {model} is not in tier {tier}"));
+    }
+    seq.retain(|v| v.as_str() != Some(model));
+    Ok(())
+}
+
+/// Swap `model`'s position in `routing.tiers.<tier>` toward the head
+/// (`up = true`) or tail. Position is priority/fallback order (#112). Moving
+/// past either end is an error, not a silent no-op.
+pub fn move_tier_model_from_value(
+    raw: &mut Value,
+    tier: &str,
+    model: &str,
+    up: bool,
+) -> Result<()> {
+    let seq = tier_seq_mut(raw, tier)?;
+    let idx = seq
+        .iter()
+        .position(|v| v.as_str() == Some(model))
+        .ok_or_else(|| anyhow!("model {model} is not in tier {tier}"))?;
+    let target = if up {
+        idx.checked_sub(1)
+            .ok_or_else(|| anyhow!("{model} is already top of tier {tier}"))?
+    } else {
+        (idx < seq.len() - 1)
+            .then_some(idx + 1)
+            .ok_or_else(|| anyhow!("{model} is already last in tier {tier}"))?
+    };
+    seq.swap(idx, target);
+    Ok(())
+}
+
 /// Validate a candidate `cluster.yaml` YAML tree without touching disk.
 pub fn validate_yaml_value(path: &Path, raw: &Value) -> Result<()> {
     let site = Site::from_value(path.to_path_buf(), raw.clone())?;

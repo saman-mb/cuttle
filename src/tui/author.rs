@@ -15,8 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cluster_edit::{
-    apply_yaml_value, ghost_model_names, prune_placement_from_value, remove_model_from_value,
-    validate_yaml_value,
+    add_pool_model_from_value, add_tier_model_from_value, apply_yaml_value, create_pool_from_value,
+    delete_pool_from_value, ghost_model_names, move_tier_model_from_value,
+    prune_placement_from_value, remove_model_from_value, remove_pool_model_from_value,
+    remove_tier_model_from_value, set_decisioning_from_value, validate_yaml_value,
 };
 use crate::controller::adapters::{adapter_for, BackendModel};
 use crate::probe::DEFAULT_BACKENDS;
@@ -45,6 +47,18 @@ pub enum AuthorFocus {
     Policy,
     /// Declared-but-undiscovered ("ghost") model audit (#111).
     Ghosts,
+    /// Routing pools — create/delete a pool, edit membership (#112).
+    Pools,
+    /// The `decisioning` classifier model + base_url (#112).
+    Decisioning,
+}
+
+/// Which text field the inline prompt is collecting (#112): a new routing
+/// pool name, or a decisioning base_url.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInputKind {
+    PoolName,
+    DecisioningBaseUrl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +145,16 @@ pub struct AuthorState {
     pub placement_selected: usize,
     /// Selected row in the ghost-model audit pane (#111).
     pub ghost_selected: usize,
+    /// Selected model row inside the focused tier's member list (#112).
+    pub tier_member_selected: usize,
+    /// Selected routing pool row (#112).
+    pub pool_selected: usize,
+    /// Selected row inside the focused pool's membership list (#112).
+    pub pool_member_selected: usize,
+    /// Selected decisioning row: 0 = model, 1 = base_url (#112).
+    pub decisioning_selected: usize,
+    /// Inline text prompt buffer; `None` when not collecting text (#112).
+    pub text_input: Option<(TextInputKind, String)>,
     pub focus: AuthorFocus,
     pub stage: AuthorStage,
     pub diff_scroll: usize,
@@ -182,6 +206,11 @@ impl AuthorState {
             policy_selected: 0,
             placement_selected: 0,
             ghost_selected: 0,
+            tier_member_selected: 0,
+            pool_selected: 0,
+            pool_member_selected: 0,
+            decisioning_selected: 0,
+            text_input: None,
             focus: initial_focus,
             stage: AuthorStage::Workspace,
             diff_scroll: 0,
@@ -326,6 +355,18 @@ impl AuthorState {
         let ghost_len = self.ghost_models().len();
         if ghost_len > 0 {
             self.ghost_selected = self.ghost_selected.min(ghost_len - 1);
+        }
+        let members = self.tier_members().len();
+        if members > 0 {
+            self.tier_member_selected = self.tier_member_selected.min(members - 1);
+        }
+        let pools = self.pool_rows().len();
+        if pools > 0 {
+            self.pool_selected = self.pool_selected.min(pools - 1);
+        }
+        let pool_members = self.pool_members().len();
+        if pool_members > 0 {
+            self.pool_member_selected = self.pool_member_selected.min(pool_members - 1);
         }
     }
 
@@ -620,6 +661,371 @@ impl AuthorState {
         self.refresh_derived();
     }
 
+    /// YAML key of the tier slot currently selected in the tier pane —
+    /// `fast`/`mid`/`heavy` or the legacy `trivial`/`normal` spelling (#112).
+    pub fn selected_tier_key(&self) -> Option<String> {
+        self.tier_options
+            .get(self.tier_selected)
+            .map(|t| t.yaml_key.clone())
+    }
+
+    /// Model names in the selected tier, in priority (= fallback) order (#112).
+    pub fn tier_members(&self) -> Vec<String> {
+        let Some(tier_key) = self.selected_tier_key() else {
+            return Vec::new();
+        };
+        self.draft_value
+            .get("routing")
+            .and_then(|r| r.get("tiers"))
+            .and_then(|t| t.get(YamlValue::from(tier_key.as_str())))
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// (name, model count, local_only) per declared routing pool, sorted (#112).
+    pub fn pool_rows(&self) -> Vec<(String, usize, bool)> {
+        let Some(pools) = self
+            .draft_value
+            .get("routing")
+            .and_then(|r| r.get("pools"))
+            .and_then(|p| p.as_mapping())
+        else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(String, usize, bool)> = pools
+            .iter()
+            .filter_map(|(k, v)| {
+                let name = k.as_str()?.to_string();
+                let count = v
+                    .get(YamlValue::from("models"))
+                    .and_then(|m| m.as_sequence())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let local_only = v
+                    .get(YamlValue::from("local_only"))
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                Some((name, count, local_only))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// Model names in the pool selected in the pools pane, in list order (#112).
+    pub fn pool_members(&self) -> Vec<String> {
+        let rows = self.pool_rows();
+        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+            return Vec::new();
+        };
+        self.draft_value
+            .get("routing")
+            .and_then(|r| r.get("pools"))
+            .and_then(|p| p.get(YamlValue::from(name.as_str())))
+            .and_then(|v| v.get(YamlValue::from("models")))
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Current `decisioning` mapping: (model, base_url) (#112).
+    pub fn decisioning(&self) -> (Option<String>, Option<String>) {
+        let dec = self.draft_value.get("decisioning");
+        let field = |k: &str| {
+            dec.and_then(|d| d.get(YamlValue::from(k)))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+        };
+        (field("model"), field("base_url"))
+    }
+
+    /// gateway_url of the active model's first placement — the suggested
+    /// decisioning base_url when the user picks a model (#112).
+    fn active_model_gateway(&self) -> Option<String> {
+        let active = self.active_model.as_deref()?;
+        let models = self.draft_value.get("models").and_then(|v| v.as_mapping())?;
+        let placements = models
+            .get(YamlValue::from(active))?
+            .get(YamlValue::from("placements"))
+            .and_then(|v| v.as_sequence())?;
+        // Resolve through the first placement: an inline gateway_url wins,
+        // otherwise look the host/backend up in the hosts table.
+        let p = placements.first()?;
+        if let Some(url) = p
+            .get(YamlValue::from("gateway_url"))
+            .and_then(|v| v.as_str())
+        {
+            return Some(url.to_string());
+        }
+        let host = p.get(YamlValue::from("host")).and_then(|v| v.as_str())?;
+        let backend = p.get(YamlValue::from("backend")).and_then(|v| v.as_str())?;
+        self.draft_value
+            .get("hosts")
+            .and_then(|h| h.get(YamlValue::from(host)))
+            .and_then(|h| h.get(YamlValue::from("backend")))
+            .and_then(|b| b.get(YamlValue::from(backend)))
+            .and_then(|b| b.get(YamlValue::from("gateway_url")))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+    }
+
+    /// Pick the active model as the decisioning model; base_url is suggested
+    /// from its gateway URL. Pure edit lives in cluster_edit (#112).
+    pub fn set_decisioning_model(&mut self) {
+        let Some(active) = self.active_model.clone() else {
+            self.status_msg = Some("No active model to set for decisioning".into());
+            return;
+        };
+        let base_url = self.active_model_gateway();
+        match set_decisioning_from_value(
+            &mut self.draft_value,
+            Some(active.as_str()),
+            base_url.as_deref(),
+        ) {
+            Ok(()) => {
+                self.decisioning_selected = 0;
+                self.status_msg = Some(format!(
+                    "decisioning model → {active} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Clear `decisioning` entirely — routing falls back to the heuristic
+    /// (local-only) classifier (#112).
+    pub fn clear_decisioning(&mut self) {
+        match set_decisioning_from_value(&mut self.draft_value, None, None) {
+            Ok(()) => {
+                self.status_msg =
+                    Some("decisioning cleared — heuristic routing only".to_string());
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Add or remove the active model in the focused tier's member list
+    /// (#112). Pure edits live in cluster_edit.
+    pub fn toggle_tier_member(&mut self) {
+        let Some(tier_key) = self.selected_tier_key() else {
+            return;
+        };
+        let Some(active) = self.active_model.clone() else {
+            self.status_msg = Some("No active model for the tier edit".into());
+            return;
+        };
+        let members = self.tier_members();
+        let result = if members.contains(&active) {
+            remove_tier_model_from_value(&mut self.draft_value, &tier_key, &active)
+        } else {
+            add_tier_model_from_value(&mut self.draft_value, &tier_key, &active)
+        };
+        match result {
+            Ok(()) => self.status_msg = Some(format!(
+                "{active} {} tier {tier_key} — press [p] to preview diff",
+                if members.contains(&active) { "removed from" } else { "added to" }
+            )),
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Move the selected member of the focused tier up/down the priority
+    /// order (= fallback chain) (#112).
+    pub fn move_tier_member(&mut self, up: bool) {
+        let Some(tier_key) = self.selected_tier_key() else {
+            return;
+        };
+        let members = self.tier_members();
+        let Some(model) = members.get(self.tier_member_selected).cloned() else {
+            self.status_msg = Some(format!("Tier {tier_key} has no models to reorder"));
+            return;
+        };
+        match move_tier_model_from_value(&mut self.draft_value, &tier_key, &model, up) {
+            Ok(()) => {
+                self.tier_member_selected = self.tier_member_selected.saturating_add(if up { 0 } else { 1 });
+                self.status_msg = Some(format!(
+                    "tier {tier_key}: {model} moved {}",
+                    if up { "up" } else { "down" }
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Remove the selected member from the focused tier (#112).
+    pub fn remove_tier_member(&mut self) {
+        let Some(tier_key) = self.selected_tier_key() else {
+            return;
+        };
+        let members = self.tier_members();
+        let Some(model) = members.get(self.tier_member_selected).cloned() else {
+            self.status_msg = Some(format!("Tier {tier_key} has no models to remove"));
+            return;
+        };
+        match remove_tier_model_from_value(&mut self.draft_value, &tier_key, &model) {
+            Ok(()) => {
+                self.tier_member_selected = self.tier_member_selected.min(members.len() - 2);
+                self.status_msg = Some(format!(
+                    "tier {tier_key}: removed {model} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Start the inline prompt for a new routing pool name (#112).
+    pub fn begin_pool_create(&mut self) {
+        self.text_input = Some((TextInputKind::PoolName, String::new()));
+        self.status_msg = Some("New pool name (Enter applies, Esc cancels)".into());
+    }
+
+    /// Start the inline prompt for `decisioning.base_url`; empty clears the
+    /// whole decisioning block (#112).
+    pub fn begin_base_url_edit(&mut self) {
+        let (_, base_url) = self.decisioning();
+        self.text_input = Some((TextInputKind::DecisioningBaseUrl, base_url.unwrap_or_default()));
+        self.status_msg =
+            Some("decisioning base_url — http(s) URL, empty clears (Enter/Esc)".into());
+    }
+
+    /// Apply the inline text prompt (#112). Pool names validate non-empty /
+    /// whitespace-free; base_url validates as http(s) or clears when empty.
+    pub fn finish_text_input(&mut self, commit: bool) {
+        let Some((kind, buffer)) = self.text_input.take() else {
+            return;
+        };
+        if !commit {
+            self.status_msg = Some("Input cancelled".into());
+            return;
+        }
+        let text = buffer.trim().to_string();
+        let result = match kind {
+            TextInputKind::PoolName => {
+                if text.is_empty() {
+                    Err(anyhow!("pool name must not be empty"))
+                } else {
+                    create_pool_from_value(&mut self.draft_value, &text)
+                }
+            }
+            TextInputKind::DecisioningBaseUrl => {
+                let (model, _) = self.decisioning();
+                if text.is_empty() {
+                    // Empty base_url clears decisioning back to heuristic-only.
+                    set_decisioning_from_value(&mut self.draft_value, None, None)
+                } else {
+                    let Some(model) = model else {
+                        return self.set_status_err(
+                            "set a decisioning model first ([Enter] on a model row)",
+                        );
+                    };
+                    set_decisioning_from_value(
+                        &mut self.draft_value,
+                        Some(model.as_str()),
+                        Some(text.as_str()),
+                    )
+                }
+            }
+        };
+        match result {
+            Ok(()) => self.status_msg = Some(format!(
+                "{kind:?} applied: {text} — press [p] to preview diff"
+            )),
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    fn set_status_err(&mut self, msg: &str) {
+        self.text_input = None;
+        self.status_msg = Some(msg.to_string());
+    }
+
+    /// Delete the pool selected in the pools pane (#112).
+    pub fn delete_selected_pool(&mut self) {
+        let rows = self.pool_rows();
+        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+            self.status_msg = Some("No routing pool selected".into());
+            return;
+        };
+        match delete_pool_from_value(&mut self.draft_value, name) {
+            Ok(()) => {
+                self.pool_selected = self.pool_selected.min(rows.len().saturating_sub(2));
+                self.pool_member_selected = 0;
+                self.status_msg = Some(format!(
+                    "Deleted routing pool {name} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Add or remove the active model in the selected pool (#112).
+    pub fn toggle_pool_member(&mut self) {
+        let rows = self.pool_rows();
+        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+            self.status_msg = Some("No routing pool selected".into());
+            return;
+        };
+        let Some(active) = self.active_model.clone() else {
+            self.status_msg = Some("No active model for the pool edit".into());
+            return;
+        };
+        let members = self.pool_members();
+        let contained = members.contains(&active);
+        let result = if contained {
+            remove_pool_model_from_value(&mut self.draft_value, name, &active)
+        } else {
+            add_pool_model_from_value(&mut self.draft_value, name, &active)
+        };
+        match result {
+            Ok(()) => self.status_msg = Some(format!(
+                "{active} {} pool {name} — press [p] to preview diff",
+                if contained { "removed from" } else { "added to" }
+            )),
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Remove the selected member row from the selected pool (#112).
+    pub fn remove_pool_member(&mut self) {
+        let rows = self.pool_rows();
+        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+            self.status_msg = Some("No routing pool selected".into());
+            return;
+        };
+        let members = self.pool_members();
+        let Some(model) = members.get(self.pool_member_selected).cloned() else {
+            self.status_msg = Some(format!("Pool {name} has no members to remove"));
+            return;
+        };
+        match remove_pool_model_from_value(&mut self.draft_value, name, &model) {
+            Ok(()) => {
+                self.pool_member_selected = self.pool_member_selected.min(members.len().saturating_sub(2));
+                self.status_msg = Some(format!(
+                    "pool {name}: removed {model} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
     pub fn step_policy(&mut self, delta_sign: isize) {
         let rows = self.policy_rows();
         let Some(row) = rows.get(self.policy_selected).cloned() else {
@@ -696,6 +1102,25 @@ impl AuthorState {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AuthorCommand> {
+        // Inline text prompt (#112) swallows every key while open.
+        if matches!(self.stage, AuthorStage::Workspace) && self.text_input.is_some() {
+            match key.code {
+                KeyCode::Esc => self.finish_text_input(false),
+                KeyCode::Enter => self.finish_text_input(true),
+                KeyCode::Backspace => {
+                    if let Some((_, buf)) = self.text_input.as_mut() {
+                        buf.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some((_, buf)) = self.text_input.as_mut() {
+                        buf.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
         match self.stage {
             AuthorStage::Applying => {
                 if key.code == KeyCode::Esc {
@@ -759,12 +1184,15 @@ impl AuthorState {
             },
             AuthorStage::Workspace => match key.code {
                 KeyCode::Esc => {
-                    if self.focus == AuthorFocus::Ghosts {
-                        self.focus = AuthorFocus::Tiers;
-                        None
-                    } else {
-                        Some(AuthorCommand::Close)
+                    match self.focus {
+                        // Ghosts/Pools/Decisioning are inspection panes: Esc
+                        // backs out instead of closing the modal (#111/#112).
+                        AuthorFocus::Ghosts | AuthorFocus::Pools | AuthorFocus::Decisioning => {
+                            self.focus = AuthorFocus::Tiers;
+                        }
+                        _ => return Some(AuthorCommand::Close),
                     }
+                    None
                 }
                 KeyCode::Char('d') => {
                     self.focus = AuthorFocus::Discovered;
@@ -784,16 +1212,20 @@ impl AuthorState {
                         AuthorFocus::Discovered => AuthorFocus::Tiers,
                         AuthorFocus::Tiers => AuthorFocus::Policy,
                         AuthorFocus::Policy => AuthorFocus::Ghosts,
-                        AuthorFocus::Ghosts => AuthorFocus::Discovered,
+                        AuthorFocus::Ghosts => AuthorFocus::Pools,
+                        AuthorFocus::Pools => AuthorFocus::Decisioning,
+                        AuthorFocus::Decisioning => AuthorFocus::Discovered,
                     };
                     None
                 }
                 KeyCode::BackTab => {
                     self.focus = match self.focus {
-                        AuthorFocus::Discovered => AuthorFocus::Ghosts,
+                        AuthorFocus::Discovered => AuthorFocus::Decisioning,
                         AuthorFocus::Tiers => AuthorFocus::Discovered,
                         AuthorFocus::Policy => AuthorFocus::Tiers,
                         AuthorFocus::Ghosts => AuthorFocus::Policy,
+                        AuthorFocus::Pools => AuthorFocus::Ghosts,
+                        AuthorFocus::Decisioning => AuthorFocus::Pools,
                     };
                     None
                 }
@@ -831,6 +1263,16 @@ impl AuthorState {
                         AuthorFocus::Ghosts => {
                             self.ghost_selected = self.ghost_selected.saturating_sub(1);
                         }
+                        AuthorFocus::Pools => {
+                            // Pools pane: ↓ enters the member list; ↑ backs out
+                            // to the pool rows (#112).
+                            if self.pool_member_selected > 0 {
+                                self.pool_member_selected -= 1;
+                            }
+                        }
+                        AuthorFocus::Decisioning => {
+                            self.decisioning_selected = self.decisioning_selected.saturating_sub(1);
+                        }
                     }
                     None
                 }
@@ -859,6 +1301,25 @@ impl AuthorState {
                             if len > 0 {
                                 self.ghost_selected = (self.ghost_selected + 1).min(len - 1);
                             }
+                        }
+                        AuthorFocus::Pools => {
+                            // Pools pane: ↓ walks pool rows, then descends into
+                            // the selected pool's member list (#112).
+                            let pools = self.pool_rows().len();
+                            if self.pool_selected + 1 < pools {
+                                self.pool_selected += 1;
+                                self.pool_member_selected = 0;
+                            } else {
+                                let members = self.pool_members().len();
+                                if members > 0 {
+                                    self.pool_member_selected =
+                                        (self.pool_member_selected + 1).min(members - 1);
+                                }
+                            }
+                        }
+                        AuthorFocus::Decisioning => {
+                            self.decisioning_selected =
+                                (self.decisioning_selected + 1).min(1);
                         }
                     }
                     None
@@ -900,6 +1361,14 @@ impl AuthorState {
                         AuthorFocus::Ghosts => {
                             self.remove_selected_ghost();
                         }
+                        AuthorFocus::Pools => self.toggle_pool_member(),
+                        AuthorFocus::Decisioning => {
+                            if self.decisioning_selected == 0 {
+                                self.set_decisioning_model();
+                            } else {
+                                self.begin_base_url_edit();
+                            }
+                        }
                     }
                     None
                 }
@@ -912,6 +1381,14 @@ impl AuthorState {
                         AuthorFocus::Policy => self.step_policy(1),
                         AuthorFocus::Ghosts => {
                             self.remove_selected_ghost();
+                        }
+                        AuthorFocus::Pools => self.toggle_pool_member(),
+                        AuthorFocus::Decisioning => {
+                            if self.decisioning_selected == 0 {
+                                self.set_decisioning_model();
+                            } else {
+                                self.begin_base_url_edit();
+                            }
                         }
                     }
                     None
@@ -933,6 +1410,52 @@ impl AuthorState {
                 // #111: prune the selected placement (host/backend) of the active model.
                 KeyCode::Char('w') => {
                     self.prune_selected_placement();
+                    None
+                }
+                // #112: tier member reorder / remove — operate on the selected
+                // member row of the focused tier, not the tier checkbox.
+                KeyCode::Char('K') | KeyCode::Char('J') => {
+                    if self.focus == AuthorFocus::Tiers {
+                        self.move_tier_member(key.code == KeyCode::Char('K'));
+                    }
+                    None
+                }
+                KeyCode::Char('R') => {
+                    if self.focus == AuthorFocus::Tiers {
+                        self.remove_tier_member();
+                    } else if self.focus == AuthorFocus::Pools {
+                        self.remove_pool_member();
+                    }
+                    None
+                }
+                // #112: routing pools — create via inline prompt, delete selected.
+                KeyCode::Char('n') => {
+                    if self.focus == AuthorFocus::Pools {
+                        self.begin_pool_create();
+                    }
+                    None
+                }
+                KeyCode::Char('D') => {
+                    if self.focus == AuthorFocus::Pools {
+                        self.delete_selected_pool();
+                    }
+                    None
+                }
+                // #112: cycle the selected member row of the focused tier.
+                KeyCode::Char('m') => {
+                    if self.focus == AuthorFocus::Tiers {
+                        let len = self.tier_members().len();
+                        if len > 0 {
+                            self.tier_member_selected = (self.tier_member_selected + 1) % len;
+                        }
+                    }
+                    None
+                }
+                // #112: clear the decisioning block back to heuristic-only.
+                KeyCode::Char('C') => {
+                    if self.focus == AuthorFocus::Decisioning {
+                        self.clear_decisioning();
+                    }
                     None
                 }
                 _ => None,
@@ -1565,6 +2088,16 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
             if state.focus == AuthorFocus::Ghosts {
                 render_ghost_overlay(state, frame, chunks[1], depth);
             }
+            // #112 panes render over the workspace like the ghost audit does.
+            if state.focus == AuthorFocus::Pools {
+                render_pools_overlay(state, frame, chunks[1], depth);
+            }
+            if state.focus == AuthorFocus::Decisioning {
+                render_decisioning_overlay(state, frame, chunks[1], depth);
+            }
+            if let Some((kind, buf)) = &state.text_input {
+                render_text_input_overlay(kind, buf, frame, chunks[1], depth);
+            }
         }
         AuthorStage::DiffPreview => render_diff_preview(state, frame, chunks[1], depth),
         AuthorStage::Applying => {
@@ -1614,9 +2147,9 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
     let help_text = match state.stage {
         AuthorStage::Workspace => {
             if inner.width >= 108 {
-                " [d] Discover  [Enter] Add  [x] Remove model  [w] Prune placement  [1/2/3] Tiers  [←/→] Step  [Tab] Panes  [p] Diff & Save  [r] Reset  [Esc] Close"
+                " [d] Discover  [Enter] Add  [x] Remove model  [w] Prune placement  [K/J] Tier order  [1/2/3] Tiers  [Tab] Panes: pools+decisioning  [p] Diff & Save  [r] Reset  [Esc] Close"
             } else {
-                " [d] Disc [Enter] Add [x] del [w] prune [1/2/3] Tiers [←/→] Step [Tab] Panes [p] Diff [Esc] Close"
+                " [d] Disc [Enter] Add [x] del [w] prune [K/J] order [Tab] panes/pools [p] Diff [Esc] Close"
             }
         }
         AuthorStage::DiffPreview => {
@@ -1801,6 +2334,35 @@ fn render_workspace(state: &AuthorState, frame: &mut Frame, area: Rect, depth: C
             row_style,
         )));
     }
+    // Tier member rows — priority (= fallback) order of the focused tier
+    // (#112). [m] picks a row; [K/J] reorder it; [R] removes it.
+    if state.focus == AuthorFocus::Tiers {
+        if let Some(tier_key) = state.selected_tier_key() {
+            let members = state.tier_members();
+            if !members.is_empty() {
+                tier_lines.push(Line::from(Span::styled(
+                    format!(" {tier_key} order  [m] pick · [K/J] move · [R] remove"),
+                    Style::default().fg(color_or_reset(Token::Muted, depth)),
+                )));
+                for (idx, model) in members.iter().enumerate() {
+                    let selected = state.tier_member_selected == idx;
+                    let style = if selected {
+                        Style::default()
+                            .bg(color_or_reset(Token::RowHighlightBg, depth))
+                            .fg(color_or_reset(Token::Chroma, depth))
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(color_or_reset(Token::Text, depth))
+                    };
+                    let marker = if selected { "›" } else { " " };
+                    tier_lines.push(Line::from(Span::styled(
+                        format!("{marker} {}. {model}", idx + 1),
+                        style,
+                    )));
+                }
+            }
+        }
+    }
     // Placement rows for the active model — [←/→] picks, [w] prunes (#111).
     if state.focus == AuthorFocus::Tiers {
         let rows = state.placement_rows();
@@ -1952,6 +2514,214 @@ fn render_ghost_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, dept
         )));
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Routing pools pane (#112): pool rows on the left, selected pool's
+/// membership on the right. Mutations: [n] create, [D] delete, [Enter/Space]
+/// add/remove active model, [R] remove selected member.
+fn render_pools_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(72).min(area.width) / 2,
+        area.y + area.height.saturating_sub(16).min(area.height) / 2,
+        area.width.saturating_sub(8).min(78),
+        area.height.saturating_sub(6).clamp(8, 18),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color_or_reset(Token::Biolume, depth)))
+        .style(Style::default().bg(color_or_reset(Token::Abyss, depth)))
+        .title(Span::styled(
+            " Routing pools ",
+            Style::default()
+                .fg(color_or_reset(Token::Biolume, depth))
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 4 || inner.width < 30 {
+        return;
+    }
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(inner);
+
+    let rows = state.pool_rows();
+    let mut left: Vec<Line> = Vec::new();
+    if rows.is_empty() {
+        left.push(Line::from(Span::styled(
+            "  No pools — [n] create one",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    } else {
+        for (idx, (name, count, local_only)) in rows.iter().enumerate() {
+            let selected = idx == state.pool_selected;
+            let style = if selected {
+                Style::default()
+                    .bg(color_or_reset(Token::RowHighlightBg, depth))
+                    .fg(color_or_reset(Token::Biolume, depth))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color_or_reset(Token::Text, depth))
+            };
+            let marker = if selected { "›" } else { " " };
+            let lo = if *local_only { " · local" } else { "" };
+            left.push(Line::from(Span::styled(
+                format!("{marker} {name} ({count} models){lo}"),
+                style,
+            )));
+        }
+    }
+    left.push(Line::from(Span::styled(
+        "  [n] New  [D] Delete  [Esc] Back",
+        Style::default().fg(color_or_reset(Token::Muted, depth)),
+    )));
+    frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), cols[0]);
+
+    let mut right: Vec<Line> = Vec::new();
+    let members = state.pool_members();
+    if members.is_empty() {
+        right.push(Line::from(Span::styled(
+            "  Empty pool — [Enter] adds the active model",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    } else {
+        for (idx, model) in members.iter().enumerate() {
+            let selected = idx == state.pool_member_selected;
+            let style = if selected {
+                Style::default()
+                    .bg(color_or_reset(Token::RowHighlightBg, depth))
+                    .fg(color_or_reset(Token::Chroma, depth))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color_or_reset(Token::Text, depth))
+            };
+            let marker = if selected { "›" } else { " " };
+            right.push(Line::from(Span::styled(
+                format!("{marker} {model}"),
+                style,
+            )));
+        }
+    }
+    right.push(Line::from(Span::styled(
+        "  [Enter] Add/remove active · [R] Remove row · [↓] Descend",
+        Style::default().fg(color_or_reset(Token::Muted, depth)),
+    )));
+    frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
+}
+
+/// Decisioning pane (#112): the classifier model and its base_url.
+fn render_decisioning_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(64).min(area.width) / 2,
+        area.y + area.height.saturating_sub(12).min(area.height) / 2,
+        area.width.saturating_sub(8).min(70),
+        area.height.saturating_sub(6).clamp(7, 14),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color_or_reset(Token::Gold, depth)))
+        .style(Style::default().bg(color_or_reset(Token::Abyss, depth)))
+        .title(Span::styled(
+            " Decisioning model ",
+            Style::default()
+                .fg(color_or_reset(Token::Gold, depth))
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 3 || inner.width < 16 {
+        return;
+    }
+    let (model, base_url) = state.decisioning();
+    let row = |selected: bool, text: String| Line::from(Span::styled(
+        text,
+        if selected {
+            Style::default()
+                .bg(color_or_reset(Token::RowHighlightBg, depth))
+                .fg(color_or_reset(Token::Biolume, depth))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(color_or_reset(Token::Text, depth))
+        },
+    ));
+    let model_lbl = model.clone().unwrap_or_else(|| "<heuristic only>".to_string());
+    let url_lbl = base_url.unwrap_or_else(|| "<none>".to_string());
+    let mut lines = vec![
+        row(
+            state.decisioning_selected == 0,
+            format!("› model    {model_lbl}"),
+        ),
+        row(
+            state.decisioning_selected == 1,
+            format!("  base_url {url_lbl}"),
+        ),
+        Line::from(Span::styled(
+            "  [↓/Enter] URL edit · [Enter row0] Set model = active · [C] Clear",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )),
+    ];
+    if let Some((TextInputKind::DecisioningBaseUrl, buf)) = &state.text_input {
+        lines.push(Line::from(Span::styled(
+            format!("  base_url: {buf}_"),
+            Style::default().fg(color_or_reset(Token::Chroma, depth)),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Inline text prompt overlay (#112) — pool name or decisioning base_url.
+fn render_text_input_overlay(
+    kind: &TextInputKind,
+    buffer: &str,
+    frame: &mut Frame,
+    area: Rect,
+    depth: ColorDepth,
+) {
+    let (title, hint) = match kind {
+        TextInputKind::PoolName => (" New routing pool ", "Enter applies · Esc cancels"),
+        TextInputKind::DecisioningBaseUrl => (" decisioning base_url ", "Enter applies · empty clears · Esc cancels"),
+    };
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(60).min(area.width) / 2,
+        area.y + area.height.saturating_sub(7).min(area.height) / 2,
+        area.width.saturating_sub(8).min(66),
+        5,
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color_or_reset(Token::Chroma, depth)))
+        .style(Style::default().bg(color_or_reset(Token::Abyss, depth)))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(color_or_reset(Token::Chroma, depth))
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 2 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                format!(" {buffer}_"),
+                Style::default().fg(color_or_reset(Token::Text, depth)),
+            )),
+            Line::from(Span::styled(
+                format!(" {hint}"),
+                Style::default().fg(color_or_reset(Token::Muted, depth)),
+            )),
+        ]),
+        inner,
+    );
 }
 
 fn render_diff_preview(state: &AuthorState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
