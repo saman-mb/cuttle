@@ -120,6 +120,11 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
         rows.push(wedged_row(&wedged));
     }
 
+    // Issue #119: collect llama-swap probes during the walk, then read them
+    // all concurrently after the loop (see llama_swap_drift_rows_all).
+    #[allow(clippy::type_complexity)]
+    let mut llama_swap_probes: Vec<(String, String, Vec<(String, Option<u64>)>)> = Vec::new();
+
     if let Some(hosts) = site.hosts_map() {
         for (h_key, h_val) in hosts {
             let Some(host) = h_key.as_str() else { continue };
@@ -172,13 +177,20 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                 }
                 // Issue #109: warn when the live llama-swap config (owned by
                 // llm-host, #34 decision) drifts from cluster.yaml. Read-only.
+                // Issue #119: resolve expectations here; the SSH read runs in
+                // the concurrent fan-out after the walk.
                 if backend == "llama_swap" {
-                    rows.extend(llama_swap_drift_rows(site, host, params, ssh_read_file).await);
+                    if let Some((path, expectations)) =
+                        llama_swap_expectations(site, host, params)
+                    {
+                        llama_swap_probes.push((host.to_string(), path, expectations));
+                    }
                 }
             }
         }
     }
 
+    rows.extend(llama_swap_drift_rows_all(&llama_swap_probes, ssh_read_file).await);
     rows.extend(local_only_rows(site, &client).await);
     for c in crate::cache_guard::enforce_engine_cache_caps(site, false).await {
         rows.push(DoctorRow::new(c.name, c.ok, c.detail));
@@ -841,35 +853,44 @@ fn llama_swap_expectations(
     Some((path, expectations))
 }
 
-/// Issue #109 entry point used by `run_doctor`: gather expectations, read the
-/// live config over SSH, compare. `read_live` is injected so tests never spawn
-/// real ssh.
-async fn llama_swap_drift_rows(
-    site: &Site,
-    host: &str,
-    backend_params: &serde_yaml_ng::Mapping,
-    read_live: impl Fn(&str, &str) -> Result<String, String> + Send + 'static,
+/// Issue #109 entry point used by `run_doctor`: fan the llama-swap drift SSH
+/// reads out concurrently, capped at `LLAMA_SWAP_PROBE_CONCURRENCY` in flight,
+/// so N unreachable hosts cannot cost 2N serial seconds (Issue #119).
+/// `probes` holds pre-resolved `(host, path, expectations)` triples in walk
+/// order; rows come back in the same order, grouped per host. `read_live` is
+/// injected so tests never spawn real ssh.
+const LLAMA_SWAP_PROBE_CONCURRENCY: usize = 8;
+
+#[allow(clippy::type_complexity)]
+async fn llama_swap_drift_rows_all(
+    probes: &[(String, String, Vec<(String, Option<u64>)>)],
+    read_live: impl Fn(&str, &str) -> Result<String, String> + Clone + Send + Sync + 'static,
 ) -> Vec<DoctorRow> {
-    let Some((path, expectations)) = llama_swap_expectations(site, host, backend_params) else {
-        return Vec::new();
-    };
-    let host = host.to_string();
-    // ssh_read_file caps at a 2s connect timeout; the blocking read stays off
-    // the async workers.
-    let (host_read, path_read) = (host.clone(), path.clone());
-    let live = tokio::task::spawn_blocking(move || read_live(&host_read, &path_read))
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-    let live_ref: Result<&str, String> = live
-        .as_ref()
-        .map(String::as_str)
-        .map_err(|e| e.clone());
-    vec![compare_llama_swap_config(
-        &host,
-        &path,
-        &expectations,
-        live_ref,
-    )]
+    // join_all preserves input order; the semaphore caps concurrent reads.
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        LLAMA_SWAP_PROBE_CONCURRENCY,
+    ));
+    let reads = probes.iter().map(|(host, path, expectations)| {
+        let read_live = read_live.clone();
+        let semaphore = std::sync::Arc::clone(&semaphore);
+        let (host, path) = (host.clone(), path.clone());
+        let expectations = expectations.clone();
+        async move {
+            let _permit = semaphore.acquire().await.expect("semaphore not closed");
+            // ssh_read_file caps at a 2s connect timeout; the blocking read
+            // stays off the async workers.
+            let (host_read, path_read) = (host.clone(), path.clone());
+            let live = tokio::task::spawn_blocking(move || read_live(&host_read, &path_read))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let live_ref: Result<&str, String> = live
+                .as_ref()
+                .map(String::as_str)
+                .map_err(|e| e.clone());
+            compare_llama_swap_config(&host, &path, &expectations, live_ref)
+        }
+    });
+    futures_util::future::join_all(reads).await
 }
 
 /// Issue #109: read a file on a remote host over SSH. Read-only; the options
@@ -1577,6 +1598,29 @@ models:
         assert!(!row.detail.contains("notanumber"), "{row:?}");
     }
 
+    /// Collect probes the way `run_doctor` does: pre-resolve expectations for
+    /// each llama_swap backend, skipping hosts where resolution fails.
+    #[allow(clippy::type_complexity)]
+    fn collect_probes(site: &Site) -> Vec<(String, String, Vec<(String, Option<u64>)>)> {
+        let mut probes = Vec::new();
+        if let Some(hosts) = site.hosts_map() {
+            for (h_key, h_val) in hosts {
+                let Some(host) = h_key.as_str() else { continue };
+                let Some(backends) = h_val.as_mapping().and_then(|h| h.get("backend")).and_then(|b| b.as_mapping()) else { continue };
+                for (b_key, b_val) in backends {
+                    if b_key.as_str() != Some("llama_swap") {
+                        continue;
+                    }
+                    let Some(params) = b_val.as_mapping() else { continue };
+                    if let Some((path, expectations)) = llama_swap_expectations(site, host, params) {
+                        probes.push((host.to_string(), path, expectations));
+                    }
+                }
+            }
+        }
+        probes
+    }
+
     #[tokio::test]
     async fn drift_rows_are_gated_on_control_url_and_honor_config_path() {
         // The mocked read seam: no test ever spawns real ssh.
@@ -1584,7 +1628,7 @@ models:
             Err("ssh exit 255: mocked unreachable".to_string())
         };
 
-        // No llama_swap backend → no rows at all.
+        // No llama_swap backend → no probes → no rows at all.
         let no_swap: YamlValue = serde_yaml_ng::from_str(
             r#"
 version: 2
@@ -1602,13 +1646,12 @@ models: {}
         )
         .unwrap();
         let site = Site::from_value("site.yaml", no_swap).unwrap();
-        let empty_params = serde_yaml_ng::Mapping::new();
         assert!(
-            llama_swap_drift_rows(&site, "framework", &empty_params, mock_unreachable).await
-                .is_empty()
+            llama_swap_drift_rows_all(&collect_probes(&site), mock_unreachable).await.is_empty()
         );
 
-        // llama_swap backend without control_url → still no rows.
+        // llama_swap backend without control_url → expectations fail to
+        // resolve → no probe → still no rows.
         let no_control: YamlValue = serde_yaml_ng::from_str(
             r#"
 version: 2
@@ -1627,8 +1670,7 @@ models: {}
         .unwrap();
         let site = Site::from_value("site.yaml", no_control).unwrap();
         assert!(
-            llama_swap_drift_rows(&site, "framework", &empty_params, mock_unreachable).await
-                .is_empty()
+            llama_swap_drift_rows_all(&collect_probes(&site), mock_unreachable).await.is_empty()
         );
 
         // llama_swap with control_url → exactly one row; a failed read yields
@@ -1651,12 +1693,9 @@ models: {}
         )
         .unwrap();
         let site = Site::from_value("site.yaml", with_control).unwrap();
-        let params = site
-            .host_backend("framework", "llama_swap")
-            .unwrap()
-            .clone();
-        let rows =
-            llama_swap_drift_rows(&site, "framework", &params, mock_unreachable).await;
+        let probes = collect_probes(&site);
+        assert_eq!(probes.len(), 1, "probe pre-resolution: {probes:?}");
+        let rows = llama_swap_drift_rows_all(&probes, mock_unreachable).await;
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].name, "framework/llama_swap config drift");
         assert!(!rows[0].ok, "{rows:?}");
@@ -1667,6 +1706,64 @@ models: {}
                 && rows[0].detail.contains("mocked unreachable"),
             "configured config_path and the read failure must be named: {rows:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod llama_swap_drift_concurrency_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Issue #119: the fan-out must run reads concurrently — overlapping
+    /// in-flight reads are proven with an active/max counter in the injected
+    /// read seam. No sleep-race assertions: the seam parks each read briefly
+    /// so serial execution would provably never overlap.
+    #[tokio::test]
+    async fn fan_out_runs_reads_concurrently_and_caps_at_eight() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        // 12 probes: more than the cap of 8, so the cap is exercised too.
+        #[allow(clippy::type_complexity)]
+        let probes: Vec<(String, String, Vec<(String, Option<u64>)>)> = (0..12)
+            .map(|i| (format!("host-{i:02}"), "/etc/llama-swap.yaml".to_string(), vec![]))
+            .collect();
+
+        let seam_active = Arc::clone(&active);
+        let seam_max = Arc::clone(&max_seen);
+        let seam_reads = Arc::clone(&reads);
+        let rows = llama_swap_drift_rows_all(&probes, move |_host: &str, _path: &str| {
+            let now = seam_active.fetch_add(1, Ordering::SeqCst) + 1;
+            seam_max.fetch_max(now, Ordering::SeqCst);
+            seam_reads.fetch_add(1, Ordering::SeqCst);
+            // Park long enough that serial execution could never overlap,
+            // but the whole fan-out still finishes well under a second.
+            std::thread::sleep(Duration::from_millis(50));
+            seam_active.fetch_sub(1, Ordering::SeqCst);
+            Err("mocked read".to_string())
+        })
+        .await;
+
+        assert_eq!(reads.load(Ordering::SeqCst), 12, "every probe read once");
+        assert_eq!(rows.len(), 12, "one row per probe: {rows:?}");
+        assert!(
+            max_seen.load(Ordering::SeqCst) >= 2,
+            "reads must overlap: max concurrent was {}",
+            max_seen.load(Ordering::SeqCst)
+        );
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= LLAMA_SWAP_PROBE_CONCURRENCY,
+            "fan-out must stay capped at {LLAMA_SWAP_PROBE_CONCURRENCY}"
+        );
+        // Order must follow the walk, not completion: rows[i] names host-i.
+        for (i, row) in rows.iter().enumerate() {
+            assert!(
+                row.name.starts_with(&format!("host-{i:02}/")),
+                "row {i} out of walk order: {}",
+                row.name
+            );
+        }
     }
 }
 
