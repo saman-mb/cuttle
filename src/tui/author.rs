@@ -20,8 +20,10 @@ use crate::cluster_edit::{
     apply_yaml_value, create_host_from_value, create_pool_from_value, delete_backend_from_value,
     delete_host_from_value, delete_pool_from_value, ghost_model_names,
     move_tier_model_from_value, prune_placement_from_value, remove_model_from_value,
-    remove_pool_model_from_value, remove_tier_model_from_value, set_backend_field_from_value,
-    set_decisioning_from_value, set_host_ceiling_from_value, validate_yaml_value,
+    remove_pool_model_from_value, remove_tier_model_from_value, remove_warm_standby_model_from_value,
+    set_backend_field_from_value, set_decisioning_from_value, set_host_ceiling_from_value,
+    set_policy_knob_from_value, set_warm_standby_minutes_from_value, set_wait_ms_from_value,
+    validate_yaml_value, wait_ms_rows, warm_standby_rows, POLICY_KNOBS,
 };
 use crate::controller::adapters::{adapter_for, BackendModel};
 use crate::probe::DEFAULT_BACKENDS;
@@ -57,6 +59,9 @@ pub enum AuthorFocus {
     /// Hosts and their backends — CRUD with placement guards, plus generated
     /// `cuttle node probe/remove` command lines (#113).
     Hosts,
+    /// Routing-policy knobs (#114): `routing.policy` scalars, warm_standby
+    /// windows, and per-model/tier `wait_ms`.
+    PolicyEditor,
 }
 
 /// Hosts-pane navigation region (#113).
@@ -89,6 +94,24 @@ pub enum TextInputKind {
     /// Host scalar edit: memory_gb or ceiling_gb (#113).
     HostMemory,
     HostCeiling,
+    /// One `routing.policy` scalar knob (#114); empty text removes the key.
+    PolicyKnob,
+    /// Warm-standby minutes for one model (#114).
+    WarmStandbyMinutes,
+    /// `routing.policy.wait_ms` value for one model/tier/`default` row (#114).
+    WaitMs,
+    /// wait_ms row name step of the add chain (#114): 'default', a tier, or
+    /// a declared model.
+    WaitMsName,
+}
+
+/// Policy-editor pane navigation region (#114): knob rows → warm-standby
+/// rows → wait_ms rows, moved with ↑/↓ and descended with Enter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyEditorRegion {
+    Knobs,
+    WarmStandby,
+    WaitMs,
 }
 
 /// Backend scalars the hosts pane edits in place (#113). Order is the row
@@ -203,6 +226,11 @@ pub struct AuthorState {
     /// Hosts-pane navigation region (#113): host rows → backend rows →
     /// backend field rows, moved with ↑/↓.
     pub hosts_region: HostsRegion,
+    /// Policy-editor navigation region (#114): knob rows → warm-standby
+    /// rows → wait_ms rows.
+    pub policy_editor_region: PolicyEditorRegion,
+    /// Selected row within the current policy-editor region (#114).
+    pub policy_editor_selected: usize,
     /// Multi-step prompt chains carry context between steps: hosts pane
     /// actions stash (host, backend, field) here while the text prompt runs
     /// (#113). `None` when no chain is active.
@@ -271,6 +299,8 @@ impl AuthorState {
             backend_selected: 0,
             backend_field_selected: 0,
             hosts_region: HostsRegion::Hosts,
+            policy_editor_region: PolicyEditorRegion::Knobs,
+            policy_editor_selected: 0,
             prompt_context: None,
             lifecycle_command: None,
             text_input: None,
@@ -1111,6 +1141,66 @@ impl AuthorState {
                     }
                 }
             }
+            // Policy knobs (#114): empty text removes the key so the schema
+            // default applies again; the pure fn validates the range/type.
+            TextInputKind::PolicyKnob => {
+                let Some((key, _, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                set_policy_knob_from_value(&mut self.draft_value, &key, &text)
+            }
+            // Warm-standby minutes (#114): empty removes the entry; any
+            // applied value normalizes the policy to `{model: minutes}`.
+            TextInputKind::WarmStandbyMinutes => {
+                let Some((model, _, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                if text.is_empty() {
+                    remove_warm_standby_model_from_value(&mut self.draft_value, &model)
+                } else {
+                    match text.parse::<f64>() {
+                        Ok(m) => {
+                            set_warm_standby_minutes_from_value(&mut self.draft_value, &model, m)
+                        }
+                        Err(_) => Err(anyhow!(
+                            "warm_standby {model}: minutes must be a number or empty, got '{text}'"
+                        )),
+                    }
+                }
+            }
+            // wait_ms value step (#114): empty removes the entry.
+            TextInputKind::WaitMs => {
+                let Some((name, _, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                set_wait_ms_from_value(&mut self.draft_value, &name, &text)
+            }
+            // wait_ms name step (#114): validates the row exists as a tier
+            // or declared model before the value prompt opens; the pure fn
+            // re-validates on apply.
+            TextInputKind::WaitMsName => {
+                if text.is_empty() {
+                    Err(anyhow!("wait_ms name must not be empty"))
+                } else if text.chars().any(char::is_whitespace) {
+                    Err(anyhow!("wait_ms name '{text}' must not contain whitespace"))
+                } else if text != "default"
+                    && !crate::cluster_edit::TIER_SLOTS.contains(&text.as_str())
+                    && !self.model_names.contains(&text)
+                {
+                    Err(anyhow!(
+                        "wait_ms '{text}' must be 'default', a tier ({}), or a declared model",
+                        crate::cluster_edit::TIER_SLOTS.join(", ")
+                    ))
+                } else {
+                    self.prompt_context = Some((text, String::new(), String::new()));
+                    self.text_input = Some((TextInputKind::WaitMs, String::new()));
+                    self.status_msg = Some(
+                        "wait_ms value (positive ms; empty removes) — Enter applies, Esc cancels"
+                            .into(),
+                    );
+                    return;
+                }
+            }
         };
         match result {
             Ok(()) => self.status_msg = Some(format!(
@@ -1397,6 +1487,175 @@ impl AuthorState {
             Some("host ceiling_gb (GB; empty clears) — Enter applies, Esc cancels".into());
     }
 
+    // ---- policy editor pane (#114) ----
+
+    /// Rows of the current policy-editor region (#114): knob rows are the
+    /// fixed `POLICY_KNOBS` list; warm-standby and wait_ms rows come from
+    /// the draft tree.
+    pub fn policy_editor_rows(&self) -> usize {
+        match self.policy_editor_region {
+            PolicyEditorRegion::Knobs => POLICY_KNOBS.len(),
+            PolicyEditorRegion::WarmStandby => warm_standby_rows(&self.draft_value).1.len(),
+            PolicyEditorRegion::WaitMs => wait_ms_rows(&self.draft_value).len(),
+        }
+    }
+
+    /// Current `routing.policy` scalar value rendered for the prompt
+    /// prefill (#114). Missing keys prefill empty: submitting empty keeps
+    /// the key absent (schema default).
+    pub fn policy_knob_value(&self, key: &str) -> String {
+        self.draft_value
+            .get("routing")
+            .and_then(|r| r.get("policy"))
+            .and_then(|p| p.get(YamlValue::from(key)))
+            .map(|v| match v {
+                YamlValue::Bool(b) => b.to_string(),
+                other => serde_yaml_ng::to_string(other)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Start editing the selected policy knob (#114). Bool knobs toggle in
+    /// place; the rest open a text prompt where empty removes the key.
+    pub fn begin_policy_knob_edit(&mut self) {
+        let Some(&key) = POLICY_KNOBS.get(self.policy_editor_selected) else {
+            self.status_msg = Some("No policy knob selected".into());
+            return;
+        };
+        if matches!(key, "direct_local_proxy" | "fail_open") {
+            self.toggle_policy_bool_knob(key);
+            return;
+        }
+        let current = self.policy_knob_value(key);
+        self.prompt_context = Some((key.to_string(), String::new(), String::new()));
+        self.text_input = Some((TextInputKind::PolicyKnob, current));
+        self.status_msg = Some(format!(
+            "{key} (empty removes the key) — Enter applies, Esc cancels"
+        ));
+    }
+
+    /// Flip a bool policy knob in place (#114): absent defaults to false,
+    /// so the first toggle always writes `true`.
+    fn toggle_policy_bool_knob(&mut self, key: &str) {
+        let next = !matches!(
+            self.draft_value
+                .get("routing")
+                .and_then(|r| r.get("policy"))
+                .and_then(|p| p.get(YamlValue::from(key))),
+            Some(YamlValue::Bool(true))
+        );
+        let text = if next { "true" } else { "false" };
+        match set_policy_knob_from_value(&mut self.draft_value, key, text) {
+            Ok(()) => {
+                self.status_msg = Some(format!("{key} = {text} — press [p] to preview diff"));
+                self.refresh_derived();
+            }
+            Err(e) => self.set_status_err(&e.to_string()),
+        }
+    }
+
+    /// Warm-standby rows of the draft (#114): (model, minutes) plus the yaml
+    /// key they live under. List/`{models: [...]}` forms carry no explicit
+    /// minutes until edited.
+    pub fn warm_standby_editor_rows(&self) -> (Option<String>, Vec<(String, Option<f64>)>) {
+        warm_standby_rows(&self.draft_value)
+    }
+
+    /// Wait_ms rows of the draft (#114), `default` first.
+    pub fn wait_ms_editor_rows(&self) -> Vec<(String, u64)> {
+        wait_ms_rows(&self.draft_value)
+    }
+
+    /// Edit the selected warm-standby window (#114): prefill the current
+    /// minutes (or the default window for list-form rows) and normalize to
+    /// the `{model: minutes}` mapping on apply.
+    pub fn begin_warm_standby_edit(&mut self) {
+        let (_, rows) = self.warm_standby_editor_rows();
+        let Some((model, minutes)) = rows.get(self.policy_editor_selected).cloned() else {
+            self.status_msg = Some("No warm-standby row selected".into());
+            return;
+        };
+        let current = minutes
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| crate::cluster_edit::WARM_STANDBY_DEFAULT_MINUTES.to_string());
+        self.prompt_context = Some((model, String::new(), String::new()));
+        self.text_input = Some((TextInputKind::WarmStandbyMinutes, current));
+        self.status_msg = Some(
+            "warm-standby minutes (empty removes the entry) — Enter applies, Esc cancels".into(),
+        );
+    }
+
+    /// Remove the selected warm-standby entry (#114); removing the last
+    /// entry removes the whole key.
+    pub fn remove_warm_standby_selected(&mut self) {
+        let (_, rows) = self.warm_standby_editor_rows();
+        let Some((model, _)) = rows.get(self.policy_editor_selected).cloned() else {
+            self.status_msg = Some("No warm-standby row selected".into());
+            return;
+        };
+        match remove_warm_standby_model_from_value(&mut self.draft_value, &model) {
+            Ok(()) => {
+                let (_, rows) = self.warm_standby_editor_rows();
+                self.policy_editor_selected =
+                    self.policy_editor_selected.min(rows.len().saturating_sub(1));
+                self.status_msg = Some(format!(
+                    "warm_standby {model} removed — press [p] to preview diff"
+                ));
+                self.refresh_derived();
+            }
+            Err(e) => self.set_status_err(&e.to_string()),
+        }
+    }
+
+    /// Edit the selected wait_ms entry (#114): prefill the current ms; empty
+    /// removes the entry.
+    pub fn begin_wait_ms_edit(&mut self) {
+        let rows = self.wait_ms_editor_rows();
+        let Some((name, ms)) = rows.get(self.policy_editor_selected).cloned() else {
+            self.status_msg = Some("No wait_ms row selected".into());
+            return;
+        };
+        self.prompt_context = Some((name, String::new(), String::new()));
+        self.text_input = Some((TextInputKind::WaitMs, ms.to_string()));
+        self.status_msg = Some(
+            "wait_ms (positive ms; empty removes the entry) — Enter applies, Esc cancels".into(),
+        );
+    }
+
+    /// Remove the selected wait_ms entry (#114); removing the last entry
+    /// removes the whole `wait_ms` key.
+    pub fn remove_wait_ms_selected(&mut self) {
+        let rows = self.wait_ms_editor_rows();
+        let Some((name, _)) = rows.get(self.policy_editor_selected).cloned() else {
+            self.status_msg = Some("No wait_ms row selected".into());
+            return;
+        };
+        match set_wait_ms_from_value(&mut self.draft_value, &name, "") {
+            Ok(()) => {
+                let rows = self.wait_ms_editor_rows();
+                self.policy_editor_selected =
+                    self.policy_editor_selected.min(rows.len().saturating_sub(1));
+                self.status_msg = Some(format!(
+                    "wait_ms {name} removed — press [p] to preview diff"
+                ));
+                self.refresh_derived();
+            }
+            Err(e) => self.set_status_err(&e.to_string()),
+        }
+    }
+
+    /// Add a wait_ms entry for a model/tier/`default` name (#114): two-step
+    /// chain, name → positive ms. Unknown names are refused by the pure fn.
+    pub fn begin_wait_ms_create(&mut self) {
+        self.prompt_context = Some((String::new(), String::new(), String::new()));
+        self.text_input = Some((TextInputKind::WaitMsName, String::new()));
+        self.status_msg = Some(
+            "wait_ms name ('default', a tier, or a model) — Enter, Esc cancels".into(),
+        );
+    }
+
     /// Delete the host selected in the hosts pane; refused while placements
     /// still pin/select it (#113). Pure edit lives in cluster_edit.
     pub fn delete_selected_host(&mut self) {
@@ -1600,13 +1859,14 @@ impl AuthorState {
             AuthorStage::Workspace => match key.code {
                 KeyCode::Esc => {
                     match self.focus {
-                        // Ghosts/Pools/Decisioning/Hosts are inspection panes:
-                        // Esc backs out instead of closing the modal
-                        // (#111/#112/#113).
+                        // Ghosts/Pools/Decisioning/Hosts/PolicyEditor are
+                        // inspection panes: Esc backs out instead of closing
+                        // the modal (#111/#112/#113/#114).
                         AuthorFocus::Ghosts
                         | AuthorFocus::Pools
                         | AuthorFocus::Decisioning
-                        | AuthorFocus::Hosts => {
+                        | AuthorFocus::Hosts
+                        | AuthorFocus::PolicyEditor => {
                             self.focus = AuthorFocus::Tiers;
                         }
                         _ => return Some(AuthorCommand::Close),
@@ -1634,19 +1894,21 @@ impl AuthorState {
                         AuthorFocus::Ghosts => AuthorFocus::Pools,
                         AuthorFocus::Pools => AuthorFocus::Decisioning,
                         AuthorFocus::Decisioning => AuthorFocus::Hosts,
-                        AuthorFocus::Hosts => AuthorFocus::Discovered,
+                        AuthorFocus::Hosts => AuthorFocus::PolicyEditor,
+                        AuthorFocus::PolicyEditor => AuthorFocus::Discovered,
                     };
                     None
                 }
                 KeyCode::BackTab => {
                     self.focus = match self.focus {
-                        AuthorFocus::Discovered => AuthorFocus::Hosts,
+                        AuthorFocus::Discovered => AuthorFocus::PolicyEditor,
                         AuthorFocus::Tiers => AuthorFocus::Discovered,
                         AuthorFocus::Policy => AuthorFocus::Tiers,
                         AuthorFocus::Ghosts => AuthorFocus::Policy,
                         AuthorFocus::Pools => AuthorFocus::Ghosts,
                         AuthorFocus::Decisioning => AuthorFocus::Pools,
                         AuthorFocus::Hosts => AuthorFocus::Decisioning,
+                        AuthorFocus::PolicyEditor => AuthorFocus::Hosts,
                     };
                     None
                 }
@@ -1709,6 +1971,12 @@ impl AuthorState {
                                 }
                                 _ => {}
                             }
+                        }
+                        AuthorFocus::PolicyEditor => {
+                            // Policy editor: ↑ walks rows within the current
+                            // region (#114).
+                            self.policy_editor_selected =
+                                self.policy_editor_selected.saturating_sub(1);
                         }
                     }
                     None
@@ -1784,6 +2052,15 @@ impl AuthorState {
                                 }
                             }
                         }
+                        AuthorFocus::PolicyEditor => {
+                            // Policy editor: ↓ walks rows within the current
+                            // region (#114).
+                            let len = self.policy_editor_rows();
+                            if len > 0 {
+                                self.policy_editor_selected =
+                                    (self.policy_editor_selected + 1).min(len - 1);
+                            }
+                        }
                     }
                     None
                 }
@@ -1805,6 +2082,16 @@ impl AuthorState {
                                 HostsRegion::Backends => HostsRegion::Hosts,
                                 HostsRegion::Hosts => HostsRegion::Hosts,
                             };
+                        }
+                        // Policy editor: ← climbs wait_ms → warm-standby →
+                        // knob rows (#114).
+                        AuthorFocus::PolicyEditor => {
+                            self.policy_editor_region = match self.policy_editor_region {
+                                PolicyEditorRegion::WaitMs => PolicyEditorRegion::WarmStandby,
+                                PolicyEditorRegion::WarmStandby => PolicyEditorRegion::Knobs,
+                                PolicyEditorRegion::Knobs => PolicyEditorRegion::Knobs,
+                            };
+                            self.policy_editor_selected = 0;
                         }
                         _ => {}
                     }
@@ -1835,6 +2122,16 @@ impl AuthorState {
                             }
                             HostsRegion::Fields => {}
                         },
+                        // Policy editor: → descends knob → warm-standby →
+                        // wait_ms regions (#114).
+                        AuthorFocus::PolicyEditor => {
+                            self.policy_editor_region = match self.policy_editor_region {
+                                PolicyEditorRegion::Knobs => PolicyEditorRegion::WarmStandby,
+                                PolicyEditorRegion::WarmStandby => PolicyEditorRegion::WaitMs,
+                                PolicyEditorRegion::WaitMs => PolicyEditorRegion::WaitMs,
+                            };
+                            self.policy_editor_selected = 0;
+                        }
                         _ => {}
                     }
                     None
@@ -1881,6 +2178,15 @@ impl AuthorState {
                                 }
                             }
                         },
+                        // Policy editor: Enter/Space edits the selected row
+                        // (#114): a knob opens its prompt (bools toggle), a
+                        // warm-standby row opens the minutes prompt, a
+                        // wait_ms row opens the ms prompt.
+                        AuthorFocus::PolicyEditor => match self.policy_editor_region {
+                            PolicyEditorRegion::Knobs => self.begin_policy_knob_edit(),
+                            PolicyEditorRegion::WarmStandby => self.begin_warm_standby_edit(),
+                            PolicyEditorRegion::WaitMs => self.begin_wait_ms_edit(),
+                        },
                     }
                     None
                 }
@@ -1924,6 +2230,15 @@ impl AuthorState {
                                 }
                             }
                         },
+                        // Policy editor: Enter/Space edits the selected row
+                        // (#114): a knob opens its prompt (bools toggle), a
+                        // warm-standby row opens the minutes prompt, a
+                        // wait_ms row opens the ms prompt.
+                        AuthorFocus::PolicyEditor => match self.policy_editor_region {
+                            PolicyEditorRegion::Knobs => self.begin_policy_knob_edit(),
+                            PolicyEditorRegion::WarmStandby => self.begin_warm_standby_edit(),
+                            PolicyEditorRegion::WaitMs => self.begin_wait_ms_edit(),
+                        },
                     }
                     None
                 }
@@ -1933,6 +2248,19 @@ impl AuthorState {
                         AuthorFocus::Discovered => self.remove_active_model(),
                         AuthorFocus::Ghosts => self.remove_selected_ghost(),
                         AuthorFocus::Hosts => self.delete_selected_backend(),
+                        // Policy editor: [x] removes the selected warm-standby
+                        // or wait_ms row (#114); knob rows are removed by
+                        // submitting an empty prompt instead.
+                        AuthorFocus::PolicyEditor => match self.policy_editor_region {
+                            PolicyEditorRegion::WarmStandby => self.remove_warm_standby_selected(),
+                            PolicyEditorRegion::WaitMs => self.remove_wait_ms_selected(),
+                            PolicyEditorRegion::Knobs => {
+                                self.status_msg = Some(
+                                    "[x] removes warm-standby/wait_ms rows — knobs are removed by submitting an empty value"
+                                        .into(),
+                                );
+                            }
+                        },
                         _ => {
                             self.status_msg = Some(
                                 "[x] removes the active model — press [d] (Discover pane) first"
@@ -1968,6 +2296,9 @@ impl AuthorState {
                     match self.focus {
                         AuthorFocus::Pools => self.begin_pool_create(),
                         AuthorFocus::Hosts => self.begin_host_create(),
+                        // Policy editor: [n] adds a wait_ms row (#114) — name
+                        // then value prompt chain.
+                        AuthorFocus::PolicyEditor => self.begin_wait_ms_create(),
                         _ => {}
                     }
                     None
@@ -2677,6 +3008,10 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
             // Hosts pane (#113) renders over the workspace like the others.
             if state.focus == AuthorFocus::Hosts {
                 render_hosts_overlay(state, frame, chunks[1], depth);
+            }
+            // Policy editor (#114) renders over the workspace like the others.
+            if state.focus == AuthorFocus::PolicyEditor {
+                render_policy_editor_overlay(state, frame, chunks[1], depth);
             }
             if let Some(cmd) = &state.lifecycle_command {
                 render_command_overlay(cmd, frame, chunks[1], depth);
@@ -3434,6 +3769,137 @@ fn render_hosts_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, dept
     frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
 }
 
+/// Policy editor overlay (#114): `routing.policy` scalar knobs, warm-standby
+/// windows, and per-model/tier `wait_ms`. The active region is highlighted;
+/// ←/→ switch regions, ↑/↓ walk rows, Enter edits, [x] removes a row.
+fn render_policy_editor_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(88).min(area.width) / 2,
+        area.y + area.height.saturating_sub(18).min(area.height) / 2,
+        area.width.saturating_sub(8).min(92),
+        area.height.saturating_sub(6).clamp(10, 18),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color_or_reset(Token::Biolume, depth)))
+        .style(Style::default().bg(color_or_reset(Token::Abyss, depth)))
+        .title(Span::styled(
+            " routing.policy — knobs · warm_standby · wait_ms ",
+            Style::default()
+                .fg(color_or_reset(Token::Biolume, depth))
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let cols =
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(32), Constraint::Percentage(28)])
+            .split(inner);
+
+    // Column 1: scalar knobs.
+    let mut knobs = Vec::new();
+    if state.policy_editor_region == PolicyEditorRegion::Knobs {
+        knobs.push(Line::from(Span::styled(
+            "knobs ([Enter] edit · empty removes)",
+            Style::default().fg(color_or_reset(Token::Chroma, depth)),
+        )));
+    }
+    for (idx, key) in POLICY_KNOBS.iter().enumerate() {
+        let value = state.policy_knob_value(key);
+        let shown = if value.is_empty() { "(default)".to_string() } else { value };
+        let selected = state.policy_editor_region == PolicyEditorRegion::Knobs
+            && idx == state.policy_editor_selected;
+        let marker = if selected { "·›" } else { "  " };
+        let style = if selected {
+            Style::default()
+                .bg(color_or_reset(Token::RowHighlightBg, depth))
+                .fg(color_or_reset(Token::Biolume, depth))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(color_or_reset(Token::Text, depth))
+        };
+        knobs.push(Line::from(Span::styled(
+            format!("{marker} {key}: {shown}"),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(knobs).wrap(Wrap { trim: false }), cols[0]);
+
+    // Column 2: warm-standby windows.
+    let (_, ws_rows) = state.warm_standby_editor_rows();
+    let mut ws = Vec::new();
+    if state.policy_editor_region == PolicyEditorRegion::WarmStandby {
+        ws.push(Line::from(Span::styled(
+            "warm_standby ([x] removes · edits normalize to {model: minutes})",
+            Style::default().fg(color_or_reset(Token::Chroma, depth)),
+        )));
+    }
+    if ws_rows.is_empty() {
+        ws.push(Line::from(Span::styled(
+            "  (no warm-standby entries)",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    }
+    for (idx, (model, minutes)) in ws_rows.iter().enumerate() {
+        let shown = minutes
+            .map(|m| format!("{m}m"))
+            .unwrap_or_else(|| "(default window)".to_string());
+        let selected = state.policy_editor_region == PolicyEditorRegion::WarmStandby
+            && idx == state.policy_editor_selected;
+        let marker = if selected { "·›" } else { "  " };
+        let style = if selected {
+            Style::default()
+                .bg(color_or_reset(Token::RowHighlightBg, depth))
+                .fg(color_or_reset(Token::Chroma, depth))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(color_or_reset(Token::Text, depth))
+        };
+        ws.push(Line::from(Span::styled(
+            format!("{marker} {model}: {shown}"),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(ws).wrap(Wrap { trim: false }), cols[1]);
+
+    // Column 3: wait_ms rows.
+    let wait_rows = state.wait_ms_editor_rows();
+    let mut wait = Vec::new();
+    if state.policy_editor_region == PolicyEditorRegion::WaitMs {
+        wait.push(Line::from(Span::styled(
+            "wait_ms ([n] add · [x] removes)",
+            Style::default().fg(color_or_reset(Token::Chroma, depth)),
+        )));
+    }
+    if wait_rows.is_empty() {
+        wait.push(Line::from(Span::styled(
+            "  (no wait_ms entries)",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    }
+    for (idx, (name, ms)) in wait_rows.iter().enumerate() {
+        let selected = state.policy_editor_region == PolicyEditorRegion::WaitMs
+            && idx == state.policy_editor_selected;
+        let marker = if selected { "·›" } else { "  " };
+        let style = if selected {
+            Style::default()
+                .bg(color_or_reset(Token::RowHighlightBg, depth))
+                .fg(color_or_reset(Token::Gold, depth))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(color_or_reset(Token::Text, depth))
+        };
+        wait.push(Line::from(Span::styled(
+            format!("{marker} {name}: {ms}ms"),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(wait).wrap(Wrap { trim: false }), cols[2]);
+}
+
 /// Inline text prompt overlay (#112/#113) — pool name, decisioning base_url,
 /// or a host/backend create/edit step.
 fn render_text_input_overlay(
@@ -3454,6 +3920,10 @@ fn render_text_input_overlay(
         TextInputKind::BackendField => (" Backend field ", "Enter applies · empty clears where allowed · Esc cancels"),
         TextInputKind::HostMemory => (" Host memory_gb ", "Enter applies · Esc cancels"),
         TextInputKind::HostCeiling => (" Host ceiling_gb ", "Enter applies · empty clears · Esc cancels"),
+        TextInputKind::PolicyKnob => (" routing.policy knob ", "Enter applies · empty removes the key · Esc cancels"),
+        TextInputKind::WarmStandbyMinutes => (" warm_standby minutes ", "Enter applies · empty removes the entry · Esc cancels"),
+        TextInputKind::WaitMs => (" wait_ms ", "Enter applies · empty removes the entry · Esc cancels"),
+        TextInputKind::WaitMsName => (" wait_ms: name ", "Enter next (value) · Esc cancels"),
     };
     let popup = Rect::new(
         area.x + area.width.saturating_sub(60).min(area.width) / 2,

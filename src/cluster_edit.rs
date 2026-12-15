@@ -1431,6 +1431,381 @@ pub fn set_backend_field_from_value(
     Ok(())
 }
 
+// ---- policy knobs (#114) ----
+
+/// The scalar `routing.policy` knobs the author policy pane edits (#114).
+/// Order is the row order rendered in the pane; the yaml key matches the
+/// field name. Per-host `ceiling_gb` is edited by the hosts pane (#113) and
+/// is deliberately not duplicated here.
+pub const POLICY_KNOBS: [&str; 6] = [
+    "default_tier",
+    "max_host_memory_pct",
+    "direct_local_proxy",
+    "fail_open",
+    "queue_timeout_ms",
+    "idle_minutes",
+];
+
+/// `routing.policy`, creating `routing`/`policy` on demand so a missing key
+/// can be set. Pure: no disk.
+fn policy_section_mut(raw: &mut Value) -> Result<&mut Mapping> {
+    let root = root_mapping(raw)?;
+    let routing = root
+        .entry(Value::from("routing"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    let routing = routing
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("'routing' must be a mapping"))?;
+    let policy = routing
+        .entry(Value::from("policy"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    policy
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("'routing.policy' must be a mapping"))
+}
+
+/// Set or remove one scalar `routing.policy` knob (#114). An empty value
+/// removes the key so the schema default applies again. Per-knob validation:
+/// `default_tier` must be a TIER_SLOTS name; `max_host_memory_pct` a number
+/// in (0, 100]; `direct_local_proxy`/`fail_open` booleans; `queue_timeout_ms`
+/// a positive integer; `idle_minutes` a non-negative number. Pure: no disk.
+pub fn set_policy_knob_from_value(raw: &mut Value, key: &str, value: &str) -> Result<()> {
+    let value = value.trim();
+    // Validate before mutating: a refused edit must leave the tree untouched.
+    let inserted: Value = match key {
+        "default_tier" => {
+            if value.is_empty() {
+                Value::Null
+            } else {
+                require_known_tier(value)?;
+                Value::from(value)
+            }
+        }
+        "max_host_memory_pct" => {
+            if value.is_empty() {
+                Value::Null
+            } else {
+                let n: f64 = value.parse().map_err(|_| {
+                    anyhow!("max_host_memory_pct must be a number (0–100), got '{value}'")
+                })?;
+                if !n.is_finite() || n <= 0.0 || n > 100.0 {
+                    return Err(anyhow!(
+                        "max_host_memory_pct must be > 0 and <= 100, got {n}"
+                    ));
+                }
+                Value::from(n)
+            }
+        }
+        "direct_local_proxy" | "fail_open" => {
+            if value.is_empty() {
+                Value::Null
+            } else {
+                match value.to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "on" => Value::Bool(true),
+                    "false" | "no" | "off" => Value::Bool(false),
+                    _ => {
+                        return Err(anyhow!(
+                            "{key} must be true or false, got '{value}'"
+                        ))
+                    }
+                }
+            }
+        }
+        "queue_timeout_ms" => {
+            if value.is_empty() {
+                Value::Null
+            } else {
+                let n: u64 = value.parse().map_err(|_| {
+                    anyhow!("queue_timeout_ms must be a positive number of ms, got '{value}'")
+                })?;
+                if n == 0 {
+                    return Err(anyhow!("queue_timeout_ms must be > 0"));
+                }
+                Value::from(n)
+            }
+        }
+        "idle_minutes" => {
+            if value.is_empty() {
+                Value::Null
+            } else {
+                let n: f64 = value.parse().map_err(|_| {
+                    anyhow!("idle_minutes must be a non-negative number of minutes, got '{value}'")
+                })?;
+                if !n.is_finite() || n < 0.0 {
+                    return Err(anyhow!("idle_minutes must be >= 0, got {n}"));
+                }
+                Value::from(n)
+            }
+        }
+        other => {
+            return Err(anyhow!(
+                "unknown policy knob '{other}' — the policy pane edits {} only",
+                POLICY_KNOBS.join(", ")
+            ))
+        }
+    };
+    let policy = policy_section_mut(raw)?;
+    if inserted.is_null() {
+        policy.remove(Value::from(key));
+    } else {
+        policy.insert(Value::from(key), inserted);
+    }
+    Ok(())
+}
+
+/// The warm-standby knob names the schema accepts (issue #24 aliases both).
+const WARM_STANDBY_KEYS: [&str; 2] = ["warm_standby", "standby"];
+
+/// Default per-model warm-standby window (minutes) applied when a list or
+/// `{models: [...]}` form is normalized into the `{model: minutes}` mapping.
+pub const WARM_STANDBY_DEFAULT_MINUTES: f64 = 30.0;
+
+/// Current warm-standby entries as (model, minutes) rows plus the yaml key
+/// they live under (#114). All three schema forms normalize to the mapping:
+/// a list or `{models: [...]}` carries no explicit minutes, so rows report
+/// `None` until edited. `budget_gb` and other non-model keys are ignored.
+/// Pure: no disk.
+pub fn warm_standby_rows(raw: &Value) -> (Option<String>, Vec<(String, Option<f64>)>) {
+    let policy = match raw
+        .get(Value::from("routing"))
+        .and_then(|r| r.get(Value::from("policy")))
+        .and_then(|p| p.as_mapping())
+    {
+        Some(p) => p,
+        None => return (None, Vec::new()),
+    };
+    for key in WARM_STANDBY_KEYS {
+        let Some(ws) = policy.get(Value::from(key)) else {
+            continue;
+        };
+        let mut rows: Vec<(String, Option<f64>)> = Vec::new();
+        if let Some(seq) = ws.as_sequence() {
+            for item in seq {
+                if let Some(name) = item.as_str() {
+                    rows.push((name.to_string(), None));
+                }
+            }
+            return (Some(key.to_string()), rows);
+        }
+        if let Some(map) = ws.as_mapping() {
+            if let Some(models) = map.get(Value::from("models")).and_then(|v| v.as_sequence()) {
+                for item in models {
+                    if let Some(name) = item.as_str() {
+                        // A sibling `{model: minutes}` entry wins over the list.
+                        let minutes = map
+                            .get(Value::from(name))
+                            .and_then(|v| v.as_f64());
+                        rows.push((name.to_string(), minutes));
+                    }
+                }
+            }
+            for (k, v) in map {
+                let Some(name) = k.as_str() else { continue };
+                if name == "budget_gb" || name == "models" {
+                    continue;
+                }
+                let Some(minutes) = v.as_f64() else { continue };
+                if !rows.iter().any(|(n, _)| n == name) {
+                    rows.push((name.to_string(), Some(minutes)));
+                }
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            return (Some(key.to_string()), rows);
+        }
+    }
+    (None, Vec::new())
+}
+
+/// Set the warm-standby window (minutes) for `model` in the mapping form
+/// (#114). Any existing schema form — list, `{models: [...]}`, or
+/// `{model: minutes}` — normalizes to `warm_standby: {model: minutes}` on
+/// the first edit, keeping the other declared models with the default window;
+/// `budget_gb` and other non-model keys are dropped. The model must be
+/// declared and the minutes a finite number > 0. Pure: no disk.
+pub fn set_warm_standby_minutes_from_value(
+    raw: &mut Value,
+    model: &str,
+    minutes: f64,
+) -> Result<()> {
+    require_declared_model(raw, model)?;
+    if !minutes.is_finite() || minutes <= 0.0 {
+        return Err(anyhow!(
+            "warm_standby {model}: minutes must be a finite number > 0, got {minutes}"
+        ));
+    }
+    // Normalize from the *current* form before mutating: every existing
+    // entry keeps its explicit minutes, list-form entries get the default
+    // window so no model silently drops out of the policy.
+    let (key, rows) = warm_standby_rows(raw);
+    let key = key.unwrap_or_else(|| "warm_standby".to_string());
+    let mut normalized = Mapping::new();
+    for (name, mins) in rows {
+        let mins = mins.unwrap_or(WARM_STANDBY_DEFAULT_MINUTES);
+        normalized.insert(Value::from(name), Value::from(mins));
+    }
+    normalized.insert(Value::from(model), Value::from(minutes));
+    let root = root_mapping(raw)?;
+    let routing = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .ok_or_else(|| anyhow!("routing is not configured"))?;
+    let policy = routing
+        .get_mut(Value::from("policy"))
+        .and_then(|p| p.as_mapping_mut())
+        .ok_or_else(|| anyhow!("routing.policy is not configured"))?;
+    // The legacy `standby` spelling is kept when that is the key in use.
+    policy.insert(Value::from(key), Value::Mapping(normalized));
+    Ok(())
+}
+
+/// Remove `model` from the warm-standby policy (#114). Deleting the last
+/// entry removes the whole key so the controller default applies again.
+/// Unknown model/key is an error. Pure: no disk.
+pub fn remove_warm_standby_model_from_value(raw: &mut Value, model: &str) -> Result<()> {
+    let root = root_mapping(raw)?;
+    let routing = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .ok_or_else(|| anyhow!("routing is not configured"))?;
+    let policy = routing
+        .get_mut(Value::from("policy"))
+        .and_then(|p| p.as_mapping_mut())
+        .ok_or_else(|| anyhow!("routing.policy is not configured"))?;
+    for key in WARM_STANDBY_KEYS {
+        let Some(ws) = policy.get_mut(Value::from(key)) else {
+            continue;
+        };
+        if let Some(seq) = ws.as_sequence_mut() {
+            let before = seq.len();
+            seq.retain(|v| v.as_str() != Some(model));
+            if seq.len() == before {
+                continue;
+            }
+            if seq.is_empty() {
+                policy.remove(Value::from(key));
+            }
+            return Ok(());
+        }
+        if let Some(map) = ws.as_mapping_mut() {
+            if map.remove(Value::from(model)).is_some() {
+                // Only model keys remain meaningful; drop the key entirely
+                // once no `{model: minutes}` entry is left.
+                let has_model_entry = map.iter().any(|(k, v)| {
+                    let name = k.as_str().unwrap_or("");
+                    name != "budget_gb" && name != "models" && v.as_f64().is_some()
+                });
+                if !has_model_entry {
+                    policy.remove(Value::from(key));
+                }
+                return Ok(());
+            }
+            // `{models: [...]}` form: drop the name from the list; an empty
+            // models list removes the whole key.
+            if let Some(models) = map
+                .get_mut(Value::from("models"))
+                .and_then(|v| v.as_sequence_mut())
+            {
+                let before = models.len();
+                models.retain(|v| v.as_str() != Some(model));
+                if models.len() != before {
+                    if models.is_empty() {
+                        policy.remove(Value::from(key));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(anyhow!("model {model} is not in the warm-standby policy"))
+}
+
+/// Set or remove one `routing.policy.wait_ms` entry (#114): a positive
+/// integer number of milliseconds keyed by `default`, a tier name from
+/// TIER_SLOTS, or a declared model. An empty value removes the entry; when
+/// the map would be empty the whole `wait_ms` key is removed. Pure: no disk.
+pub fn set_wait_ms_from_value(raw: &mut Value, name: &str, value: &str) -> Result<()> {
+    let value = value.trim();
+    // Validate the name and value before mutating: a refused edit must leave
+    // the tree untouched (and `model_exists` needs an immutable borrow).
+    if name != "default"
+        && !TIER_SLOTS.contains(&name)
+        && !model_exists(raw, name)
+    {
+        return Err(anyhow!(
+            "wait_ms '{name}' must be 'default', a tier ({}), or a declared model",
+            TIER_SLOTS.join(", ")
+        ));
+    }
+    let ms = if value.is_empty() {
+        None
+    } else {
+        let ms: u64 = value.parse().map_err(|_| {
+            anyhow!("wait_ms {name} must be a positive number of ms, got '{value}'")
+        })?;
+        if ms == 0 {
+            return Err(anyhow!("wait_ms {name} must be > 0"));
+        }
+        Some(ms)
+    };
+    let root = root_mapping(raw)?;
+    let routing = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+        .ok_or_else(|| anyhow!("routing is not configured"))?;
+    let policy = routing
+        .get_mut(Value::from("policy"))
+        .and_then(|p| p.as_mapping_mut())
+        .ok_or_else(|| anyhow!("routing.policy is not configured"))?;
+    if let Some(ms) = ms {
+        let wait_ms = policy
+            .entry(Value::from("wait_ms"))
+            .or_insert_with(|| Value::Mapping(Mapping::new()));
+        let map = wait_ms
+            .as_mapping_mut()
+            .ok_or_else(|| anyhow!("routing.policy.wait_ms must be a mapping"))?;
+        map.insert(Value::from(name), Value::from(ms));
+    } else if let Some(map) = policy
+        .get_mut(Value::from("wait_ms"))
+        .and_then(|v| v.as_mapping_mut())
+    {
+        map.remove(Value::from(name));
+        if map.is_empty() {
+            policy.remove(Value::from("wait_ms"));
+        }
+    }
+    Ok(())
+}
+
+/// Current `routing.policy.wait_ms` entries as (name, ms) rows, `default`
+/// first then sorted (#114). Pure: no disk.
+pub fn wait_ms_rows(raw: &Value) -> Vec<(String, u64)> {
+    let mut rows: Vec<(String, u64)> = raw
+        .get(Value::from("routing"))
+        .and_then(|r| r.get(Value::from("policy")))
+        .and_then(|p| p.get(Value::from("wait_ms")))
+        .and_then(|v| v.as_mapping())
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| {
+                    let name = k.as_str()?.to_string();
+                    let ms = v.as_u64()?;
+                    Some((name, ms))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| {
+        let rank = |n: &str| match n {
+            "default" => 0,
+            _ => 1,
+        };
+        rank(&a.0)
+            .cmp(&rank(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows
+}
+
 /// Update or clear `hosts.<host>.ceiling_gb` with full validation and backup protection.
 pub fn set_host_ceiling(path: &Path, host: &str, ceiling_gb: Option<f64>) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;
