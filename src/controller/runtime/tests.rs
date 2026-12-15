@@ -307,7 +307,9 @@ async fn warm_standby_config_accepts_list_models_and_minutes_forms() {
 }
 
 // Issue #24: a warm-standby model idle longer than idle_minutes is never
-// idle-unloaded, while a non-standby model on the same host is.
+// idle-unloaded, while a non-standby model on the same host is. #101: a
+// first-seen model is never unloaded by the sweep that first sees it —
+// prime the touch records, then age the cold model past the window.
 #[tokio::test]
 async fn warm_standby_model_survives_idle_sweep_while_others_are_unloaded() {
     let base = start_mock(llama_swap_two_loaded_mock()).await;
@@ -323,6 +325,10 @@ async fn warm_standby_model_survives_idle_sweep_while_others_are_unloaded() {
         "warm_standby": ["hot"],
         "idle_minutes": 15,
     }));
+    // Prime touch records via first-seen protection (#101).
+    let primed = ctl.sweep(None).await;
+    assert!(primed["unloaded"].as_array().unwrap().is_empty(), "{primed}");
+    ctl.age_last_touched("llama_swap", &base, "cold", Duration::from_secs(960)).await;
     let out = ctl.sweep(None).await;
     let swept: Vec<String> = out["unloaded"]
         .as_array()

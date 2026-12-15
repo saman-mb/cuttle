@@ -272,6 +272,75 @@ async fn llama_swap_sweep_protects_first_seen_model_until_idle_window_elapses() 
     assert_eq!(st.lock().unwrap().unloads, vec!["m"]);
 }
 
+/// #101: a model with live in-flight requests — reported through the
+/// adapter's activity (raw["models"] from /running + /upstream/<id>/slots,
+/// the #99 probe shape) — is never idle-unloaded, even when its touch record
+/// has aged past the idle window.
+#[tokio::test]
+async fn llama_swap_sweep_never_unloads_a_busy_model_even_when_idle_expired() {
+    let st = Arc::new(Mutex::new(MockEngine::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
+        );
+        g.routes.insert(
+            ("GET".into(), "/upstream/m/slots".into()),
+            (StatusCode::OK, json!([{"id": 0, "task": []}])),
+        );
+    }
+    let base = start_mock(st.clone()).await;
+    let ctl = Controller::new(json!({
+        "models": {
+            "m": {
+                "memory_gb": 1,
+                "placements": [{
+                    "host": "h",
+                    "backend": "llama_swap",
+                    "model_id": "m",
+                    "control_url": base,
+                }]
+            }
+        },
+        "idle_minutes": 15,
+        "headroom_gb": 8,
+        "wait_ms": {"normal": 1000},
+    }));
+
+    // Prime a touch record via first-seen protection (idle upstream: the
+    // first sweep records the touch instead of unloading), then backdate it
+    // past the 15-minute idle window.
+    let sw1 = ctl.sweep(None).await;
+    assert!(sw1["unloaded"].as_array().unwrap().is_empty(), "{sw1}");
+    ctl.age_last_touched("llama_swap", &base, "m", Duration::from_secs(960))
+        .await;
+
+    // The model is idle-expired on paper but now has a live in-flight
+    // request — without the #101 busy guard the aged touch would unload it.
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/upstream/m/slots".into()),
+        (StatusCode::OK, json!([{"id": 0, "task": [{"id": 0}]}])),
+    );
+    let sw2 = ctl.sweep(None).await;
+    assert!(
+        sw2["unloaded"].as_array().unwrap().is_empty(),
+        "busy model must never be unloaded even when idle-expired: {sw2}"
+    );
+    assert!(st.lock().unwrap().unloads.is_empty());
+
+    // Sanity: with no in-flight work (busy slot gone) the aged model IS
+    // sweepable — the guard is the activity signal, not the fixture.
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/upstream/m/slots".into()),
+        (StatusCode::OK, json!([{"id": 0, "task": []}])),
+    );
+    let sw3 = ctl.sweep(None).await;
+    assert_eq!(sw3["unloaded"][0]["model"], "m", "{sw3}");
+    assert_eq!(st.lock().unwrap().unloads, vec!["m"]);
+}
+
+
 #[tokio::test]
 async fn omlx_unload_all_and_fail_closed_busy_and_sweep() {
     let st = Arc::new(Mutex::new(MockEngine::default()));
