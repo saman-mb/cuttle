@@ -9,6 +9,7 @@
 use anyhow::{anyhow, Result};
 use chrono::Local;
 use serde_yaml_ng::{Mapping, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -529,6 +530,134 @@ fn prune_model_from_lists(map: &mut Mapping, name: &str) {
     }
 }
 
+fn root_mapping(raw: &mut Value) -> Result<&mut Mapping> {
+    raw.as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))
+}
+
+/// Drop routing references to a model from the sections the TUI author screen
+/// edits (tiers, fallbacks, context_window_fallbacks) plus policy.wait_ms.
+fn prune_routing_refs(map: &mut Mapping, name: &str) {
+    for section in ["tiers", "fallbacks", "context_window_fallbacks"] {
+        if let Some(section_map) = map
+            .get_mut(Value::from(section))
+            .and_then(|s| s.as_mapping_mut())
+        {
+            prune_model_from_lists(section_map, name);
+        }
+    }
+    if let Some(policy) = map.get_mut(Value::from("policy")).and_then(|p| p.as_mapping_mut()) {
+        if let Some(wait_ms) = policy
+            .get_mut(Value::from("wait_ms"))
+            .and_then(|w| w.as_mapping_mut())
+        {
+            wait_ms.remove(Value::from(name));
+        }
+    }
+}
+
+/// Remove the model `name` — its entry and all of its placements — from a
+/// parsed cluster.yaml tree, dropping routing references to it. Pure:
+/// callers commit the tree via `apply_yaml_value` (TUI) or `commit` (CLI).
+pub fn remove_model_from_value(raw: &mut Value, name: &str) -> Result<()> {
+    let root = root_mapping(raw)?;
+    let removed = root
+        .get_mut(Value::from("models"))
+        .and_then(|m| m.as_mapping_mut())
+        .and_then(|m| m.remove(Value::from(name)))
+        .is_some();
+    if !removed {
+        return Err(anyhow!("model {name} is not configured"));
+    }
+    if let Some(routing) = root
+        .get_mut(Value::from("routing"))
+        .and_then(|r| r.as_mapping_mut())
+    {
+        prune_routing_refs(routing, name);
+    }
+    Ok(())
+}
+
+/// Remove one placement (matched by host + backend) from the model `name`.
+/// A model whose last placement is pruned is removed entirely — a non-cloud
+/// model with no placements would not validate.
+pub fn prune_placement_from_value(raw: &mut Value, name: &str, host: &str, backend: &str) -> Result<()> {
+    let root = root_mapping(raw)?;
+    let Some(models) = root
+        .get_mut(Value::from("models"))
+        .and_then(|m| m.as_mapping_mut())
+    else {
+        return Err(anyhow!("model {name} is not configured"));
+    };
+    let model = models
+        .get_mut(Value::from(name))
+        .and_then(|m| m.as_mapping_mut())
+        .ok_or_else(|| anyhow!("model {name} is not configured"))?;
+    let placements = model
+        .get_mut(Value::from("placements"))
+        .and_then(|p| p.as_sequence_mut())
+        .ok_or_else(|| anyhow!("model {name} has no placements"))?;
+    let before = placements.len();
+    placements.retain(|p| {
+        !(p.get(Value::from("host")).and_then(|v| v.as_str()) == Some(host)
+            && p.get(Value::from("backend")).and_then(|v| v.as_str()) == Some(backend))
+    });
+    if placements.len() == before {
+        return Err(anyhow!(
+            "model {name} has no placement on {host}/{backend}"
+        ));
+    }
+    if placements.is_empty() {
+        models.remove(Value::from(name));
+        if let Some(routing) = root
+            .get_mut(Value::from("routing"))
+            .and_then(|r| r.as_mapping_mut())
+        {
+            prune_routing_refs(routing, name);
+        }
+    }
+    Ok(())
+}
+
+/// Models declared in `raw` whose placements' `model_id`s are all absent from
+/// `discovered_model_ids` — declared but undiscovered ("ghost") entries.
+/// Pure data comparison against the discovered list; no network involved.
+pub fn ghost_model_names(raw: &Value, discovered_model_ids: &HashSet<String>) -> Vec<String> {
+    let Some(models) = raw.get("models").and_then(|m| m.as_mapping()) else {
+        return Vec::new();
+    };
+    let mut ghosts = Vec::new();
+    for (key, value) in models {
+        let Some(name) = key.as_str() else { continue };
+        // Cloud models have no placements to cross-reference.
+        if value
+            .as_mapping()
+            .and_then(|m| m.get(Value::from("cloud")))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(placements) = value
+            .as_mapping()
+            .and_then(|m| m.get(Value::from("placements")))
+            .and_then(|v| v.as_sequence())
+        else {
+            continue;
+        };
+        let undiscovered = placements.iter().all(|p| {
+            p.get(Value::from("model_id"))
+                .and_then(|v| v.as_str())
+                .is_none_or(|id| !discovered_model_ids.contains(id))
+        });
+        if undiscovered {
+            ghosts.push(name.to_string());
+        }
+    }
+    ghosts.sort();
+    ghosts
+}
+
 pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
@@ -547,22 +676,7 @@ pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
         .get_mut(Value::from("routing"))
         .and_then(|r| r.as_mapping_mut())
     {
-        for section in ["tiers", "fallbacks", "context_window_fallbacks"] {
-            if let Some(map) = routing
-                .get_mut(Value::from(section))
-                .and_then(|s| s.as_mapping_mut())
-            {
-                prune_model_from_lists(map, name);
-            }
-        }
-        if let Some(policy) = routing.get_mut(Value::from("policy")).and_then(|p| p.as_mapping_mut()) {
-            if let Some(wait_ms) = policy
-                .get_mut(Value::from("wait_ms"))
-                .and_then(|w| w.as_mapping_mut())
-            {
-                wait_ms.remove(Value::from(name));
-            }
-        }
+        prune_routing_refs(routing, name);
     }
     commit_with_preflight(path, raw, format!("removed model {name}"), false)
 }

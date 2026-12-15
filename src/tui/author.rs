@@ -14,7 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::cluster_edit::{apply_yaml_value, validate_yaml_value};
+use crate::cluster_edit::{
+    apply_yaml_value, ghost_model_names, prune_placement_from_value, remove_model_from_value,
+    validate_yaml_value,
+};
 use crate::controller::adapters::{adapter_for, BackendModel};
 use crate::probe::DEFAULT_BACKENDS;
 use crate::schema::{load_site, Site};
@@ -40,6 +43,8 @@ pub enum AuthorFocus {
     Discovered,
     Tiers,
     Policy,
+    /// Declared-but-undiscovered ("ghost") model audit (#111).
+    Ghosts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +126,11 @@ pub struct AuthorState {
     pub tier_options: Vec<TierOption>,
     pub tier_selected: usize,
     pub policy_selected: usize,
+    /// Selected placement (host/backend row) of the active model, for [w]
+    /// placement pruning (#111).
+    pub placement_selected: usize,
+    /// Selected row in the ghost-model audit pane (#111).
+    pub ghost_selected: usize,
     pub focus: AuthorFocus,
     pub stage: AuthorStage,
     pub diff_scroll: usize,
@@ -170,6 +180,8 @@ impl AuthorState {
             tier_options: Vec::new(),
             tier_selected: 0,
             policy_selected: 0,
+            placement_selected: 0,
+            ghost_selected: 0,
             focus: initial_focus,
             stage: AuthorStage::Workspace,
             diff_scroll: 0,
@@ -306,6 +318,14 @@ impl AuthorState {
                     self.validation_errors.push(e.to_string());
                 }
             }
+        }
+        let placement_len = self.placement_rows().len();
+        if placement_len > 0 {
+            self.placement_selected = self.placement_selected.min(placement_len - 1);
+        }
+        let ghost_len = self.ghost_models().len();
+        if ghost_len > 0 {
+            self.ghost_selected = self.ghost_selected.min(ghost_len - 1);
         }
     }
 
@@ -495,6 +515,108 @@ impl AuthorState {
             .unwrap_or(0) as isize;
         let next = (cur + delta).rem_euclid(self.model_names.len() as isize) as usize;
         self.active_model = Some(self.model_names[next].clone());
+        self.placement_selected = 0;
+        self.refresh_derived();
+    }
+
+    /// (host, backend, model_id) for each placement of the active model —
+    /// the rows the [w] placement prune targets (#111).
+    pub fn placement_rows(&self) -> Vec<(String, String, String)> {
+        let Some(active) = self.active_model.as_deref() else {
+            return Vec::new();
+        };
+        let Some(models) = self.draft_value.get("models").and_then(|v| v.as_mapping()) else {
+            return Vec::new();
+        };
+        let Some(model) = models.get(YamlValue::from(active)).and_then(|v| v.as_mapping())
+        else {
+            return Vec::new();
+        };
+        let Some(placements) = model.get(YamlValue::from("placements")).and_then(|v| v.as_sequence())
+        else {
+            return Vec::new();
+        };
+        placements
+            .iter()
+            .map(|p| {
+                let field = |k: &str| {
+                    p.get(YamlValue::from(k))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string()
+                };
+                (field("host"), field("backend"), field("model_id"))
+            })
+            .collect()
+    }
+
+    /// Prune the selected placement (host/backend) of the active model from
+    /// the pending edit. Pure edit lives in cluster_edit (#111).
+    pub fn prune_selected_placement(&mut self) {
+        let Some(active) = self.active_model.clone() else {
+            self.status_msg = Some("No active model to prune placements from".into());
+            return;
+        };
+        let rows = self.placement_rows();
+        let Some((host, backend, _)) = rows.get(self.placement_selected) else {
+            self.status_msg = Some(format!(
+                "Model {active} has no placements to prune (or is a cloud model)"
+            ));
+            return;
+        };
+        match prune_placement_from_value(&mut self.draft_value, &active, host, backend) {
+            Ok(()) => {
+                self.placement_selected = 0;
+                self.status_msg = Some(format!(
+                    "Pruned {active} placement {host}/{backend} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Remove the active model (entry + placements + routing refs) from the
+    /// pending edit. Pure edit lives in cluster_edit (#111).
+    pub fn remove_active_model(&mut self) {
+        let Some(active) = self.active_model.clone() else {
+            self.status_msg = Some("No model selected to remove".into());
+            return;
+        };
+        match remove_model_from_value(&mut self.draft_value, &active) {
+            Ok(()) => {
+                self.status_msg = Some(format!(
+                    "Removed model {active} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Declared models whose placement `model_id`s are all absent from the
+    /// discovered list — ghost/stale audit (#111). Pure data comparison.
+    pub fn ghost_models(&self) -> Vec<String> {
+        let ids: HashSet<String> = self.discovered.iter().map(|d| d.model_id.clone()).collect();
+        ghost_model_names(&self.draft_value, &ids)
+    }
+
+    /// Remove the ghost model selected in the audit pane from the pending edit.
+    pub fn remove_selected_ghost(&mut self) {
+        let ghosts = self.ghost_models();
+        let Some(name) = ghosts.get(self.ghost_selected).cloned() else {
+            self.status_msg = Some("No ghost model selected".into());
+            return;
+        };
+        match remove_model_from_value(&mut self.draft_value, &name) {
+            Ok(()) => {
+                self.ghost_selected = 0;
+                self.status_msg = Some(format!(
+                    "Removed ghost model {name} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
         self.refresh_derived();
     }
 
@@ -636,7 +758,14 @@ impl AuthorState {
                 _ => None,
             },
             AuthorStage::Workspace => match key.code {
-                KeyCode::Esc => Some(AuthorCommand::Close),
+                KeyCode::Esc => {
+                    if self.focus == AuthorFocus::Ghosts {
+                        self.focus = AuthorFocus::Tiers;
+                        None
+                    } else {
+                        Some(AuthorCommand::Close)
+                    }
+                }
                 KeyCode::Char('d') => {
                     self.focus = AuthorFocus::Discovered;
                     self.loading_discovery = true;
@@ -654,15 +783,17 @@ impl AuthorState {
                     self.focus = match self.focus {
                         AuthorFocus::Discovered => AuthorFocus::Tiers,
                         AuthorFocus::Tiers => AuthorFocus::Policy,
-                        AuthorFocus::Policy => AuthorFocus::Discovered,
+                        AuthorFocus::Policy => AuthorFocus::Ghosts,
+                        AuthorFocus::Ghosts => AuthorFocus::Discovered,
                     };
                     None
                 }
                 KeyCode::BackTab => {
                     self.focus = match self.focus {
-                        AuthorFocus::Discovered => AuthorFocus::Policy,
+                        AuthorFocus::Discovered => AuthorFocus::Ghosts,
                         AuthorFocus::Tiers => AuthorFocus::Discovered,
                         AuthorFocus::Policy => AuthorFocus::Tiers,
+                        AuthorFocus::Ghosts => AuthorFocus::Policy,
                     };
                     None
                 }
@@ -697,6 +828,9 @@ impl AuthorState {
                         AuthorFocus::Policy => {
                             self.policy_selected = self.policy_selected.saturating_sub(1);
                         }
+                        AuthorFocus::Ghosts => {
+                            self.ghost_selected = self.ghost_selected.saturating_sub(1);
+                        }
                     }
                     None
                 }
@@ -720,18 +854,39 @@ impl AuthorState {
                                 self.policy_selected = (self.policy_selected + 1).min(len - 1);
                             }
                         }
+                        AuthorFocus::Ghosts => {
+                            let len = self.ghost_models().len();
+                            if len > 0 {
+                                self.ghost_selected = (self.ghost_selected + 1).min(len - 1);
+                            }
+                        }
                     }
                     None
                 }
                 KeyCode::Left | KeyCode::Char('-') => {
-                    if self.focus == AuthorFocus::Policy {
-                        self.step_policy(-1);
+                    match self.focus {
+                        AuthorFocus::Policy => self.step_policy(-1),
+                        AuthorFocus::Tiers => {
+                            let len = self.placement_rows().len();
+                            if len > 0 {
+                                self.placement_selected =
+                                    (self.placement_selected + len - 1) % len;
+                            }
+                        }
+                        _ => {}
                     }
                     None
                 }
                 KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
-                    if self.focus == AuthorFocus::Policy {
-                        self.step_policy(1);
+                    match self.focus {
+                        AuthorFocus::Policy => self.step_policy(1),
+                        AuthorFocus::Tiers => {
+                            let len = self.placement_rows().len();
+                            if len > 0 {
+                                self.placement_selected = (self.placement_selected + 1) % len;
+                            }
+                        }
+                        _ => {}
                     }
                     None
                 }
@@ -742,6 +897,9 @@ impl AuthorState {
                             self.stage_discovered_selected();
                         }
                         AuthorFocus::Policy => self.step_policy(1),
+                        AuthorFocus::Ghosts => {
+                            self.remove_selected_ghost();
+                        }
                     }
                     None
                 }
@@ -752,7 +910,29 @@ impl AuthorState {
                         }
                         AuthorFocus::Tiers => self.toggle_tier(self.tier_selected),
                         AuthorFocus::Policy => self.step_policy(1),
+                        AuthorFocus::Ghosts => {
+                            self.remove_selected_ghost();
+                        }
                     }
+                    None
+                }
+                // #111: remove the active declared model (or selected ghost) from the pending edit.
+                KeyCode::Char('x') => {
+                    match self.focus {
+                        AuthorFocus::Discovered => self.remove_active_model(),
+                        AuthorFocus::Ghosts => self.remove_selected_ghost(),
+                        _ => {
+                            self.status_msg = Some(
+                                "[x] removes the active model — press [d] (Discover pane) first"
+                                    .into(),
+                            );
+                        }
+                    }
+                    None
+                }
+                // #111: prune the selected placement (host/backend) of the active model.
+                KeyCode::Char('w') => {
+                    self.prune_selected_placement();
                     None
                 }
                 _ => None,
@@ -1380,7 +1560,12 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
     );
 
     match state.stage {
-        AuthorStage::Workspace => render_workspace(state, frame, chunks[1], depth),
+        AuthorStage::Workspace => {
+            render_workspace(state, frame, chunks[1], depth);
+            if state.focus == AuthorFocus::Ghosts {
+                render_ghost_overlay(state, frame, chunks[1], depth);
+            }
+        }
         AuthorStage::DiffPreview => render_diff_preview(state, frame, chunks[1], depth),
         AuthorStage::Applying => {
             frame.render_widget(
@@ -1429,9 +1614,9 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
     let help_text = match state.stage {
         AuthorStage::Workspace => {
             if inner.width >= 108 {
-                " [d] Discover  [Enter] Add/Toggle  [1/2/3] fast/mid/heavy  [←/→] Step policy  [Tab] Pane  [p] Diff & Save  [r] Reset  [Esc] Close"
+                " [d] Discover  [Enter] Add  [x] Remove model  [w] Prune placement  [1/2/3] Tiers  [←/→] Step  [Tab] Panes  [p] Diff & Save  [r] Reset  [Esc] Close"
             } else {
-                " [d] Disc [Enter] Add [1/2/3] Tiers [←/→] Step [Tab] Pane [p] Diff [Esc] Close"
+                " [d] Disc [Enter] Add [x] del [w] prune [1/2/3] Tiers [←/→] Step [Tab] Panes [p] Diff [Esc] Close"
             }
         }
         AuthorStage::DiffPreview => {
@@ -1591,9 +1776,9 @@ fn render_workspace(state: &AuthorState, frame: &mut Frame, area: Rect, depth: C
     frame.render_widget(tier_block, right_rows[0]);
 
     let hint_line = if tier_inner.width >= 44 {
-        " Model: [/] cycle   [1/2/3] or [Space] toggle"
+        " Model: [/] cycle  [x] Remove  [w] Prune placement  [1/2/3] Toggle"
     } else {
-        " [/] model · [1/2/3] or [Space]"
+        " [/] model · [x] del · [w] prune · [1/2/3] tier"
     };
     let mut tier_lines = vec![Line::from(Span::styled(
         hint_line,
@@ -1615,6 +1800,32 @@ fn render_workspace(state: &AuthorState, frame: &mut Frame, area: Rect, depth: C
             format!("  {} {}  ({})", idx + 1, mark, t.display),
             row_style,
         )));
+    }
+    // Placement rows for the active model — [←/→] picks, [w] prunes (#111).
+    if state.focus == AuthorFocus::Tiers {
+        let rows = state.placement_rows();
+        if !rows.is_empty() {
+            tier_lines.push(Line::from(Span::styled(
+                " Placements  [←/→] pick · [w] prune",
+                Style::default().fg(color_or_reset(Token::Muted, depth)),
+            )));
+            for (idx, (host, backend, model_id)) in rows.iter().enumerate() {
+                let selected = state.placement_selected == idx;
+                let style = if selected {
+                    Style::default()
+                        .bg(color_or_reset(Token::RowHighlightBg, depth))
+                        .fg(color_or_reset(Token::Biolume, depth))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(color_or_reset(Token::Text, depth))
+                };
+                let marker = if selected { "›" } else { " " };
+                tier_lines.push(Line::from(Span::styled(
+                    format!("{marker} {host}/{backend}  {model_id}"),
+                    style,
+                )));
+            }
+        }
     }
     frame.render_widget(Paragraph::new(tier_lines), tier_inner);
 
@@ -1685,6 +1896,62 @@ fn render_workspace(state: &AuthorState, frame: &mut Frame, area: Rect, depth: C
         })
         .collect();
     frame.render_widget(Paragraph::new(pol_lines), pol_inner);
+}
+
+fn render_ghost_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
+    let ghosts = state.ghost_models();
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(64).min(area.width) / 2,
+        area.y + area.height.saturating_sub(14).min(area.height) / 2,
+        area.width.saturating_sub(8).min(70),
+        area.height.saturating_sub(6).clamp(6, 16),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color_or_reset(Token::Gold, depth)))
+        .style(Style::default().bg(color_or_reset(Token::Abyss, depth)))
+        .title(Span::styled(
+            " Ghost models (declared, no discovered instance) ",
+            Style::default()
+                .fg(color_or_reset(Token::Gold, depth))
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 3 || inner.width < 16 {
+        return;
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    if ghosts.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No ghost models — every declared model has a discovered instance.",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    } else {
+        for (idx, name) in ghosts.iter().enumerate() {
+            let selected = idx == state.ghost_selected;
+            let style = if selected {
+                Style::default()
+                    .bg(color_or_reset(Token::RowHighlightBg, depth))
+                    .fg(color_or_reset(Token::Biolume, depth))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color_or_reset(Token::Text, depth))
+            };
+            let marker = if selected { "›" } else { " " };
+            lines.push(Line::from(Span::styled(
+                format!("{marker} {name}"),
+                style,
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "  [Enter/x] Remove selected ghost · [Esc] Back",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_diff_preview(state: &AuthorState, frame: &mut Frame, area: Rect, depth: ColorDepth) {

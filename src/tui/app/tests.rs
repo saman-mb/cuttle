@@ -481,3 +481,236 @@ mod fleet_fit_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod author_model_audit_tests {
+    //! Issue #111: author-screen model removal, placement pruning, and the
+    //! ghost-model audit. All mutations go through the pure cluster_edit
+    //! functions; the TUI layer only dispatches keys and renders.
+    use super::super::*;
+    use crate::cluster_edit::{
+        ghost_model_names, prune_placement_from_value, remove_model_from_value,
+    };
+    use crate::tui::author::{AuthorFocus, AuthorState, DiscoveredModel, DiffLineKind};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_yaml_ng::Value as YamlValue;
+    use std::collections::HashSet;
+
+    fn cluster_yaml() -> YamlValue {
+        serde_yaml_ng::from_str(
+            r#"
+version: 2
+hosts:
+  studio:
+    os: macOS
+    memory_gb: 256.0
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+  mini:
+    os: macOS
+    memory_gb: 12.0
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+models:
+  qwen:
+    memory_gb: 8.0
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: qwen3:32b
+      - host: mini
+        backend: omlx
+        model_id: qwen3:32b
+  ghost-model:
+    memory_gb: 4.0
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: never-seen:70b
+routing:
+  tiers:
+    fast:
+      - qwen
+"#,
+        )
+        .unwrap()
+    }
+
+    // ---- cluster_edit pure-function coverage ----
+
+    #[test]
+    fn remove_model_from_value_drops_entry_and_routing_refs() {
+        let mut raw = cluster_yaml();
+        remove_model_from_value(&mut raw, "qwen").unwrap();
+        let models = raw.get("models").and_then(|m| m.as_mapping()).unwrap();
+        assert!(!models.contains_key(YamlValue::from("qwen")));
+        // Other models and placements are untouched.
+        assert!(models.contains_key(YamlValue::from("ghost-model")));
+        // Tier membership referencing the model is pruned (section removed
+        // when its list empties).
+        let tiers = raw
+            .get("routing")
+            .and_then(|r| r.get("tiers"))
+            .and_then(|t| t.as_mapping());
+        assert!(tiers.is_none_or(|m| !m.contains_key(YamlValue::from("fast"))));
+        // Unknown model is a useful error, not a silent no-op.
+        let err = remove_model_from_value(&mut raw, "nope").unwrap_err();
+        assert!(err.to_string().contains("nope"));
+    }
+
+    #[test]
+    fn prune_placement_from_value_removes_only_targeted_placement() {
+        let mut raw = cluster_yaml();
+        prune_placement_from_value(&mut raw, "qwen", "mini", "omlx").unwrap();
+        let placements = raw
+            .get("models")
+            .and_then(|m| m.get("qwen"))
+            .and_then(|q| q.get("placements"))
+            .and_then(|p| p.as_sequence())
+            .unwrap();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(
+            placements[0]
+                .get(YamlValue::from("host"))
+                .and_then(|v| v.as_str()),
+            Some("studio")
+        );
+        // Model survives with one placement left; routing intact.
+        assert!(raw
+            .get("models")
+            .and_then(|m| m.as_mapping())
+            .unwrap()
+            .contains_key(YamlValue::from("qwen")));
+        // Pruning an untargeted host/backend errors.
+        let err = prune_placement_from_value(&mut raw, "qwen", "framework", "ollama").unwrap_err();
+        assert!(err.to_string().contains("framework/ollama"));
+    }
+
+    #[test]
+    fn prune_last_placement_removes_model_and_routing_refs() {
+        let mut raw = cluster_yaml();
+        prune_placement_from_value(&mut raw, "qwen", "studio", "omlx").unwrap();
+        prune_placement_from_value(&mut raw, "qwen", "mini", "omlx").unwrap();
+        let models = raw.get("models").and_then(|m| m.as_mapping()).unwrap();
+        assert!(!models.contains_key(YamlValue::from("qwen")));
+        assert!(raw
+            .get("routing")
+            .and_then(|r| r.get("tiers"))
+            .and_then(|t| t.as_mapping())
+            .is_none_or(|m| !m.contains_key(YamlValue::from("fast"))));
+    }
+
+    #[test]
+    fn ghost_model_names_flags_declared_but_undiscovered_only() {
+        let raw = cluster_yaml();
+        let discovered: HashSet<String> = ["qwen3:32b".to_string()].into_iter().collect();
+        let ghosts = ghost_model_names(&raw, &discovered);
+        assert_eq!(ghosts, vec!["ghost-model".to_string()]);
+        // With everything discovered, no ghosts remain.
+        let all: HashSet<String> = ["qwen3:32b".to_string(), "never-seen:70b".to_string()]
+            .into_iter()
+            .collect();
+        assert!(ghost_model_names(&raw, &all).is_empty());
+        // Cloud models have no placements to cross-reference and are skipped;
+        // ghost-model stays the only ghost.
+        let mut cloud = cluster_yaml();
+        cloud["models"]["cloud-model"] = serde_yaml_ng::from_str(
+            "cloud: true\ncloud_params:\n  provider: openai\n  api: chat\n",
+        )
+        .unwrap();
+        assert_eq!(ghost_model_names(&cloud, &discovered), vec!["ghost-model".to_string()]);
+    }
+
+    // ---- TUI author-screen dispatch ----
+
+    fn author_state(name: &str, selected: Option<&str>, focus: AuthorFocus) -> AuthorState {
+        let dir = std::env::temp_dir().join(format!("cuttle-author-111-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("cluster-{name}.yaml"));
+        std::fs::write(&path, serde_yaml_ng::to_string(&cluster_yaml()).unwrap()).unwrap();
+        AuthorState::open(
+            Some(path),
+            &crate::tui::state::summarize(&serde_json::json!({}), &serde_json::json!({})),
+            selected,
+            focus,
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn author_x_removes_active_model_into_pending_edit_and_diff() {
+        let mut state = author_state("remove-active", Some("qwen"), AuthorFocus::Discovered);
+        state.handle_key(key(KeyCode::Char('x')));
+        let models = state.draft_value.get("models").and_then(|m| m.as_mapping());
+        assert!(models.is_none_or(|m| !m.contains_key(YamlValue::from("qwen"))));
+        assert!(state.has_pending_changes());
+        let diff = state.compute_diff();
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text.contains("qwen")),
+            "diff must show the removal: {diff:?}"
+        );
+        // Diff preview confirms before apply, per the existing pipeline.
+        state.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(state.stage, AuthorStage::DiffPreview);
+    }
+
+    #[test]
+    fn author_w_prunes_only_selected_placement() {
+        let mut state = author_state("prune-placement", Some("qwen"), AuthorFocus::Tiers);
+        // Rows: [studio/omlx, mini/omlx]; pick mini then prune.
+        state.handle_key(key(KeyCode::Right));
+        assert_eq!(state.placement_selected, 1);
+        state.handle_key(key(KeyCode::Char('w')));
+        let placements = state
+            .draft_value
+            .get("models")
+            .and_then(|m| m.get("qwen"))
+            .and_then(|q| q.get("placements"))
+            .and_then(|p| p.as_sequence())
+            .unwrap();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(
+            placements[0]
+                .get(YamlValue::from("host"))
+                .and_then(|v| v.as_str()),
+            Some("studio")
+        );
+        assert!(state.has_pending_changes());
+    }
+
+    #[test]
+    fn author_ghost_pane_flags_and_offers_removal() {
+        let mut state = author_state("ghost-pane", None, AuthorFocus::Discovered);
+        // Discovery hasn't run yet: nothing is discovered, so every declared
+        // model is a ghost candidate. Seed one discovered instance for qwen.
+        state.set_discovered(vec![DiscoveredModel {
+            host: "studio".to_string(),
+            backend: "omlx".to_string(),
+            model_id: "qwen3:32b".to_string(),
+            suggested_alias: "qwen".to_string(),
+            memory_gb: 8.0,
+            memory_estimated: false,
+            context: None,
+            model_file: None,
+            loaded: true,
+            staged: true,
+        }]);
+        assert_eq!(state.ghost_models(), vec!["ghost-model".to_string()]);
+        state.focus = AuthorFocus::Ghosts;
+        state.handle_key(key(KeyCode::Char('x')));
+        let models = state.draft_value.get("models").and_then(|m| m.as_mapping());
+        assert!(models.is_none_or(|m| !m.contains_key(YamlValue::from("ghost-model"))));
+        assert!(state.ghost_models().is_empty());
+        assert!(state.has_pending_changes());
+        // Esc backs out of the ghost pane instead of closing the modal.
+        state.focus = AuthorFocus::Ghosts;
+        assert!(state.handle_key(key(KeyCode::Esc)).is_none());
+        assert_eq!(state.focus, AuthorFocus::Tiers);
+    }
+}
