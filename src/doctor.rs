@@ -170,6 +170,11 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                 if b_ok && supports_context_check(backend) {
                     rows.extend(served_context_rows(&client, site, host, backend, url).await);
                 }
+                // Issue #109: warn when the live llama-swap config (owned by
+                // llm-host, #34 decision) drifts from cluster.yaml. Read-only.
+                if backend == "llama_swap" {
+                    rows.extend(llama_swap_drift_rows(site, host, params, ssh_read_file).await);
+                }
             }
         }
     }
@@ -667,6 +672,230 @@ async fn served_context_rows(
     out
 }
 
+/// Issue #109: default live config location on the llm-host side. The backend
+/// may override it with an optional `config_path` key.
+const LLAMA_SWAP_DEFAULT_CONFIG_PATH: &str = "~/dev/llm-host/llama-swap.yaml";
+
+/// Issue #109: one row per host llama_swap backend comparing the live
+/// llama-swap config against cluster.yaml. `expectations` are the
+/// (model_id, declared context) pairs cluster.yaml places on the host; the
+/// live YAML is read over SSH (a read failure is `Err`). Read-only: llm-host
+/// owns the live config (#34 decision), so doctor never edits it — live-only
+/// models (llm-host's own, always-on groups) never produce a row.
+fn compare_llama_swap_config(
+    host: &str,
+    path: &str,
+    expectations: &[(String, Option<u64>)],
+    live: Result<&str, String>,
+) -> DoctorRow {
+    let name = format!("{host}/llama_swap config drift");
+    let live = match live {
+        Ok(text) => text,
+        Err(e) => {
+            return DoctorRow {
+                fix: Some("SSH to the host, or set the backend's `config_path`".into()),
+                ..DoctorRow::new(
+                    name,
+                    false,
+                    format!("cannot read live config at {path} ({e}); llm-host owns it — drift unverifiable"),
+                )
+            }
+        }
+    };
+    let doc = match serde_yaml_ng::from_str::<YamlValue>(live) {
+        Ok(doc) => doc,
+        Err(e) => {
+            return DoctorRow {
+                fix: Some("fix the YAML on the llm-host side".into()),
+                ..DoctorRow::new(
+                    name,
+                    false,
+                    format!("cannot parse live config at {path}: {e}"),
+                )
+            }
+        }
+    };
+    let Some(models) = doc.get(YamlValue::from("models")).and_then(|v| v.as_mapping()) else {
+        return DoctorRow {
+            fix: Some("fix the YAML on the llm-host side".into()),
+            ..DoctorRow::new(
+                name,
+                false,
+                format!("live config at {path} has no `models:` mapping"),
+            )
+        };
+    };
+
+    let mut missing: Vec<&str> = Vec::new();
+    let mut mismatched: Vec<String> = Vec::new();
+    for (model_id, declared) in expectations {
+        let Some(entry) = models.get(YamlValue::from(model_id.as_str())) else {
+            missing.push(model_id);
+            continue;
+        };
+        // Fail closed: a live `-c` we cannot parse skips the context check
+        // rather than raising a false drift row.
+        let Some(declared) = declared else { continue };
+        let cmd = entry
+            .get(YamlValue::from("cmd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(live_ctx) = context_from_cmdline(cmd) {
+            if live_ctx != *declared {
+                mismatched.push(format!(
+                    "{model_id}: cluster.yaml {declared} vs live {live_ctx}"
+                ));
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        return DoctorRow {
+            fix: Some("add the missing model(s) to the llm-host config".into()),
+            ..DoctorRow::new(
+                name,
+                false,
+                format!("missing live: {}", missing.join(", ")),
+            )
+        };
+    }
+    if !mismatched.is_empty() {
+        return DoctorRow {
+            fix: Some("reconcile the llm-host config with cluster.yaml".into()),
+            consequence: Some(
+                "the live config silently serves a different context than cluster.yaml declares".into(),
+            ),
+            ..DoctorRow::new(name, false, mismatched.join("; "))
+        };
+    }
+    DoctorRow::new(
+        name,
+        true,
+        format!("{} cluster.yaml model(s) match the live config", expectations.len()),
+    )
+}
+
+/// Issue #109: the host's cluster.yaml expectations for its llama_swap
+/// backend — the config path to read plus the (model_id, declared context)
+/// pairs cluster.yaml places on the host. `None` when there is no live
+/// config to verify.
+#[allow(clippy::type_complexity)]
+fn llama_swap_expectations(
+    site: &Site,
+    host: &str,
+    backend_params: &serde_yaml_ng::Mapping,
+) -> Option<(String, Vec<(String, Option<u64>)>)> {
+    // No llama_swap backend, or no control_url → nothing live to verify.
+    let backend = site.host_backend(host, "llama_swap")?;
+    backend
+        .get(YamlValue::from("control_url"))
+        .and_then(|v| v.as_str())?;
+    let path = backend_params
+        .get(YamlValue::from("config_path"))
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(LLAMA_SWAP_DEFAULT_CONFIG_PATH)
+        .to_string();
+
+    let mut expectations: Vec<(String, Option<u64>)> = Vec::new();
+    if let Some(models) = site.models_map() {
+        for (key, value) in models {
+            let Some(name) = key.as_str() else { continue };
+            if value
+                .as_mapping()
+                .and_then(|m| m.get(YamlValue::from("cloud")))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            for placement in site.placements(name) {
+                if placement.get(YamlValue::from("backend")).and_then(|v| v.as_str())
+                    != Some("llama_swap")
+                {
+                    continue;
+                }
+                if !crate::render::resolve_placement_hosts(site, placement, "llama_swap")
+                    .iter()
+                    .any(|h| h == host)
+                {
+                    continue;
+                }
+                let model_id = placement
+                    .get(YamlValue::from("model_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(name)
+                    .to_string();
+                let context = placement
+                    .get(YamlValue::from("context"))
+                    .and_then(|v| v.as_u64());
+                expectations.push((model_id, context));
+            }
+        }
+    }
+
+    Some((path, expectations))
+}
+
+/// Issue #109 entry point used by `run_doctor`: gather expectations, read the
+/// live config over SSH, compare. `read_live` is injected so tests never spawn
+/// real ssh.
+async fn llama_swap_drift_rows(
+    site: &Site,
+    host: &str,
+    backend_params: &serde_yaml_ng::Mapping,
+    read_live: impl Fn(&str, &str) -> Result<String, String> + Send + 'static,
+) -> Vec<DoctorRow> {
+    let Some((path, expectations)) = llama_swap_expectations(site, host, backend_params) else {
+        return Vec::new();
+    };
+    let host = host.to_string();
+    // ssh_read_file caps at a 2s connect timeout; the blocking read stays off
+    // the async workers.
+    let (host_read, path_read) = (host.clone(), path.clone());
+    let live = tokio::task::spawn_blocking(move || read_live(&host_read, &path_read))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let live_ref: Result<&str, String> = live
+        .as_ref()
+        .map(String::as_str)
+        .map_err(|e| e.clone());
+    vec![compare_llama_swap_config(
+        &host,
+        &path,
+        &expectations,
+        live_ref,
+    )]
+}
+
+/// Issue #109: read a file on a remote host over SSH. Read-only; the options
+/// mirror the vitals SSH probe (BatchMode, 2s connect timeout) so doctor never
+/// blocks on an unreachable host.
+fn ssh_read_file(host: &str, path: &str) -> Result<String, String> {
+    let output = std::process::Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=2",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            host,
+            &format!("cat {path}"),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "ssh exit {}: {}",
+            output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
+            stderr.trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| e.to_string())
+}
+
 /// Human report: `OK/FAIL name detail` per row, plus a `  fix: <...>` line
 /// only when the row carries a remedy. Rows without fix render byte-compatibly
 /// with the pre-#86 format.
@@ -1116,6 +1345,261 @@ mod context_tests {
         }
         assert!(!supports_context_check("ollama"));
         assert!(!supports_context_check("supervised"));
+    }
+}
+
+#[cfg(test)]
+mod llama_swap_drift_tests {
+    use super::*;
+
+    // cluster.yaml expectations for host `framework`, mirroring the real
+    // 2026-12-14 drift: qwen4-35b declared 131072, muse-glimmer no context.
+    fn expectations() -> Vec<(String, Option<u64>)> {
+        vec![
+            ("qwen4-35b".to_string(), Some(131072)),
+            ("muse-glimmer".to_string(), None),
+        ]
+    }
+
+    const OK_LIVE: &str = r#"
+models:
+  qwen4-35b:
+    cmd: "llama-server -m /models/qwen4-35b.gguf -c 131072 -np 1"
+  muse-glimmer:
+    cmd: "llama-server -m /models/muse-glimmer.gguf"
+  kev-9b:
+    cmd: "llama-server -m /models/kev-9b.gguf"
+"#;
+
+    #[test]
+    fn matching_live_config_is_an_ok_row() {
+        let row = compare_llama_swap_config(
+            "framework",
+            LLAMA_SWAP_DEFAULT_CONFIG_PATH,
+            &expectations(),
+            Ok(OK_LIVE),
+        );
+        assert!(row.ok, "{row:?}");
+        assert_eq!(row.name, "framework/llama_swap config drift");
+        assert!(row.detail.contains('2'), "{row:?}");
+    }
+
+    #[test]
+    fn context_mismatch_warns_naming_both_figures() {
+        // The real #109 drift: cluster.yaml 131072 vs live 262144.
+        let live = OK_LIVE.replace("-c 131072", "-c 262144");
+        let row = compare_llama_swap_config(
+            "framework",
+            LLAMA_SWAP_DEFAULT_CONFIG_PATH,
+            &expectations(),
+            Ok(&live),
+        );
+        assert!(!row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("qwen4-35b")
+                && row.detail.contains("131072")
+                && row.detail.contains("262144"),
+            "{row:?}"
+        );
+        assert!(row.consequence.is_some(), "{row:?}");
+    }
+
+    #[test]
+    fn live_only_models_never_warn() {
+        // kev-9b / nomic-embed-text / always-on groups live only on llm-host:
+        // FINE by definition — no row content may mention them.
+        let row = compare_llama_swap_config(
+            "framework",
+            LLAMA_SWAP_DEFAULT_CONFIG_PATH,
+            &expectations(),
+            Ok(OK_LIVE),
+        );
+        assert!(row.ok, "{row:?}");
+        assert!(!row.detail.contains("kev-9b"), "{row:?}");
+    }
+
+    #[test]
+    fn missing_live_model_warns_with_missing_live_prefix() {
+        let live = r#"
+models:
+  muse-glimmer:
+    cmd: "llama-server -m /models/muse-glimmer.gguf"
+"#;
+        let row = compare_llama_swap_config(
+            "framework",
+            LLAMA_SWAP_DEFAULT_CONFIG_PATH,
+            &expectations(),
+            Ok(live),
+        );
+        assert!(!row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("missing live: qwen4-35b"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn placement_without_context_skips_the_context_comparison() {
+        // muse-glimmer declares no context; a live -c must not raise drift.
+        let live = r#"
+models:
+  qwen4-35b:
+    cmd: "llama-server -m q.gguf -c 131072"
+  muse-glimmer:
+    cmd: "llama-server -m m.gguf -c 65536"
+"#;
+        let row = compare_llama_swap_config(
+            "framework",
+            LLAMA_SWAP_DEFAULT_CONFIG_PATH,
+            &expectations(),
+            Ok(live),
+        );
+        assert!(row.ok, "{row:?}");
+        assert!(!row.detail.contains("65536"), "{row:?}");
+    }
+
+    #[test]
+    fn unparseable_live_config_is_an_unverifiable_row_naming_the_path() {
+        let row = compare_llama_swap_config(
+            "framework",
+            "~/dev/llm-host/llama-swap.yaml",
+            &expectations(),
+            Ok("models: [unclosed"),
+        );
+        assert!(!row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("cannot parse")
+                && row.detail.contains("~/dev/llm-host/llama-swap.yaml"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn ssh_failure_is_an_unverifiable_row_explaining_llm_host_ownership() {
+        let row = compare_llama_swap_config(
+            "framework",
+            "~/dev/llm-host/llama-swap.yaml",
+            &expectations(),
+            Err("ssh exit 255: connect failed".to_string()),
+        );
+        assert!(!row.ok, "{row:?}");
+        assert!(
+            row.detail.contains("llm-host owns it")
+                && row.detail.contains("~/dev/llm-host/llama-swap.yaml")
+                && row.detail.contains("ssh exit 255"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn unparseable_live_context_flag_skips_the_context_check_fail_closed() {
+        let live = r#"
+models:
+  qwen4-35b:
+    cmd: "llama-server -m q.gguf -c notanumber"
+"#;
+        let row = compare_llama_swap_config(
+            "framework",
+            "~/dev/llm-host/llama-swap.yaml",
+            &expectations(),
+            Ok(live),
+        );
+        // muse-glimmer is missing → the missing-live warn fires; the context
+        // check itself must stay silent (no mismatch row content).
+        assert!(!row.ok, "{row:?}");
+        assert!(!row.detail.contains("notanumber"), "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn drift_rows_are_gated_on_control_url_and_honor_config_path() {
+        // The mocked read seam: no test ever spawns real ssh.
+        let mock_unreachable = |_host: &str, _path: &str| {
+            Err("ssh exit 255: mocked unreachable".to_string())
+        };
+
+        // No llama_swap backend → no rows at all.
+        let no_swap: YamlValue = serde_yaml_ng::from_str(
+            r#"
+version: 2
+gateway:
+  port: 4000
+hosts:
+  framework:
+    os: linux
+    memory_gb: 64
+    backend:
+      omlx:
+        control_url: "http://10.0.0.50:8000"
+models: {}
+"#,
+        )
+        .unwrap();
+        let site = Site::from_value("site.yaml", no_swap).unwrap();
+        let empty_params = serde_yaml_ng::Mapping::new();
+        assert!(
+            llama_swap_drift_rows(&site, "framework", &empty_params, mock_unreachable).await
+                .is_empty()
+        );
+
+        // llama_swap backend without control_url → still no rows.
+        let no_control: YamlValue = serde_yaml_ng::from_str(
+            r#"
+version: 2
+gateway:
+  port: 4000
+hosts:
+  framework:
+    os: linux
+    memory_gb: 64
+    backend:
+      llama_swap:
+        gateway_url: "http://10.0.0.50:8080/v1"
+models: {}
+"#,
+        )
+        .unwrap();
+        let site = Site::from_value("site.yaml", no_control).unwrap();
+        assert!(
+            llama_swap_drift_rows(&site, "framework", &empty_params, mock_unreachable).await
+                .is_empty()
+        );
+
+        // llama_swap with control_url → exactly one row; a failed read yields
+        // the unverifiable row naming the configured config_path, never a panic.
+        let with_control: YamlValue = serde_yaml_ng::from_str(
+            r#"
+version: 2
+gateway:
+  port: 4000
+hosts:
+  framework:
+    os: linux
+    memory_gb: 64
+    backend:
+      llama_swap:
+        control_url: "http://10.0.0.50:8080"
+        config_path: "/etc/llama-swap.yaml"
+models: {}
+"#,
+        )
+        .unwrap();
+        let site = Site::from_value("site.yaml", with_control).unwrap();
+        let params = site
+            .host_backend("framework", "llama_swap")
+            .unwrap()
+            .clone();
+        let rows =
+            llama_swap_drift_rows(&site, "framework", &params, mock_unreachable).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].name, "framework/llama_swap config drift");
+        assert!(!rows[0].ok, "{rows:?}");
+        assert!(
+            rows[0]
+                .detail
+                .contains("/etc/llama-swap.yaml")
+                && rows[0].detail.contains("mocked unreachable"),
+            "configured config_path and the read failure must be named: {rows:?}"
+        );
     }
 }
 
