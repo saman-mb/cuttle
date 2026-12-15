@@ -52,7 +52,13 @@ cuttle reload
 
 ```bash
 # Add a new machine (prints short pairing code; run `cuttle join <CODE>` on the worker)
-cuttle node add
+cuttle node plan game-pc
+cuttle node ls
+# When the worker is powered on and connected
+cuttle node add --name game-pc
+# After join, preview the hardware-based recommendation
+cuttle setup --host game-pc --dry-run
+cuttle verify --json
 cuttle node ls
 
 # Manage a worker node's background agent service (launchd / systemd user unit)

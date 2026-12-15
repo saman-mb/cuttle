@@ -25,68 +25,94 @@ Prefer an agent? `cuttle skills install`, then `cuttle install-prompt` — the
 
 ## 2. Start the coordinator
 
-```bash
-cuttle up --init
-```
-
-`cuttle up --init` probes running engines, writes a starter `cluster.yaml`,
-starts the stack, installs the `cuttled` user service, and prints the gateway
-URL (`http://localhost:4000/v1`) and generated master key. No local engines
-yet? Run `cuttle up --init --cloud` for a cloud-only starter.
-
-## 3. Add another machine (optional)
-
-On the coordinator:
+Use a build with `cuttle setup --help`. For changes newer than the latest
+release, install from the checkout using the command above. Have `uv` or
+LiteLLM available on this machine. A first download needs internet access
+and may take a while.
 
 ```bash
-cuttle node add
+cuttle setup --dry-run --use-case coding --later game-pc
+cuttle setup --use-case coding --later game-pc
+cuttle verify
 ```
 
-This prints a short single-use pairing code (`XXXX-XXXX`, 10-minute TTL). On
-the worker machine (no IP needed):
+Omit `--later` for a single machine. Repeat it for additional computers.
+The preview leaves files and services alone. Use `--dry-run --json` for
+automation. Review the plan before approving it interactively or with
+`--yes`. Use `--no-daemon` to skip the coordinator login service.
+
+Cuttle reuses a configured chat model first. For a new model it considers
+usable memory, including dedicated GPU memory where known, and offers a
+starter model for general use, coding or reasoning. The installer checks fit
+and may reduce context or select a smaller quantization. These are estimates.
+Use `--model ollama:qwen2.5:7b` with a running Ollama engine or supply a
+Hugging Face repository for GGUF. On a fresh machine with no engine the
+default path uses llama.cpp. Use `cuttle up --init --cloud` for a cloud-only
+configuration.
+
+## 3. Add a computer whenever it's ready
+
+On the coordinator, you can save a description before turning it on.
 
 ```bash
-cuttle join <CODE>
+cuttle node plan game-pc --hardware "Linux PC, 24 GB GPU"
+cuttle node ls
 ```
 
-`cuttle join` discovers the coordinator automatically — Tailscale peers, then
-mDNS (`_cuttle._tcp`), then LAN UDP broadcast, falling back to a URL prompt
-(or `--coordinator <url>`) only when discovery cannot reach it. It enrolls,
-installs and starts the agent user service, waits for the agent to answer, and
-prints `worker ready` — you do not run `cuttle agent service install`
-afterward. Engines on the node (including non-default ports) are probed
-automatically.
+A description never adds active capacity or issues a pairing code. For
+Wake-on-LAN, first enable it on the computer and keep its network adapter
+connected. Save the adapter's MAC with `cuttle node plan game-pc --mac MAC`.
+`cuttle node wake game-pc` sends a local broadcast. Check that the machine
+actually starts.
 
-No cuttle on the worker yet? One line installs and joins:
+1. Power it on. Connect both computers by Ethernet or home Wi-Fi. Avoid a
+   guest network that isolates devices. Start Ollama on the worker if you
+   want Cuttle to pull models there.
+2. Run `cuttle node add --name game-pc` on the coordinator. Use the fresh
+   one-time code within ten minutes. On the worker run the printed command,
+   or `cuttle join CODE --name game-pc` with the matching build. Join starts
+   the agent. Check `cuttle top --plain` on the worker.
+3. If discovery fails, use the printed `--coordinator` address on a reachable
+   private network. Run `cuttle netcheck` for diagnostics. Issue another
+   code if needed. Keep codes and keys private.
+4. Back on the coordinator, run the following commands. Probe again if
+   you start another engine or change its port.
 
 ```bash
-curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code <CODE>
+cuttle node probe
+cuttle setup --host game-pc --dry-run
+cuttle setup --host game-pc
+cuttle verify --json
 ```
 
-From any enrolled worker, check the whole fleet without SSH:
+For a known model, you can instead queue a pull before pairing or while
+the worker is off. On an initialized coordinator run
+`cuttle node plan game-pc --ollama qwen2.5:7b`. This approves the transfer.
+The running controller retries after enrollment and reconnection, with
+delays up to five minutes. Check `cuttle node ls` for pending work.
+`cuttle node forget game-pc` removes the plan. It leaves any enrollment
+and transfers already in progress alone.
+
+Managed worker downloads require Ollama. For other engines install the
+model on the worker, then register it with `cuttle model add` on the
+coordinator. A worker's agent can be online while its engine is down.
+`cuttle verify` reports the model and host that actually answered through
+automatic routing, which can be a different machine. If a worker sleeps,
+new requests can use remaining eligible placements. Existing streams may
+fail. A host that changes network address may need to pair again.
+
+## 4. Connect clients on the coordinator
 
 ```bash
-cuttle status
-cuttle top
+cuttle connect --dry-run
+cuttle connect
 ```
 
-If two machines cannot reach each other, run `cuttle netcheck` for a
-plain-language diagnosis and a single concrete fix.
+Use a client name such as `cuttle connect codex` to select just one.
+Restart the client and choose `auto`. See the
+[client guides](harnesses/README.md) for details. The default gateway
+is local to the coordinator. Joining a worker does not expose that gateway
+or distribute its key.
 
-## 4. Wire your coding harnesses
-
-```bash
-cuttle harness install
-```
-
-One idempotent command detects **Claude Code**, **Codex**, **OpenCode**, and
-**Pi**, backs up existing configs, merges only the cuttle provider, and
-verifies the gateway. Restart your harness and select `auto` (or `cuttle/auto`
-in Pi). Details: [docs/harnesses/](harnesses/README.md).
-
-## Done
-
-- Point any OpenAI-compatible (`/v1`) or Anthropic-compatible (`/v1/messages`)
-  client at `http://localhost:4000` with `model: "auto"`.
-- Watch the live fleet in `cuttle top`, or open the optional web dashboard on
-  `http://localhost:8080` with `cuttle dashboard`.
+If setup stalls, run `cuttle status` and `cuttle doctor`. Check free space,
+model access and engine availability before retrying the same command.

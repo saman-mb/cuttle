@@ -6,6 +6,7 @@
 #     | sh -s -- --code XXXX-XXXX
 #
 # Flags:
+#   --name NAME          name for the joining worker
 #   --code CODE          join this cluster after install (agent service is automatic)
 #   --coordinator URL    coordinator URL when discovery cannot reach it
 #   --version TAG        install a specific release tag (default: latest)
@@ -18,13 +19,15 @@ DEST="${HOME}/.local/bin"
 VERSION=""
 CODE="${CUTTLE_CODE:-}"
 COORDINATOR=""
+NODE_NAME=""
 NO_LITELLM=0
 
 usage() {
     cat <<'USAGE'
-usage: install.sh [--code CODE] [--coordinator URL] [--version TAG]
+usage: install.sh [--code CODE] [--name NAME] [--coordinator URL] [--version TAG]
                   [--dest DIR] [--no-litellm]
 
+  --name NAME          name for the joining worker
   --code CODE          join this cluster after install (agent service is automatic)
   --coordinator URL    coordinator URL when discovery cannot reach it
   --version TAG        install a specific release tag (default: latest)
@@ -37,6 +40,7 @@ USAGE
 while [ $# -gt 0 ]; do
     case "$1" in
         --code) CODE="${2:-}"; shift 2 ;;
+        --name) NODE_NAME="${2:-}"; shift 2 ;;
         --coordinator) COORDINATOR="${2:-}"; shift 2 ;;
         --version) VERSION="${2:-}"; shift 2 ;;
         --dest) DEST="${2:-}"; shift 2 ;;
@@ -125,11 +129,10 @@ esac
 
 # --- join or prepare the coordinator ----------------------------------------
 if [ -n "$CODE" ]; then
-    if [ -n "$COORDINATOR" ]; then
-        "${DEST}/cuttle" join "$CODE" --coordinator "$COORDINATOR"
-    else
-        "${DEST}/cuttle" join "$CODE"
-    fi
+    set -- join "$CODE"
+    if [ -n "$COORDINATOR" ]; then set -- "$@" --coordinator "$COORDINATOR"; fi
+    if [ -n "$NODE_NAME" ]; then set -- "$@" --name "$NODE_NAME"; fi
+    "${DEST}/cuttle" "$@"
     say "joined. see the fleet:  ${DEST}/cuttle top"
     exit 0
 fi
@@ -142,4 +145,4 @@ if [ "$NO_LITELLM" -eq 0 ]; then
         say "uv not found — install it, then:  uv tool install 'litellm[proxy]'"
     fi
 fi
-say "next on this coordinator:  ${DEST}/cuttle up --init"
+say "next on this coordinator:  ${DEST}/cuttle setup"

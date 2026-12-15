@@ -152,7 +152,7 @@ fn prune_backups(path: &Path) {
         .collect();
     // Timestamped names sort chronologically.
     backups.sort();
-    for stale in backups.iter().skip(KEEP_BACKUPS) {
+    for stale in backups.iter().rev().skip(KEEP_BACKUPS) {
         let _ = fs::remove_file(stale);
     }
 }
@@ -189,8 +189,8 @@ fn commit_with_preflight(
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = file_name(path);
     let backup = if path.exists() {
-        // Milliseconds: several edits in the same second must not collide.
-        let stamp = Local::now().format("%Y%m%d-%H%M%S%.3f");
+        // Preserve rapid edits with sub-millisecond timestamps.
+        let stamp = Local::now().format("%Y%m%d-%H%M%S%.9f");
         let dest = dir.join(format!("{name}.bak.{stamp}"));
         fs::copy(path, &dest).map_err(|e| {
             anyhow!("cannot back up {}: {e} — refusing to write unprotected", path.display())
@@ -217,6 +217,18 @@ fn commit_with_preflight(
     })
 }
 
+/// Repeatable edits made after an asynchronous probe must see other writers' changes.
+pub fn update_yaml(path: &Path, summary: &str, edit: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
+    let _lock = EditLock::acquire(path)?;
+    let mut raw = read_raw(path)?;
+    let previous = raw.clone();
+    edit(&mut raw)?;
+    if raw != previous {
+        commit(path, raw, summary.to_string())?;
+    }
+    Ok(())
+}
+
 fn model_exists(raw: &Value, name: &str) -> bool {
     raw.get("models").and_then(|m| m.get(name)).is_some()
 }
@@ -227,39 +239,6 @@ fn is_embedding(raw: &Value, name: &str) -> bool {
         .and_then(|m| m.get("embedding"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-}
-
-/// Mirror of model_get's locality decision: a host counts as local when any of
-/// its backends points at a loopback or host-gateway URL. Used to decide
-/// whether a placement's `model_file` can be checked on this machine.
-fn host_is_local(raw: &Value, host: &str) -> bool {
-    let Some(hmap) = raw
-        .get("hosts")
-        .and_then(|h| h.get(host))
-        .and_then(|v| v.as_mapping())
-    else {
-        return true;
-    };
-    let Some(backends) = hmap
-        .get(Value::from("backend"))
-        .and_then(|v| v.as_mapping())
-    else {
-        return true;
-    };
-    for bv in backends.values() {
-        let Some(bm) = bv.as_mapping() else { continue };
-        for key in ["control_url", "gateway_url"] {
-            if let Some(u) = bm.get(Value::from(key)).and_then(|v| v.as_str()) {
-                if u.contains("127.0.0.1")
-                    || u.contains("localhost")
-                    || u.contains("host.docker.internal")
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn host_backend_exists(raw: &Value, host: &str, backend: &str) -> bool {
@@ -407,7 +386,7 @@ pub fn add_model(
     // hosts get a note the CLI prints (existence is not verifiable from here).
     let mut model_file_note = None;
     if let Some(file) = model_file {
-        if host_is_local(&raw, host) {
+        if crate::model_get::host_is_local_in_yaml(&raw, host) {
             if !Path::new(file).exists() {
                 return Err(anyhow!(
                     "model {name}: model_file '{file}' does not exist on local host '{host}'"

@@ -595,6 +595,9 @@ pub async fn run_server(
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
     println!("cuttle controller on {host}:{port} (sweep {seconds}s)");
+    if let Some(path) = site_path.clone() {
+        tokio::spawn(crate::devices::watch(path));
+    }
     let app = make_router(controller, site_path);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

@@ -67,54 +67,108 @@ pub fn pick_asset<'a>(
         })
 }
 
-pub fn extract_llama_server_from_bytes(name: &str, blob: &[u8]) -> Result<Vec<u8>, EngineFetchError> {
+/// Release archives also carry the shared libraries linked by llama-server.
+/// Flatten known runtime files only. Never unpack archive paths or create links.
+fn runtime_files(
+    name: &str,
+    blob: &[u8],
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, EngineFetchError> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut links = Vec::new();
+    let mut read =
+        |path: &str, input: &mut dyn Read, link: Option<&str>| -> Result<(), EngineFetchError> {
+            let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+                return Ok(());
+            };
+            if base != "llama-server"
+                && !(base.starts_with("lib")
+                    && (base.ends_with(".dylib") || base.ends_with(".so") || base.contains(".so.")))
+            {
+                return Ok(());
+            }
+            if let Some(target) = link {
+                if let Some(file) = Path::new(target).file_name().and_then(|n| n.to_str()) {
+                    links.push((base.to_string(), file.to_string()));
+                }
+            } else {
+                let mut buf = Vec::new();
+                input
+                    .read_to_end(&mut buf)
+                    .map_err(|e| EngineFetchError(e.to_string()))?;
+                files.insert(base.to_string(), buf);
+            }
+            Ok(())
+        };
     if name.ends_with(".zip") {
-        let cursor = Cursor::new(blob);
-        let mut archive = ZipArchive::new(cursor)
+        let mut archive = ZipArchive::new(Cursor::new(blob))
             .map_err(|_| EngineFetchError("downloaded release is not a valid zip".into()))?;
         for i in 0..archive.len() {
             let mut file = archive
                 .by_index(i)
                 .map_err(|e| EngineFetchError(e.to_string()))?;
-            let clean = file.name().trim_end_matches('/');
-            if clean.ends_with("llama-server") && !file.is_dir() {
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf)
+            if file.is_dir() {
+                continue;
+            }
+            let path = file.name().to_string();
+            let mut target = String::new();
+            if file.is_symlink() {
+                file.read_to_string(&mut target)
                     .map_err(|e| EngineFetchError(e.to_string()))?;
-                return Ok(buf);
+            }
+            read(
+                &path,
+                &mut file,
+                (!target.is_empty()).then_some(target.as_str()),
+            )?;
+        }
+    } else {
+        let mut tar = Archive::new(GzDecoder::new(Cursor::new(blob)));
+        let invalid = |_| EngineFetchError("downloaded release is not a valid archive".into());
+        for entry in tar.entries().map_err(invalid)? {
+            let mut entry = entry.map_err(invalid)?;
+            let kind = entry.header().entry_type();
+            if !kind.is_file() && !kind.is_symlink() && !kind.is_hard_link() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .map_err(invalid)?
+                .to_string_lossy()
+                .into_owned();
+            let link = entry
+                .link_name()
+                .map_err(invalid)?
+                .map(|l| l.to_string_lossy().into_owned());
+            read(&path, &mut entry, link.as_deref())?;
+        }
+    }
+    // Libraries may use chains such as .so -> .so.0 -> .so.0.1.
+    for _ in 0..links.len() {
+        let before = files.len();
+        for (alias, target) in &links {
+            if !files.contains_key(alias) {
+                if let Some(bytes) = files.get(target) {
+                    files.insert(alias.clone(), bytes.clone());
+                }
             }
         }
+        if files.len() == before {
+            break;
+        }
+    }
+    if !files.contains_key("llama-server") {
         return Err(EngineFetchError(
             "no llama-server binary in the release archive".into(),
         ));
     }
+    Ok(files)
+}
 
-    let cursor = Cursor::new(blob);
-    let gz = GzDecoder::new(cursor);
-    let mut tar = Archive::new(gz);
-    let entries = tar
-        .entries()
-        .map_err(|_| EngineFetchError("downloaded release is not a valid archive".into()))?;
-    for entry_res in entries {
-        let mut entry =
-            entry_res.map_err(|_| EngineFetchError("downloaded release is not a valid archive".into()))?;
-        let path_str = entry
-            .path()
-            .map_err(|e| EngineFetchError(e.to_string()))?
-            .to_string_lossy()
-            .trim_end_matches('/')
-            .to_string();
-        if path_str.ends_with("llama-server") && entry.header().entry_type().is_file() {
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| EngineFetchError(e.to_string()))?;
-            return Ok(buf);
-        }
-    }
-    Err(EngineFetchError(
-        "no llama-server binary in the release archive".into(),
-    ))
+pub fn extract_llama_server_from_bytes(
+    name: &str,
+    blob: &[u8],
+) -> Result<Vec<u8>, EngineFetchError> {
+    Ok(runtime_files(name, blob)?.remove("llama-server").unwrap())
 }
 
 pub fn install_llama_cpp_from_release(
@@ -126,13 +180,17 @@ pub fn install_llama_cpp_from_release(
 ) -> Result<PathBuf, EngineFetchError> {
     let asset = pick_asset(&release.assets, system, machine)?;
     let blob = download_fn(&asset.browser_download_url)?;
-    let binary = extract_llama_server_from_bytes(&asset.name, &blob)?;
+    let mut files = runtime_files(&asset.name, &blob)?;
+    let binary = files.remove("llama-server").unwrap();
 
     let out_dir = match target_dir {
         Some(d) => d.to_path_buf(),
         None => engines_dir().join("llama-cpp"),
     };
     fs::create_dir_all(&out_dir).map_err(|e| EngineFetchError(e.to_string()))?;
+    for (name, bytes) in files {
+        fs::write(out_dir.join(name), bytes).map_err(|e| EngineFetchError(e.to_string()))?;
+    }
     let target = out_dir.join("llama-server");
     fs::write(&target, binary).map_err(|e| EngineFetchError(e.to_string()))?;
 
@@ -196,5 +254,8 @@ pub async fn install_llama_cpp(target_dir: Option<&Path>) -> Result<PathBuf, Eng
 }
 
 pub fn supervised_command(binary_path: &Path) -> String {
-    format!("{} --model {{model_id}} --port {{port}}", binary_path.display())
+    format!(
+        "{} --model {{model_id}} --port {{port}}",
+        binary_path.display()
+    )
 }

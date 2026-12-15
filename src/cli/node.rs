@@ -403,6 +403,21 @@ pub(crate) async fn cmd_join(
     1
 }
 pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
+    let report = |result: anyhow::Result<()>| match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    };
+    match cmd {
+        NodeCmd::Plan { name, hardware, mac, ollama, cluster } => {
+            return report(super::devices::remember(name, hardware, mac, ollama, cluster));
+        }
+        NodeCmd::Forget { name } => return report(super::devices::forget(name)),
+        NodeCmd::Wake { name } => return report(super::devices::wake(&name)),
+        _ => {}
+    }
     if let NodeCmd::Probe {
         name,
         cluster: explicit,
@@ -461,6 +476,9 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
     }
 
     let cluster = resolve_cluster_path();
+    if cluster.is_none() && matches!(cmd, NodeCmd::Ls) {
+        return report(super::devices::print(None).await);
+    }
     if cluster.is_none()
         && !matches!(
             cmd,
@@ -472,16 +490,35 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
     }
 
     match cmd {
-        NodeCmd::Probe { .. } => unreachable!(),
+        NodeCmd::Probe { .. } | NodeCmd::Plan { .. } | NodeCmd::Forget { .. } | NodeCmd::Wake { .. } => unreachable!(),
         NodeCmd::Add {
+            name,
             ttl,
             cluster: explicit_cluster,
             json: json_out,
         } => {
             let target_cluster = explicit_cluster.or(cluster);
+            if name.as_deref().is_some_and(|n| !super::devices::valid_name(n)) {
+                eprintln!("error: use a name like game-pc");
+                return 1;
+            }
+            let suffix = name.as_deref().map(|n| format!(" --name {n}")).unwrap_or_default();
             if target_cluster.is_none() {
                 eprintln!("error: no cluster to enroll into — run `cuttle up --init` first.");
                 return 1;
+            }
+            if let (Some(name), Some(path)) = (name.as_deref(), target_cluster.as_deref()) {
+                let site = match load_and_validate(path) {
+                    Ok(site) => site,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                if site.get("hosts").and_then(|h| h.get(name)).is_some_and(|h| h.get("agent_url").is_none()) {
+                    eprintln!("error: {name} is already a configured host. Choose another worker name.");
+                    return 1;
+                }
             }
             let (_, controller_port, _) = cluster_ports(target_cluster.as_deref());
             match issue_join_code(ttl) {
@@ -490,6 +527,7 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
                     let coordinator_url = format!("{base}:{controller_port}");
                     if json_out {
                         let out = json!({
+                            "name": name,
                             "code": cred.code,
                             "token": cred.token,
                             "coordinator_url": coordinator_url,
@@ -504,11 +542,11 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
                     let mins = (cred.ttl_seconds.max(1) + 59) / 60;
                     println!("enroll the new machine with one command:");
                     println!();
-                    println!("  cuttle join {}", cred.code);
+                    println!("  cuttle join {}{suffix}", cred.code);
                     println!();
                     println!("no cuttle on that machine yet? one line:");
                     println!(
-                        "  curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code {}",
+                        "  curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code {}{suffix}",
                         cred.code
                     );
                     println!();
@@ -521,7 +559,7 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
                     println!("the agent service installs automatically; then `cuttle top` shows the fleet.");
                     println!("if discovery cannot reach this host, pass the coordinator URL:");
                     println!(
-                        "  cuttle join {} --coordinator {coordinator_url}",
+                        "  cuttle join {}{suffix} --coordinator {coordinator_url}",
                         cred.code
                     );
                     0
@@ -571,10 +609,12 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
                             format!(" · {}", pairs.join(", "))
                         })
                         .unwrap_or_default();
-                    println!("  {name:<16} {os:<8} {mem} GB{tag}");
+                    if v.get("agent_url").is_none() {
+                        println!("  {name:<16} {os:<8} {mem} GB{tag}");
+                    }
                 }
             }
-            0
+            report(super::devices::print(Some(&site)).await)
         }
         NodeCmd::Remove { name } => {
             let c = cluster.unwrap();

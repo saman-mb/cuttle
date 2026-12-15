@@ -20,6 +20,16 @@ cuttle top --plain       # loaded models, memory, supervised pids
 Logs live in `~/.cuttle/logs/` and `~/.cuttle/run/<child>.log`. Read them;
 never restart blindly.
 
+## Planned and returning computers
+
+Use `cuttle node ls`. Awaiting pairing means the computer has no active
+enrollment. Power it on, connect it to the home network and run
+`cuttle node add --name NAME` for a fresh code. If an agent is unreachable,
+check the worker's power, network and agent service before pairing again.
+A queued pull needs a running coordinator and a reachable Ollama worker.
+Run `cuttle node probe` after engine changes. Use `cuttle verify --json`
+to identify who actually served the request.
+
 ## Symptoms → action
 
 - **`cuttle up` says no inference engine detected.** Install one

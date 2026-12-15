@@ -69,7 +69,9 @@ pub fn raw_gateway_master_key(site: &Site) -> Option<String> {
 
 /// Gateway master key, falling back to `"sk-local-gateway"` like OpenCode/Pi.
 pub fn gateway_master_key(site: &Site) -> String {
-    raw_gateway_master_key(site).unwrap_or_else(|| "sk-local-gateway".to_string())
+    raw_gateway_master_key(site)
+        .or_else(|| crate::schema::resolve_master_key(None).ok().map(|key| key.key))
+        .unwrap_or_else(|| "sk-local-gateway".to_string())
 }
 
 /// Probe `<base_url>/v1/models` with optional Bearer authentication.

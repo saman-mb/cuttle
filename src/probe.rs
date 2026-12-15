@@ -638,6 +638,31 @@ pub fn probe_bandwidth_profile(info: &ProbeInfo) -> crate::fit::HostBandwidth {
     crate::fit::resolve_local_bandwidth(&info.chip, None, info.memory_gb)
 }
 
+/// Enrich real probes without injecting this machine's GPU into fixtures or remote probes.
+pub fn local_starter(info: &ProbeInfo, docker: bool) -> Value {
+    let mut filtered = info.clone();
+    let capacity = crate::fit::local_hardware().effective_ceiling_gb();
+    if capacity > 0.0 {
+        filtered.memory_gb = capacity;
+    }
+    let mut raw = starter_site(&filtered, docker);
+    let host = &mut raw["hosts"]["primary"];
+    if info.memory_gb > 0.0 {
+        host["memory_gb"] = json!(info.memory_gb);
+    }
+    crate::fit::enrich_local_hardware(host);
+    raw
+}
+
+/// Exclude known non-chat artifacts during automatic setup.
+pub fn chat_candidate(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    !name.is_empty()
+        && !["replace-me", "embed", "rerank", "bge-", "all-minilm", "mmproj", "clip-vit"]
+            .iter()
+            .any(|pattern| name.contains(pattern))
+}
+
 pub fn starter_site(info: &ProbeInfo, docker: bool) -> Value {
     let mut host_backend = Map::new();
     for (name, base) in &info.backends {
@@ -668,8 +693,14 @@ pub fn starter_site(info: &ProbeInfo, docker: bool) -> Value {
     }
 
     let mut models = Map::new();
-    for (backend, items) in &info.models {
-        for item in items {
+    for (backend, _) in &info.backends {
+        for item in info.models.get(backend).into_iter().flatten() {
+            if !chat_candidate(&item.id)
+                || item.size_gb.is_some_and(|size| info.memory_gb > 0.0
+                    && size + crate::fit::starter_headroom_gb(info.memory_gb) > info.memory_gb)
+            {
+                continue;
+            }
             let mut key = item.id.clone();
             if models.contains_key(&key) {
                 key = format!("{}@{backend}", item.id);
@@ -784,7 +815,7 @@ pub fn starter_site(info: &ProbeInfo, docker: bool) -> Value {
             "fallbacks": Value::Object(fallbacks),
             "policy": {
                 "idle_minutes": 15,
-                "headroom_gb": 8,
+                "headroom_gb": crate::fit::starter_headroom_gb(mem),
                 "default_tier": "normal",
                 "preflight": {"trivial": "ensure", "normal": "ensure", "heavy": "skip"},
                 "wait_ms": {"default": 5000, "trivial": 2000, "normal": 6000},

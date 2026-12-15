@@ -316,6 +316,8 @@ fn engine_asset_selection_and_tar_extraction() {
         let mut tar = Builder::new(&mut enc);
         for (path, data) in [
             ("build/bin/llama-server", b"#!/bin/sh\n# fake\n".as_slice()),
+            ("build/bin/libggml.dylib", b"linked".as_slice()),
+            ("build/bin/libllama.so.0", b"linux".as_slice()),
             ("build/bin/README.md", b"docs".as_slice()),
         ] {
             let mut h = Header::new_gnu();
@@ -341,6 +343,8 @@ fn engine_asset_selection_and_tar_extraction() {
     assert!(path.exists());
     assert_eq!(path.file_name().unwrap(), "llama-server");
     assert!(!dir.path().join("README.md").exists());
+    assert_eq!(std::fs::read(dir.path().join("libggml.dylib")).unwrap(), b"linked");
+    assert_eq!(std::fs::read(dir.path().join("libllama.so.0")).unwrap(), b"linux");
 
     let err = install_llama_cpp_from_release(&release, "darwin", "arm64", Some(dir.path()), |_| {
         Err(EngineFetchError("network down".into()))

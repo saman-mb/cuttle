@@ -64,7 +64,9 @@ pub fn install(
     dry_run: bool,
 ) -> Result<OpencodeInstallResult> {
     let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
-    let provider = provider_block(site)?;
+    let mut provider = provider_block(site)?;
+    provider["options"]["apiKey"] = json!(super::gateway_master_key(site));
+    provider["options"]["baseURL"] = json!(super::gateway_v1_url(site));
     let url = provider
         .get("options")
         .and_then(|o| o.get("baseURL"))

@@ -8,8 +8,8 @@ natively under the `cuttled` daemon — no Docker required, no root.
 - **One-line bootstrap (no Rust):**
   ```bash
   curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh
-  cuttle up --init                                 # probe + auto-config + start
-  cuttle harness install                           # wire Claude Code, Codex, OpenCode & Pi
+  cuttle setup                                     # review, provision, start and verify
+  cuttle connect                                   # wire Claude Code, Codex, OpenCode & Pi
   ```
   The installer picks the release asset for this OS/arch, verifies
   `SHA256SUMS`, installs to `~/.local/bin` (`--dest DIR`), and installs
@@ -19,8 +19,8 @@ natively under the `cuttled` daemon — no Docker required, no root.
 - **From crates.io (Rust):**
   ```bash
   cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
-  cuttle up --init                                 # probe + auto-config + start; litellm installs automatically on first up (`uv tool install 'litellm[proxy]'`, or set CUTTLE_NO_AUTO_INSTALL=1 to require it up front)
-  cuttle harness install                           # wire Claude Code, Codex, OpenCode & Pi
+  cuttle setup                                     # review, provision, start and verify
+  cuttle connect                                   # wire Claude Code, Codex, OpenCode & Pi
   ```
 - **Unreleased (git):** `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
 - **Local clone:** `cargo install --path . --root ~/.local --force` (`~/.local/bin` on `PATH`).
@@ -45,13 +45,19 @@ Engines without an admin API (plain `llama-server`, MTPLX) get a
 `kind: supervised` backend entry — cuttle starts and stops the process
 itself.
 
+## Guided setup
+
+Follow the [quickstart](quickstart.md) to preview model choices, record
+offline machines and verify a real response. From a checkout use
+`cargo install --path . --root ~/.local --force` for unreleased commands.
+
 ## `cuttle up --init`
 
 1. Probes this machine: hardware, engines on common ports, their models.
 2. Writes a starter `cluster.yaml` (localhost URLs — native-first).
 3. Validates, renders configs, ensures a master key exists.
 4. Starts the three children and waits for their health checks.
-5. Prints the endpoint, the key, and `cuttle down` to stop.
+5. Prints the endpoint and commands for connecting clients and stopping services.
 6. Installs the `cuttled` user service (launchd/systemd) unless `--no-daemon`.
 
 The starter lands in `~/.cuttle/cluster.yaml` for a machine with no config
@@ -83,7 +89,7 @@ driving cuttle:
 
 | Skill | Use it for |
 |---|---|
-| `cuttle-setup` | installing cuttle, `up --init`, a first cluster, adding machines |
+| `cuttle-setup` | installing cuttle, `cuttle setup`, a first cluster, adding machines |
 | `cuttle-admin` | day-2 work: status, loads, unloads, sweeps, routing checks |
 | `cuttle-troubleshoot` | a child is down, a port is taken, routing is falling back |
 | `cuttle-swarm` | parallel local workers: light delegate pass, or multi-file feature delivery with spec lock and cross-family review |
@@ -101,7 +107,9 @@ directory whose parent already exists:
 
 - `~/.claude/skills`
 - `~/.config/opencode/skills`
-- `~/.agents/skills`
+- `~/.codex/skills`
+- `~/.pi/agent/skills`
+- `~/.agents/skills` (also the fallback on a clean machine)
 
 Install into one specific directory instead:
 
@@ -128,17 +136,9 @@ Hand it to a fresh agent session either way:
 - Paste the output as the first message.
 - Save it with `--out`, then say: "Follow the instructions in setup.md."
 
-The prompt points the agent at the three skill files and restates the rules
-that override convenience: adopt running engines instead of reconfiguring
-them, route every config write through validate → backup → reload, and stop
-and report on a safety refusal (409, memory ceiling) instead of working
-around it. It ends by asking for one real `model: "auto"` completion — with
-the `x-served-model` header read back — and an auditable report of what was
-detected, adopted, created, and changed.
-
-Run the prompt from a cuttle checkout when possible — its skill paths are
-`skills/<name>/SKILL.md` — or run `cuttle skills install` first so the agent
-can read the installed copies.
+The prompt uses the installed setup skill. It covers previews, approval for
+downloads, pairing offline machines later, and how to verify an automatic
+completion with the name of the model that answered. A checkout is optional.
 
 ## The daemon as a service
 

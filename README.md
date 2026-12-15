@@ -71,31 +71,32 @@ One self-contained Rust binary, one daemon, no root, no containers. Docker
 remains available as experimental packaging (`docker/compose.yml`) for
 container-first users; it is not the runtime.
 
-## Sixty seconds to first token
+## Start with one computer
+
+From a checkout, install the current build and start on the machine you use most.
 
 ```bash
-cargo install cuttle-local-llm --root ~/.local   # binary is `cuttle`
-cuttle up --init                                 # probe + auto-config + start; litellm installs automatically on first up (`uv tool install 'litellm[proxy]'`, or set CUTTLE_NO_AUTO_INSTALL=1 to require it up front)
-cuttle harness install                           # wire Claude Code, Codex, OpenCode, and Pi
+cargo install --path . --root ~/.local --force
+cuttle setup --dry-run
+cuttle setup
+cuttle connect
 ```
 
-Prefer to let an agent drive? Install the bundled skills and hand it the
-canonical prompt — the `cuttle-setup` skill covers install, first run, joining
-workers, and verification:
+Setup shows what it found and asks before making changes. It can reuse a
+configured chat model or suggest a download based on the workload and machine.
+Use `--use-case coding` or `--use-case reasoning` for a new model.
+`cuttle verify` sends a real request through `auto` and reports who answered.
+`cuttle connect` verifies the gateway before changing detected client settings.
 
-```bash
-cuttle skills install
-cuttle install-prompt
-```
+**Another computer still in the cupboard?** Save it now with
+`cuttle node plan game-pc`. When it's on the home network, run
+`cuttle node add --name game-pc` and follow the printed instructions on
+that machine. Then preview `cuttle setup --host game-pc --dry-run` on the
+coordinator. [The walkthrough](docs/quickstart.md) covers queued downloads,
+reconnecting and optional Wake-on-LAN.
 
-Have a second machine? Run `cuttle node add` on the coordinator, then
-`cuttle join <CODE>` on the worker — the agent service installs and starts
-automatically, and `cuttle top` shows the fleet from there. No cuttle on the
-worker yet? One line installs and joins:
-
-```bash
-curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh -s -- --code <CODE>
-```
+For agent-guided setup, run `cuttle skills install` and give your agent the
+output of `cuttle install-prompt`.
 
 Full walkthrough: [docs/quickstart.md](docs/quickstart.md) and
 [docs/harnesses/](docs/harnesses/README.md).

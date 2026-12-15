@@ -298,15 +298,17 @@ pub fn install_pi(
         .and_then(|g| g.get(YamlValue::from("port")))
         .and_then(|v| v.as_i64())
         .unwrap_or(4000);
-    let gw_key = gw_map
-        .and_then(|g| g.get(YamlValue::from("master_key")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("sk-local-gateway");
+    let gw_key = super::gateway_master_key(site);
+    let gw_url = if gw_map.is_some_and(|g| g.get("public_base").is_some()) {
+        super::gateway_v1_url(site)
+    } else {
+        format!("http://localhost:{gw_port}/v1")
+    };
 
     let gateway_entry = providers.entry("gateway").or_insert_with(|| {
         json!({
             "name": "Local Gateway (LiteLLM)",
-            "baseUrl": format!("http://localhost:{gw_port}/v1"),
+            "baseUrl": gw_url,
             "api": "openai-completions",
             "apiKey": gw_key,
             "authHeader": true,
@@ -316,7 +318,7 @@ pub fn install_pi(
     if let Some(g) = gateway_entry.as_object_mut() {
         g.insert(
             "baseUrl".into(),
-            json!(format!("http://localhost:{gw_port}/v1")),
+            json!(gw_url),
         );
         g.entry("api")
             .or_insert_with(|| json!("openai-completions"));

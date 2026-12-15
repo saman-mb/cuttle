@@ -10,7 +10,7 @@ use crate::daemon::{
     service_is_current, service_loaded, Daemon,
 };
 use crate::doctor::{print_report, run_doctor};
-use crate::probe::{probe, starter_site};
+use crate::probe::{local_starter, probe};
 use crate::render::render_all;
 use crate::schema::load_and_validate;
 
@@ -84,55 +84,44 @@ pub(crate) async fn cmd_up(
             );
             return 1;
         }
-        if cloud {
-            if let Some(parent) = cluster_path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    eprintln!("error creating {}: {e}", parent.display());
-                    return 1;
-                }
-            }
-            if let Err(e) = std::fs::write(&cluster_path, CLOUD_ONLY) {
-                eprintln!("error writing {}: {e}", cluster_path.display());
-                return 1;
-            }
-            println!(
-                "wrote {} (cloud-only: set OPENAI_API_KEY to route)",
-                cluster_path.display()
-            );
+        let raw = if cloud {
+            serde_yaml_ng::from_str(CLOUD_ONLY)
         } else {
             let info = probe().await;
             if info.backends.is_empty() {
                 print_no_engines();
                 return 1;
             }
-            let starter = starter_site(&info, false);
-            let yaml = match serde_yaml_ng::to_string(&starter) {
-                Ok(y) => y,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
-                }
-            };
-            if let Some(parent) = cluster_path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    eprintln!("error creating {}: {e}", parent.display());
-                    return 1;
-                }
-            }
-            if let Err(e) = std::fs::write(&cluster_path, yaml) {
-                eprintln!("error writing {}: {e}", cluster_path.display());
+            let starter = local_starter(&info, false);
+            if starter["models"].get("replace-me").is_some() {
+                eprintln!("No usable chat model found. Run `cuttle setup` to choose and download one.");
                 return 1;
             }
-            let detected = info
-                .backends
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!(
-                "wrote {} (detected backends: {detected})",
-                cluster_path.display()
-            );
+            serde_yaml_ng::to_value(starter)
+        };
+        let result = (|| -> anyhow::Result<()> {
+            let raw = raw?;
+            crate::cluster_edit::validate_yaml_value(&cluster_path, &raw)?;
+            if dry_run {
+                println!("Would initialise {}. Nothing written.", cluster_path.display());
+            } else {
+                if let Some(parent) = cluster_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                crate::cluster_edit::apply_yaml_value(&cluster_path, raw, "Initialise cluster")?;
+                println!("wrote {}", cluster_path.display());
+                if cloud {
+                    println!("Cloud only. Set OPENAI_API_KEY to route.");
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        if dry_run {
+            return 0;
         }
     }
 
@@ -168,8 +157,8 @@ pub(crate) async fn cmd_up(
         eprintln!("error rendering: {e}");
         return 1;
     }
-    let key = match ensure_master_key(&cluster_path) {
-        Ok(k) => k,
+    match ensure_master_key(&cluster_path) {
+        Ok(_) => (),
         Err(e) => {
             eprintln!("error ensuring master_key: {e}");
             return 1;
@@ -262,7 +251,7 @@ pub(crate) async fn cmd_up(
         "  dashboard  cuttle dashboard --site {}",
         cluster_path.display()
     );
-    println!("  key        {key}");
+    println!("  clients    cuttle connect");
     println!("  stop       cuttle down");
 
     if doctor {
@@ -376,6 +365,7 @@ pub(crate) async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32
 /// Cloud-only starter used by `cuttle up --init --cloud`.
 const CLOUD_ONLY: &str = include_str!("../../examples/cloud-only/cluster.yaml");
 fn print_no_engines() {
+    eprintln!("Run `cuttle setup` to choose and install a model.");
     eprintln!("No inference engine detected on this machine.");
     eprintln!();
     eprintln!("Install one, then re-run `cuttle up --init`:");

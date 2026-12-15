@@ -6,58 +6,24 @@ use std::path::{Path, PathBuf};
 use crate::assets::SkillsAssets;
 use crate::proc;
 
-pub const INSTALL_PROMPT: &str = "\
-Install and set up cuttle (a local LLM cluster control plane) on this machine.
+pub const INSTALL_PROMPT: &str = r#"Set up Cuttle on my home machines. Start with the one I can use now.
+Use the installed cuttle-setup skill. If needed, run `cuttle skills install`
+and read cuttle-setup/SKILL.md from the printed destination.
 
-Read these skill files from the cuttle repo first — they contain the exact
-procedures and the rules:
-  - skills/cuttle-setup/SKILL.md        (install, first run, adding machines)
-  - skills/cuttle-admin/SKILL.md        (day-2 operations)
-  - skills/cuttle-troubleshoot/SKILL.md (diagnosis, recovery)
-
-The rules, which override convenience:
-1. Use the cuttle CLI. Do not curl the gateway or controller, and do not
-   hand-edit cluster.yaml as a first move — every step has a command.
-2. Adopt, never clobber: `cuttle probe` lists the engines already running;
-   connect to them. Never reinstall, reconfigure, or kill an engine, and never
-   edit user-owned configs without showing the change and getting a yes.
-3. Every config write goes through cuttle (validate, backup, apply).
-4. Never work around a safety refusal (409 busy, memory ceiling, context too
-   long). Report it instead.
-5. Re-running any command must be safe.
-
-Change the cluster with the authoring commands (`cuttle host add`,
-`cuttle model add`, `cuttle tier add`) and `cuttle apply` — do not hand-edit
-cluster.yaml. Removing a model prunes its tiers and fallbacks.
-
-Steps:
-1. Install the bundled skills and read `cuttle-setup` before acting:
-   `cuttle skills install` (if the binary is already present). Then ensure
-   `cuttle` and `litellm` are on PATH — prefer the checksum-verified bootstrap
-   installer from https://github.com/saman-mb/cuttle/releases/latest/download/install.sh
-   (inspect it, then run `sh install.sh`; on a worker add `--code <CODE>`),
-   or `cargo install cuttle-local-llm --root ~/.local`.
-2. Run `cuttle up --init` on the coordinator and review what it created with
-   the user.
-3. If adding another machine, run `cuttle node add` on the coordinator, then
-   `cuttle join <code>` on the worker — no IP typing needed. `join` installs
-   and starts the agent service automatically and waits until it is live; do
-   not run `cuttle agent service install` afterward, and never report success
-   unless `worker ready` appeared. Use `cuttle netcheck` if machines cannot
-   reach each other. Run `cuttle status` and `cuttle top` from a worker to
-   confirm the fleet is visible.
-4. Run `cuttle harness install` to wire detected coding harnesses (Claude Code,
-   Codex, OpenCode, and Pi) idempotently with automatic backups and gateway
-   verification.
-5. Verify with `cuttle doctor`, `cuttle status`, and one real completion with
-   `model: \"auto\"` through the gateway — from a harness or `cuttle gateway` in
-   the browser. Read the `x-served-model` header back and name the model that
-   actually answered.
-
-Finish with an auditable report: what was detected, adopted, created, and
-changed. If anything is missing (an engine, a key, a decision), say so and
-stop — do not invent.
-";
+Check whether this is a worker first. On the coordinator run
+`cuttle setup --dry-run --json`. Explain the selected machine, existing
+models and any download or login service. Get approval before applying
+the same plan with `cuttle setup --yes`. Keep existing configuration.
+Record disconnected machines with `cuttle node plan NAME`. When each
+is powered on and connected to the home network, use
+`cuttle node add --name NAME` and follow the fresh join instructions
+on that worker. Keep codes and keys private. Preview
+`cuttle setup --dry-run --host NAME` on the coordinator after pairing.
+Use `cuttle status` and `cuttle verify --json` to check readiness.
+Report the actual x-served-model and host. Distinguish pending machines,
+failed checks and active serving. Offer `cuttle connect` for coding
+clients after showing the preview. Never bypass a busy or memory guard.
+"#;
 
 pub fn skill_names() -> Vec<String> {
     let mut names = BTreeSet::new();
@@ -104,13 +70,19 @@ pub fn default_dests() -> Vec<String> {
     let candidates = [
         home.join(".claude").join("skills"),
         home.join(".config").join("opencode").join("skills"),
+        home.join(".codex").join("skills"),
+        home.join(".pi").join("agent").join("skills"),
         home.join(".agents").join("skills"),
     ];
-    candidates
+    let mut dests: Vec<_> = candidates
         .into_iter()
         .filter(|c| c.parent().is_some_and(|p| p.exists()))
         .map(|c| c.to_string_lossy().into_owned())
-        .collect()
+        .collect();
+    if dests.is_empty() {
+        dests.push(home.join(".agents/skills").to_string_lossy().into_owned());
+    }
+    dests
 }
 
 pub fn write_prompt(path: impl AsRef<Path>) -> Result<PathBuf> {

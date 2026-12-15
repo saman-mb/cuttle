@@ -23,11 +23,12 @@ use crate::daemon::{
 };
 use crate::discovery::{normalize_coordinator_url, DiscoveryMethod, DEFAULT_CONTROLLER_PORT};
 use crate::doctor::{print_report, run_doctor};
+use crate::devices;
 use crate::engines::{install_llama_cpp, supervised_command};
 use crate::fit::{day1_tps_priors, ModelTpsPrior, DEFAULT_MIN_MEASURED_SAMPLES};
 use crate::harness::{install_pi, uninstall_pi};
 use crate::netcheck;
-use crate::probe::{probe, probe_bandwidth_profile, starter_site};
+use crate::probe::{probe, probe_bandwidth_profile};
 use crate::render::render_all;
 use crate::router::telemetry::load_persisted_stats;
 use crate::router::{routing_config, run_router, RouterService};
@@ -39,6 +40,7 @@ mod harness;
 mod misc;
 mod model;
 mod node;
+mod setup;
 mod up;
 
 use harness::harness_sync;
@@ -69,6 +71,24 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Start with this machine and gradually add more computers
+    Setup(setup::SetupArgs),
+    /// Test a real automatic completion through the cluster gateway
+    Verify {
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the gateway and connect coding clients
+    Connect {
+        #[arg(value_enum)]
+        target: Option<HarnessTarget>,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Detect hardware/backends and print a starter cluster.yaml
     Probe {
         #[arg(long)]
@@ -640,8 +660,31 @@ pub enum EngineCmd {
 
 #[derive(Subcommand)]
 pub enum NodeCmd {
+    /// Remember a machine before it is powered on or connected
+    Plan {
+        name: String,
+        /// Description, for example "Linux PC, 24 GB GPU"
+        #[arg(long)]
+        hardware: Option<String>,
+        /// Optional Wake-on-LAN MAC address
+        #[arg(long)]
+        mac: Option<String>,
+        /// Approve an Ollama chat model to pull once this worker joins
+        #[arg(long)]
+        ollama: Option<String>,
+        /// Coordinator configuration for a queued pull
+        #[arg(long, requires = "ollama")]
+        cluster: Option<PathBuf>,
+    },
+    /// Forget the saved plan for a machine, leaving any active enrolment intact
+    Forget { name: String },
+    /// Send a Wake-on-LAN packet to a previously configured machine
+    Wake { name: String },
     /// Issue a short pairing code and single-use join token
     Add {
+        /// Include this machine name in the worker instructions
+        #[arg(long)]
+        name: Option<String>,
         /// Pairing code lifetime in seconds
         #[arg(long, default_value_t = 600)]
         ttl: i64,
@@ -823,7 +866,7 @@ pub fn run() -> ExitCode {
         let mut c = Cli::command();
         let _ = c.print_help();
         println!(
-            "\nquick start:   cuttle up --init   (fresh cluster here)  ·  cuttle status   (see the running stack)"
+            "\nquick start:   cuttle setup   (start with this machine)  ·  cuttle status   (see the running stack)"
         );
         return ExitCode::SUCCESS;
     };
@@ -844,10 +887,21 @@ pub fn run() -> ExitCode {
 }
 async fn dispatch(cmd: Commands) -> i32 {
     match cmd {
+        Commands::Setup(args) => setup::run(args).await,
+        Commands::Verify { cluster, json } => setup::verify(cluster, json).await,
+        Commands::Connect { target, cluster, dry_run } => {
+            if !dry_run && setup::verify(cluster.clone(), false).await != 0 {
+                return 1;
+            }
+            Box::pin(dispatch(Commands::Harness { cmd: HarnessCmd::Install {
+                target, site: cluster, pi_agent_dir: None, claude_settings: None,
+                codex_config: None, no_set_default: false, dry_run,
+            }})).await
+        }
         Commands::Probe { docker } => {
             let info = probe().await;
             let bw = probe_bandwidth_profile(&info);
-            let site_val = starter_site(&info, docker);
+            let site_val = crate::probe::local_starter(&info, docker);
             match serde_yaml_ng::to_string(&site_val) {
                 Ok(y) => print!("{y}"),
                 Err(e) => {
@@ -1087,12 +1141,6 @@ async fn dispatch(cmd: Commands) -> i32 {
                     Some(d) => vec![d],
                     None => default_dests(),
                 };
-                if dests.is_empty() {
-                    eprintln!(
-                        "no known skills directory found — pass one explicitly:\n  cuttle skills install --dest ~/.claude/skills"
-                    );
-                    return 1;
-                }
                 for d in dests {
                     match install_skills(&d) {
                         Ok(installed) => println!("installed {} -> {d}", installed.join(", ")),
