@@ -97,6 +97,19 @@ fn opt_str(map: Option<&serde_yaml_ng::Mapping>, key: &str) -> String {
 }
 
 pub fn routing_config(site: &Site) -> Value {
+    let mut cfg = base_config(site);
+    if let Err(e) = apply_profile(site, &mut cfg) {
+        cfg["pools"] = json!({});
+        cfg["mode_error"] = json!(e.to_string());
+    }
+    cfg
+}
+
+fn apply_profile(site: &Site, cfg: &mut Value) -> anyhow::Result<()> {
+    crate::modes::compile(&serde_json::to_value(&site.raw)?, cfg)
+}
+
+fn base_config(site: &Site) -> Value {
     let routing = site.routing_map();
     let policy = routing
         .and_then(|r| r.get(YamlValue::from("policy")))
@@ -532,6 +545,7 @@ pub fn routing_config(site: &Site) -> Value {
         "controller_url": controller_url,
         "decisioning_url": decisioning_url,
         "decisioning_model": decisioning_model,
+        "decision_method": opt_str(decisioning, "method"),
         "decisioning_api_key": decisioning_api_key,
         "decisioning_api_key_env": decisioning_api_key_env,
         "model_nodes": Value::Object(model_nodes),

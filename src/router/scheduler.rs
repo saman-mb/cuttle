@@ -88,6 +88,8 @@ pub struct PlacementSpec {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PoolSpec {
+    #[serde(default)]
+    pub hosts: HashMap<String, Vec<String>>,
     pub name: String,
     pub models: Vec<String>,
     pub local_only: bool,
@@ -95,6 +97,12 @@ pub struct PoolSpec {
     pub thinking_budget: Option<u64>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+}
+
+impl PoolSpec {
+    fn accepts(&self, p: &PlacementSpec) -> bool {
+        self.models.contains(&p.model) && self.hosts.get(&p.model).is_none_or(|hosts| hosts.contains(&p.host))
+    }
 }
 
 pub type PlacementKey = (String, String, String);
@@ -288,6 +296,7 @@ impl ClusterScheduler {
                     pools.insert(
                         name.clone(),
                         PoolSpec {
+                            hosts: serde_json::from_value(val["hosts"].clone()).unwrap_or_default(),
                             name: name.clone(),
                             models,
                             local_only,
@@ -494,11 +503,11 @@ impl ClusterScheduler {
         req: &ScheduleRequest,
         snap: &TelemetrySnapshot,
     ) -> Vec<(u64, PlacementSpec, bool, u64, bool)> {
-        let pool_models: Option<&Vec<String>> = if !req.pool.is_empty() {
+        let pool_models: Option<&PoolSpec> = if !req.pool.is_empty() {
             let Some(pool) = st.pools.get(&req.pool) else {
                 return Vec::new();
             };
-            Some(&pool.models)
+            Some(pool)
         } else {
             None
         };
@@ -543,7 +552,7 @@ impl ClusterScheduler {
         let mut scored = Vec::new();
         for p in &st.placements {
             if let Some(models) = pool_models {
-                if !models.iter().any(|m| m == &p.model) {
+                if !models.accepts(p) {
                     continue;
                 }
             } else if let Some(exp) = req.explicit_model.as_deref() {
@@ -997,7 +1006,7 @@ impl ClusterScheduler {
         let mut seen_excl: HashSet<(String, String, String)> = HashSet::new();
         let mut out = Vec::new();
         for p in &st.placements {
-            if !pool.models.iter().any(|m| m == &p.model) {
+            if !pool.accepts(p) {
                 continue;
             }
             let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
@@ -1048,7 +1057,7 @@ impl ClusterScheduler {
             let mut pool_active: u64 = 0;
             let mut placements_json = Vec::new();
             for p in &st.placements {
-                if !pool.models.iter().any(|m| m == &p.model) {
+                if !pool.accepts(p) {
                     continue;
                 }
                 let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));

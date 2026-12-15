@@ -146,6 +146,9 @@ impl CuttleApp {
                 Style::default().fg(color_or_reset(Token::Muted, d)),
             ),
         ];
+        if matches!(self.active_mode.as_str(), "speed" | "intelligence") {
+            left_spans.push(Span::raw(format!("[{}] ", self.active_mode)));
+        }
         if self.view.local_only {
             left_spans.push(Span::styled(
                 "[local-only · cloud disabled]  ",

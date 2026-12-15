@@ -81,6 +81,7 @@ pub enum AppAction {
     UnloadAll,
     Probe,
     Reload,
+    SetMode(&'static str),
     Bench(String),
     RouteTest(String),
     OpenGateway,
@@ -262,6 +263,7 @@ pub struct CuttleApp {
     /// Selected harness card index in the admin sync pane.
     pub admin_harness_idx: usize,
 
+    pub active_mode: String,
     pub cluster_path: Option<PathBuf>,
     /// Cached host -> routing-tiers map for the fleet fit catalog (#64).
     /// Loaded lazily from cluster.yaml so the render path never does file
@@ -322,6 +324,7 @@ impl CuttleApp {
             admin_mode: false,
             admin_key_revealed: false,
             admin_harness_idx: 0,
+            active_mode: String::new(),
             cluster_path: None,
             controller_port: 8099,
             router_port: 4000,
@@ -333,6 +336,10 @@ impl CuttleApp {
         }
     }
 
+    fn refresh_mode(&mut self) {
+        self.active_mode=self.cluster_path.as_deref().and_then(|p|crate::modes::current(p).ok()).unwrap_or_default();
+    }
+
     pub fn set_cluster_context(
         &mut self,
         cluster_path: Option<PathBuf>,
@@ -341,6 +348,7 @@ impl CuttleApp {
         gateway_key: Option<String>,
     ) {
         self.cluster_path = cluster_path;
+        self.refresh_mode();
         self.controller_port = controller_port;
         self.router_port = router_port;
         self.gateway_key = gateway_key;
@@ -588,6 +596,7 @@ impl CuttleApp {
         }
 
         let swarm_rows: Vec<RecentRequestRow> = new_view.telemetry.recent_requests.clone();
+        self.refresh_mode();
         self.view = new_view;
         self.restore_selections();
         self.swarm.ingest(&swarm_rows);
@@ -731,6 +740,8 @@ impl CuttleApp {
                 self.modal = Some(Modal::ConfirmUnloadAll);
                 None
             }
+            "mode-speed" => Some(AppAction::SetMode("speed")),
+            "mode-intelligence" => Some(AppAction::SetMode("intelligence")),
             "reload" => Some(AppAction::Reload),
             "inspector" => {
                 self.set_drawer_tab(DrawerTab::Inspector, false);
@@ -1983,6 +1994,7 @@ async fn run_action(
                 | AppAction::OpenGateway
                 | AppAction::OpenDashboard
                 | AppAction::ToggleLocalOnly(_)
+                | AppAction::SetMode(_)
                 | AppAction::Reload
                 | AppAction::DiscoverModels
                 | AppAction::AuthorSaveApply { .. }
@@ -2163,6 +2175,18 @@ async fn run_action(
                     unloaded_model: None,
                     trigger_refresh: false,
                 },
+            }
+        }
+        AppAction::SetMode(mode) => {
+            let result = match cluster_path {
+                Some(cp) => crate::modes::switch(cp,mode,false).await,
+                None => Err(anyhow::anyhow!("missing cluster path")),
+            };
+            let ok=result.is_ok();
+            let msg=result.unwrap_or_else(|err|err.to_string());
+            AppEvent::ActionDone {
+                work_id,level: if ok {ToastLevel::Ok} else {ToastLevel::Err},
+                log_msg:msg.clone(),toast_msg:msg,unloaded_model:None,trigger_refresh:ok,
             }
         }
         AppAction::Reload => {
@@ -2505,6 +2529,7 @@ fn action_label(action: &AppAction) -> String {
         AppAction::Sweep => "sweeping idle models".to_string(),
         AppAction::UnloadAll => "unloading all models".to_string(),
         AppAction::Probe => "probing backends".to_string(),
+        AppAction::SetMode(mode) => format!("switching to {mode}"),
         AppAction::Reload => "reloading config".to_string(),
         AppAction::Bench(m) => format!("benching {m}"),
         AppAction::RouteTest(_) => "testing route".to_string(),

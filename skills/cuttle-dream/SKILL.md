@@ -233,3 +233,7 @@ replacements, and prunes you proposed, how many skill suggestions, and where
 the proposal went (path, and the draft pull request URL when you opened one).
 
 A skip or a discard is one line: the reason, and that nothing else changed.
+
+## Profile feedback
+
+When measurements are available, separate mode, model, engine and concurrency. Compare completed correct tasks per minute, retries and memory pressure. Propose a repeatable validation run before any change. Keep private machine data local and never auto-apply a profile change.

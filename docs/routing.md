@@ -112,3 +112,32 @@ cuttle harness uninstall pi
 ```
 
 Both paths (gateway `auto` and Pi extension) are independent and optional.
+
+## Local worker profiles
+
+With no active mode, legacy routing continues unchanged. Run `cuttle mode list`, `cuttle mode status` and `cuttle mode set speed --dry-run`. Switch with `cuttle mode set speed` or `cuttle mode set intelligence` after active leases and waiters drain. The TUI command palette offers both modes. Switching saves a backup and reloads the router. Models load on demand. Existing requests must finish before switching.
+
+The following optional settings belong under the existing routing mapping. Substitute configured local model and host names.
+
+```yaml
+routing:
+  active_mode: speed
+  modes:
+    speed:
+      fast: [small]
+      routine: [small]
+      deep: [large]
+      limits: {desktop: 4}
+      hosts: {small: [desktop], large: [server]}
+      thinking: {fast: 0, routine: 512, deep: 2048}
+    intelligence:
+      fast: [small]
+      routine: [large]
+      deep: [large]
+```
+
+Omitted lists inherit local-coder, local-fast and local-review membership, falling back to local-coder. Limits cap individual placements without raising engine limits. Send worker requests to `pool/local-worker`. Trivial tasks use fast workers. Normal tasks use routine workers in Speed and deep workers in Intelligence. Other tasks use deep workers. Session affinity, context, health and capacity still govern scheduling. Explicit model requests bypass profile classification.
+
+The existing structured classifier remains the default. For a compatible local model set `decisioning.method` to `decisions` with its model and API base ending in `/v1`. Cuttle submits a choice question to `/decisions`. Invalid answers fall back to heuristics. Use `heuristic` to skip inference.
+
+Run `cuttle bench --mode speed` on an active Speed cluster or `cuttle bench --model small --workers 4` for a local model. The short exact-output test stops at errors or marginal gains of 5% or less. Confirm performance with representative work before adjusting limits. The command does not change engine settings.

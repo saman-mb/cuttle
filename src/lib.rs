@@ -31,3 +31,4 @@ pub mod tui;
 pub mod upgrade;
 pub mod vitals;
 
+mod modes;

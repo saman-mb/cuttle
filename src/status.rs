@@ -92,11 +92,13 @@ fn policy_from_site(site: &Site) -> (bool, DecisioningStatus) {
     let base_url = dec_field("base_url");
     // Unset decisioning, or a public-cloud classifier under local-only, both
     // end up on the router's heuristic path.
-    let method = if model.is_empty()
+    let method = if dec_field("method")=="heuristic" || model.is_empty()
         || base_url.is_empty()
         || (local_only && !host_is_local(&base_url))
     {
         "heuristic"
+    } else if dec_field("method") == "decisions" {
+        "decisions"
     } else {
         "structured"
     };

@@ -155,3 +155,7 @@ until `cuttle apply`.
   it — it refuses; move the placements first.
 - Don't disable fallbacks or raise retries to "make it work" — that is the
   model-swap storm cuttle is designed to prevent.
+
+## Worker modes
+
+Use `cuttle mode status`, `cuttle mode list` and `cuttle mode set speed --dry-run` or `cuttle mode set intelligence --dry-run`. Confirm active work drains, review eligibility and apply the selected mode. Check `cuttle top --plain`. Use `cuttle bench --mode speed` for the active profile or `cuttle bench --model NAME --workers N` for an isolated local model. Compare repeats with representative tasks and monitor memory, swap and errors. Apply only sustainable limits. Check speculative decoding support before comparing identical workloads with it on and off. Restore the original settings after testing.

@@ -303,7 +303,29 @@ async fn execute(args: SetupArgs) -> Result<()> {
             })
         })
         .collect();
-    let plan = json!({"inventory":inventory,"hosts":hardware.len(),"devices":devices,"download":download,"target":target,"existing":existing,"tier":tier,"ready":false,"cluster":path});
+    let stats = crate::router::telemetry::load_persisted_stats();
+    let priors = crate::fit::day1_tps_priors(&site, stats.as_ref(), crate::fit::DEFAULT_MIN_MEASURED_SAMPLES);
+    let mut candidates = Vec::new();
+    for p in &priors {
+        let Some(host) = hardware.iter().find(|h| h.name == p.host) else { continue };
+        let Some(size) = site.raw["models"][&p.model]["memory_gb"].as_f64() else { continue };
+        let remaining = host.effective_ceiling_gb() - size;
+        if remaining <= 0.0 || devices.iter().any(|d| d["name"]==p.host && d["state"]=="unreachable") {
+            continue;
+        }
+        let (source,tps) = match &p.status {
+            crate::fit::TpsPriorStatus::Measured { tps, .. } => ("measured", Some(*tps)),
+            crate::fit::TpsPriorStatus::Estimated { tps, .. } => ("estimated", Some(*tps)),
+            _ => ("unknown", None),
+        };
+        candidates.push(json!({"model":p.model,"host":p.host,"backend":p.backend,
+            "remaining_before_cache_gb":remaining,"source":source,"tokens_per_second":tps}));
+    }
+    candidates.sort_by(|a,b| {
+        let score = |v:&Value| (v["source"]=="measured", v["tokens_per_second"].as_f64().unwrap_or_default());
+        score(b).partial_cmp(&score(a)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let plan = json!({"worker_candidates":candidates,"inventory":inventory,"hosts":hardware.len(),"devices":devices,"download":download,"target":target,"existing":existing,"tier":tier,"ready":false,"cluster":path});
     if args.json {
         println!("{}", serde_json::to_string_pretty(&plan)?);
         return Ok(());

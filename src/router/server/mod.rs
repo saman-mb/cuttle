@@ -69,6 +69,8 @@ pub const HEAVY_KEYWORDS: &[&str] = &[
 pub struct RouterConfig {
     pub controller_url: String,
     pub decisioning_url: String,
+    pub active_mode: String,
+    pub decision_method: String,
     pub decisioning_model: String,
     pub decisioning_api_key: String,
     pub decisioning_api_key_env: String,
@@ -247,6 +249,8 @@ impl RouterConfig {
             controller_url,
             decisioning_url,
             decisioning_model,
+            active_mode: val_str("active_mode"),
+            decision_method: val_str("decision_method"),
             decisioning_api_key: val_str("decisioning_api_key"),
             decisioning_api_key_env: val_str("decisioning_api_key_env"),
             routing_hash: routing_fingerprint(&tier_order, &tiers, &criteria),
@@ -569,7 +573,9 @@ impl RouterService {
     async fn classify_structured(&self, cfg: &RouterConfig, prompt: &str) -> Option<(String, f64)> {
         let instruction = build_classifier_instruction(cfg);
         let snippet: String = prompt.chars().take(6000).collect();
-        let url = format!("{}/chat/completions", cfg.decisioning_url);
+        let native = cfg.decision_method == "decisions";
+        let endpoint = if native { "decisions" } else { "chat/completions" };
+        let url = format!("{}/{endpoint}", cfg.decisioning_url);
         let key = self.decisioning_key().await;
 
         let mut req = self
@@ -591,6 +597,11 @@ impl RouterService {
             req = req.header("Authorization", format!("Bearer {key}"));
         }
 
+        if native {
+            let choices: Vec<_> = cfg.tier_order.iter().map(|t| json!({"value":t,"description":cfg.criteria.get(t)})).collect();
+            req = req.json(&json!({"model":cfg.decisioning_model,"input":snippet,
+                "questions":[{"type":"choice","name":"tier","instructions":instruction,"choices":choices}]}));
+        }
         let mark_down = || {
             let mut h = self.decisioning_health.lock().unwrap();
             h.state = Some("down".to_string());
@@ -618,6 +629,15 @@ impl RouterService {
                 return None;
             }
         };
+        if native {
+            let answer = &data["answers"][0];
+            if let Some(tier) = answer["choice"].as_str().filter(|t| cfg.criteria.contains_key(*t)) {
+                mark_up();
+                return Some((tier.to_owned(), answer["confidence"].as_f64().unwrap_or(0.5).clamp(0.,1.)));
+            }
+            mark_down();
+            return None;
+        }
         let content = data
             .get("choices")
             .and_then(|c| c.get(0))
@@ -823,7 +843,7 @@ impl RouterService {
         let cfg = self.config.read().await.clone();
         // Local-only mode: a cloud classifier would leak the prompt, which is
         // exactly what the mode forbids. Degrade to the heuristic.
-        if cfg.local_only && !crate::render::host_is_local(&cfg.decisioning_url) {
+        if cfg.decision_method == "heuristic" || (cfg.local_only && !crate::render::host_is_local(&cfg.decisioning_url)) {
             return (Self::heuristic(&cfg, prompt), 0.5, false);
         }
         if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {

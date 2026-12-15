@@ -93,6 +93,14 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "open gateway OpenAPI /docs in your browser",
     },
     CommandDef {
+        name: "mode-speed",
+        description: "Switch local workers to speed mode",
+    },
+    CommandDef {
+        name: "mode-intelligence",
+        description: "Switch local workers to intelligence mode",
+    },
+    CommandDef {
         name: "local-toggle",
         description: "toggle local-only mode (disable/enable cloud) [O]",
     },

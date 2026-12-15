@@ -163,3 +163,31 @@ async fn cold_lease_follows_controller_approval_only_on_a_compatible_host() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn native_choice_is_validated_and_drives_workers() {
+    let endpoint = serve(AxumRouter::new().route("/v1/decisions", post(|Json(req): Json<Value>| async move {
+        assert_eq!(req["questions"][0]["type"], "choice");
+        assert_eq!(req["input"], "test");
+        Json(json!({"answers":[{"name":"tier","choice":"heavy","confidence":0.95}]}))
+    }))).await;
+    let cfg = json!({"decision_method":"decisions","decisioning_url":format!("{endpoint}/v1"),
+        "decisioning_model":"small","tier_order":["normal","heavy"],"criteria":{"normal":"routine","heavy":"difficult"},
+        "tiers":{"normal":["small"],"heavy":["large"]}});
+    let r = RouterService::new(cfg, "http://localhost", 0);
+    let cfg = r.config.read().await.clone();
+    let (tier,confidence) = r.classify_structured(&cfg,"test").await.unwrap();
+    assert_eq!(confidence,0.95);
+    assert_eq!(crate::modes::worker_pool("speed",&tier),"local-review");
+}
+
+#[tokio::test]
+async fn mode_pool_excludes_unselected_hosts() {
+    let mut cfg = config("http://localhost", "http://localhost");
+    cfg["pools"]["home"]["hosts"] = json!({"mid":["b"]});
+    let scheduler = crate::router::ClusterScheduler::from_router_config(&cfg);
+    let cap = scheduler.capacity_snapshot(&Default::default());
+    let placements = cap["pools"]["home"]["placements"].as_array().unwrap();
+    assert_eq!(placements.len(),1);
+    assert_eq!(placements[0]["host"],"b");
+}

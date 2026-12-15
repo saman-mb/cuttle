@@ -81,7 +81,9 @@ pub(super) fn telemetry_snapshot(t: &TelemetryStore) -> TelemetrySnapshot {
 
 async fn handle_capacity(State(st): State<AppState>) -> impl IntoResponse {
     let snap = telemetry_snapshot(&st.router.telemetry);
-    (StatusCode::OK, Json(st.router.scheduler.capacity_snapshot(&snap)))
+    let mut capacity = st.router.scheduler.capacity_snapshot(&snap);
+    capacity["active_mode"] = json!(st.router.config.read().await.active_mode);
+    (StatusCode::OK, Json(capacity))
 }
 
 async fn handle_pool_warm(
@@ -131,7 +133,7 @@ async fn handle_reload(State(st): State<AppState>) -> impl IntoResponse {
     };
     st.router.apply_config(routing_config(&site)).await;
     let tiers = st.router.config.read().await.tier_order.clone();
-    (StatusCode::OK, Json(json!({ "ok": true, "tiers": tiers })))
+    (StatusCode::OK, Json(json!({ "ok": true, "tiers": tiers, "active_mode": st.router.config.read().await.active_mode })))
 }
 
 pub fn extract_responses_prompt(body: &Value) -> String {
@@ -203,10 +205,17 @@ pub(crate) async fn handle_model_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let pool_name = model
+    let mut pool_name = model
         .strip_prefix("pool/")
         .map(ToString::to_string)
         .or(pool_header);
+    if pool_name.as_deref() == Some("local-worker") {
+        let mode = st.router.config.read().await.active_mode.clone();
+        if !mode.is_empty() {
+            let (tier, _) = st.router.classify(&prompt).await;
+            pool_name = Some(crate::modes::worker_pool(&mode, &tier).to_string());
+        }
+    }
     let is_explicit_local_scheduled = pool_name.is_none()
         && model != "auto"
         && st.router.scheduler.has_placements_for(&model)

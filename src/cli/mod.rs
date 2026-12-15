@@ -73,6 +73,28 @@ pub struct Cli {
 pub enum Commands {
     /// Start with this machine and gradually add more computers
     Setup(setup::SetupArgs),
+    /// Inspect or switch local worker profiles.
+    Mode {
+        #[arg(value_parser = ["list","status","set"])]
+        action: String,
+        #[arg(value_parser = ["speed","intelligence"])]
+        name: Option<String>,
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Measure concurrent local requests up to advertised capacity.
+    Bench {
+        #[arg(long)]
+        cluster: Option<PathBuf>,
+        #[arg(long, conflicts_with="mode")]
+        model: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long, default_value_t=8)]
+        workers: usize,
+    },
     /// Test a real automatic completion through the cluster gateway
     Verify {
         #[arg(long)]
@@ -887,6 +909,22 @@ pub fn run() -> ExitCode {
 }
 async fn dispatch(cmd: Commands) -> i32 {
     match cmd {
+        Commands::Mode {action,name,cluster,dry_run} => {
+            if action=="list" {println!("speed\nintelligence");return 0}
+            let path=match site_or_default(cluster){Ok(p)=>p,Err(e)=>{eprintln!("{e}");return 1}};
+            let result=match (action.as_str(),name) {
+                ("status",None)=>crate::modes::current(&path),
+                ("set",Some(n))=>crate::modes::switch(&path,&n,dry_run).await,
+                _=>{eprintln!("use mode status or mode set <name>");return 1}
+            };
+            match result {Ok(msg)=>{println!("{msg}");0},Err(e)=>{eprintln!("{e}");1}}
+        }
+        Commands::Bench {cluster,model,mode,workers} => {
+            let path=match site_or_default(cluster){Ok(p)=>p,Err(e)=>{eprintln!("{e}");return 1}};
+            match crate::modes::bench(&path,model,mode,workers).await {
+                Ok(())=>0, Err(e)=>{eprintln!("{e}");1}
+            }
+        }
         Commands::Setup(args) => setup::run(args).await,
         Commands::Verify { cluster, json } => setup::verify(cluster, json).await,
         Commands::Connect { target, cluster, dry_run } => {

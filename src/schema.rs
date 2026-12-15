@@ -124,6 +124,12 @@ pub fn validate_site(site: &Site) -> Vec<String> {
         }
     }
 
+    if !site.raw["routing"]["active_mode"].is_null() {
+        let cfg = crate::router::routing_config(site);
+        if let Some(err) = cfg["mode_error"].as_str() {
+            errors.push(format!("routing.active_mode: {err}"));
+        }
+    }
     if let Some(ver) = root.get(Value::from("version")) {
         let ok = ver.as_i64().is_some_and(|n| n == 1 || n == 2)
             || ver.as_u64().is_some_and(|n| n == 1 || n == 2);
@@ -151,8 +157,8 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                     _ => errors.push("decisioning: 'base_url' is required and must be non-empty".into()),
                 }
                 if let Some(method) = dec.get(Value::from("method")) {
-                    if !matches!(method.as_str(), Some("structured" | "heuristic")) {
-                        errors.push("decisioning.method: must be 'structured' or 'heuristic'".into());
+                    if !matches!(method.as_str(), Some("structured" | "heuristic" | "decisions")) {
+                        errors.push("decisioning.method: must be 'structured', 'decisions' or 'heuristic'".into());
                     }
                 }
             }

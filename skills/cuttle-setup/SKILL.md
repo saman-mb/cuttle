@@ -61,3 +61,11 @@ to check the coordinator and continue setup on that coordinator.
 - Check `cuttle node ls`, `cuttle top --plain` and `cuttle verify --json`.
   Separate the verified gateway response from the worker's status. Automatic
   routing may use another machine.
+
+## Design a cluster together
+
+Run `cuttle setup --dry-run --json` first. Inspect inventory, devices, worker_candidates, `cuttle node ls` and existing placements. Only include local or enrolled machines. Explain how to pair other machines the user wants included. Treat unreachability as unknown capacity.
+
+Ask only what discovery did not answer. Establish the user's workloads, quality and latency goals, memory to reserve for other applications, intermittent machines, download budget and privacy constraints. Offer Speed, Intelligence or both. Compare installed models first. Check current release dates and engine support before suggesting alternatives. Distinguish measured throughput from estimates. Remaining memory before cache still needs runtime, context and OS reserves.
+
+Recommend fast, routine and deep candidates and explain the compromises. Use host lists for placement constraints. Preview routing.modes as described in docs/routing.md. Offer an optional local decision model, check the endpoint with labelled examples and compare accuracy and latency against heuristics. Obtain approval for downloads and setup changes. Never assume a classifier is installed. Verify each host and test the actual worker pool after setup.
