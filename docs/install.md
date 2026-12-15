@@ -24,9 +24,6 @@ natively under the `cuttled` daemon — no Docker required, no root.
   ```
 - **Unreleased (git):** `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
 - **Local clone:** `cargo install --path . --root ~/.local --force` (`~/.local/bin` on `PATH`).
-- **Cloud-only, zero engines:** start from
-  [`examples/cloud-only/cluster.yaml`](../examples/cloud-only/cluster.yaml) —
-  two commands to a working endpoint.
 - **Let an agent do it:** `cuttle install-prompt` prints the full brief —
   see [Agent skills and the install prompt](#agent-skills-and-the-install-prompt).
 
@@ -67,16 +64,10 @@ cluster stays versioned. No directory setup is needed. `doctor`, `validate`,
 resolution is `$CUTTLE_CLUSTER` → `./cluster.yaml` → the recorded cluster →
 `~/.cuttle/cluster.yaml`.
 
-**Local-only mode.** `cuttle local on` removes every cloud endpoint from the
-rendered config — cloud models, cloud fallbacks, and hosted telemetry callbacks
-(a loopback Langfuse stays). Explicit cloud models get a clear 400,
-cloud-only tiers degrade to the best local model, and an off-box classifier
-falls back to the heuristic. `cuttle local off` restores them. `cuttle doctor`
-audits the guarantee.
+**Upgrading.** Cuttle serves models on local placements only. `cuttle up` and `cuttle apply` back up mixed configurations, prune hosted routes and restore empty tiers from configured local models. If there are no local models, keep your old file as a backup and run setup with a local engine. Use a local Langfuse endpoint for telemetry.
 
 No engine installed? `up --init` prints the install commands and stops
-instead of writing a placeholder cluster. `up --init --cloud` writes the
-cloud-only starter (needs `OPENAI_API_KEY`).
+instead of starting a cluster.
 
 Re-running `up` is always safe: running children are adopted, never
 duplicated; `--cluster PATH` is explicit.

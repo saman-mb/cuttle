@@ -139,9 +139,7 @@ fn state_summarizer_maps_backends_loaded_models_and_cloud() {
     assert!(!qwen.is_loaded);
     assert_eq!(qwen.backend_state, "available");
 
-    let cloud = view.models.iter().find(|m| m.name == "cloud-glm").unwrap();
-    assert_eq!(cloud.backend, "cloud");
-    assert_eq!(cloud.placement_kind, "cloud");
+    assert!(view.models.iter().all(|m|m.name!="cloud-glm"));
 }
 
 #[test]

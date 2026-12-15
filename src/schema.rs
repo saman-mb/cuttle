@@ -96,11 +96,6 @@ fn get_f64(map: &Mapping, key: &str) -> Option<f64> {
     map.get(Value::from(key)).and_then(|v| v.as_f64())
 }
 
-fn get_bool(map: &Mapping, key: &str) -> bool {
-    map.get(Value::from(key))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
 
 fn format_num(v: f64) -> String {
     if (v.fract()).abs() < 1e-9 {
@@ -156,6 +151,9 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                     Some(s) if !s.is_empty() => {}
                     _ => errors.push("decisioning: 'base_url' is required and must be non-empty".into()),
                 }
+                if get_str(dec,"base_url").is_some_and(|url|!crate::render::host_is_local(url)){
+                    errors.push("decisioning.base_url must be local".into());
+                }
                 if let Some(method) = dec.get(Value::from("method")) {
                     if !matches!(method.as_str(), Some("structured" | "heuristic" | "decisions")) {
                         errors.push("decisioning.method: must be 'structured', 'decisions' or 'heuristic'".into());
@@ -182,13 +180,8 @@ pub fn validate_site(site: &Site) -> Vec<String> {
     if let Some(gw_val) = root.get(Value::from("gateway")) {
         if !gw_val.is_mapping() {
             errors.push("gateway: must be an object".into());
-        } else {
-            let gw = gw_val.as_mapping().unwrap();
-            if let Some(flag) = gw.get(Value::from("local_only")) {
-                if !flag.is_bool() {
-                    errors.push("gateway.local_only: must be a boolean (true or false)".into());
-                }
-            }
+        } else if gw_val.get("local_only").is_some_and(|v| !v.is_bool()) {
+            errors.push("gateway.local_only: invalid obsolete option".into());
         }
     }
 
@@ -275,7 +268,12 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                             errors.push(format!("hosts.{h_name}.backend.{b_name}: must be an object"));
                             continue;
                         };
-                        if get_str(b_map, "gateway_url").is_none() {
+                        for key in ["gateway_url","control_url"] {
+                        if get_str(b_map,key).is_some_and(|url| !crate::render::host_is_local(url)) {
+                            errors.push(format!("hosts.{h_name}.backend.{b_name}.{key}: use a local endpoint"));
+                        }
+                    }
+                    if get_str(b_map, "gateway_url").is_none() {
                             errors.push(format!(
                                 "hosts.{h_name}.backend.{b_name}: 'gateway_url' is required"
                             ));
@@ -322,19 +320,7 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                     }
                 }
             }
-            if let Some(cp_val) = m_map.get(Value::from("cloud_params")) {
-                match cp_val.as_mapping() {
-                    None => errors.push(format!("models.{m_name}.cloud_params: must be an object")),
-                    Some(cp) => {
-                        if get_str(cp, "model").is_none() {
-                            errors.push(format!("models.{m_name}.cloud_params: 'model' is required"));
-                        }
-                        if get_str(cp, "api_base").is_none() {
-                            errors.push(format!("models.{m_name}.cloud_params: 'api_base' is required"));
-                        }
-                    }
-                }
-            }
+            if m_map.contains_key("cloud") || m_map.contains_key("cloud_params") { errors.push(format!("models.{m_name}: unsupported provider configuration, use a local placement")); }
             if let Some(p_val) = m_map.get(Value::from("placements")) {
                 match p_val.as_sequence() {
                     None => errors.push(format!("models.{m_name}.placements: must be an array")),
@@ -468,22 +454,16 @@ pub fn validate_site(site: &Site) -> Vec<String> {
         let Some(model) = m_val.as_mapping() else {
             continue;
         };
-        if get_bool(model, "cloud") {
-            if model.get(Value::from("cloud_params")).is_none() {
-                errors.push(format!("models.{model_name}: cloud model needs cloud_params"));
-            }
-            continue;
-        }
         let Some(placements) = model.get(Value::from("placements")).and_then(|v| v.as_sequence())
         else {
             errors.push(format!(
-                "models.{model_name}: non-cloud model needs placements"
+                "models.{model_name}: model needs placements"
             ));
             continue;
         };
         if placements.is_empty() {
             errors.push(format!(
-                "models.{model_name}: non-cloud model needs placements"
+                "models.{model_name}: model needs placements"
             ));
             continue;
         }
@@ -613,13 +593,6 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                                     )),
                                 }
                             }
-                        }
-                    }
-                    if let Some(lo) = pmap.get(Value::from("local_only")) {
-                        if !lo.is_bool() {
-                            errors.push(format!(
-                                "routing.pools.{pname}.local_only: must be a boolean"
-                            ));
                         }
                     }
                     if let Some(tb) = pmap.get(Value::from("thinking_budget")) {

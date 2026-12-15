@@ -489,25 +489,10 @@ impl DashboardService {
             }
         }
 
-        let mut cloud_defaults = json!({});
-        if let Some(models) = cfg.data.get("models").and_then(|v| v.as_mapping()) {
-            for (_, mv) in models {
-                if mv.get("cloud").and_then(|v| v.as_bool()) == Some(true) {
-                    if let Some(cp) = mv.get("cloud_params") {
-                        cloud_defaults = json!({
-                            "api_base": cp.get("api_base").and_then(|v| v.as_str()).unwrap_or(""),
-                            "api_key_env": cp.get("api_key_env").and_then(|v| v.as_str()).unwrap_or(""),
-                        });
-                        break;
-                    }
-                }
-            }
-        }
 
         Ok(json!({
             "models": found,
             "hosts": Value::Object(hosts_map),
-            "cloud_defaults": cloud_defaults,
         }))
     }
 
@@ -569,39 +554,8 @@ impl DashboardService {
             )]));
         }
 
-        let is_cloud = payload
-            .get("cloud")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let model_json = if is_cloud {
-            let model_id = payload
-                .get("model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let api_base = payload
-                .get("api_base")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if model_id.is_empty() || api_base.is_empty() {
-                return Err(ConfigError(vec![
-                    "cloud models need model and api_base".into()
-                ]));
-            }
-            let mut cp = Map::new();
-            cp.insert("model".into(), json!(model_id));
-            cp.insert("api_base".into(), json!(api_base));
-            if let Some(ake) = payload
-                .get("api_key_env")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                cp.insert("api_key_env".into(), json!(ake));
-            }
-            json!({ "cloud": true, "cloud_params": Value::Object(cp) })
-        } else {
+    if payload.get("cloud").is_some() || payload.get("cloud_params").is_some() {return Err(ConfigError(vec!["only local model placements are supported".into()]));}
+    let model_json = {
             let host = payload
                 .get("host")
                 .and_then(|v| v.as_str())

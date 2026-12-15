@@ -104,8 +104,7 @@ Full walkthrough: [docs/quickstart.md](docs/quickstart.md) and
 Pre-release / unreleased: `cargo install --git https://github.com/saman-mb/cuttle.git --root ~/.local`.
 No Rust toolchain? Download a prebuilt release archive — see [docs/install.md#prebuilt-binary-no-rust-toolchain](docs/install.md#prebuilt-binary-no-rust-toolchain).
 
-No engines at all? Cloud-only is a first-class mode — an example cluster with
-zero hosts ships in [`examples/cloud-only/`](examples/cloud-only/cluster.yaml).
+Cuttle serves models on your own machines. Register a local engine before starting.
 
 Building from a local clone: `cargo install --path . --root ~/.local --force`.
 
@@ -157,7 +156,6 @@ uses each engine's native mechanism, never forces its own:
 | vLLM | self-managed | serves what it was launched with |
 | llama.cpp, MTPLX, any process | **supervised** | cuttle spawns/stops the engine process — engines without admin APIs get full lifecycle for the first time |
 | anything OpenAI-compatible | generic | health-checked, routed; unknown names never fail validation |
-| cloud | routing | any OpenAI-compatible provider as fallback or sole tier |
 
 Engine binaries are never bundled or forced: cuttle detects what's running
 (`cuttle probe`) and adopts it. It only fetches llama.cpp release binaries
@@ -166,7 +164,7 @@ for supervised engines that ask for them.
 ## Safety
 
 - Never unloads a model with active requests; never stops a supervised engine with live connections (409).
-- When the guard refuses — say a big model can't fit because everything is busy — the client is never stalled or failed outright: `model:auto` falls through to the next servable model in the tier chain, then upward (to cloud if configured). The response's `x-served-model` header tells the truth about what answered.
+- Automatic routing selects an available local model. If no suitable placement is available, the request returns an error. Check `x-served-model` for the selected deployment.
 - Solo models (>60% of a host's memory) require the whole machine — cuttle evicts everything else first, or refuses.
 - Every auto-routed response carries `x-served-model`.
 - A crashed daemon never orphans an engine: processes are detached with pidfiles and re-adopted, never reloaded.
@@ -197,7 +195,7 @@ routing:
 Placements target a host by name or by capability labels
 (`select: {gpu: vulkan, memory_gb: ">=96"}`) — clusters survive renames and
 move between machines. Shipped examples: [`ollama-only`](examples/ollama-only/cluster.yaml),
-[`vllm-only`](examples/vllm-only/cluster.yaml), [`cloud-only`](examples/cloud-only/cluster.yaml).
+[`vllm-only`](examples/vllm-only/cluster.yaml).
 
 ## Nodes
 
@@ -244,7 +242,7 @@ by URL today; the agent data-plane proxy is on the roadmap.
 | Edit routing policy | `a` → `Tab` to **PolicyEditor** → `←`/`→` switch Knobs / WarmStandby / WaitMs, `Enter`/`Space` edit/toggle, `n` add `wait_ms` row, `x` remove row → `p` → `y` |
 | Sync harness & view gateway key | `A` (Admin screen) → `↑`/`↓` pick harness (Pi, OpenCode, Claude, Codex), `s` sync, `v` reveal/hide gateway master key, `Esc` exit |
 
-**Main-screen shortcuts:** `l` load · `u`/`U` unload · `z` undo · `s` sweep · `m` metrics · `p` probe · `r` reload · `b` bench · `t` route test · `O` local-only · `:` palette · `?` help.
+**Main-screen shortcuts:** `l` load · `u`/`U` unload · `z` undo · `s` sweep · `m` metrics · `p` probe · `r` reload · `b` bench · `t` route test · mode selection in the command palette · `:` palette · `?` help.
 
 ## Where it's going
 

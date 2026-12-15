@@ -613,14 +613,6 @@ routing:
             .into_iter()
             .collect();
         assert!(ghost_model_names(&raw, &all).is_empty());
-        // Cloud models have no placements to cross-reference and are skipped;
-        // ghost-model stays the only ghost.
-        let mut cloud = cluster_yaml();
-        cloud["models"]["cloud-model"] = serde_yaml_ng::from_str(
-            "cloud: true\ncloud_params:\n  provider: openai\n  api: chat\n",
-        )
-        .unwrap();
-        assert_eq!(ghost_model_names(&cloud, &discovered), vec!["ghost-model".to_string()]);
     }
 
     // ---- TUI author-screen dispatch ----

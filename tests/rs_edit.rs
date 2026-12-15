@@ -1,4 +1,4 @@
-use cuttle::cluster_edit::{add_host, add_model, remove_model, set_local_only, set_tier, split_gateway_url};
+use cuttle::cluster_edit::{add_host, add_model, remove_model, set_tier, split_gateway_url};
 use cuttle::schema::{load_and_validate, load_site, validate_site};
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -497,31 +497,4 @@ fn model_add_returns_a_not_verified_note_for_a_remote_model_file() {
         note.to_lowercase().contains("not verified"),
         "{note}"
     );
-}
-
-#[test]
-fn local_only_toggle_round_trips_and_refuses_an_all_cloud_cluster() {
-    let (_dir, path) = rich_cluster();
-    let change = set_local_only(&path, true).unwrap();
-    assert!(change.summary.contains("local-only"));
-    let site = load_and_validate(&path).unwrap();
-    assert_eq!(
-        site.gateway_map().unwrap().get("local_only").unwrap().as_bool(),
-        Some(true)
-    );
-    set_local_only(&path, false).unwrap();
-    let site = load_and_validate(&path).unwrap();
-    assert_eq!(
-        site.gateway_map().unwrap().get("local_only").unwrap().as_bool(),
-        Some(false)
-    );
-
-    // The cloud-only starter can serve nothing locally; the toggle must refuse.
-    let cloud_only = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/cloud-only/cluster.yaml");
-    let tmp = TempDir::new().unwrap();
-    let copy = tmp.path().join("cluster.yaml");
-    std::fs::copy(&cloud_only, &copy).unwrap();
-    let err = set_local_only(&copy, true).unwrap_err();
-    assert!(err.to_string().contains("no local models"), "{err}");
 }

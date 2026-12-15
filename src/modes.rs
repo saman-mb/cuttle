@@ -103,10 +103,7 @@ pub fn compile(raw: &Value, cfg: &mut Value) -> Result<()> {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|p| p["model"] == *id)
-                    && !cfg["cloud_models"]
-                        .as_array()
-                        .is_some_and(|a| a.contains(id)),
+                        .any(|p| p["model"] == *id),
                 "missing local placement for {id}"
             );
             if !all.contains(id) {
@@ -125,9 +122,9 @@ pub fn compile(raw: &Value, cfg: &mut Value) -> Result<()> {
             _ => "high",
         };
         cfg["pools"][pool] =
-            json!({"models":names,"thinking_budget":b,"reasoning_effort":effort,"local_only":true});
+            json!({"models":names,"thinking_budget":b,"reasoning_effort":effort});
     }
-    cfg["pools"]["local-worker"] = json!({"models":all,"local_only":true});
+    cfg["pools"]["local-worker"] = json!({"models":all});
     for pool in ["local-worker", "local-fast", "local-coder", "local-review"] {
         cfg["pools"][pool]["hosts"] = hosts.clone();
     }
@@ -268,12 +265,6 @@ pub async fn bench(
             .as_u64()
             .unwrap_or(0)
     } else {
-        ensure!(
-            !cfg["cloud_models"]
-                .as_array()
-                .is_some_and(|xs| xs.contains(&json!(name))),
-            "local models only"
-        );
         cfg["placements"]
             .as_array()
             .context("missing placements")?
@@ -358,7 +349,7 @@ mod tests {
     use serde_json::json;
     #[test]
     fn profiles_are_local_and_bounded() {
-        let mut cfg = json!({"pools":{"local-coder":{"models":["a"],"local_only":true},"local-fast":{"models":["b"],"local_only":true},"local-review":{"models":["c"],"local_only":true}},"placements":[{"host":"one","model":"a","max_parallel":4},{"host":"two","model":"b","max_parallel":2},{"host":"one","model":"c","max_parallel":2}]});
+        let mut cfg = json!({"pools":{"local-coder":{"models":["a"]},"local-fast":{"models":["b"]},"local-review":{"models":["c"]}},"placements":[{"host":"one","model":"a","max_parallel":4},{"host":"two","model":"b","max_parallel":2},{"host":"one","model":"c","max_parallel":2}]});
         let mut raw =
             json!({"routing":{"active_mode":"speed","modes":{"speed":{"limits":{"one":2}}}}});
         compile(&raw, &mut cfg).unwrap();

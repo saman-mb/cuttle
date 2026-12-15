@@ -127,10 +127,6 @@ pub fn day1_tps_priors_with_catalog(
         let Some(mname) = mk.as_str() else { continue };
         let Some(mmap) = mv.as_mapping() else { continue };
         if mmap
-            .get(YamlValue::from("cloud"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || mmap
                 .get(YamlValue::from("embedding"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)

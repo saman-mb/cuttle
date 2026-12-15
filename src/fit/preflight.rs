@@ -338,13 +338,6 @@ pub fn preflight_check_site_with_catalog(
         for (mk, mv) in models {
             let Some(mname) = mk.as_str() else { continue };
             let Some(mmap) = mv.as_mapping() else { continue };
-            if mmap
-                .get(YamlValue::from("cloud"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
             let declared_mem = mmap
                 .get(YamlValue::from("memory_gb"))
                 .and_then(|v| v.as_f64())

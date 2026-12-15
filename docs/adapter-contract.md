@@ -26,7 +26,7 @@ Every adapter lives in `src/controller/adapters/` and implements the async
 |---|---|---|
 | `ensure` | `capabilities().supports_ensure` | Evict idle non-pinned models if needed, load target, wait up to the tier budget |
 | `check` | adapter cannot load/unload | Read-only availability; router falls back if unavailable |
-| `skip` | cloud or managed elsewhere | No call |
+| `skip` | managed elsewhere | No call |
 
 ## Built-in adapters
 

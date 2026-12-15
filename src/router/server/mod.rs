@@ -89,10 +89,6 @@ pub struct RouterConfig {
     pub model_nodes: HashMap<String, String>,
     /// Declared context window per model. Absent means unknown — never reject.
     pub contexts: HashMap<String, u64>,
-    /// Local-only mode: cloud deployments are not rendered and never routed.
-    pub local_only: bool,
-    pub cloud_models: std::collections::HashSet<String>,
-    pub free_models: std::collections::HashSet<String>,
     /// Placement hosts per model, in declaration order. The first host is the
     /// plain deployment name; later hosts are `model@host` aliases.
     pub model_hosts: HashMap<String, Vec<String>>,
@@ -293,28 +289,6 @@ impl RouterConfig {
                 .unwrap_or(120_000),
             model_nodes,
             contexts,
-            local_only: v
-                .get("local_only")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false),
-            cloud_models: v
-                .get("cloud_models")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            free_models: v
-                .get("free_models")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
             model_hosts: v
                 .get("model_hosts")
                 .and_then(|x| x.as_object())
@@ -403,10 +377,6 @@ pub struct RouterService {
     /// Issue #40: sticky tier store (24h TTL, LRU-bounded). Cleared on reload
     /// when the tier/criteria hash changes.
     pub sticky: StickyTiers,
-    /// Issue #26: last quota-event write per (model, status), epoch seconds.
-    /// A burst of the same cloud 402/429 must not spam the events file; the
-    /// controller sweep counts two 429s in its window anyway.
-    quota_last_written: Mutex<HashMap<(String, u16), f64>>,
     /// Session-sticky host affinity: `(session_key, model) -> (host, last_seen)`.
     host_affinity: Mutex<HashMap<(String, String), (String, Instant)>>,
     /// Per-model serialization lock held across `/ensure` + `begin_stream` so
@@ -417,9 +387,6 @@ pub struct RouterService {
     pub scheduler: Arc<ClusterScheduler>,
 }
 
-/// Issue #26: throttle window for quota-event emission — at most one JSONL
-/// line per (model, status) per this many seconds.
-const QUOTA_EVENT_THROTTLE_SECS: f64 = 60.0;
 const HOST_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
 const HOST_AFFINITY_CAP: usize = 512;
 
@@ -473,12 +440,14 @@ impl RouterService {
     ) -> Self {
         let api_client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .build()
             .expect("api_client");
         // No total request timeout for long-running streaming LLM generations!
         let proxy_client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("proxy_client");
@@ -504,7 +473,6 @@ impl RouterService {
             ),
             decision_log_path: log_path,
             telemetry,
-            quota_last_written: Mutex::new(HashMap::new()),
             host_affinity: Mutex::new(HashMap::new()),
             ensure_locks: Mutex::new(HashMap::new()),
             scheduler: Arc::new(ClusterScheduler::from_router_config(&config)),
@@ -843,7 +811,7 @@ impl RouterService {
         let cfg = self.config.read().await.clone();
         // Local-only mode: a cloud classifier would leak the prompt, which is
         // exactly what the mode forbids. Degrade to the heuristic.
-        if cfg.decision_method == "heuristic" || (cfg.local_only && !crate::render::host_is_local(&cfg.decisioning_url)) {
+        if cfg.decision_method == "heuristic" || (!crate::render::host_is_local(&cfg.decisioning_url)) {
             return (Self::heuristic(&cfg, prompt), 0.5, false);
         }
         if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {
@@ -1500,9 +1468,6 @@ impl RouterService {
         for tier in &cfg.tier_order {
             if let Some(members) = cfg.tiers.get(tier) {
                 for model in members {
-                    if cfg.local_only && cfg.cloud_models.contains(model) {
-                        continue;
-                    }
                     if !out.contains(model) && model_fits(&cfg.contexts, model, need_tokens) {
                         out.push(model.clone());
                     }
@@ -1598,63 +1563,6 @@ impl RouterService {
         }
     }
 
-    /// Issue #26: append one quota event (cloud 402/429) to the run-dir
-    /// quota-events JSONL that the controller's `cloud_budget` sweep tails
-    /// (`cloud_budget::default_quota_events_path`, `CUTTLE_RUN_DIR`-aware).
-    /// Strictly best-effort like `log_forward_failure`: every failure is
-    /// ignored so the record can never delay or replace the response.
-    /// Throttled to one line per (model, status) per
-    /// [`QUOTA_EVENT_THROTTLE_SECS`]; the cloud-model check happens before
-    /// this is called, so only cloud quota trouble ever reaches the file.
-    pub fn log_quota_event(&self, model: &str, provider: &str, status: u16) {
-        if status != 402 && status != 429 {
-            return;
-        }
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        {
-            let mut guard = self.quota_last_written.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .get(&(model.to_string(), status))
-                .is_some_and(|last| ts - last < QUOTA_EVENT_THROTTLE_SECS)
-            {
-                return;
-            }
-            guard.insert((model.to_string(), status), ts);
-        }
-        let entry = json!({
-            "ts": ts,
-            "model": model,
-            "provider": provider,
-            "status": status,
-        });
-        let path = crate::cloud_budget::default_quota_events_path();
-        if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(fh, "{entry}");
-        }
-    }
-
-    /// Issue #26: quota-event classification for an upstream response.
-    /// Only models the router config declares cloud (`RouterConfig::
-    /// cloud_models`, from `models.<name>.cloud: true`) produce events; the
-    /// `@host` pin on a requested model is stripped before the check, and
-    /// the node from `model_nodes` is recorded as the provider.
-    pub async fn note_upstream_quota(&self, requested_model: &str, status: u16) {
-        let model = requested_model
-            .split('@')
-            .next()
-            .filter(|m| !m.is_empty())
-            .unwrap_or(requested_model);
-        let cfg = self.config.read().await;
-        if !cfg.cloud_models.contains(model) {
-            return;
-        }
-        let provider = cfg.node_for(model);
-        drop(cfg);
-        self.log_quota_event(model, &provider, status);
-    }
 
     /// Test/CLI convenience: log with a ClassifyHit's tier+reason.
     pub fn log_decision_for(
@@ -1738,7 +1646,6 @@ impl RouterService {
             .map(|ms| {
                 ms.iter()
                     .filter(|m| model.as_deref() != Some(m.as_str()))
-                    .filter(|m| !(cfg.local_only && cfg.cloud_models.contains(*m)))
                     .cloned()
                     .collect()
             })
@@ -1815,7 +1722,6 @@ impl RouterService {
             "classifier": classifier,
             "decisioning": dec,
             "decisioning_state": dec,
-            "local_only": cfg.local_only,
             "tiers": cfg.tier_order,
         })
     }
@@ -2428,159 +2334,6 @@ mod issue39_tests {
     }
 }
 
-#[cfg(test)]
-mod issue26_tests {
-    //! Issue #26: the router emits quota events (cloud 402/429) as JSONL to
-    //! the run-dir quota-events file the controller's cloud_budget sweep
-    //! tails. Local engines never produce quota events, and a burst of the
-    //! same (model, status) is throttled to one line per 60 s.
-    use super::*;
-    use axum::{routing::post, Router};
-    use std::path::Path;
-
-    /// Serializes tests that mutate CUTTLE_RUN_DIR (process-global env) —
-    /// shares the cross-module env lock: daemon orphan tests remove
-    /// CUTTLE_RUN_DIR while holding it, and lib tests run in parallel.
-    fn lock_run_dir_env() -> std::sync::MutexGuard<'static, ()> {
-        crate::daemon::master_key_tests::MASTER_KEY_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Mock upstream that answers every chat completion with `status`.
-    async fn mock_status_upstream(status: u16) -> String {
-        let app = Router::new().route(
-            "/v1/chat/completions",
-            post(move || async move {
-                let mut resp = Response::new(Body::from(
-                    json!({ "error": { "message": "mock upstream" } }).to_string(),
-                ));
-                *resp.status_mut() =
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-                resp
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://127.0.0.1:{port}")
-    }
-
-    fn cloud_service(upstream: &str) -> RouterService {
-        RouterService::new(
-            json!({
-                "controller_url": "http://127.0.0.1:1",
-                "tier_order": ["normal"],
-                "tiers": {"normal": ["cloudy"]},
-                "criteria": {"normal": "routine coding"},
-                "default_tier": "normal",
-                "cloud_models": ["cloudy"],
-                "model_nodes": {"cloudy": "provider-x"},
-            }),
-            upstream,
-            0,
-        )
-    }
-
-    fn quota_lines(run_dir: &Path) -> Vec<Value> {
-        let path = run_dir.join("quota-events.jsonl");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => text
-                .lines()
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
-    #[tokio::test]
-    async fn cloud_402_writes_one_quota_line_under_the_run_dir() {
-        let _guard = lock_run_dir_env();
-        let dir = tempfile::TempDir::new().unwrap();
-        std::env::set_var("CUTTLE_RUN_DIR", dir.path());
-        let url = mock_status_upstream(402).await;
-        let service = cloud_service(&url);
-        let body = json!({"model": "cloudy", "messages": []});
-        let resp = forward_upstream(
-            "/v1/chat/completions",
-            &HeaderMap::new(),
-            &body,
-            &service,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
-
-        // (d) The file lands under the CUTTLE_RUN_DIR the test set.
-        let events = quota_lines(dir.path());
-        assert_eq!(events.len(), 1, "exactly one quota line expected");
-        assert_eq!(events[0]["model"], "cloudy");
-        assert_eq!(events[0]["provider"], "provider-x");
-        assert_eq!(events[0]["status"], 402);
-        assert!(events[0]["ts"].as_f64().is_some());
-    }
-
-    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
-    #[tokio::test]
-    async fn second_402_within_throttle_window_writes_nothing() {
-        let _guard = lock_run_dir_env();
-        let dir = tempfile::TempDir::new().unwrap();
-        std::env::set_var("CUTTLE_RUN_DIR", dir.path());
-        let url = mock_status_upstream(402).await;
-        let service = cloud_service(&url);
-        let body = json!({"model": "cloudy", "messages": []});
-        for _ in 0..3 {
-            let _ = forward_upstream(
-                "/v1/chat/completions",
-                &HeaderMap::new(),
-                &body,
-                &service,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await;
-        }
-        // One line for the burst; the throttle drops the rest.
-        assert_eq!(quota_lines(dir.path()).len(), 1);
-    }
-
-    #[allow(clippy::await_holding_lock)] // current-thread test: the lock only serializes env mutation across parallel lib tests
-    #[tokio::test]
-    async fn local_429_is_not_a_quota_event() {
-        let _guard = lock_run_dir_env();
-        let dir = tempfile::TempDir::new().unwrap();
-        std::env::set_var("CUTTLE_RUN_DIR", dir.path());
-        let url = mock_status_upstream(429).await;
-        let service = cloud_service(&url);
-        // "localm" is absent from cloud_models: a local engine, not a quota
-        // event, even on 429.
-        let body = json!({"model": "localm", "messages": []});
-        let resp = forward_upstream(
-            "/v1/chat/completions",
-            &HeaderMap::new(),
-            &body,
-            &service,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(
-            quota_lines(dir.path()).is_empty(),
-            "local 429 must never reach the quota-events file"
-        );
-    }
-}
 
 #[cfg(test)]
 mod issue75_tests {

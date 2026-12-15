@@ -178,6 +178,9 @@ pub(crate) async fn handle_model_request(
     prompt: String,
 ) -> Response {
     st.router.counters.lock().unwrap().requests_total += 1;
+    if provider_override(&body) {
+        return (StatusCode::BAD_REQUEST,Json(json!({"error":"request must use a configured model"}))).into_response();
+    }
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -218,8 +221,7 @@ pub(crate) async fn handle_model_request(
     }
     let is_explicit_local_scheduled = pool_name.is_none()
         && model != "auto"
-        && st.router.scheduler.has_placements_for(&model)
-        && !st.router.config.read().await.cloud_models.contains(&model);
+        && st.router.scheduler.has_placements_for(&model);
 
     if pool_name.is_some() || is_explicit_local_scheduled {
         let is_pool = pool_name.is_some();
@@ -435,27 +437,7 @@ pub(crate) async fn handle_model_request(
     if model != "auto" {
         {
             let cfg = st.router.config.read().await;
-            if cfg.local_only && cfg.cloud_models.contains(&model) {
-                // Issue #39: pre-forward guard refusal — record before answering.
-                st.router.log_forward_failure(
-                    &model,
-                    "guard_refusal",
-                    &format!("local-only mode is on; {model} is a cloud model"),
-                );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": {
-                            "message": format!(
-                                "local-only mode is on: {model} is a cloud model and no cloud endpoint is configured; use a local model or `cuttle local off`"
-                            ),
-                            "type": "local_only",
-                            "model": model,
-                        }
-                    })),
-                )
-                    .into_response();
-            }
+            if !cfg.model_nodes.contains_key(&model) && !(cfg.model_nodes.is_empty() && cfg.tiers.values().flatten().any(|id| id==&model)) && !model.rsplit_once('@').is_some_and(|(id,host)| cfg.model_hosts.get(id).is_some_and(|hosts|hosts.iter().any(|h|h==host))) {return (StatusCode::NOT_FOUND,Json(json!({"error":"unknown local model"}))).into_response();}
             if let Some(context) = cfg.contexts.get(&model) {
                 if need_tokens > *context {
                     let fits = st.router.models_that_fit(&cfg, need_tokens);
@@ -787,6 +769,19 @@ async fn handle_passthrough(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if !crate::render::host_is_local(&st.router.litellm_url) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match (&method,uri.path()) {
+        (&Method::GET, "/v1/models" | "/models") => (),
+        (&Method::POST, "/v1/embeddings" | "/v1/completions" | "/v1/rerank") => {
+            let Ok(input)=serde_json::from_slice::<Value>(&body) else {return StatusCode::BAD_REQUEST.into_response()};
+            if !input["model"].as_str().is_some_and(|id|st.router.scheduler.has_placements_for(id)) || provider_override(&input){
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+        }
+        _=>return StatusCode::NOT_FOUND.into_response(),
+    }
     let pq = uri
         .path_and_query()
         .map(|p| p.as_str())
@@ -987,4 +982,9 @@ pub async fn run_router(
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+
+pub(super) fn provider_override(body:&Value)->bool{
+    ["api_base","base_url","custom_llm_provider","api_key","fallbacks","model_list","litellm_params","deployment_id","router_settings","azure_endpoint","api_version","extra_body"].iter().any(|k|body.get(k).is_some())
 }

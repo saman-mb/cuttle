@@ -119,7 +119,7 @@ routing:
 }
 
 #[test]
-fn cloud_only_site_validates() {
+fn cloud_only_site_is_rejected() {
     let yaml = r#"
 version: 1
 hosts: {}
@@ -136,7 +136,7 @@ routing:
 "#;
     let val: Value = serde_yaml_ng::from_str(yaml).unwrap();
     let site = Site::from_value("site.yaml", val).unwrap();
-    assert!(validate_site(&site).is_empty());
+    assert!(!validate_site(&site).is_empty());
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn all_shipped_examples_validate() {
             count += 1;
         }
     }
-    assert_eq!(count, 5);
+    assert_eq!(count, 4);
 }
 
 #[test]
@@ -432,4 +432,33 @@ fn write_master_key_file_writes_key_with_0600_mode() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "sk-cuttle-fresh-2");
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn migrated_mixed_cluster_keeps_local_choices_and_has_a_backup() {
+    let dir=TempDir::new().unwrap();
+    let path=dir.path().join("cluster.yaml");
+    let mut yaml:Value=serde_yaml_ng::from_str(VALID_V2).unwrap();
+    yaml["models"]["remote"]=serde_yaml_ng::from_str("cloud: true\ncloud_params: {model: paid}").unwrap();
+    yaml["routing"]["tiers"]["extreme"]=serde_yaml_ng::from_str("[remote]").unwrap();
+    yaml["gateway"]["local_only"]=false.into();
+    yaml["routing"]["pools"]["fast"]["models"]=serde_yaml_ng::from_str("[remote]").unwrap();
+    let original=serde_yaml_ng::to_string(&yaml).unwrap();
+    std::fs::write(&path,&original).unwrap();
+    cuttle::migration::migrate_local(&path).unwrap();
+    let site=load_and_validate(&path).unwrap();
+    assert_eq!(site.raw["routing"]["tiers"]["extreme"][0],"glm-4.7-flash");
+    assert_eq!(site.raw["routing"]["pools"]["fast"]["models"][0],"glm-4.7-flash");
+    assert!(site.raw["models"].get("remote").is_none());
+    assert!(std::fs::read_dir(dir.path()).unwrap().flatten().any(|f|std::fs::read_to_string(f.path()).unwrap_or_default()==original));
+    cuttle::migration::migrate_local(&path).unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().flatten().filter(|f|f.file_name().to_string_lossy().contains(".bak.")).count(),1);
+}
+#[test]
+fn hosted_inference_endpoints_are_invalid() {
+    for local in ["http://127.0.0.1:8010/v1","http://127.0.0.1:8000/v1"] {
+        let text=VALID_V2.replace(local,"https://provider.example/v1");
+        let site=Site::from_value("test",serde_yaml_ng::from_str(&text).unwrap()).unwrap();
+        assert!(!validate_site(&site).is_empty());
+    }
 }

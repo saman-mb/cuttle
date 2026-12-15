@@ -8,8 +8,6 @@ use std::collections::HashMap;
 use super::RouterConfig;
 
 /// Ordered model candidates for a tier: the tier's own members first, then
-/// heavier tiers. Under local-only, cloud members are never candidates and the
-/// walk continues *down* the tier order so a cloud-only tier degrades to the
 /// best local model instead of failing.
 /// Build the `auto` decisioning prompt with criteria + live active tier->model inventory.
 pub fn build_classifier_instruction(cfg: &RouterConfig) -> String {
@@ -26,29 +24,12 @@ pub fn build_classifier_instruction(cfg: &RouterConfig) -> String {
         let Some(members) = cfg.tiers.get(tier) else {
             continue;
         };
-        let active: Vec<String> = members
-            .iter()
-            .filter(|m| !(cfg.local_only && cfg.cloud_models.contains(*m)))
-            .map(|m| {
-                let is_cloud = cfg.cloud_models.contains(m);
-                let is_free = cfg.free_models.contains(m);
-                match (is_cloud, is_free) {
-                    (true, true) => format!("{m} [cloud,free]"),
-                    (true, false) => format!("{m} [cloud]"),
-                    (false, true) => format!("{m} [free]"),
-                    (false, false) => m.clone(),
-                }
-            })
-            .collect();
+        let active = members;
         if !active.is_empty() {
             inv_lines.push(format!("- {tier}: {}", active.join(", ")));
         }
     }
-    let mode_line = if cfg.local_only {
-        "Mode: local-only (cloud disabled)"
-    } else {
-        "Mode: hybrid (local + cloud)"
-    };
+    let mode_line = "Local inventory";
     let inventory_block = if inv_lines.is_empty() {
         String::new()
     } else {
@@ -71,23 +52,13 @@ pub fn tier_candidates(cfg: &RouterConfig, tier: &str, need_tokens: u64) -> Vec<
         need_tokens: u64,
     ) {
         if let Some(members) = cfg.tiers.get(tier) {
-            // Two passes preserve declaration order while preferring local / free
-            // candidates ahead of paid cloud models to conserve tokens/quota.
             let eligible: Vec<&String> = members
                 .iter()
                 .filter(|model| {
-                    !(cfg.local_only && cfg.cloud_models.contains(*model))
-                        && model_fits(&cfg.contexts, model, need_tokens)
+                model_fits(&cfg.contexts, model, need_tokens)
                 })
                 .collect();
-            for model in eligible
-                .iter()
-                .filter(|m| !cfg.cloud_models.contains(**m) || cfg.free_models.contains(**m))
-                .chain(
-                    eligible
-                        .iter()
-                        .filter(|m| cfg.cloud_models.contains(**m) && !cfg.free_models.contains(**m)),
-                )
+            for model in &eligible
             {
                 if !out.contains(*model) {
                     out.push((*model).clone());
@@ -99,11 +70,9 @@ pub fn tier_candidates(cfg: &RouterConfig, tier: &str, need_tokens: u64) -> Vec<
     for t in cfg.tier_order.iter().skip(idx) {
         push_members(cfg, &mut out, t, need_tokens);
     }
-    if cfg.local_only {
         for t in cfg.tier_order.iter().take(idx).rev() {
             push_members(cfg, &mut out, t, need_tokens);
         }
-    }
     out
 }
 

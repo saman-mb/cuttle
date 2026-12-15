@@ -86,7 +86,7 @@ fn segment_family(segment: &str) -> Option<Family> {
 /// `@host` pins are stripped, then the id is lowercased and scanned as
 /// `-`, `/`, `_`-separated segments: the first segment matching a family
 /// prefix token wins. Segment scanning (not just a leading prefix) keeps
-/// engine/routing prefixes (`mtplx-`, `cloud-`) and vendor org paths
+/// engine/routing prefixes (`mtplx-`, `local-`) and vendor org paths
 /// (`prism-ml/`) classifiable without a registry of known wrappers.
 pub fn classify_family(model_id: &str) -> Family {
     let id = model_id.split('@').next().unwrap_or(model_id);
@@ -168,8 +168,8 @@ mod tests {
         let cases = [
             ("qwen4-35b", Family::Qwen),
             ("Qwen4-35B-A3B-oQ4e-mtp", Family::Qwen),
-            ("cloud-qwen3.8-flash", Family::Qwen),
-            ("cloud-qwen4-max", Family::Qwen),
+            ("local-qwen3.8-flash", Family::Qwen),
+            ("local-qwen4-max", Family::Qwen),
             ("tenet-qwen3.8-flash-next-125b-a6b-abliterated-unslop-v3", Family::Qwen),
             ("glm-4.7-flash", Family::Glm),
             ("GLM-4.7-Flash-4bit", Family::Glm),
@@ -182,15 +182,15 @@ mod tests {
             ("bonsai-27b", Family::Bonsai),
             ("prism-ml/bonsai-27b", Family::Bonsai),
             ("nemotron-3.5-74b", Family::Nemotron),
-            ("cloud-deepseek-v4-pro", Family::Deepseek),
-            ("cloud-deepseek-v4.1-flash", Family::Deepseek),
-            ("cloud-deepseek-v4.1-flash-free", Family::Deepseek),
-            ("cloud-kimi-k3", Family::Kimi),
-            ("cloud-kimi-k3.1-pro", Family::Kimi),
-            ("cloud-grok-4.7", Family::Grok),
-            ("cloud-minimax-m3.1-flash", Family::Minimax),
-            ("cloud-minimax-m4", Family::Minimax),
-            ("cloud-iceman-free", Family::Iceman),
+            ("local-deepseek-v4-pro", Family::Deepseek),
+            ("local-deepseek-v4.1-flash", Family::Deepseek),
+            ("local-deepseek-v4.1-flash-free", Family::Deepseek),
+            ("local-kimi-k3", Family::Kimi),
+            ("local-kimi-k3.1-pro", Family::Kimi),
+            ("local-grok-4.7", Family::Grok),
+            ("local-minimax-m3.1-flash", Family::Minimax),
+            ("local-minimax-m4", Family::Minimax),
+            ("local-iceman-free", Family::Iceman),
         ];
         for (id, expected) in cases {
             assert_eq!(classify_family(id), expected, "id: {id}");

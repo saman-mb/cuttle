@@ -16,7 +16,7 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 3. **Bind workers to Cuttle's local pool — never `auto`.**
    - Discover live cluster state first via `cuttle status --json`, `cuttle model list`, and `cuttle top --plain`.
    - Bind all workers to `pool/local-worker` when a mode is active. On legacy clusters use `pool/local-coder`. If neither exists, report the missing pool. Cuttle alone chooses models and machines.
-   - Never bind workers to `auto` or cloud models, and never hardcode host names, model names, or slot counts.
+   - Never bind workers to `auto`, and never hardcode host names, model names, or slot counts.
    - Let Cuttle set reasoning effort and thinking budgets from the active mode and task. Describe the actual requirements in each brief.
 4. **Target `hardware_slots` with continuous rolling refill (refill first, review second).**
    - Target the live `hardware_slots` count from the cluster's capacity (never 2× oversubscription, never a hardcoded cap).

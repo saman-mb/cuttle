@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::apply::apply_rendered_cluster;
-use crate::cluster_edit::{add_model, apply_yaml_value, remove_model, set_tier};
+use crate::cluster_edit::{add_model,remove_model,set_tier};
 use crate::daemon::{cluster_ports, default_cluster_path, port_in_use, resolve_cluster_path};
 use crate::fit::{
     day1_tps_priors, host_spec_from_site, rank_engines, recommend_placement,
@@ -130,8 +130,8 @@ fn render_model_op_human(
                         lines.push("  running solo: over 60% of the host memory budget".to_string());
                     }
                 }
-                Some("cloud_or_unmanaged") => lines.push(format!(
-                    "{name} is cloud-managed or has no local placement — nothing to load"
+                Some("unmanaged") => lines.push(format!(
+                    "{name} is has no local placement — nothing to load"
                 )),
                 Some("failed") => lines.push(format!(
                     "failed to load {name}{where_}: {}",
@@ -492,115 +492,6 @@ pub(crate) fn cmd_model_add(
         }
     }
 }
-/// Build a `models.<name>` entry for a cloud model (issue #54): `cloud: true`
-/// plus `cloud_params`. The schema requires `model` and `api_base` in
-/// `cloud_params`; `api_key_env` is optional and stores only the env var name,
-/// never key material.
-fn build_cloud_model_entry(
-    model_id: &str,
-    api_base: &str,
-    api_key_env: Option<&str>,
-) -> serde_yaml_ng::Value {
-    let mut params = serde_yaml_ng::Mapping::new();
-    params.insert(
-        serde_yaml_ng::Value::from("model"),
-        serde_yaml_ng::Value::from(model_id),
-    );
-    params.insert(
-        serde_yaml_ng::Value::from("api_base"),
-        serde_yaml_ng::Value::from(api_base),
-    );
-    if let Some(env) = api_key_env {
-        params.insert(
-            serde_yaml_ng::Value::from("api_key_env"),
-            serde_yaml_ng::Value::from(env),
-        );
-    }
-    let mut model = serde_yaml_ng::Mapping::new();
-    model.insert(
-        serde_yaml_ng::Value::from("cloud"),
-        serde_yaml_ng::Value::Bool(true),
-    );
-    model.insert(
-        serde_yaml_ng::Value::from("cloud_params"),
-        serde_yaml_ng::Value::Mapping(params),
-    );
-    serde_yaml_ng::Value::Mapping(model)
-}
-/// `cuttle model add --cloud`: write a cloud model entry through the
-/// cluster_edit validate → back up → atomic write path (issue #54).
-pub(crate) fn cmd_model_add_cloud(
-    name: &str,
-    model_id: &str,
-    api_base: &str,
-    api_key_env: Option<&str>,
-    tier: Option<&str>,
-    explicit: Option<PathBuf>,
-) -> i32 {
-    let path = match site_or_default(explicit) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("error: cannot read {}: {e}", path.display());
-            return 1;
-        }
-    };
-    let mut raw: serde_yaml_ng::Value = match serde_yaml_ng::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error: invalid {}: {e}", path.display());
-            return 1;
-        }
-    };
-    let Some(root) = raw.as_mapping_mut() else {
-        eprintln!("error: {} must be a YAML mapping", path.display());
-        return 1;
-    };
-    if root
-        .get(serde_yaml_ng::Value::from("models"))
-        .is_none()
-    {
-        root.insert(
-            serde_yaml_ng::Value::from("models"),
-            serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new()),
-        );
-    }
-    let Some(models) = root
-        .get_mut(serde_yaml_ng::Value::from("models"))
-        .and_then(|m| m.as_mapping_mut())
-    else {
-        eprintln!("error: models in {} must be a mapping", path.display());
-        return 1;
-    };
-    models.insert(
-        serde_yaml_ng::Value::from(name),
-        build_cloud_model_entry(model_id, api_base, api_key_env),
-    );
-    match apply_yaml_value(&path, raw, format!("model {name} added (cloud)")) {
-        Ok(change) => {
-            print_change(change, Apply::Restart);
-            println!("cloud model '{name}' -> {model_id} @ {api_base}");
-            if let Some(t) = tier {
-                if let Err(e) = set_tier(&path, t, name, true) {
-                    eprintln!("warning: could not assign tier '{t}': {e}");
-                } else {
-                    println!("assigned tier '{t}' -> {name}");
-                }
-            }
-            0
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
-    }
-}
 pub(crate) fn cmd_model_remove(name: &str, explicit: Option<PathBuf>) -> i32 {
     let path = match site_or_default(explicit) {
         Ok(p) => p,
@@ -724,10 +615,6 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
             let Some(model) = value.as_mapping() else {
                 continue;
             };
-            let cloud = model
-                .get(serde_yaml_ng::Value::from("cloud"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let memory = model
                 .get(serde_yaml_ng::Value::from("memory_gb"))
                 .and_then(|v| v.as_f64());
@@ -798,20 +685,8 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
                 );
                 placements.push(Value::Object(placement_obj));
             }
-            // Cloud models surface their api_base (never the key) so `model list`
-            // can show where the model routes.
-            let cloud_api_base = if cloud {
-                model
-                    .get(serde_yaml_ng::Value::from("cloud_params"))
-                    .and_then(|cp| cp.get(serde_yaml_ng::Value::from("api_base")))
-                    .and_then(|v| v.as_str())
-            } else {
-                None
-            };
             out.push(serde_json::json!({
                 "name": name,
-                "cloud": cloud,
-                "api_base": cloud_api_base,
                 "memory_gb": memory,
                 "placements": placements,
             }));
@@ -831,7 +706,6 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
                     ));
                     out.push(serde_json::json!({
                         "name": format!("{}/{}", db.host, db.backend),
-                        "cloud": false,
                         "memory_gb": Value::Null,
                         "discovered": true,
                         "backend_only": true,
@@ -855,7 +729,6 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
                 }
                 out.push(serde_json::json!({
                     "name": m.id,
-                    "cloud": false,
                     "memory_gb": m.size_gb,
                     "discovered": true,
                     "placements": [{
@@ -950,11 +823,6 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
             .as_f64()
             .map(|v| format!("{v} GB"))
             .unwrap_or_else(|| "-".to_string());
-        if m["cloud"].as_bool() == Some(true) {
-            let api_base = m["api_base"].as_str().unwrap_or("-");
-            println!("{name:<24} cloud {api_base}");
-            continue;
-        }
         let discovered = m["discovered"].as_bool() == Some(true);
         let placements: Vec<String> = m["placements"]
             .as_array()
@@ -1596,78 +1464,5 @@ mod tests {
         assert!(label.contains("n=7"));
     }
 
-    #[test]
-    fn build_cloud_model_entry_marks_cloud_and_stores_params_without_key_material() {
-        let entry = build_cloud_model_entry(
-            "glm-4.6",
-            "https://opencode.ai/zen/v1",
-            Some("OPENCODE_API_KEY"),
-        );
-        assert_eq!(
-            entry.get(serde_yaml_ng::Value::from("cloud")),
-            Some(&serde_yaml_ng::Value::Bool(true))
-        );
-        let cp = entry
-            .get(serde_yaml_ng::Value::from("cloud_params"))
-            .expect("cloud_params");
-        assert_eq!(
-            cp.get(serde_yaml_ng::Value::from("model")).and_then(|v| v.as_str()),
-            Some("glm-4.6")
-        );
-        assert_eq!(
-            cp.get(serde_yaml_ng::Value::from("api_base"))
-                .and_then(|v| v.as_str()),
-            Some("https://opencode.ai/zen/v1")
-        );
-        assert_eq!(
-            cp.get(serde_yaml_ng::Value::from("api_key_env"))
-                .and_then(|v| v.as_str()),
-            Some("OPENCODE_API_KEY")
-        );
-        // No key env supplied: the field is absent (render then defaults it),
-        // and only the env var name is stored — never key material.
-        let entry2 = build_cloud_model_entry("glm-4.6", "https://x/v1", None);
-        assert!(entry2
-            .get(serde_yaml_ng::Value::from("cloud_params"))
-            .and_then(|cp| cp.get(serde_yaml_ng::Value::from("api_key_env")))
-            .is_none());
-        let yaml = serde_yaml_ng::to_string(&entry).unwrap();
-        assert!(!yaml.contains("sk-"), "key material leaked: {yaml}");
-    }
-
-    #[test]
-    fn model_add_cloud_writes_valid_placement_free_cluster_yaml() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("cluster.yaml");
-        std::fs::write(
-            &path,
-            "version: 2\nhosts: {}\nrouting:\n  tiers: {}\nmodels: {}\n",
-        )
-        .unwrap();
-        let code = cmd_model_add_cloud(
-            "glm-4.6",
-            "glm-4.6",
-            "https://opencode.ai/zen/v1",
-            Some("OPENCODE_API_KEY"),
-            Some("normal"),
-            Some(path.clone()),
-        );
-        assert_eq!(code, 0);
-        // The result must survive load_and_validate with the model cloud-flagged
-        // and placement-free.
-        load_and_validate(&path).expect("cloud entry must validate");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("cloud: true"), "missing cloud flag: {text}");
-        assert!(
-            !text.contains("placements"),
-            "cloud model must not carry placements: {text}"
-        );
-        assert!(
-            text.contains("api_key_env: OPENCODE_API_KEY"),
-            "missing api_key_env: {text}"
-        );
-        // Tier assignment landed on the same entry.
-        assert!(text.contains("glm-4.6"), "missing model name: {text}");
-    }
 
 }

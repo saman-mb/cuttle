@@ -8,7 +8,7 @@ placeholders and installs one template. The clock time is 03:00 local.
 user's own headless agent invocation, pinned to the bound **named local**
 model through the cuttle gateway, in non-interactive mode. This skill does
 not pick a harness and does not pick a model id. Bind the dreamer first by
-the rules in `SKILL.md` (`cuttle local`, `cuttle status --json`, `cuttle model list`).
+the rules in `SKILL.md` (`cuttle status --json`, `cuttle model list`).
 
 A scheduled run passes `/dream --scheduled`. It writes
 `.agents/dream/<YYYYMMDD>.md`, or one skip line in `.agents/dream/skipped.log`
@@ -18,7 +18,7 @@ pull request unless `~/.cuttle/dream-roles.json` sets `"output": "draft-pr"`.
 ## Headless run
 
 1. Bind a named local model as in `SKILL.md`. Never `auto`, a tier name, or
-   a cloud model.
+   a external provider.
 2. From `<repo>`, run `<harness-dream-command>` non-interactively with the
    argument `/dream --scheduled`, pointed at that bound model through the
    gateway.

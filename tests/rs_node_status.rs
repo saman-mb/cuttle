@@ -188,7 +188,6 @@ fn human_output_is_identical_between_local_and_remote_except_source_marker() {
                 "framework/ollama": { "models": [], "error": "connection refused", "capabilities": { "supervise": false } }
             }
         })),
-        local_only: false,
         decisioning: DecisioningStatus::default(),
         source: Some(StatusSource {
             mode: "local".to_string(),
@@ -372,9 +371,7 @@ async fn worker_cuttle_status_fetches_all_hosts_and_backends_from_coordinator() 
     assert_eq!(host_names, vec!["framework", "studio"]);
     assert!(parsed["controller"]["backends"]["studio/ollama"].is_object());
     assert!(parsed["controller"]["backends"]["framework/ollama"].is_object());
-    // Issue #93: remote snapshots must still carry local_only/decisioning,
-    // reflecting the coordinator's state (off here: the cluster declares neither).
-    assert_eq!(parsed["local_only"], json!(false));
+    assert!(parsed.get("local_only").is_none());
     assert_eq!(parsed["decisioning"]["method"], json!("heuristic"));
     assert!(parsed["decisioning"].get("healthy").is_some());
 }
@@ -691,7 +688,6 @@ fn status_json_exposes_local_only_and_decisioning_from_site_config() {
     let snap = build_local_status(&path, None);
     let out = render_status_json(&snap);
 
-    assert_eq!(out["local_only"], json!(true), "gateway.local_only must surface: {out}");
     assert_eq!(out["decisioning"]["model"], json!("glm-router"));
     assert_eq!(
         out["decisioning"]["method"],
@@ -707,7 +703,6 @@ fn status_json_exposes_local_only_and_decisioning_from_site_config() {
     let local_dir = TempDir::new().unwrap();
     let local_path = write_local_only_cluster(&local_dir, "http://127.0.0.1:8000/v1");
     let local_out = render_status_json(&build_local_status(&local_path, None));
-    assert_eq!(local_out["local_only"], json!(true));
     assert_eq!(local_out["decisioning"]["method"], json!("structured"));
 }
 
@@ -730,7 +725,6 @@ fn status_human_prints_backend_privacy_hint() {
                 }
             }
         })),
-        local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
         wedged: Vec::new(),
@@ -765,7 +759,6 @@ fn status_human_names_untracked_process_on_child_port() {
         children,
         hosts: vec![],
         controller: None,
-        local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
         wedged: Vec::new(),
@@ -800,7 +793,6 @@ fn status_human_flags_stale_binary_and_recommends_cuttle_apply() {
         children,
         hosts: vec![],
         controller: None,
-        local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
         wedged: Vec::new(),
@@ -838,7 +830,6 @@ fn status_human_is_silent_about_fresh_binaries() {
         children,
         hosts: vec![],
         controller: None,
-        local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
         wedged: Vec::new(),

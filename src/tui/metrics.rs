@@ -50,12 +50,11 @@ pub struct Spotlight {
     pub model_name: Option<String>,
 }
 
-/// Local (non-cloud) models that can be spotlighted, in table order.
+/// Local models that can be spotlighted, in table order.
 pub fn spotlight_models(app: &CuttleApp) -> Vec<&ModelRow> {
     app.view
         .models
         .iter()
-        .filter(|m| m.backend != "cloud")
         .collect()
 }
 

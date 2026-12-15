@@ -79,7 +79,6 @@ function buildIndex(data) {
 
   const isLoaded = (name) => {
     const m = meta[name];
-    if (m?.cloud) return true;
     return (m?.placements || []).some((p) => loadedIds.has(`${p.host}/${p.backend}/${p.model_id}`));
   };
 
@@ -88,7 +87,6 @@ function buildIndex(data) {
 
 // Plain-language state for a model row.
 function stateOf(name, meta, loaded, idx, unknown) {
-  if (meta.cloud) return { key: "cloud", label: "cloud", title: "Hosted remotely. Always available, uses no local memory." };
   if (unknown) return { key: "unknown", label: "unknown", title: "Controller unreachable, so the state can't be read." };
   const p = (meta.placements || [])[0];
   const manual = p && idx.siteHosts[p.host]?.backend?.[p.backend]?.manual;
@@ -203,7 +201,7 @@ function renderState(data) {
   renderMachines(data, idx);
   renderTierDist(data);
   renderRoster(data, idx);
-  $("#sweep-btn").title = `Reclaim memory: unload oMLX models idle ${state.idleMinutes}+ min, and llama-swap models (they reload on demand). Cloud and manual engines are untouched.`;
+  $("#sweep-btn").title = `Reclaim memory: unload oMLX models idle ${state.idleMinutes}+ min, and llama-swap models (they reload on demand). Manual engines are untouched.`;
 }
 
 function renderHealth(data) {
@@ -222,8 +220,8 @@ function renderKPIs(data, idx) {
   const resident = hosts.reduce((s, [, m]) => s + m.resident, 0);
   const capacity = hosts.reduce((s, [, m]) => s + m.capacity, 0);
   const names = Object.keys(idx.meta);
-  const loadedCount = names.filter((n) => !idx.meta[n].cloud && idx.isLoaded(n)).length;
-  const localCount = names.filter((n) => !idx.meta[n].cloud).length;
+    const loadedCount = names.filter((n) => idx.isLoaded(n)).length;
+    const localCount = names.length;
 
   $("#kpi-machines").textContent = `${online}/${hosts.length}`;
   $("#kpi-machines-note").textContent = hosts.length ? "reachable now" : "none configured";
@@ -372,13 +370,11 @@ function renderRoster(data, idx) {
     const tier = tierOf(name, data);
     const color = TIER_COLOR[tier] || "#999BA2";
     const placements = meta.placements || [];
-    const place = meta.cloud ? "cloud"
-      : placements.length ? `${placements[0].host}/${placements[0].backend}${placements.length > 1 ? ` +${placements.length - 1}` : ""}`
-      : "—";
+    const place = placements.length ? `${placements[0].host}/${placements[0].backend}` : "—";
     const st = stateOf(name, meta, loaded, idx, unknown);
 
     const row = document.createElement("div");
-    row.className = `model-row ${st.key === "loaded" || st.key === "cloud" ? "" : "unloaded"} ${state.selected === name ? "selected" : ""}`;
+    row.className = `model-row ${st.key === "loaded" ? "" : "unloaded"} ${state.selected === name ? "selected" : ""}`;
     row.tabIndex = 0;
     row.setAttribute("role", "button");
     row.setAttribute("aria-pressed", state.selected === name ? "true" : "false");
@@ -408,7 +404,6 @@ function renderRoster(data, idx) {
 }
 
 function actionCell(name, meta, loaded, idx, unknown) {
-  if (meta.cloud) return `<span class="model-place">always on</span>`;
   if (unknown) return `<span class="model-place">—</span>`;
   const p = (meta.placements || [])[0];
   if (!p) return "";
@@ -489,7 +484,7 @@ async function unloadAll() {
     "Unload every model?\n\n" +
     "• oMLX: models with active requests and pinned models are kept.\n" +
     "• llama-swap: running models stop immediately and reload on demand.\n" +
-    "• Cloud and manual engines are untouched."
+    "• Manual engines are untouched."
   );
   if (!ok) return;
   const btn = $("#unload-all-btn");
@@ -638,15 +633,6 @@ $("#save-policy").onclick = async () => {
 
 const modelDialog = $("#model-dialog");
 
-function modelType() {
-  return document.querySelector('input[name="model-type"]:checked')?.value || "local";
-}
-
-function toggleModelType() {
-  const cloud = modelType() === "cloud";
-  $("#local-fields").classList.toggle("hidden", cloud);
-  $("#cloud-fields").classList.toggle("hidden", !cloud);
-}
 
 function updateBackendOptions() {
   const cfg = state.settingsCfg;
@@ -671,7 +657,7 @@ async function openModelDialog() {
   if (!cfg) return;
   $("#model-form").reset();
   showModelErrors([]);
-  toggleModelType();
+
 
   const hosts = Object.keys(cfg.data.hosts || {});
   $("#new-host").innerHTML = hosts.map((h) => `<option value="${esc(h)}">${esc(h)}</option>`).join("");
@@ -686,10 +672,6 @@ async function openModelDialog() {
     const opts = state.available.map((m, i) =>
       `<option value="${i}">${esc(m.host)}/${esc(m.backend)} · ${esc(m.model_id)}${m.loaded ? " (loaded)" : ""}</option>`).join("");
     $("#detect-model").innerHTML = `<option value="">— choose a detected model (optional) —</option>${opts}`;
-    if (data.cloud_defaults) {
-      $("#new-api-base").value = data.cloud_defaults.api_base || "";
-      $("#new-api-key-env").value = data.cloud_defaults.api_key_env || "";
-    }
   } catch (_) {
     state.available = [];
   }
@@ -700,7 +682,6 @@ async function openModelDialog() {
 $("#add-model-btn").onclick = openModelDialog;
 $("#model-cancel").onclick = () => modelDialog.close();
 $("#model-cancel-x").onclick = () => modelDialog.close();
-document.querySelectorAll('input[name="model-type"]').forEach((r) => r.addEventListener("change", toggleModelType));
 $("#new-host").addEventListener("change", updateBackendOptions);
 $("#new-backend").addEventListener("change", () => {
   $("#model-file-row").classList.toggle("hidden", $("#new-backend").value !== "llama_swap");
@@ -722,20 +703,13 @@ $("#detect-model").addEventListener("change", (e) => {
 
 $("#model-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const cloud = modelType() === "cloud";
   const tiers = [...document.querySelectorAll('input[name="new-tier"]:checked')].map((c) => c.value);
-  const payload = { name: $("#new-name").value.trim(), cloud, tiers };
-  if (cloud) {
-    payload.model = $("#new-cloud-model").value.trim();
-    payload.api_base = $("#new-api-base").value.trim();
-    payload.api_key_env = $("#new-api-key-env").value.trim();
-  } else {
+  const payload = { name: $("#new-name").value.trim(), tiers };
     payload.host = $("#new-host").value;
     payload.backend = $("#new-backend").value;
     payload.model_id = $("#new-model-id").value.trim();
     payload.memory_gb = Number($("#new-memory").value);
     payload.model_file = $("#new-model-file").value.trim();
-  }
   const btn = $("#model-save");
   btn.disabled = true;
   btn.textContent = "Adding…";

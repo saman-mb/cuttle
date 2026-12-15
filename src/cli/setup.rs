@@ -409,7 +409,6 @@ async fn execute(args: SetupArgs) -> Result<()> {
     ensure!(
         super::up::cmd_up(
             false,
-            false,
             args.no_daemon,
             false,
             false,

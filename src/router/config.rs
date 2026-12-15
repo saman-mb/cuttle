@@ -34,9 +34,6 @@ fn model_summary(name: &str, model: Option<&serde_yaml_ng::Mapping>) -> String {
                 }
             }
         }
-        if m.get(YamlValue::from("cloud")).and_then(|v| v.as_bool()) == Some(true) {
-            parts.push("cloud".to_string());
-        }
     }
     if parts.is_empty() {
         name.to_string()
@@ -265,34 +262,13 @@ fn base_config(site: &Site) -> Value {
     let mut model_nodes = Map::new();
     let mut model_hosts = Map::new();
     let mut contexts = Map::new();
-    let mut cloud_models: Vec<Value> = Vec::new();
-    let mut free_models: Vec<Value> = Vec::new();
     let mut placements_out: Vec<Value> = Vec::new();
     let mut local_models_in_tiers: Vec<String> = Vec::new();
-    let local_only = site
-        .gateway_map()
-        .and_then(|g| g.get("local_only"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     if let Some(models) = site.models_map() {
         for (mk, mv) in models {
             let Some(model_name) = mk.as_str() else {
                 continue;
             };
-            let cloud = mv
-                .get(YamlValue::from("cloud"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if cloud {
-                cloud_models.push(Value::String(model_name.to_string()));
-            }
-            let free = mv
-                .get(YamlValue::from("free"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if free {
-                free_models.push(Value::String(model_name.to_string()));
-            }
             // Same host resolution as render_litellm / render_controller:
             // literal `host:` plus every `select:` match that has the backend.
             // First resolved host is the plain model_nodes entry; the full
@@ -318,11 +294,7 @@ fn base_config(site: &Site) -> Value {
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| {
-                    if cloud {
-                        "cloud".to_string()
-                    } else {
                         "unknown".to_string()
-                    }
                 });
             model_nodes.insert(model_name.to_string(), Value::String(host));
             if !hosts.is_empty() {
@@ -341,7 +313,7 @@ fn base_config(site: &Site) -> Value {
                 contexts.insert(model_name.to_string(), json!(ctx));
             }
 
-            if !cloud {
+            {
                 let model_mem = mv
                     .get(YamlValue::from("memory_gb"))
                     .and_then(|v| v.as_f64())
@@ -442,8 +414,7 @@ fn base_config(site: &Site) -> Value {
         if let Some(arr) = members.as_array() {
             for m in arr {
                 if let Some(name) = m.as_str() {
-                    if !cloud_models.iter().any(|c| c.as_str() == Some(name))
-                        && !local_models_in_tiers.iter().any(|x| x == name)
+                    if !local_models_in_tiers.iter().any(|x| x == name)
                     {
                         local_models_in_tiers.push(name.to_string());
                     }
@@ -469,10 +440,6 @@ fn base_config(site: &Site) -> Value {
                         .collect()
                 })
                 .unwrap_or_default();
-            let pool_local_only = pm
-                .get(YamlValue::from("local_only"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
             let thinking_budget = pm
                 .get(YamlValue::from("thinking_budget"))
                 .and_then(|v| v.as_u64());
@@ -481,7 +448,7 @@ fn base_config(site: &Site) -> Value {
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
             if !models.is_empty() {
-                let mut pool_obj = json!({ "models": models, "local_only": pool_local_only });
+                let mut pool_obj = json!({"models":models});
                 if let Some(tb) = thinking_budget {
                     pool_obj["thinking_budget"] = json!(tb);
                 }
@@ -499,7 +466,6 @@ fn base_config(site: &Site) -> Value {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|x| x.as_str())
-                    .filter(|name| !cloud_models.iter().any(|c| c.as_str() == Some(*name)))
                     .map(ToString::to_string)
                     .collect()
             })
@@ -513,7 +479,7 @@ fn base_config(site: &Site) -> Value {
         if !coder_models.is_empty() {
             pools_out.insert(
                 "local-coder".to_string(),
-                json!({ "models": coder_models, "local_only": true }),
+                json!({ "models": coder_models }),
             );
         }
     }
@@ -522,7 +488,7 @@ fn base_config(site: &Site) -> Value {
         if !fast_models.is_empty() {
             pools_out.insert(
                 "local-fast".to_string(),
-                json!({ "models": fast_models, "local_only": true }),
+                json!({ "models": fast_models }),
             );
         }
     }
@@ -551,9 +517,6 @@ fn base_config(site: &Site) -> Value {
         "model_nodes": Value::Object(model_nodes),
         "model_hosts": Value::Object(model_hosts),
         "contexts": Value::Object(contexts),
-        "local_only": Value::Bool(local_only),
-        "cloud_models": Value::Array(cloud_models),
-        "free_models": Value::Array(free_models),
         "placements": Value::Array(placements_out),
         "pools": Value::Object(pools_out),
         "routing": Value::Object(tuning),

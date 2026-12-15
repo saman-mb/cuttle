@@ -191,7 +191,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     }
 
     rows.extend(llama_swap_drift_rows_all(&llama_swap_probes, ssh_read_file).await);
-    rows.extend(local_only_rows(site, &client).await);
+    rows.extend(endpoint_rows(site, &client).await);
     for c in crate::cache_guard::enforce_engine_cache_caps(site, false).await {
         rows.push(DoctorRow::new(c.name, c.ok, c.detail));
     }
@@ -274,44 +274,8 @@ fn fit_guard_and_audit_rows(site: &Site) -> Vec<DoctorRow> {
     out
 }
 
-/// When local-only is on, audit that the guarantee actually holds: the
-/// rendered config must carry no off-box endpoint, and an off-box classifier
-/// must have degraded to the heuristic.
-async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow> {
-    let enabled = site
-        .gateway_map()
-        .and_then(|g| g.get(YamlValue::from("local_only")))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !enabled {
-        return Vec::new();
-    }
+async fn endpoint_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow> {
     let mut out = Vec::new();
-
-    let cloud: Vec<String> = site
-        .models_map()
-        .map(|models| {
-            models
-                .iter()
-                .filter(|(_, v)| {
-                    v.as_mapping()
-                        .and_then(|m| m.get(YamlValue::from("cloud")))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                })
-                .filter_map(|(k, _)| k.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    out.push(DoctorRow::new(
-        "local-only models",
-        true,
-        if cloud.is_empty() {
-            "no cloud models configured".to_string()
-        } else {
-            format!("{} excluded at render", cloud.join(", "))
-        },
-    ));
 
     let rendered = site
         .path
@@ -340,23 +304,23 @@ async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow
                     })
                     .unwrap_or_default();
                 out.push(DoctorRow::new(
-                    "local-only rendered",
+                    "local rendered",
                     offenders.is_empty(),
                     if offenders.is_empty() {
-                        "no cloud endpoints in rendered config".to_string()
+                        "only local endpoints endpoints in rendered config".to_string()
                     } else {
                         format!("off-box api_base: {}", offenders.join(", "))
                     },
                 ));
             }
             Err(e) => out.push(DoctorRow::new(
-                "local-only rendered",
+                "local rendered",
                 false,
                 format!("cannot parse {}: {e}", rendered.display()),
             )),
         },
         Err(_) => out.push(DoctorRow::new(
-            "local-only rendered",
+            "local rendered",
             false,
             format!(
                 "{} missing — run `cuttle apply` to render",
@@ -372,7 +336,7 @@ async fn local_only_rows(site: &Site, client: &reqwest::Client) -> Vec<DoctorRow
         .and_then(|v| v.as_str())
         .unwrap_or("");
     out.push(DoctorRow::new(
-        "local-only decisioning",
+        "local decisioning",
         true,
         if decisioning.is_empty() || crate::render::host_is_local(decisioning) {
             "local"
@@ -654,16 +618,8 @@ async fn served_context_rows(
         return out;
     };
 
-    for (key, value) in models {
+    for key in models.keys() {
         let Some(name) = key.as_str() else { continue };
-        if value
-            .as_mapping()
-            .and_then(|m| m.get(YamlValue::from("cloud")))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            continue;
-        }
         for placement in site.placements(name) {
             if placement.get(YamlValue::from("backend")).and_then(|v| v.as_str()) != Some(backend) {
                 continue;
@@ -815,16 +771,8 @@ fn llama_swap_expectations(
 
     let mut expectations: Vec<(String, Option<u64>)> = Vec::new();
     if let Some(models) = site.models_map() {
-        for (key, value) in models {
+        for key in models.keys() {
             let Some(name) = key.as_str() else { continue };
-            if value
-                .as_mapping()
-                .and_then(|m| m.get(YamlValue::from("cloud")))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
             for placement in site.placements(name) {
                 if placement.get(YamlValue::from("backend")).and_then(|v| v.as_str())
                     != Some("llama_swap")

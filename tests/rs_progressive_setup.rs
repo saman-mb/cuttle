@@ -101,7 +101,7 @@ fn tier_placeholder_is_never_counted_as_a_working_model() {
 #[test]
 fn cloud_init_preview_creates_no_files() {
     let home = TempDir::new().unwrap();
-    success(run(&home, &["up", "--init", "--dry-run", "--cloud"]));
+    assert!(!run(&home, &["up","--init","--dry-run","--cloud"]).status.success());
     assert!(!home.path().join(".cuttle/cluster.yaml").exists());
 }
 

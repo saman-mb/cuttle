@@ -402,7 +402,7 @@ impl Controller {
                                             "reason": "pressure_preempt",
                                         }));
                                         append_pressure_preempt_decision(
-                                            &crate::cloud_budget::flip_decision_log_path(),
+                                            &decision_path(),
                                             now,
                                             host,
                                             &name,
@@ -464,14 +464,10 @@ impl Controller {
         } else {
             self.warm_standby_restore(&cfg, &node_vitals).await
         };
-        let quota = self.quota_watch().await;
         let wedged_recovery = self.wedged_auto_recovery().await;
         let mut out = json!({ "unloaded": unloaded, "idle_minutes": idle });
         if !warm_restore.is_null() {
             out["warm_standby"] = warm_restore;
-        }
-        if let Some(q) = quota {
-            out["quota"] = q;
         }
         if !wedged_recovery.is_empty() {
             out["wedged_recovery"] = json!(wedged_recovery);
@@ -610,7 +606,7 @@ impl Controller {
         let url = format!("http://127.0.0.1:{router_port}/telemetry");
         self.wedged_recovery(
             &url,
-            &crate::cloud_budget::flip_decision_log_path(),
+            &decision_path(),
             WedgedRecoveryLimits::default(),
         )
         .await
@@ -734,99 +730,6 @@ impl Controller {
             .collect()
     }
 
-    /// Issue #26: quota-aware auto local-only flip against the default
-    /// paths — the run-dir quota-events file the router appends, the
-    /// resolved cluster.yaml, and the router's decision log.
-    pub async fn quota_watch(&self) -> Option<Value> {
-        let cluster = crate::daemon::resolve_cluster_path()?;
-        self.quota_watch_paths(
-            &crate::cloud_budget::default_quota_events_path(),
-            &cluster,
-            &crate::cloud_budget::flip_decision_log_path(),
-            &crate::cloud_budget::default_flip_marker_path(),
-        )
-        .await
-    }
-
-    /// Issue #26, with explicit paths (test seam). Tails the quota-events
-    /// JSONL and applies the `gateway.cloud_budget` decision; when it fires,
-    /// sets `gateway.local_only` through the same edit path as
-    /// `cuttle local on` (`cluster_edit::set_local_only`: validate → backup
-    /// → atomic write), then applies the rendered cluster so the router
-    /// picks it up, and reloads this controller's own config. The flip is
-    /// sticky — nothing here flips back; once `cuttle local off` returns the
-    /// cluster to cloud, the next sweep clears the visibility marker.
-    /// Inert (and side-effect-free) when there is no events file, no
-    /// `cloud_budget` config, or no cloud models configured.
-    pub async fn quota_watch_paths(
-        &self,
-        events_path: &Path,
-        cluster_path: &Path,
-        decision_log_path: &Path,
-        marker_path: &Path,
-    ) -> Option<Value> {
-        // Events first: no file means nothing to decide, and the sweep must
-        // never touch cluster config on a cluster with no quota signal.
-        let events = crate::cloud_budget::parse_quota_events_file(events_path);
-        if events.is_empty() {
-            return None;
-        }
-        let raw: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(&std::fs::read_to_string(cluster_path).ok()?).ok()?;
-        let gateway = raw
-            .get(serde_yaml_ng::Value::from("gateway"))
-            .and_then(|g| g.as_mapping());
-        let local_only = gateway
-            .and_then(|g| g.get(serde_yaml_ng::Value::from("local_only")))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if local_only {
-            // Sticky: already local-only; the marker (if any) stays as the record.
-            return None;
-        }
-        if marker_path.exists() {
-            // Cloud is serving again — the user ran `cuttle local off`.
-            // Clear the auto-flip visibility; never flip back ourselves.
-            let _ = std::fs::remove_file(marker_path);
-            return Some(json!({ "local_only_auto_cleared": true }));
-        }
-        let budget = match gateway.and_then(|g| g.get(serde_yaml_ng::Value::from("cloud_budget"))) {
-            Some(v) => crate::cloud_budget::CloudBudgetConfig::parse(v)?,
-            None => return None,
-        };
-        let cfg = self.config_snapshot().await;
-        let has_cloud_models = cfg
-            .models
-            .values()
-            .any(|m| m.get("cloud").and_then(|v| v.as_bool()) == Some(true));
-        if !has_cloud_models {
-            return None;
-        }
-        let now = now_ts();
-        let decision = crate::cloud_budget::evaluate_flip(&events, &budget, now, has_cloud_models)?;
-        if let Err(e) = crate::cluster_edit::set_local_only(cluster_path, true) {
-            return Some(json!({ "local_only_auto_flip_failed": e.to_string() }));
-        }
-        let apply_error = match crate::apply::apply_rendered_cluster(cluster_path).await {
-            Ok(_) => Value::Null,
-            Err(e) => json!(e.to_string()),
-        };
-        if let Ok(new_config) = crate::controller::build_config(Some(cluster_path), None) {
-            self.reload(new_config).await;
-        }
-        let _ = crate::cloud_budget::append_flip_decision(
-            decision_log_path,
-            now,
-            &decision.models,
-            &decision.triggers,
-        );
-        let _ = crate::cloud_budget::write_flip_marker(marker_path, now, &decision.models);
-        Some(json!({
-            "local_only_auto_flipped": true,
-            "models": decision.models,
-            "apply_error": apply_error,
-        }))
-    }
 
     pub async fn unload_all(&self) -> Value {
         let cfg = self.config_snapshot().await;
@@ -980,4 +883,12 @@ impl Controller {
             "freed_gb": freed_gb,
         })
     }
+}
+
+pub fn decision_path() -> std::path::PathBuf {
+    std::env::var("CUTTLE_DECISION_LOG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/cuttle-decisions.jsonl"))
 }

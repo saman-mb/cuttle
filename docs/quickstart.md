@@ -47,7 +47,7 @@ starter model for general use, coding or reasoning. The installer checks fit
 and may reduce context or select a smaller quantization. These are estimates.
 Use `--model ollama:qwen2.5:7b` with a running Ollama engine or supply a
 Hugging Face repository for GGUF. On a fresh machine with no engine the
-default path uses llama.cpp. Use `cuttle up --init --cloud` for a cloud-only
+default is llama.cpp.
 configuration.
 
 ## 3. Add a computer whenever it's ready

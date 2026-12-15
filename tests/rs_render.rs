@@ -46,7 +46,6 @@ fn render_litellm_matches_python_contract() {
         .collect();
     assert!(names.contains("qwen4-35b"));
     assert!(names.contains("inkling-2-mini"));
-    assert!(names.contains("cloud-qwen4-max"));
 
     // Two placements, two distinct deployment names: the first host keeps the
     // plain name, the second is a `model@host` alias the router can pin to.
@@ -131,21 +130,7 @@ fn solo_model_gets_no_same_host_local_fallback() {
     let site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
     let config = render_litellm(&site).unwrap();
     let fallbacks = config["litellm_settings"]["fallbacks"].as_array().unwrap();
-    let entry = fallbacks
-        .iter()
-        .find(|item| item.get("glm-5.3-flash").is_some())
-        .expect("glm-5.3-flash fallback entry");
-    let targets: Vec<&str> = entry["glm-5.3-flash"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert!(
-        !targets.contains(&"qwen4-35b"),
-        "a solo model must not fall back to another local model on the same host"
-    );
-    assert!(targets.contains(&"cloud-glm-5.3"));
+    assert!(fallbacks.iter().all(|item|item.get("glm-5.3-flash").is_none()));
 }
 
 #[test]
@@ -170,24 +155,7 @@ fn context_window_fallbacks_drop_local_targets() {
         YamlValue::Mapping(ctx),
     );
     let config = render_litellm(&site).unwrap();
-    let ctx_fb = config["litellm_settings"]["context_window_fallbacks"]
-        .as_array()
-        .unwrap();
-    let entry = ctx_fb
-        .iter()
-        .find(|item| item.get("glm-5.3-flash").is_some())
-        .expect("context fallback entry");
-    let targets: Vec<&str> = entry["glm-5.3-flash"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert!(
-        !targets.contains(&"qwen4-35b"),
-        "a context overflow must not silently substitute a local model"
-    );
-    assert!(targets.contains(&"cloud-glm-5.3"));
+    assert!(config["litellm_settings"]["context_window_fallbacks"].as_array().is_none_or(|items|items.iter().all(|m|m.get("glm-5.3-flash").is_none())));
 }
 
 #[test]
@@ -403,9 +371,7 @@ fn langfuse_site_gains_failure_callback_beside_success() {
     let cfg = render_from_temp_cluster(
         &dir,
         &callbacks_cluster_yaml("    success_callback:\n    - langfuse\n", false),
-        // Off-box host is fine when the site is not local-only: the strip
-        // gate is the local-only promise, not callback presence.
-        Some("https://cloud.langfuse.com"),
+        Some("http://localhost:3000"),
     );
     let ls = &cfg["litellm_settings"];
     assert!(
@@ -948,12 +914,6 @@ models:
       - host: alpha
         backend: omlx
         model_id: bonsai
-  cloud-free:
-    cloud: true
-    cloud_params:
-      model: free
-      api_base: https://example.com/v1
-      api_key_env: FREE_KEY
   qwen:
     memory_gb: 32
     thinking_budget: 4096
@@ -969,7 +929,7 @@ models:
         model_id: inkling
 routing:
   tiers:
-    trivial: [bonsai, cloud-free, qwen]
+    trivial: [bonsai, qwen]
     normal: [qwen, inkling]
   fallbacks:
     qwen: [inkling]

@@ -142,7 +142,6 @@ pub struct ViewState {
     pub cluster_vitals: ClusterVitals,
     pub idle_minutes: f64,
     pub headroom_gb: f64,
-    pub local_only: bool,
     pub error: Option<String>,
 }
 
@@ -196,11 +195,6 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
         .get("headroom_gb")
         .and_then(|v| v.as_f64())
         .unwrap_or(8.0);
-    let local_only = router_health
-        .get("local_only")
-        .and_then(|v| v.as_bool())
-        .or_else(|| controller_state.get("local_only").and_then(|v| v.as_bool()))
-        .unwrap_or(false);
 
     let mut backends = Vec::new();
     let mut backend_lookup: HashMap<String, BackendRow> = HashMap::new();
@@ -324,26 +318,6 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            if placements.is_empty() {
-                models.push(ModelRow {
-                    key: (name.clone(), "cloud/cloud".to_string()),
-                    name: name.clone(),
-                    memory_gb: mem,
-                    backend: "cloud".to_string(),
-                    host: "cloud".to_string(),
-                    placement_kind: "cloud".to_string(),
-                    is_loaded: false,
-                    backend_state: if local_only {
-                        "disabled".to_string()
-                    } else {
-                        "cloud".to_string()
-                    },
-                    model_id: name.clone(),
-                    manual: false,
-                    telemetry: ModelTelemetry::default(),
-                });
-                continue;
-            }
             for p in placements {
                 let host = p
                     .get("host")
@@ -509,7 +483,6 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
         cluster_vitals,
         idle_minutes,
         headroom_gb: configured_headroom,
-        local_only,
         error,
     }
 }
@@ -1165,16 +1138,7 @@ pub fn yaml_from_view(view: &ViewState) -> YamlValue {
                     YamlValue::from("memory_gb"),
                     YamlValue::from(m.memory_gb.unwrap_or(8.0)),
                 );
-                if m.backend == "cloud" {
-                    mm.insert(YamlValue::from("cloud"), YamlValue::Bool(true));
-                    let mut cp = Mapping::new();
-                    cp.insert(YamlValue::from("model"), YamlValue::from(m.model_id.as_str()));
-                    cp.insert(
-                        YamlValue::from("api_base"),
-                        YamlValue::from("https://api.openai.com/v1"),
-                    );
-                    mm.insert(YamlValue::from("cloud_params"), YamlValue::Mapping(cp));
-                } else {
+            {
                     mm.insert(
                         YamlValue::from("placements"),
                         YamlValue::Sequence(Vec::new()),
@@ -1182,7 +1146,7 @@ pub fn yaml_from_view(view: &ViewState) -> YamlValue {
                 }
                 YamlValue::Mapping(mm)
             });
-        if m.backend != "cloud" {
+        {
             if let Some(seq) = entry
                 .as_mapping_mut()
                 .and_then(|mm| mm.get_mut(YamlValue::from("placements")))
@@ -1250,7 +1214,6 @@ mod tests {
             "models": {}
         });
         let view = summarize(&ctl, &json!({}));
-        assert!(view.local_only);
         assert_eq!(view.summary.decisioning, "up");
     }
 
@@ -1259,7 +1222,6 @@ mod tests {
         let ctl = json!({"local_only": false, "decisioning": "heuristic"});
         let health = json!({"local_only": true, "decisioning": "down"});
         let view = summarize(&ctl, &health);
-        assert!(view.local_only);
         assert_eq!(view.summary.decisioning, "down");
     }
 }

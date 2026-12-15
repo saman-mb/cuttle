@@ -92,7 +92,6 @@ pub struct PoolSpec {
     pub hosts: HashMap<String, Vec<String>>,
     pub name: String,
     pub models: Vec<String>,
-    pub local_only: bool,
     #[serde(default)]
     pub thinking_budget: Option<u64>,
     #[serde(default)]
@@ -283,10 +282,6 @@ impl ClusterScheduler {
                             .collect()
                     })
                     .unwrap_or_default();
-                let local_only = val
-                    .get("local_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
                 let thinking_budget = val.get("thinking_budget").and_then(|v| v.as_u64());
                 let reasoning_effort = val
                     .get("reasoning_effort")
@@ -299,7 +294,6 @@ impl ClusterScheduler {
                             hosts: serde_json::from_value(val["hosts"].clone()).unwrap_or_default(),
                             name: name.clone(),
                             models,
-                            local_only,
                             thinking_budget,
                             reasoning_effort,
                         },
@@ -1167,7 +1161,6 @@ impl ClusterScheduler {
                 name.clone(),
                 json!({
                     "models": st.pools[name].models,
-                    "local_only": st.pools[name].local_only,
                     "candidates": candidates,
                 }),
             );

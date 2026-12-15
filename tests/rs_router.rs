@@ -367,58 +367,6 @@ async fn oversized_prompt_to_known_model_is_rejected_before_upstream() {
 }
 
 #[tokio::test]
-async fn local_only_refuses_an_explicit_cloud_model() {
-    let mut config = router_config_fixture("", "");
-    config["local_only"] = json!(true);
-    config["cloud_models"] = json!(["cloud-x"]);
-    let (app, _service) = create_app(config, "http://127.0.0.1:9", 0, None);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let resp = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-        .json(&json!({"model": "cloud-x", "messages": [{"role": "user", "content": "hi"}]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-    let body: Value = resp.json().await.unwrap();
-    let message = body["error"]["message"].as_str().unwrap();
-    assert!(
-        message.contains("local-only") && message.contains("cloud-x"),
-        "{message}"
-    );
-}
-
-#[tokio::test]
-async fn local_only_degrades_to_the_best_local_model_and_never_to_the_cloud() {
-    let mut config = router_config_fixture("", "");
-    config["local_only"] = json!(true);
-    config["cloud_models"] = json!(["cloud-x", "cloud-y"]);
-    config["tiers"] = json!({
-        "trivial": ["small"],
-        "normal": ["mid", "big"],
-        "heavy": ["cloud-x"],
-        "extreme": ["cloud-y"],
-    });
-    let service = RouterService::new(config, "http://127.0.0.1:4001", 4000);
-    let cfg = service.config.read().await.clone();
-
-    // A heavy prompt with a cloud-only heavy tier degrades down, not sideways.
-    let candidates = cuttle::router::server::tier_candidates(&cfg, "heavy", 10);
-    assert_eq!(candidates, vec!["mid", "big", "small"], "{candidates:?}");
-
-    // The fit list never offers cloud models.
-    let fits = service.models_that_fit(&cfg, 10);
-    assert!(!fits.iter().any(|m| m.starts_with("cloud-")), "{fits:?}");
-    assert!(fits.iter().any(|m| m == "mid"));
-}
-
-#[tokio::test]
 async fn local_only_uses_the_heuristic_when_the_classifier_is_offbox() {
     let mut config = router_config_fixture("", "");
     config["local_only"] = json!(true);
@@ -1081,46 +1029,6 @@ async fn body_tools_triggers_floor_and_persists_across_stub_continuation() {
     assert!(hit2.reason.starts_with("sticky"), "reason: {}", hit2.reason);
 }
 
-#[test]
-fn classifier_instruction_includes_live_inventory_and_prefers_free_cloud() {
-    use cuttle::router::server::{
-        build_classifier_instruction, tier_candidates, RouterConfig,
-    };
-    let mut cfg = RouterConfig::from_value(&json!({
-        "tier_order": ["trivial", "normal", "extreme"],
-        "tiers": {
-            "trivial": ["nori-0.6b"],
-            "normal": ["bonsai-27b"],
-            "extreme": ["cloud-grok-paid", "cloud-deepseek-free"]
-        },
-        "criteria": {
-            "trivial": "tiny tasks",
-            "normal": "coding",
-            "extreme": "frontier"
-        },
-        "default_tier": "normal",
-        "local_only": false,
-        "cloud_models": ["cloud-grok-paid", "cloud-deepseek-free"],
-        "free_models": ["cloud-deepseek-free"],
-        "contexts": {}
-    }));
-    let instr = build_classifier_instruction(&cfg);
-    assert!(instr.contains("nori-0.6b"), "{instr}");
-    assert!(instr.contains("bonsai-27b"), "{instr}");
-    assert!(instr.contains("cloud-deepseek-free [cloud,free]"), "{instr}");
-    assert!(instr.contains("Mode: hybrid"), "{instr}");
-
-    // Free cloud model beats paid cloud model within the same tier
-    let cands = tier_candidates(&cfg, "extreme", 100);
-    assert_eq!(cands, vec!["cloud-deepseek-free", "cloud-grok-paid"]);
-
-    // In local_only mode, cloud models vanish from both inventory and candidates
-    cfg.local_only = true;
-    let local_instr = build_classifier_instruction(&cfg);
-    assert!(local_instr.contains("Mode: local-only (cloud disabled)"), "{local_instr}");
-    assert!(!local_instr.contains("cloud-grok-paid"), "{local_instr}");
-    assert!(!local_instr.contains("cloud-deepseek-free"), "{local_instr}");
-}
 
 #[tokio::test]
 async fn sticky_tier_persists_across_restart_and_dynamic_system_prompt_on_ok() {

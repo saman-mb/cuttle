@@ -100,22 +100,10 @@ do not change the rendered litellm config; `cuttle apply` is the safe default.
 In the TUI (`cuttle top`): `l` load · `u` unload · `z` undo (5s) · `s` sweep ·
 `r` reload · `:` command palette. Mouse works.
 
-## Local-only mode
+## Local inference
 
-Cloud quota running low, or the cluster must not leave the machine:
+Use `cuttle doctor` to check cluster engines and the decision endpoint. Every served model requires a local placement.
 
-```bash
-cuttle local            # current mode, what is excluded
-cuttle local on         # no cloud models, fallbacks, or endpoints — applies immediately
-cuttle local off        # restore cloud models
-```
-
-While it is on: explicit cloud models get a clear 400, cloud-only tiers degrade
-to the best local model that fits the prompt, an off-box classifier falls back
-to the heuristic, and hosted telemetry callbacks are dropped (a loopback
-Langfuse stays). `cuttle doctor` audits that the rendered config carries no
-off-box endpoint. The guarantee is in the rendered config itself, not a
-runtime promise.
 
 ## Maintenance
 

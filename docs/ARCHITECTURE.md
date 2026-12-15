@@ -12,9 +12,7 @@ supervised processes:
 
 - **router `:4000`** — the only thing your clients talk to. OpenAI-compatible,
   streaming, and the home of `model: "auto"`.
-- **litellm `:4001`** — the upstream gateway (fallback chains, cloud
-  providers). Cuttle runs it as a subprocess so you never configure or
-  manage it separately.
+- **LiteLLM `:4001`** provides the gateway to configured cluster engines.
 - **controller `:8099`** — the lifecycle brain: load, unload, idle sweeps,
   and every safety guard.
 
@@ -34,9 +32,8 @@ reload path.
 
 Three steps, each honest about failure:
 
-1. **Classify.** A decisioning model — any cheap OpenAI-compatible model you
-   point at, local or cloud — answers with JSON: which tier fits this
-   prompt? No special model required; if none is configured (or it's down),
+1. A local classifier estimates request difficulty.
+   If the classifier is absent or unavailable,
    a length + keyword heuristic takes over and the health endpoint says so
    (`down (heuristic fallback)`), instead of pretending.
 2. **Pick + preflight.** Walk the tier's model chain, asking the controller
@@ -44,9 +41,7 @@ Three steps, each honest about failure:
    room (evicting idle models), starts supervised engines on demand, or
    refuses — busy is a refusal, never a kill.
 3. **Serve.** The request goes to the winner. If a guard refused every
-   local candidate, the walk steps up a tier — to cloud if you configured
-   it. The client never hangs and never gets a silent substitute: wait
-   budgets bound every step, and the response carries
+   candidate, the router checks other eligible local placements. If none can serve the request, it reports unavailability. Successful responses carry
    `x-served-model: <what actually answered>`.
 
 ![lifecycle](assets/architecture/lifecycle.svg)

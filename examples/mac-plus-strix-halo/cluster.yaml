@@ -100,34 +100,19 @@ models:
         backend: omlx
         model_id: GLM-5.3-Flash-oQ4e-mtp
 
-  cloud-glm-5.3:
-    cloud: true
-    cloud_params:
-      model: glm-5.3
-      api_base: https://opencode.ai/inference/go/openai/v1
-      api_key_env: OPENCODE_GO_API_KEY
-
-  cloud-qwen4-max:
-    cloud: true
-    cloud_params:
-      model: qwen4-max
-      api_base: https://opencode.ai/inference/go/openai/v1
-      api_key_env: OPENCODE_GO_API_KEY
 
 routing:
   tiers:
     trivial: [glm-4.7-flash]
     normal: [qwen4-35b, inkling-2-mini, muse-glimmer]
-    heavy: [cloud-glm-5.3, cloud-qwen4-max]
-    extreme: [cloud-qwen4-max, cloud-glm-5.3]
+    heavy: [glm-5.3-flash, qwen4-35b]
+    extreme: [glm-5.3-flash]
   fallbacks:
-    glm-4.7-flash: [qwen4-35b, cloud-glm-5.3]
-    qwen4-35b: [glm-5.3-flash, cloud-glm-5.3]
-    inkling-2-mini: [qwen4-35b, cloud-glm-5.3]
-    muse-glimmer: [qwen4-35b, cloud-glm-5.3]
-    glm-5.3-flash: [qwen4-35b, cloud-glm-5.3]
-    cloud-glm-5.3: [cloud-qwen4-max, qwen4-35b]
-    cloud-qwen4-max: [cloud-glm-5.3, qwen4-35b]
+    glm-4.7-flash: [qwen4-35b]
+    qwen4-35b: [glm-5.3-flash]
+    inkling-2-mini: [qwen4-35b]
+    muse-glimmer: [qwen4-35b]
+    glm-5.3-flash: [qwen4-35b]
   policy:
     idle_minutes: 15
     headroom_gb: 8
@@ -140,5 +125,3 @@ routing:
       trivial: 2000
       normal: 6000
       glm-5.3-flash: 60000
-      cloud-glm-5.3: 0
-      cloud-qwen4-max: 0

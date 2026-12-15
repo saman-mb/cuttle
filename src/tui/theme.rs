@@ -108,7 +108,7 @@ pub fn state_glyph(state_word: &str) -> &'static str {
     match state_word {
         "serving" | "loaded" | "healthy" => "●",
         "on demand" | "supervised" | "loading" => "◐",
-        "idle" | "available" | "cloud" | "sleeping" => "○",
+        "idle" | "available" | "sleeping" => "○",
         "disabled" => "⊘",
         "down" | "error" => "✕",
         _ => "·",

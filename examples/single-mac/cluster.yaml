@@ -41,21 +41,15 @@ models:
         backend: omlx
         model_id: Qwen4-35B-A3B-oQ4e-mtp
 
-  cloud-glm-5.3:
-    cloud: true
-    cloud_params:
-      model: glm-5.3
-      api_base: https://opencode.ai/inference/go/openai/v1
-      api_key_env: OPENCODE_GO_API_KEY
 
 routing:
   tiers:
     trivial: [glm-4.7-flash]
     normal: [qwen4-35b]
-    heavy: [cloud-glm-5.3]
+    heavy: [qwen4-35b]
   fallbacks:
-    glm-4.7-flash: [qwen4-35b, cloud-glm-5.3]
-    qwen4-35b: [cloud-glm-5.3]
+    glm-4.7-flash: [qwen4-35b]
+    qwen4-35b: [glm-4.7-flash]
   policy:
     idle_minutes: 15
     headroom_gb: 8

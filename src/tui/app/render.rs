@@ -149,16 +149,7 @@ impl CuttleApp {
         if matches!(self.active_mode.as_str(), "speed" | "intelligence") {
             left_spans.push(Span::raw(format!("[{}] ", self.active_mode)));
         }
-        if self.view.local_only {
-            left_spans.push(Span::styled(
-                "[local-only · cloud disabled]  ",
-                Style::default()
-                    .fg(color_or_reset(Token::Gold, d))
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
             left_spans.push(Span::raw("  "));
-        }
         left_spans.extend(self.ribbon.render_spans(d));
 
         let t = &self.view.telemetry;
@@ -1127,14 +1118,7 @@ impl CuttleApp {
                 (AppAction::Reload, "[r] Reload", Token::Muted),
             ]
         } else if let Some(m) = selected_model.as_ref() {
-            if m.backend == "cloud" {
-                vec![
-                    (AppAction::Bench(m.name.clone()), "[b] Bench", Token::Violet),
-                    (AppAction::Probe, "[p] Probe", Token::Biolume),
-                    (AppAction::Sweep, "[s] Sweep", Token::Biolume),
-                    (AppAction::Reload, "[r] Reload", Token::Muted),
-                ]
-            } else {
+            {
                 vec![
                     (AppAction::Load(m.name.clone()), "[l] Load", Token::Chroma),
                     (AppAction::Unload(m.name.clone()), "[u] Unload", Token::Gold),
@@ -1929,7 +1913,6 @@ impl CuttleApp {
                     Line::from("  u / U / z     Unload / Force unload / Undo within 5s"),
                     Line::from("  b / t         Bench selected model tok/s / Route test"),
                     Line::from("  s / p / r     Sweep idle / Probe backends / Reload config"),
-                    Line::from("  O             Toggle local-only mode (disable/enable cloud)"),
                     Line::from("  D / a         Discover untracked models / Author cluster.yaml"),
                     Line::from("  f / H         Hugging Face model browser + llmfit auto-pick"),
                     Line::from("  d             Toggle Routing Decisions tab"),

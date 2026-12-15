@@ -87,7 +87,7 @@
     <text x="795" y="306" text-anchor="middle" fill="#D9A441" font-size="10.5">supervised — cuttle owns the process</text>
 
     <rect x="680" y="334" width="230" height="52" rx="10" fill="#131A2E" stroke="#8FA3B8" stroke-width="1.2" stroke-dasharray="5 3"/>
-    <text x="795" y="356" text-anchor="middle" fill="#E8EEF6">cloud (OpenAI-compatible)</text>
+    <text x="795" y="356" text-anchor="middle" fill="#E8EEF6">local engine</text>
     <text x="795" y="374" text-anchor="middle" fill="#8FA3B8" font-size="10.5">routing only — the fallback tiers</text>
   </g>
 

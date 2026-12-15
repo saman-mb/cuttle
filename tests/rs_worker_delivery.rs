@@ -67,7 +67,7 @@ async fn enrolled_worker_verifies_before_coordinator_places_model() {
             ),
     )
     .await;
-    let advertised = engine.replace("127.0.0.1", "worker.invalid");
+    let advertised = engine.replace("127.0.0.1", "10.0.0.15");
     save_slice(&json!({"node":"worker","backends":{"ollama":{"control_url":advertised}}})).unwrap();
     let agent = serve(make_agent_app_with_port("worker-token", None, None)).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -99,7 +99,7 @@ async fn enrolled_worker_verifies_before_coordinator_places_model() {
         "version":2, "name":"worker-delivery",
         "gateway":{"port":0,"controller_port":0,"litellm_port":0},
         "hosts":{"worker":{"os":"linux","memory_gb":32,"agent_url":agent,"backend":{
-            "ollama":{"control_url":"http://worker.invalid:11434","gateway_url":"http://worker.invalid:11434/v1"}
+            "ollama":{"control_url":"http://10.0.0.15:11434","gateway_url":"http://10.0.0.15:11434/v1"}
         }}},
         "models":{"replace-me":{"memory_gb":1,"placements":[
             {"host":"worker","backend":"ollama","model_id":"replace-me"}
@@ -263,7 +263,7 @@ async fn enrolled_worker_verifies_before_coordinator_places_model() {
     .await;
     let mut mixed = config;
     mixed["hosts"]["worker"]["backend"]["llama_cpp"] =
-        json!({"gateway_url":"http://worker.invalid:8080/v1"});
+        json!({"gateway_url":"http://10.0.0.15:8080/v1"});
     mixed["hosts"]["primary"] = json!({"os":"linux","memory_gb":32,"backend":{
         "ollama":{"gateway_url":"http://127.0.0.1:11434/v1"}
     }});
@@ -347,7 +347,7 @@ async fn remote_model_add_keeps_worker_path_without_opening_it_locally() {
     std::fs::write(&path, json!({
         "version":2,"name":"worker-path",
         "hosts":{"worker":{"os":"linux","memory_gb":32,"backend":{
-            "llama_swap":{"gateway_url":"http://worker.invalid:8080/v1","control_url":"http://worker.invalid:8080"}
+            "llama_swap":{"gateway_url":"http://10.0.0.15:8080/v1","control_url":"http://10.0.0.15:8080"}
         }}},
         "models":{"base":{"memory_gb":2,"placements":[
             {"host":"worker","backend":"llama_swap","model_id":"base","model_file":"/worker/base.gguf"}
@@ -405,7 +405,7 @@ async fn ssh_only_install_forwards_approval_and_reports_incomplete_placement() {
     let cluster = json!({
         "version":2,"name":"legacy",
         "hosts":{"worker":{"os":"linux","memory_gb":32,"backend":{
-            "ollama":{"gateway_url":"http://worker.invalid:11434/v1"}
+            "ollama":{"gateway_url":"http://10.0.0.15:11434/v1"}
         }}},
         "models":{"base":{"memory_gb":2,"placements":[
             {"host":"worker","backend":"ollama","model_id":"base:latest"}

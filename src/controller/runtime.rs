@@ -564,7 +564,7 @@ fn litellm_restart_env(cluster: Option<&Path>) -> HashMap<String, String> {
 }
 
 /// Issue #89: one decision-log line per recovery attempt — the same
-/// append + rotation pattern as `cloud_budget::append_flip_decision`.
+/// append + rotation pattern as `decision log`.
 fn append_wedged_recovery_decision(path: &Path, ts: f64, deployment: &str, outcome: &str) {
     use std::io::Write;
     let entry = json!({
@@ -992,7 +992,6 @@ impl Controller {
         let mut models_out = Map::new();
         for (name, m) in &cfg.models {
             let mem = m.get("memory_gb").cloned().unwrap_or(Value::Null);
-            let cloud = m.get("cloud").and_then(|v| v.as_bool()).unwrap_or(false);
             let placements_out: Vec<Value> = m
                 .get("placements")
                 .and_then(|v| v.as_array())
@@ -1023,9 +1022,6 @@ impl Controller {
                 .unwrap_or_default();
             let mut m_entry = Map::new();
             m_entry.insert("memory_gb".into(), mem);
-            if cloud {
-                m_entry.insert("cloud".into(), json!(true));
-            }
             m_entry.insert("placements".into(), Value::Array(placements_out));
             models_out.insert(name.clone(), Value::Object(m_entry));
         }
@@ -1056,12 +1052,6 @@ impl Controller {
             }
         }
 
-        let local_only = cfg
-            .raw
-            .get("gateway")
-            .and_then(|g| g.get("local_only"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         let decisioning = {
             let dec = cfg.raw.get("decisioning");
             let model = dec
@@ -1086,7 +1076,6 @@ impl Controller {
             "idle_minutes": cfg.idle_minutes,
             "headroom_gb": cfg.headroom_gb,
             "max_host_memory_pct": cfg.max_host_memory_pct,
-            "local_only": local_only,
             "decisioning": decisioning,
             "backends": Value::Object(backends_map),
             "models": Value::Object(models_out),
@@ -1094,19 +1083,6 @@ impl Controller {
             "cluster_vitals": serde_json::to_value(cluster_vitals).unwrap_or(Value::Null),
         });
         // Issue #26: the sticky auto-flip marker (written by the sweep when
-        // cloud quota died) so status/TUI can show why local-only is on.
-        match crate::cloud_budget::read_flip_marker(
-            &crate::cloud_budget::default_flip_marker_path(),
-        ) {
-            Some((ts, models)) => {
-                out["local_only_auto"] = json!(true);
-                out["local_only_auto_models"] = json!(models);
-                out["local_only_auto_ts"] = json!(ts);
-            }
-            None => {
-                out["local_only_auto"] = json!(false);
-            }
-        }
         // Issue #89: deployments the controller could not auto-recover must
         // surface instead of reporting green.
         let wedged_manual = self.wedged_recovery_state.lock().await.manual.clone();
@@ -1263,7 +1239,7 @@ impl Controller {
         if placements.is_empty() {
             return (
                 200,
-                json!({ "model": model, "status": "cloud_or_unmanaged" }),
+                json!({ "model": model, "status": "unmanaged" }),
             );
         }
 

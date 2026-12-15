@@ -609,15 +609,6 @@ pub fn ghost_model_names(raw: &Value, discovered_model_ids: &HashSet<String>) ->
     let mut ghosts = Vec::new();
     for (key, value) in models {
         let Some(name) = key.as_str() else { continue };
-        // Cloud models have no placements to cross-reference.
-        if value
-            .as_mapping()
-            .and_then(|m| m.get(Value::from("cloud")))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            continue;
-        }
         let Some(placements) = value
             .as_mapping()
             .and_then(|m| m.get(Value::from("placements")))
@@ -661,39 +652,6 @@ pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
     commit_with_preflight(path, raw, format!("removed model {name}"), false)
 }
 
-pub fn set_local_only(path: &Path, enabled: bool) -> Result<Change> {
-    let _lock = EditLock::acquire(path)?;
-    let mut raw = read_raw(path)?;
-    let has_local_model = raw
-        .get("models")
-        .and_then(|m| m.as_mapping())
-        .map(|models| {
-            models.values().any(|v| {
-                !v.as_mapping()
-                    .and_then(|m| m.get("cloud"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
-    if enabled && !has_local_model {
-        return Err(anyhow!(
-            "no local models are configured — local-only would leave this cluster \
-             unable to serve anything"
-        ));
-    }
-    let root = raw
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?;
-    let gateway = map_entry(root, "gateway")?;
-    gateway.insert(Value::from("local_only"), Value::Bool(enabled));
-    commit_with_preflight(
-        path,
-        raw,
-        format!("local-only {}", if enabled { "on" } else { "off" }),
-        false,
-    )
-}
 
 pub fn set_tier(path: &Path, tier: &str, model: &str, present: bool) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;

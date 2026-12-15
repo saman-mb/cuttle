@@ -45,12 +45,12 @@ mod up;
 
 use harness::harness_sync;
 use misc::{
-    cmd_dashboard, cmd_gateway, cmd_key_rotate, cmd_local, cmd_local_status, cmd_netcheck,
+    cmd_dashboard, cmd_gateway, cmd_key_rotate, cmd_netcheck,
     cmd_status, eval_check, eval_exit_code, eval_render_json, eval_render_table,
     parse_eval_file,
 };
 use model::{
-    cmd_model_add, cmd_model_add_cloud, cmd_model_get, cmd_model_list, cmd_model_op,
+    cmd_model_add, cmd_model_get, cmd_model_list, cmd_model_op,
     cmd_model_remove, cmd_model_search, cmd_tier, Op,
 };
 use node::{announce_join_handshake, cmd_host_add, cmd_join, cmd_node};
@@ -120,9 +120,6 @@ pub enum Commands {
     Up {
         #[arg(long)]
         init: bool,
-        /// Write a cloud-only starter cluster (no local engines)
-        #[arg(long)]
-        cloud: bool,
         /// Do not install the cuttled user service
         #[arg(long)]
         no_daemon: bool,
@@ -224,11 +221,6 @@ pub enum Commands {
     Tier {
         #[command(subcommand)]
         cmd: TierCmd,
-    },
-    /// Show or change local-only mode (no cloud endpoints at all)
-    Local {
-        #[command(subcommand)]
-        cmd: Option<LocalCmd>,
     },
     /// Re-render and restart the stack so cluster.yaml changes take effect
     Apply {
@@ -494,28 +486,6 @@ pub enum ModelCmd {
         tier: Option<String>,
         #[arg(long)]
         embedding: bool,
-        /// Cloud model (no placements): writes cloud: true + cloud_params
-        #[arg(
-            long,
-            requires = "api_base",
-            conflicts_with_all = [
-                "host",
-                "backend",
-                "engine",
-                "model_file",
-                "memory_gb",
-                "context",
-                "quant",
-                "embedding",
-            ]
-        )]
-        cloud: bool,
-        /// Cloud API base URL (required with --cloud)
-        #[arg(long, requires = "cloud")]
-        api_base: Option<String>,
-        /// Env var name holding the cloud API key (the name is stored, never the key)
-        #[arg(long, requires = "cloud")]
-        api_key_env: Option<String>,
         #[arg(long)]
         cluster: Option<PathBuf>,
     },
@@ -626,24 +596,6 @@ pub enum HostCmd {
     },
 }
 
-#[derive(Subcommand)]
-pub enum LocalCmd {
-    /// Exclude every cloud model, fallback, and endpoint (applies immediately)
-    On {
-        #[arg(long)]
-        cluster: Option<PathBuf>,
-        /// Write the change but do not restart the stack
-        #[arg(long)]
-        no_apply: bool,
-    },
-    /// Restore cloud models and fallbacks (applies immediately)
-    Off {
-        #[arg(long)]
-        cluster: Option<PathBuf>,
-        #[arg(long)]
-        no_apply: bool,
-    },
-}
 
 #[derive(Subcommand)]
 pub enum TierCmd {
@@ -955,13 +907,12 @@ async fn dispatch(cmd: Commands) -> i32 {
         }
         Commands::Up {
             init,
-            cloud,
             no_daemon,
             doctor,
             dry_run,
             no_engines,
             cluster,
-        } => cmd_up(init, cloud, no_daemon, doctor, dry_run, no_engines, cluster).await,
+        } => cmd_up(init, no_daemon, doctor, dry_run, no_engines, cluster).await,
         Commands::Down { cluster } => {
             let Some(cpath) = cluster.or_else(resolve_cluster_path) else {
                 eprintln!(
@@ -1034,27 +985,9 @@ async fn dispatch(cmd: Commands) -> i32 {
                 quant,
                 tier,
                 embedding,
-                cloud,
-                api_base,
-                api_key_env,
                 cluster,
             } => {
                 let resolved_model_id = model_id.clone().unwrap_or_else(|| name.clone());
-                if cloud {
-                    // clap guarantees --api-base is present with --cloud.
-                    let Some(api_base) = api_base else {
-                        eprintln!("error: --cloud requires --api-base <url>");
-                        return 1;
-                    };
-                    cmd_model_add_cloud(
-                        &name,
-                        &resolved_model_id,
-                        &api_base,
-                        api_key_env.as_deref(),
-                        tier.as_deref(),
-                        cluster,
-                    )
-                } else {
                     cmd_model_add(
                         &name,
                         host.as_deref(),
@@ -1069,7 +1002,6 @@ async fn dispatch(cmd: Commands) -> i32 {
                         embedding,
                         cluster,
                     )
-                }
             }
             ModelCmd::Remove { name, cluster } => cmd_model_remove(&name, cluster),
             ModelCmd::Get {
@@ -1151,15 +1083,6 @@ async fn dispatch(cmd: Commands) -> i32 {
         Commands::Tier { cmd } => match cmd {
             TierCmd::Add { tier, model, cluster } => cmd_tier(&tier, &model, true, cluster),
             TierCmd::Remove { tier, model, cluster } => cmd_tier(&tier, &model, false, cluster),
-        },
-        Commands::Local { cmd } => match cmd {
-            Some(LocalCmd::On { cluster, no_apply }) => {
-                cmd_local(cluster, true, no_apply).await
-            }
-            Some(LocalCmd::Off { cluster, no_apply }) => {
-                cmd_local(cluster, false, no_apply).await
-            }
-            None => cmd_local_status(None),
         },
         Commands::Apply { cluster, no_daemon } => cmd_apply(cluster, no_daemon).await,
         Commands::Sweep {
@@ -2231,68 +2154,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn model_add_cloud_flags_and_clap_conflict_rules() {
-        // --cloud with a local placement flag is one clear clap error.
-        assert!(Cli::try_parse_from([
-            "cuttle",
-            "model",
-            "add",
-            "x",
-            "--cloud",
-            "--api-base",
-            "http://a/v1",
-            "--host",
-            "studio"
-        ])
-        .is_err());
-        // --api-base requires --cloud; --cloud requires --api-base.
-        assert!(Cli::try_parse_from([
-            "cuttle",
-            "model",
-            "add",
-            "x",
-            "--api-base",
-            "http://a/v1"
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from([
-            "cuttle",
-            "model",
-            "add",
-            "x",
-            "--cloud"
-        ])
-        .is_err());
-        // A valid cloud add parses with all three fields.
-        match Cli::try_parse_from([
-            "cuttle",
-            "model",
-            "add",
-            "x",
-            "--cloud",
-            "--api-base",
-            "http://a/v1",
-            "--api-key-env",
-            "K",
-        ])
-        .unwrap()
-        .command
-        {
-            Some(Commands::Model {
-                cmd:
-                    ModelCmd::Add {
-                        cloud,
-                        api_base,
-                        api_key_env,
-                        ..
-                    },
-            }) => {
-                assert!(cloud);
-                assert_eq!(api_base.as_deref(), Some("http://a/v1"));
-                assert_eq!(api_key_env.as_deref(), Some("K"));
-            }
-            _ => panic!("expected Commands::Model::Add with cloud fields"),
-        }
-    }
 }

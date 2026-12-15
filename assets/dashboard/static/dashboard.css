@@ -351,7 +351,6 @@ main { padding: 22px 24px 40px; display: flex; flex-direction: column; gap: 20px
 .state.loaded { color: var(--green); background: color-mix(in srgb, var(--green) 13%, transparent); }
 .state.unloaded, .state.manual { color: var(--dim); border-color: var(--line); }
 .state.auto { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
-.state.cloud { color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
 .state.unknown { color: var(--dim); border-style: dashed; border-color: var(--dim); }
 
 .tier-pill {

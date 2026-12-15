@@ -191,3 +191,10 @@ async fn mode_pool_excludes_unselected_hosts() {
     assert_eq!(placements.len(),1);
     assert_eq!(placements[0]["host"],"b");
 }
+
+#[tokio::test]
+async fn unregistered_model_is_refused_before_forwarding() {
+    let router = Arc::new(RouterService::new(config("http://127.0.0.1:1","http://127.0.0.1:1"),"http://127.0.0.1:1",0));
+    assert_eq!(chat(&router, "unregistered").await.status(),StatusCode::NOT_FOUND);
+    assert!(super::handlers::provider_override(&json!({"api_base":"https://provider.example"})));
+}

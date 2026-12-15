@@ -56,11 +56,6 @@ fn f64_field(map: &serde_yaml_ng::Mapping, key: &str) -> Option<f64> {
     map.get(YamlValue::from(key)).and_then(|v| v.as_f64())
 }
 
-fn is_cloud_model(site: &Site, name: &str) -> bool {
-    model_mapping(site, name)
-        .map(|m| opt_yaml_bool(m, "cloud"))
-        .unwrap_or(false)
-}
 
 /// The effective context window a model was declared with, if any.
 fn model_context(site: &Site, name: &str) -> Option<u64> {
@@ -104,10 +99,7 @@ fn solo_hosts(site: &Site, name: &str) -> Vec<String> {
 
 /// A local fallback may share a host with the primary only when the primary is
 /// not solo there; otherwise the fallback load would evict the model being served.
-fn local_fallback_allowed(site: &Site, local_only: bool, source: &str, target: &str) -> bool {
-    if is_cloud_model(site, target) {
-        return !local_only;
-    }
+fn local_fallback_allowed(site: &Site, source: &str, target: &str) -> bool {
     let solo = solo_hosts(site, source);
     if solo.is_empty() {
         return true;
@@ -119,10 +111,7 @@ fn local_fallback_allowed(site: &Site, local_only: bool, source: &str, target: &
 
 /// A context overflow must never be answered by a model with a smaller window:
 /// that is a silent substitution, not a fallback.
-fn context_fallback_allowed(site: &Site, local_only: bool, source: &str, target: &str) -> bool {
-    if is_cloud_model(site, target) {
-        return !local_only;
-    }
+fn context_fallback_allowed(site: &Site, source: &str, target: &str) -> bool {
     match (model_context(site, source), model_context(site, target)) {
         (Some(source_ctx), Some(target_ctx)) => target_ctx >= source_ctx,
         _ => false,
@@ -190,7 +179,6 @@ fn litellm_fallback_plan(site: &Site) -> LitellmFallbackPlan {
     else {
         return plan;
     };
-    let local_only = gateway_local_only(site);
 
     // A model in several tiers keeps its primary tier: smallest position index
     // (e.g. first in `normal` beats overflow in `trivial`), breaking ties in
@@ -234,21 +222,13 @@ fn litellm_fallback_plan(site: &Site) -> LitellmFallbackPlan {
                 if !seen.insert(source.to_string()) {
                     continue;
                 }
-                // The router never picks a cloud member under local_only
-                // (finish_route filters it), so litellm never serves it and a
-                // chain from it would be dead config.
-                if local_only && is_cloud_model(site, source) {
-                    continue;
-                }
-                let source_is_cloud = is_cloud_model(site, source);
                 let targets: Vec<String> = names
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != index)
                     .map(|(_, t)| (*t).to_string())
                     .filter(|t| {
-                        local_fallback_allowed(site, local_only, source, t)
-                            && (source_is_cloud || !is_cloud_model(site, t))
+                        local_fallback_allowed(site, source, t)
                     })
                     .collect();
                 if !targets.is_empty() {
@@ -272,7 +252,7 @@ fn litellm_fallback_plan(site: &Site) -> LitellmFallbackPlan {
             .map(|s| {
                 s.iter()
                     .filter_map(|v| v.as_str())
-                    .filter(|t| local_fallback_allowed(site, local_only, source, t))
+                    .filter(|t| local_fallback_allowed(site, source, t))
                     .map(ToString::to_string)
                     .collect()
             })
@@ -346,6 +326,7 @@ fn placement_deployment(
     let model_id = opt_yaml_str(placement, "model_id").unwrap_or_else(|| name.to_string());
     let gateway_url = opt_yaml_str(backend, "gateway_url")
         .ok_or_else(|| anyhow!("backend {host}/{backend_name} missing gateway_url"))?;
+    anyhow::ensure!(host_is_local(&gateway_url),"local gateway required");
     let api_key = opt_yaml_str(backend, "api_key").unwrap_or_else(|| "local".to_string());
     let max_parallel = backend
         .get(YamlValue::from("max_parallel"))
@@ -365,48 +346,21 @@ fn placement_deployment(
 }
 
 
-/// True when a host is on this machine or the tailnet — the only places
-/// local-only mode allows traffic to reach.
+/// Local inference endpoints use loopback, private LANs or the tailnet.
 pub fn host_is_local(url: &str) -> bool {
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if matches!(
-        host,
-        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "host.docker.internal"
-    ) {
-        return true;
+    use std::net::IpAddr;
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
     }
-    // Private address space is this cluster's own machines: RFC1918 LANs,
-    // the Tailscale CGNAT range 100.64.0.0/10, and docker's host alias.
-    let octets: Vec<u16> = host
-        .split('.')
-        .filter_map(|o| o.parse::<u16>().ok())
-        .collect();
-    if octets.len() == 4 {
-        let [a, b, _, _] = [octets[0], octets[1], octets[2], octets[3]];
-        if a == 10 {
-            return true;
-        }
-        if a == 172 && (16..=31).contains(&b) {
-            return true;
-        }
-        if a == 192 && b == 168 {
-            return true;
-        }
-        if a == 100 && (64..=127).contains(&b) {
-            return true;
-        }
+    let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    if matches!(host, "localhost" | "host.docker.internal") { return true; }
+    match host.parse::<IpAddr>().map(|ip|ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local()
+            || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => false,
     }
-    false
 }
 
 /// Are telemetry callbacks allowed under local-only mode? litellm's langfuse
@@ -419,12 +373,11 @@ pub fn callbacks_allowed_with_host(langfuse_host: Option<&str>) -> bool {
     }
 }
 
-pub fn gateway_local_only(site: &Site) -> bool {
-    site.gateway_map()
-        .and_then(|g| g.get(YamlValue::from("local_only")))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
+
+
+
+
+
 
 fn langfuse_host(site: &Site) -> Option<String> {
     if let Ok(host) = std::env::var("LANGFUSE_HOST") {
@@ -453,41 +406,6 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         for (k, v) in models {
             let Some(name) = k.as_str() else { continue };
             let Some(model) = v.as_mapping() else { continue };
-            if opt_yaml_bool(model, "cloud") {
-                if gateway_local_only(site) {
-                    // Local-only mode: the cloud deployment must not exist at
-                    // all, so no request path can reach it.
-                    continue;
-                }
-                let cp = model
-                    .get(YamlValue::from("cloud_params"))
-                    .and_then(|c| c.as_mapping())
-                    .ok_or_else(|| anyhow!("cloud model {name} missing cloud_params"))?;
-                let cp_model = opt_yaml_str(cp, "model").unwrap_or_default();
-                let api_base = opt_yaml_str(cp, "api_base").unwrap_or_default();
-                let api_key_env =
-                    opt_yaml_str(cp, "api_key_env").unwrap_or_else(|| "API_KEY".to_string());
-
-                let mut params = Map::new();
-                params.insert("model".into(), JsonValue::String(format!("openai/{cp_model}")));
-                params.insert("api_base".into(), JsonValue::String(api_base));
-                params.insert(
-                    "api_key".into(),
-                    JsonValue::String(format!("os.environ/{api_key_env}")),
-                );
-                if let Some(eh) = cp.get(YamlValue::from("extra_headers")) {
-                    let j = yaml_to_json(eh);
-                    if !j.is_null() {
-                        params.insert("extra_headers".into(), j);
-                    }
-                }
-                model_list.push(json!({
-                    "model_name": name,
-                    "litellm_params": JsonValue::Object(params),
-                    "model_info": {"id": format!("{name}-cloud")},
-                }));
-                continue;
-            }
             let mut deployments: Vec<(&serde_yaml_ng::Mapping, String)> = Vec::new();
             for placement in site.placements(name) {
                 let backend_name = opt_yaml_str(placement, "backend").unwrap_or_default();
@@ -526,7 +444,7 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         .filter(|v| !v.is_null())
         .unwrap_or_else(|| {
             // Observability blind spot (#39): a request that dies in the
-            // router before forwarding (guard refusal, cloud block, gateway
+            // router before forwarding (guard refusal, invalid endpoint, gateway
             // down) never reaches litellm, so no rendered config here can
             // make it appear in Langfuse. Making it visible requires a
             // pre-forward logging hook in the router itself
@@ -552,8 +470,7 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         .entry("drop_params")
         .or_insert(JsonValue::Bool(true));
 
-    if gateway_local_only(site)
-        && !callbacks_allowed_with_host(langfuse_host(site).as_deref())
+    if !callbacks_allowed_with_host(langfuse_host(site).as_deref())
     {
         // An unset LANGFUSE_HOST means litellm would default to the public
         // cloud — the opposite of what local-only promises.
@@ -563,7 +480,6 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
         ensure_langfuse_callbacks(&mut litellm_settings);
     }
 
-    let local_only = gateway_local_only(site);
     // #70: fallbacks come from the live tier chain, not from a possibly stale
     // hand-written routing.fallbacks map (sites without one render none).
     let plan = litellm_fallback_plan(site);
@@ -582,7 +498,7 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
             .and_then(|v| v.as_mapping())
         {
             let mut list = filter_fallbacks(site, ctx_fb, |s, src, tgt| {
-                context_fallback_allowed(s, local_only, src, tgt)
+                context_fallback_allowed(s, src, tgt)
             });
             for (base_model, alias) in &deployment_aliases {
                 let mut targets = vec![JsonValue::String(base_model.clone())];
@@ -591,7 +507,7 @@ pub fn render_litellm(site: &Site) -> Result<JsonValue> {
                     .and_then(|v| v.as_sequence())
                 {
                     for t in seq.iter().filter_map(|v| v.as_str()) {
-                        if context_fallback_allowed(site, local_only, base_model, t) {
+                        if context_fallback_allowed(site, base_model, t) {
                             targets.push(JsonValue::String(t.to_string()));
                         }
                     }
@@ -784,9 +700,6 @@ pub fn render_llama_swap(site: &Site, host: &str) -> Result<Option<JsonValue>> {
         for (k, v) in site_models {
             let Some(name) = k.as_str() else { continue };
             let Some(model) = v.as_mapping() else { continue };
-            if opt_yaml_bool(model, "cloud") {
-                continue;
-            }
             for placement in site.placements(name) {
                 if opt_yaml_str(placement, "backend").as_deref() != Some("llama_swap") {
                     continue;
@@ -866,17 +779,6 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                 .get(YamlValue::from("memory_gb"))
                 .map(yaml_to_json)
                 .unwrap_or(JsonValue::Null);
-            if opt_yaml_bool(model, "cloud") {
-                models.insert(
-                    name.to_string(),
-                    json!({
-                        "memory_gb": mem,
-                        "cloud": true,
-                        "placements": [],
-                    }),
-                );
-                continue;
-            }
             let mut placements = Vec::new();
             for p in site.placements(name) {
                 let backend_name = opt_yaml_str(p, "backend").unwrap_or_default();

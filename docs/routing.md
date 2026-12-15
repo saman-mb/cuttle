@@ -17,7 +17,7 @@ same for everyone; the **models each tier resolves to** are yours.
 | Level | You write | What happens |
 |---|---|---|
 | **0** | No `routing:` section | Auto-derive: sort by memory, bucket into tiers |
-| **1** | `tiers: {normal: [qwen4-35b], heavy: [cloud-glm-5.3]}` | Names fixed, membership yours |
+| **1** | `tiers: {normal: [qwen4-35b], heavy: [glm-5.3]}` | Names fixed, membership yours |
 | **2** | Add `criteria`, `wait_ms`, `overflow` | Only when `route` shows something you don't like |
 
 You never write what the system can derive from your models.
@@ -26,10 +26,10 @@ You never write what the system can derive from your models.
 
 | Thing | Derived from | You write only if |
 |---|---|---|
-| Tier membership | model `memory_gb` + cloud flag | you disagree with the bucketing |
+| Tier membership | model `memory_gb` | you disagree with the bucketing |
 | Criteria prose | model names/sizes in each tier | `route` misroutes |
 | Preflight | controller `/ensure`, bounded by the model's `wait_ms` budget (0 skips it) | `wait_ms`, below |
-| `wait_ms` | model memory (34 GB→6s, 181 GB→60s, cloud→0) | a model needs more |
+| `wait_ms` | model memory (34 GB→6s, 181 GB→60s) | a model needs more |
 | Overflow model | last tier's last model | never |
 | LiteLLM fallbacks | tier chain order | never |
 | Vision handling | `vision: true` on the model | never |

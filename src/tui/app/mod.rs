@@ -86,7 +86,6 @@ pub enum AppAction {
     RouteTest(String),
     OpenGateway,
     OpenDashboard,
-    ToggleLocalOnly(bool),
     DiscoverModels,
     AuthorSaveApply {
         cluster_path: PathBuf,
@@ -778,9 +777,6 @@ impl CuttleApp {
             "browse" | "get" => self.open_browser_modal(),
             "dashboard" => Some(AppAction::OpenDashboard),
             "gateway" => Some(AppAction::OpenGateway),
-            "local-toggle" => Some(AppAction::ToggleLocalOnly(!self.view.local_only)),
-            "local-on" => Some(AppAction::ToggleLocalOnly(true)),
-            "local-off" => Some(AppAction::ToggleLocalOnly(false)),
             "metrics" => {
                 self.toggle_metrics();
                 if self.metrics_mode {
@@ -819,10 +815,6 @@ impl CuttleApp {
             self.set_toast(ToastLevel::Warn, "no model selected");
             return None;
         };
-        if m.backend == "cloud" {
-            self.set_toast(ToastLevel::Ok, "cloud models are always available (b to bench)");
-            return None;
-        }
         Some(AppAction::Load(m.name))
     }
 
@@ -831,10 +823,6 @@ impl CuttleApp {
             self.set_toast(ToastLevel::Warn, "no model selected");
             return None;
         };
-        if m.backend == "cloud" {
-            self.set_toast(ToastLevel::Warn, "cloud models cannot be unloaded locally");
-            return None;
-        }
         if force {
             Some(AppAction::ForceUnload(m.name))
         } else {
@@ -1132,7 +1120,6 @@ impl CuttleApp {
                 KeyCode::Char('b') => Some("bench"),
                 KeyCode::Char('t') => Some("route test"),
                 KeyCode::Char('r') => Some("reload"),
-                KeyCode::Char('O') => Some("local-only mode"),
                 KeyCode::Char('D') => Some("discover"),
                 KeyCode::Char('a') => Some("authoring"),
                 KeyCode::Char('f') | KeyCode::Char('H') => Some("model downloads"),
@@ -1240,13 +1227,6 @@ impl CuttleApp {
             KeyCode::Enter => {
                 if self.focus == FocusPane::Models {
                     if let Some(m) = self.selected_model().cloned() {
-                        if m.backend == "cloud" {
-                            self.set_toast(
-                                ToastLevel::Ok,
-                                "cloud models are always available (b to bench)",
-                            );
-                            return None;
-                        }
                         if m.is_loaded {
                             self.set_toast(ToastLevel::Ok, format!("{} already loaded", m.name));
                             return None;
@@ -1275,7 +1255,6 @@ impl CuttleApp {
             KeyCode::Char('s') => Some(AppAction::Sweep),
             KeyCode::Char('p') => Some(AppAction::Probe),
             KeyCode::Char('r') => Some(AppAction::Reload),
-            KeyCode::Char('O') => Some(AppAction::ToggleLocalOnly(!self.view.local_only)),
             KeyCode::Char('D') => self.open_author_modal(AuthorFocus::Discovered),
             KeyCode::Char('a') => self.open_author_modal(AuthorFocus::Tiers),
             KeyCode::Char('f') | KeyCode::Char('H') => self.open_browser_modal(),
@@ -1368,13 +1347,6 @@ impl CuttleApp {
                                     <= Duration::from_millis(DOUBLE_CLICK_MS)
                             {
                                 self.last_click = None;
-                                if m.backend == "cloud" {
-                                    self.set_toast(
-                                        ToastLevel::Ok,
-                                        "cloud models are always available (b to bench)",
-                                    );
-                                    return None;
-                                }
                                 return if m.is_loaded {
                                     Some(AppAction::Unload(m.name))
                                 } else {
@@ -1993,7 +1965,6 @@ async fn run_action(
                 | AppAction::RouteTest(_)
                 | AppAction::OpenGateway
                 | AppAction::OpenDashboard
-                | AppAction::ToggleLocalOnly(_)
                 | AppAction::SetMode(_)
                 | AppAction::Reload
                 | AppAction::DiscoverModels
@@ -2271,79 +2242,6 @@ async fn run_action(
                 },
             }
         }
-        AppAction::ToggleLocalOnly(enabled) => {
-            let Some(cp) = cluster_path.map(Path::to_path_buf) else {
-                let _ = tx
-                    .send(AppEvent::ActionDone {
-                        work_id,
-                        level: ToastLevel::Err,
-                        log_msg: "local-only toggle failed: no cluster.yaml path".to_string(),
-                        toast_msg: "no cluster.yaml path".into(),
-                        unloaded_model: None,
-                        trigger_refresh: false,
-                    })
-                    .await;
-                return;
-            };
-            let exe = std::env::current_exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "cuttle".to_string());
-            let sub = if enabled { "on" } else { "off" };
-            let out = tokio::task::spawn_blocking(move || {
-                std::process::Command::new(exe)
-                    .args(["local", sub, "--cluster"])
-                    .arg(&cp)
-                    .stdin(std::process::Stdio::null())
-                    .output()
-            })
-            .await;
-            match out {
-                Ok(Ok(o)) if o.status.success() => AppEvent::ActionDone {
-                    work_id,
-                    level: ToastLevel::Ok,
-                    log_msg: format!("local-only {sub} applied"),
-                    toast_msg: if enabled {
-                        "local-only ON (cloud disabled)".into()
-                    } else {
-                        "local-only OFF (cloud enabled)".into()
-                    },
-                    unloaded_model: None,
-                    trigger_refresh: true,
-                },
-                Ok(Ok(o)) => {
-                    let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    let err_msg = if msg.is_empty() {
-                        format!("exit {}", o.status)
-                    } else {
-                        msg
-                    };
-                    AppEvent::ActionDone {
-                        work_id,
-                        level: ToastLevel::Err,
-                        log_msg: format!("local-only {sub} failed: {err_msg}"),
-                        toast_msg: format!("local-only {sub} failed"),
-                        unloaded_model: None,
-                        trigger_refresh: false,
-                    }
-                }
-                Ok(Err(e)) => AppEvent::ActionDone {
-                    work_id,
-                    level: ToastLevel::Err,
-                    log_msg: format!("local-only {sub} failed: {e}"),
-                    toast_msg: "local-only toggle failed".into(),
-                    unloaded_model: None,
-                    trigger_refresh: false,
-                },
-                Err(e) => AppEvent::ActionDone {
-                    work_id,
-                    level: ToastLevel::Err,
-                    log_msg: format!("local-only {sub} task error: {e}"),
-                    toast_msg: "local-only toggle failed".into(),
-                    unloaded_model: None,
-                    trigger_refresh: false,
-                },
-            }
-        }
         AppAction::DiscoverModels => {
             let items = discover_untracked_models(cluster_path, view, client).await;
             AppEvent::AuthorDiscovered { work_id, items }
@@ -2535,8 +2433,6 @@ fn action_label(action: &AppAction) -> String {
         AppAction::RouteTest(_) => "testing route".to_string(),
         AppAction::OpenGateway => "opening gateway docs".to_string(),
         AppAction::OpenDashboard => "opening dashboard".to_string(),
-        AppAction::ToggleLocalOnly(true) => "enabling local-only".to_string(),
-        AppAction::ToggleLocalOnly(false) => "disabling local-only".to_string(),
         AppAction::DiscoverModels => "discovering engine models".to_string(),
         AppAction::AuthorSaveApply { .. } => "saving & applying cluster.yaml".to_string(),
         AppAction::BrowserSearch(q) => {

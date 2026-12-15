@@ -34,7 +34,7 @@ to identify who actually served the request.
 
 - **`cuttle up` says no inference engine detected.** Install one
   (`cuttle engine install` for llama.cpp, the vendor installer for Ollama or
-  LM Studio), or use `cuttle up --init --cloud`.
+  LM Studio). Register an engine and model before starting.
 - **Port 4000 / 4001 / 8099 in use.** Another server owns it. Change
   `gateway.port`, `litellm_port` or `controller_port`, then `cuttle up`.
   Do not kill the other process.
@@ -50,10 +50,6 @@ to identify who actually served the request.
   reject real prompts. Unload it (`cuttle model unload <name>`), raise the
   engine's context to match the placement, then `cuttle model load <name>`.
   This is the cause of a model that "loads, then fails, then reloads".
-- **Requests fail with "local-only mode is on: ... is a cloud model".** The
-  cluster is in local-only mode. Check with `cuttle local`, turn it off with
-  `cuttle local off` (applies immediately), and audit the guarantee with
-  `cuttle doctor`. Never re-add cloud endpoints to the rendered config by hand.
 - **`409 busy`.** Live requests hold the model or the memory. Retry later, or
   route to another model. Report it — do not work around it.
 - **A model will not fit.** The placement's `memory_gb` exceeds the host's
@@ -65,7 +61,7 @@ to identify who actually served the request.
   if children reappear, check that no old `cuttle daemon run` is still alive.
   Never kill children by pid.
 - **Routing keeps switching models.** Check that a solo model's fallbacks are
-  cloud-only (rendered that way by `cuttle up`) and that `num_retries` is not
+  across available placements and check that `num_retries` is low enough
   raised. A cold load plus a retry is a swap storm.
 - **Enrollment fails (`cuttle join`).** First run `cuttle netcheck` (or
   `cuttle netcheck <coordinator-host>`) — it names the exact cause (no default

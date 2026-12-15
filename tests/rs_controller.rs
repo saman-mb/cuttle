@@ -110,9 +110,6 @@ async fn unknown_model_resilient_state_and_cloud_skip() {
     let st = ctl.state().await;
     assert!(st["backends"].is_object());
 
-    let (code2, body2) = ctl.ensure("cloud-glm-5.3", None, false).await;
-    assert_eq!(code2, 200);
-    assert_eq!(body2["status"], "cloud_or_unmanaged");
 }
 
 #[tokio::test]
@@ -2794,7 +2791,6 @@ fn status_render_passes_host_health_through() {
             },
         ],
         controller: None,
-        local_only: false,
         decisioning: DecisioningStatus::default(),
         source: None,
         wedged: Vec::new(),
@@ -2813,186 +2809,6 @@ fn status_render_passes_host_health_through() {
     assert!(js["hosts"][2].get("health").is_none());
 }
 
-// ---- Issue #26: quota-aware auto local-only flip ----
-
-fn single_mac_with_cloud_budget(dir: &std::path::Path, router: u16, controller: u16, litellm: u16) -> PathBuf {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/single-mac/cluster.yaml");
-    let text = std::fs::read_to_string(src).unwrap();
-    let text = text.replacen(
-        "gateway:\n  port: 4000\n",
-        &format!(
-            "gateway:\n  port: {router}\n  controller_port: {controller}\n  litellm_port: {litellm}\n  cloud_budget:\n    warn_at_pct: 20\n    flip_at_pct: 5\n"
-        ),
-        1,
-    );
-    let path = dir.join("cluster.yaml");
-    std::fs::write(&path, text).unwrap();
-    path
-}
-
-async fn reload_sink(label: &'static str, hits: Arc<Mutex<Vec<String>>>) -> u16 {
-    let app = Router::new().route(
-        "/reload",
-        axum::routing::post(move || {
-            let hits = hits.clone();
-            let label = label.to_string();
-            async move {
-                hits.lock().unwrap().push(label);
-                Json(json!({ "ok": true }))
-            }
-        }),
-    );
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let _ = axum::serve(l, app).await;
-    });
-    port
-}
-
-fn cloud_only_controller() -> Controller {
-    // No placements: the sweep's unload loop has nothing to probe, so the
-    // quota decision is the only thing this test exercises.
-    Controller::new(json!({
-        "models": {
-            "cloud-glm-5.3": { "memory_gb": 0, "cloud": true, "placements": [] },
-            "glm-4.7-flash": { "memory_gb": 16.5, "placements": [] },
-        },
-        "hosts": {},
-    }))
-}
-
-fn write_quota_events(path: &std::path::Path, lines: &[Value]) {
-    let text: String = lines
-        .iter()
-        .map(|l| format!("{l}\n"))
-        .collect();
-    std::fs::write(path, text).unwrap();
-}
-
-#[tokio::test]
-async fn quota_402_flips_local_only_through_the_sweep() {
-    let _g = ENV_LOCK.lock().await;
-    let dir = TempDir::new().unwrap();
-    let run = dir.path().join("run");
-    std::fs::create_dir_all(&run).unwrap();
-    let hits = Arc::new(Mutex::new(Vec::new()));
-    let router_port = reload_sink("router", hits.clone()).await;
-    let controller_port = reload_sink("controller", hits.clone()).await;
-    let cluster = single_mac_with_cloud_budget(dir.path(), router_port, controller_port, free_port());
-    let events = run.join("quota-events.jsonl");
-    let decisions = dir.path().join("decisions.jsonl");
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
-    write_quota_events(
-        &events,
-        &[json!({"ts": now - 1.0, "model": "cloud-glm-5.3", "provider": "litellm", "status": 402})],
-    );
-    std::env::set_var("CUTTLE_RUN_DIR", &run);
-    std::env::set_var("CUTTLE_CLUSTER", &cluster);
-    std::env::set_var("CUTTLE_DECISION_LOG", &decisions);
-
-    let ctl = cloud_only_controller();
-    let res = ctl.sweep(None).await;
-    let quota = res.get("quota").expect("sweep reports the quota decision");
-    assert_eq!(quota["local_only_auto_flipped"], json!(true));
-    assert_eq!(quota["models"], json!(["cloud-glm-5.3"]));
-    assert!(quota["apply_error"].is_null(), "apply failed: {quota}");
-
-    // The flip went through the `cuttle local on` edit path.
-    let written = std::fs::read_to_string(&cluster).unwrap();
-    assert!(written.contains("local_only: true"), "{written}");
-    // One decision-log line names the event and the model.
-    let log = std::fs::read_to_string(&decisions).unwrap();
-    let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
-    assert_eq!(line["event"], "local_only_flipped");
-    assert_eq!(line["reason"], "cloud quota exhausted");
-    assert_eq!(line["models"], json!(["cloud-glm-5.3"]));
-    // Router and controller were reloaded with the rendered cluster.
-    {
-        let mut h = hits.lock().unwrap();
-        h.sort();
-        assert_eq!(*h, vec!["controller".to_string(), "router".to_string()]);
-    }
-
-    // state() surfaces the sticky marker for status/TUI.
-    let st = ctl.state().await;
-    assert_eq!(st["local_only_auto"], json!(true));
-    assert_eq!(st["local_only_auto_models"], json!(["cloud-glm-5.3"]));
-
-    // Sticky: a second sweep with the same events never re-flips.
-    let res2 = ctl.sweep(None).await;
-    assert!(res2.get("quota").is_none(), "{res2}");
-
-    // `cuttle local off` is the only way back — the next sweep after it
-    // clears the marker instead of flipping again.
-    let text = written.replacen("local_only: true", "local_only: false", 1);
-    std::fs::write(&cluster, text).unwrap();
-    let res3 = ctl.sweep(None).await;
-    assert_eq!(res3["quota"]["local_only_auto_cleared"], json!(true));
-    assert!(!run.join("local_only_auto.json").exists());
-    let st2 = ctl.state().await;
-    assert_eq!(st2["local_only_auto"], json!(false));
-}
-
-#[tokio::test]
-async fn quota_watch_stays_inert_without_signal() {
-    let _g = ENV_LOCK.lock().await;
-    let dir = TempDir::new().unwrap();
-    let run = dir.path().join("run");
-    std::fs::create_dir_all(&run).unwrap();
-    let hits = Arc::new(Mutex::new(Vec::new()));
-    let router_port = reload_sink("router", hits.clone()).await;
-    let controller_port = reload_sink("controller", hits.clone()).await;
-    let cluster = single_mac_with_cloud_budget(dir.path(), router_port, controller_port, free_port());
-    let events = run.join("quota-events.jsonl");
-    let decisions = dir.path().join("decisions.jsonl");
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
-    std::env::set_var("CUTTLE_RUN_DIR", &run);
-    std::env::set_var("CUTTLE_CLUSTER", &cluster);
-    std::env::set_var("CUTTLE_DECISION_LOG", &decisions);
-
-    // No events file at all: inert, cluster untouched.
-    let ctl = cloud_only_controller();
-    assert!(ctl.quota_watch().await.is_none());
-    assert!(!std::fs::read_to_string(&cluster).unwrap().contains("local_only: true"));
-
-    // One 429 alone is rate limiting, not quota death.
-    write_quota_events(
-        &events,
-        &[json!({"ts": now - 1.0, "model": "cloud-glm-5.3", "provider": "litellm", "status": 429})],
-    );
-    assert!(ctl.quota_watch().await.is_none());
-
-    // No cloud models configured: a fresh 402 must not flip anything.
-    let local_only_ctl = Controller::new(json!({
-        "models": { "glm-4.7-flash": { "memory_gb": 16.5, "placements": [] } },
-        "hosts": {},
-    }));
-    write_quota_events(
-        &events,
-        &[json!({"ts": now - 1.0, "model": "cloud-glm-5.3", "provider": "litellm", "status": 402})],
-    );
-    assert!(local_only_ctl.quota_watch().await.is_none());
-    assert!(!std::fs::read_to_string(&cluster).unwrap().contains("local_only: true"));
-    assert!(!decisions.exists());
-
-    // A stale 402 outside the window does not flip either.
-    write_quota_events(
-        &events,
-        &[json!({"ts": now - 3600.0, "model": "cloud-glm-5.3", "provider": "litellm", "status": 402})],
-    );
-    assert!(ctl.quota_watch().await.is_none());
-    assert!(hits.lock().unwrap().is_empty());
-    // No flip, no marker, no decision line anywhere.
-    assert!(!run.join("local_only_auto.json").exists());
-}
 
 /// A backend that accepts TCP and never answers must not stall `/state`.
 /// The dashboard polls `/state` every 2s with an 8s budget: one unreachable

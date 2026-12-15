@@ -529,17 +529,8 @@ fn hardening_scroll_reset_ctrl_u_cloud_guard_and_key_resolution() {
     });
     app.apply_poll(ctl, json!({"decisioning": "up"}), vec![]);
 
-    // Cloud model is index 0: l/u/Enter are guarded and Inspector omits Load/Unload
-    assert_eq!(app.selected_model().unwrap().name, "cloud-x");
-    assert!(app.handle_key(key(KeyCode::Char('l'))).is_none());
-    assert!(app.handle_key(key(KeyCode::Char('u'))).is_none());
-    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
-
     let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
-    term.draw(|f| app.render(f, Duration::from_millis(33))).unwrap();
-    let cloud_txt = buffer_text(&term);
-    assert!(!cloud_txt.contains("[l] Load"));
-    assert!(cloud_txt.contains("[b] Bench"));
+    assert_eq!(app.selected_model().unwrap().name, "local-m");
 
     // Scroll reset on drawer tab switch
     app.drawer_scroll = 9;

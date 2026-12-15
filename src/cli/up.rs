@@ -64,7 +64,6 @@ pub(crate) async fn cmd_upgrade(version: Option<String>, check: bool, rollback: 
 }
 pub(crate) async fn cmd_up(
     init: bool,
-    cloud: bool,
     no_daemon: bool,
     doctor: bool,
     dry_run: bool,
@@ -84,9 +83,7 @@ pub(crate) async fn cmd_up(
             );
             return 1;
         }
-        let raw = if cloud {
-            serde_yaml_ng::from_str(CLOUD_ONLY)
-        } else {
+        let raw = {
             let info = probe().await;
             if info.backends.is_empty() {
                 print_no_engines();
@@ -110,9 +107,6 @@ pub(crate) async fn cmd_up(
                 }
                 crate::cluster_edit::apply_yaml_value(&cluster_path, raw, "Initialise cluster")?;
                 println!("wrote {}", cluster_path.display());
-                if cloud {
-                    println!("Cloud only. Set OPENAI_API_KEY to route.");
-                }
             }
             Ok(())
         })();
@@ -125,6 +119,12 @@ pub(crate) async fn cmd_up(
         }
     }
 
+    if !dry_run {
+        if let Err(e)=crate::migration::migrate_local(&cluster_path) {
+            eprintln!("migration: {e}");
+            return 1;
+        }
+    }
     let site = match load_and_validate(&cluster_path) {
         Ok(s) => s,
         Err(e) => {
@@ -349,10 +349,11 @@ pub(crate) async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
         return 1;
     };
+    if let Err(e)=crate::migration::migrate_local(&cluster) { eprintln!("migration: {e}"); return 1; }
     let daemon = Daemon::new(&cluster, None, "rendered");
     let _ = daemon.stop_children();
     println!("applying {}…", cluster.display());
-    let up_code = cmd_up(false, false, no_daemon, true, false, false, Some(cluster.clone())).await;
+    let up_code = cmd_up(false, no_daemon, true, false, false, Some(cluster.clone())).await;
     // Issue #69: after a stack restart, re-point detected harness configs
     // to the gateway the stack now serves (user model choices untouched).
     if up_code == 0 {
@@ -362,8 +363,6 @@ pub(crate) async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32
     }
     up_code
 }
-/// Cloud-only starter used by `cuttle up --init --cloud`.
-const CLOUD_ONLY: &str = include_str!("../../examples/cloud-only/cluster.yaml");
 fn print_no_engines() {
     eprintln!("Run `cuttle setup` to choose and install a model.");
     eprintln!("No inference engine detected on this machine.");
@@ -373,6 +372,4 @@ fn print_no_engines() {
     eprintln!("  llama.cpp   cuttle engine install");
     eprintln!("  LM Studio   https://lmstudio.ai   (start its local server)");
     eprintln!();
-    eprintln!("No local engines at all? Use a cloud-only cluster:");
-    eprintln!("  cuttle up --init --cloud          (needs OPENAI_API_KEY)");
 }

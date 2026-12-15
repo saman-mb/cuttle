@@ -45,7 +45,7 @@
   <!-- 3 serve -->
   <rect x="720" y="80" width="210" height="72" rx="10" fill="#131A2E" stroke="#10A26C" stroke-width="1.8"/>
   <text x="825" y="104" text-anchor="middle" fill="#E8EEF6" font-size="12.5" font-weight="600">3 · serve</text>
-  <text x="825" y="123" text-anchor="middle" fill="#8FA3B8" font-size="10.5">local engine, or cloud fallback</text>
+  <text x="825" y="123" text-anchor="middle" fill="#8FA3B8" font-size="10.5">local engine</text>
   <text x="825" y="143" text-anchor="middle" fill="#10A26C" font-size="11" font-family="Menlo, monospace">x-served-model: &lt;actual&gt;</text>
 
   <!-- arrows -->
@@ -56,7 +56,7 @@
   <path d="M 640 116 L 718 116" fill="none" stroke="#10A26C" stroke-width="1.8" marker-end="url(#a)"/>
   <!-- fallback loop: guard → pick again -->
   <path d="M 545 272 C 545 320, 545 320, 545 320 L 545 330 C 430 330, 430 200, 448 140" fill="none" stroke="#8FA3B8" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#a)"/>
-  <text x="480" y="348" text-anchor="middle" fill="#8FA3B8" font-size="10.5">refused → try the next candidate → up a tier → cloud if configured</text>
+  <text x="480" y="348" text-anchor="middle" fill="#8FA3B8" font-size="10.5">refused → try the next candidate → up a tier</text>
 
   <!-- bottom truths -->
   <g font-size="11.5">

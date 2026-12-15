@@ -1,4 +1,4 @@
-//! Misc command families: status, local-only mode, key/gateway/dashboard,
+//! Misc command families: status, key/gateway/dashboard,
 //! netcheck, and the `cuttle eval` replay types.
 
 use std::path::{Path, PathBuf};
@@ -8,16 +8,13 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::agent::load_enrollment_for_status;
-use crate::cluster_edit::set_local_only;
 use crate::daemon::{cluster_ports, resolve_cluster_path};
 use crate::dashboard::run_dashboard_with_hook;
 use crate::fit::{day1_tps_priors, DEFAULT_MIN_MEASURED_SAMPLES};
 use crate::netcheck;
 use crate::router::telemetry::load_persisted_stats;
-use crate::schema::{load_and_validate, load_site};
+use crate::schema::load_site;
 
-use super::up::cmd_apply;
-use super::{site_or_default, Apply, print_change};
 
 pub(crate) async fn cmd_status(
     explicit: Option<PathBuf>,
@@ -144,90 +141,6 @@ fn print_tps_priors(cluster: &Path, json_out: bool) {
     for p in &priors {
         println!("    {:<20} {}/{:<12} {}", p.model, p.host, p.backend, p.summary);
     }
-}
-pub(crate) async fn cmd_local(explicit: Option<PathBuf>, enabled: bool, no_apply: bool) -> i32 {
-    let path = match site_or_default(explicit) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    match set_local_only(&path, enabled) {
-        Ok(change) => {
-            print_change(change, Apply::Restart);
-            if no_apply {
-                return 0;
-            }
-            cmd_apply(Some(path), false).await
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
-    }
-}
-pub(crate) fn cmd_local_status(explicit: Option<PathBuf>) -> i32 {
-    let path = match site_or_default(explicit) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    let site = match load_and_validate(&path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    let enabled = site
-        .gateway_map()
-        .and_then(|g| g.get(serde_yaml_ng::Value::from("local_only")))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    println!("local-only: {}", if enabled { "on" } else { "off" });
-    if enabled {
-        let cloud: Vec<String> = site
-            .models_map()
-            .map(|models| {
-                models
-                    .iter()
-                    .filter(|(_, v)| {
-                        v.as_mapping()
-                            .and_then(|m| m.get(serde_yaml_ng::Value::from("cloud")))
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                    })
-                    .filter_map(|(k, _)| k.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        println!(
-            "cloud models excluded at render: {}",
-            if cloud.is_empty() {
-                "-".to_string()
-            } else {
-                cloud.join(", ")
-            }
-        );
-        let decisioning = site
-            .get("decisioning")
-            .and_then(|v| v.as_mapping())
-            .and_then(|d| d.get(serde_yaml_ng::Value::from("base_url")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if !decisioning.is_empty() && !crate::render::host_is_local(decisioning) {
-            println!("decisioning: off-box — the router falls back to the heuristic");
-        } else {
-            println!("decisioning: local");
-        }
-        println!("verify with: cuttle doctor");
-    } else {
-        println!("cloud models active: run `cuttle local on` to exclude them");
-    }
-    0
 }
 pub fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]

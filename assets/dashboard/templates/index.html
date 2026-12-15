@@ -199,12 +199,8 @@
       <h3 id="model-dialog-title">Add a model</h3>
       <button type="button" class="dialog-close" id="model-cancel-x" aria-label="Close">×</button>
     </div>
-    <p class="panel-hint">Models detected on a machine appear below. You can also enter one manually, including cloud models.</p>
+    <p class="panel-hint">Register a model on a cluster engine.</p>
 
-    <div class="seg" role="group" aria-label="Model type">
-      <label><input type="radio" name="model-type" value="local" checked> Local</label>
-      <label><input type="radio" name="model-type" value="cloud"> Cloud</label>
-    </div>
 
     <div id="local-fields">
       <label class="dialog-field full">Detected on
@@ -232,19 +228,6 @@
       </div>
     </div>
 
-    <div id="cloud-fields" class="hidden">
-      <div class="form-grid">
-        <label class="dialog-field full">Upstream model id
-          <input id="new-cloud-model" placeholder="gpt-4o" autocomplete="off">
-        </label>
-        <label class="dialog-field full">API base
-          <input id="new-api-base" placeholder="https://api.openai.com/v1" autocomplete="off">
-        </label>
-        <label class="dialog-field full">API key env var
-          <input id="new-api-key-env" placeholder="OPENAI_API_KEY" autocomplete="off">
-        </label>
-      </div>
-    </div>
 
     <div class="dialog-tiers">
       <span>Add to tiers</span>

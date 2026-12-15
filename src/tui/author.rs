@@ -702,7 +702,7 @@ impl AuthorState {
         let rows = self.placement_rows();
         let Some((host, backend, _)) = rows.get(self.placement_selected) else {
             self.status_msg = Some(format!(
-                "Model {active} has no placements to prune (or is a cloud model)"
+                "Model {active} has no selected placement"
             ));
             return;
         };
@@ -788,8 +788,8 @@ impl AuthorState {
             .unwrap_or_default()
     }
 
-    /// (name, model count, local_only) per declared routing pool, sorted (#112).
-    pub fn pool_rows(&self) -> Vec<(String, usize, bool)> {
+    /// (name, model count ) per declared routing pool, sorted (#112).
+    pub fn pool_rows(&self) -> Vec<(String, usize)> {
         let Some(pools) = self
             .draft_value
             .get("routing")
@@ -798,7 +798,7 @@ impl AuthorState {
         else {
             return Vec::new();
         };
-        let mut rows: Vec<(String, usize, bool)> = pools
+        let mut rows: Vec<(String, usize)> = pools
             .iter()
             .filter_map(|(k, v)| {
                 let name = k.as_str()?.to_string();
@@ -807,11 +807,7 @@ impl AuthorState {
                     .and_then(|m| m.as_sequence())
                     .map(|s| s.len())
                     .unwrap_or(0);
-                let local_only = v
-                    .get(YamlValue::from("local_only"))
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false);
-                Some((name, count, local_only))
+                Some((name,count))
             })
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -821,7 +817,7 @@ impl AuthorState {
     /// Model names in the pool selected in the pools pane, in list order (#112).
     pub fn pool_members(&self) -> Vec<String> {
         let rows = self.pool_rows();
-        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+        let Some((name, _)) = rows.get(self.pool_selected) else {
             return Vec::new();
         };
         self.draft_value
@@ -904,7 +900,7 @@ impl AuthorState {
     }
 
     /// Clear `decisioning` entirely — routing falls back to the heuristic
-    /// (local-only) classifier (#112).
+    ///  classifier (#112).
     pub fn clear_decisioning(&mut self) {
         match set_decisioning_from_value(&mut self.draft_value, None, None) {
             Ok(()) => {
@@ -1219,7 +1215,7 @@ impl AuthorState {
     /// Delete the pool selected in the pools pane (#112).
     pub fn delete_selected_pool(&mut self) {
         let rows = self.pool_rows();
-        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+        let Some((name, _)) = rows.get(self.pool_selected) else {
             self.status_msg = Some("No routing pool selected".into());
             return;
         };
@@ -1239,7 +1235,7 @@ impl AuthorState {
     /// Add or remove the active model in the selected pool (#112).
     pub fn toggle_pool_member(&mut self) {
         let rows = self.pool_rows();
-        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+        let Some((name, _)) = rows.get(self.pool_selected) else {
             self.status_msg = Some("No routing pool selected".into());
             return;
         };
@@ -1267,7 +1263,7 @@ impl AuthorState {
     /// Remove the selected member row from the selected pool (#112).
     pub fn remove_pool_member(&mut self) {
         let rows = self.pool_rows();
-        let Some((name, _, _)) = rows.get(self.pool_selected) else {
+        let Some((name, _)) = rows.get(self.pool_selected) else {
             self.status_msg = Some("No routing pool selected".into());
             return;
         };
@@ -3477,7 +3473,7 @@ fn render_pools_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, dept
             Style::default().fg(color_or_reset(Token::Muted, depth)),
         )));
     } else {
-        for (idx, (name, count, local_only)) in rows.iter().enumerate() {
+        for (idx, (name, count)) in rows.iter().enumerate() {
             let selected = idx == state.pool_selected;
             let style = if selected {
                 Style::default()
@@ -3488,9 +3484,8 @@ fn render_pools_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, dept
                 Style::default().fg(color_or_reset(Token::Text, depth))
             };
             let marker = if selected { "›" } else { " " };
-            let lo = if *local_only { " · local" } else { "" };
             left.push(Line::from(Span::styled(
-                format!("{marker} {name} ({count} models){lo}"),
+                format!("{marker} {name} ({count} models)"),
                 style,
             )));
         }

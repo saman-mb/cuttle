@@ -10,7 +10,7 @@ gateway:
 
 decisioning:
   # Any cheap OpenAI-compatible model can judge prompt tiers. Point this at
-  # your smallest local model, or a cheap cloud model.
+  # your smallest local model.
   model: llama3.2:latest
   base_url: http://127.0.0.1:11434/v1
 

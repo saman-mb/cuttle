@@ -1352,7 +1352,7 @@ routing:
             .replace("127.0.0.1:11434", "10.0.0.2:11434")
             .replace(
                 "gateway_url:",
-                "control_url: \"https://custom.example:1234\", gateway_url:",
+                "control_url: \"https://10.0.0.15:1234\", gateway_url:",
             );
         std::fs::write(&path, initial).unwrap();
         apply_node(&path, "seed", &json!({
@@ -1362,6 +1362,6 @@ routing:
         let data = super::read_cluster(&path).unwrap();
         let backend = &data["hosts"]["seed"]["backend"]["ollama"];
         assert_eq!(backend["gateway_url"], "http://10.0.0.3:11434/v1");
-        assert_eq!(backend["control_url"], "https://custom.example:1234");
+        assert_eq!(backend["control_url"], "https://10.0.0.15:1234");
     }
 }

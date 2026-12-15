@@ -25,7 +25,7 @@ happens only when it is explicitly enabled.
 ## Hard rules
 
 1. **The dreamer is a named local model.** Never `auto`, a tier name,
-   or a cloud model. Dreaming is local-only, whatever provider
+   or an external provider. Dreaming is local-only, whatever provider
    the coordinator session uses.
 2. **Never work around a guard.** A 409, a memory ceiling, or no eligible
    local model is a skip, not a retry. Never unload, kill, or restart
@@ -43,7 +43,7 @@ happens only when it is explicitly enabled.
 
 ## Who runs it
 
-This session may be a cloud coordinator. The dream still runs on the bound
+This session may be a coordinator. The dream still runs on the bound
 local model.
 
 - If this session is already that named local model, do the work here.
@@ -51,11 +51,11 @@ local model.
   child model is the bound local name, and the brief holds every input,
   because the child cannot see your history.
 - If the harness cannot pin that named local model, stop and say so. Do not
-  dream on `auto` or on a cloud model.
+  dream on `auto` or on a external provider.
 
 ## Bind the dreamer
 
-1. Run `cuttle local`, `cuttle status --json`, and `cuttle model list`.
+1. Run `cuttle status --json`, and `cuttle model list`.
 2. If `~/.cuttle/dream-roles.json` exists, read it. Every key is optional:
 
    ```json
@@ -69,7 +69,7 @@ local model.
    - `dreamer`: use it when `cuttle model list` shows it as a named local
      model, it is not solo, and it is not on a host that is serving a solo
      model. A solo model needs more than 60% of its host's memory. If the
-     value is `auto`, a tier, a cloud model, missing from the list, or
+     value is `auto`, a tier, a external provider, missing from the list, or
      ineligible, do not substitute a different model. Skip, and say why.
    - `lookback_hours`: default 48. Clamp a value outside 24–72 into that
      range and say so.
@@ -84,7 +84,7 @@ local model.
 4. Do not call `cuttle model load` to push another model out. If serving the
    chosen model returns a 409 or a memory ceiling, skip.
 
-## Busy cluster, and a cloud response
+## Busy cluster, and a unexpected response
 
 On a 409, a memory ceiling, or no eligible local model, append one line to
 `.agents/dream/skipped.log` and write no proposal file:
@@ -96,7 +96,7 @@ On a 409, a memory ceiling, or no eligible local model, append one line to
 `<timestamp>` is UTC, `YYYY-MM-DDTHH:MM:SSZ`. Stop. A headless run exits 0.
 The next night can try again. Do not unload, kill, restart, or poll.
 
-If a cloud model served the response, append one line and do not write a
+If an unexpected model served the response, append one line and do not write a
 proposal file:
 
 ```text

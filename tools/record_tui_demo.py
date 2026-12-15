@@ -32,7 +32,7 @@ TOTAL_S = 42.0
 # 7 scripted beats: (timestamp_secs, action_or_bytes)
 KEYS: list[tuple[float, str]] = [
     # Beat 1 (0.0-3.2s): Boot cleanly into Models-first view with header vitals & historic TOK/S
-    (2.0, "\x1b[B"),  # cloud-qwen4-max
+    (2.0, "\x1b[B"),  # local model
     (2.6, "\x1b[B"),  # glm-4.7-flash
     # Beat 2 (3.2-8.2s): Move to qwen4-35b -> load (Chromatophore rainbow ribbon) + non-blocking nav
     (3.3, "\x1b[B"),  # glm-5.3-flash

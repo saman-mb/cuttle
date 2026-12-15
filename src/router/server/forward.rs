@@ -206,6 +206,9 @@ pub(super) async fn forward_direct_local(
     slot_watch: Option<&SlotWatch>,
     lease: Option<LeaseGuard>,
 ) -> Response {
+    if !crate::render::host_is_local(gateway_url) {
+        return (StatusCode::BAD_REQUEST, "local engine required").into_response();
+    }
     let base = gateway_url.trim_end_matches('/');
     let suffix = upstream_path.strip_prefix("/v1").unwrap_or(upstream_path);
     let url = if base.ends_with("/v1") {
@@ -254,6 +257,9 @@ pub(crate) async fn forward_upstream(
     slot_watch: Option<&SlotWatch>,
     lease: Option<LeaseGuard>,
 ) -> Response {
+    if !crate::render::host_is_local(&router.litellm_url) {
+        return (StatusCode::BAD_REQUEST, "local gateway required").into_response();
+    }
     let url = format!("{}{}", router.litellm_url, upstream_path);
     let mut req = router
         .proxy_client
@@ -332,17 +338,6 @@ pub(crate) async fn stream_upstream_response(
         }
     };
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    // Issue #26: a cloud 402 is quota trouble on every response path; record
-    // it before any body handling. The 429 case is classified below, after
-    // the litellm slot-exhaustion check (a wedged gateway is not a quota
-    // death).
-    if status == StatusCode::PAYMENT_REQUIRED {
-        if let Some(fwd) = &fwd {
-            fwd.router
-                .note_upstream_quota(fwd.requested_model, status.as_u16())
-                .await;
-        }
-    }
     let is_sse = upstream
         .headers()
         .get("content-type")
@@ -376,12 +371,6 @@ pub(crate) async fn stream_upstream_response(
                     .telemetry
                     .record_slot_exhausted(&watch.model, &watch.node);
             }
-        } else if let Some(fwd) = &fwd {
-            // Issue #26: a 429 without the slot-exhaustion marker is a real
-            // upstream rate limit — a quota event for cloud models only.
-            fwd.router
-                .note_upstream_quota(fwd.requested_model, status.as_u16())
-                .await;
         }
         let mut resp = Response::new(Body::from(buf));
         *resp.status_mut() = status;

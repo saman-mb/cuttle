@@ -118,7 +118,6 @@ async fn dashboard_save_model_local_cloud_and_available_models() {
     let res = dash
         .save_model(&json!({
             "name": "new-local",
-            "cloud": false,
             "host": "studio",
             "backend": "omlx",
             "model_id": "New-4bit",
@@ -143,10 +142,8 @@ async fn dashboard_save_model_local_cloud_and_available_models() {
             "api_base": "https://example.invalid/v1",
             "api_key_env": "X_KEY",
             "tiers": ["heavy"],
-        }))
-        .await
-        .unwrap();
-    assert_eq!(res_cloud["ok"], true);
+        })).await;
+    assert!(res_cloud.is_err());
 
     assert!(dash
         .save_model(&json!({
@@ -165,7 +162,6 @@ async fn dashboard_save_model_local_cloud_and_available_models() {
     let err = fw_dash
         .save_model(&json!({
             "name": "muse",
-            "cloud": false,
             "host": "fw",
             "backend": "llama_swap",
             "model_id": "muse",
@@ -177,7 +173,6 @@ async fn dashboard_save_model_local_cloud_and_available_models() {
     assert!(fw_dash
         .save_model(&json!({
             "name": "muse",
-            "cloud": false,
             "host": "fw",
             "backend": "llama_swap",
             "model_id": "muse",
