@@ -698,7 +698,13 @@ impl TelemetryStore {
                     out_q.pop_front();
                 }
             }
-            if status < 400 {
+            if status < 400
+                && st
+                    .prompt_tokens
+                    .unwrap_or(0)
+                    .saturating_sub(st.cached_tokens.unwrap_or(0))
+                    >= 1500
+            {
                 if let Some(ptps) = prefill_tps(st.prompt_tokens, st.cached_tokens, ttft_ms) {
                     let avg_ptps = {
                         let pf_q = guard
@@ -1631,6 +1637,20 @@ mod tests {
         assert!(
             map.get(&("qwen4-35b".into(), "framework".into())).copied().unwrap_or(0.0) > 0.0,
             "expected avg_prefill_tps to persist and seed measured_prefill_tps: {map:?}"
+        );
+    }
+
+    #[test]
+    fn placement_prefill_ignores_tiny_prompts() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        let mut tracker = store.begin_stream("qwen4-35b", "framework", None);
+        tracker.set_sse(true);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        tracker.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n");
+        tracker.finish(200);
+        assert!(
+            !store.measured_prefill_tps().contains_key(&("qwen4-35b".into(), "framework".into())),
+            "tiny 500-token prompt should not seed placement prefill_tps"
         );
     }
 }

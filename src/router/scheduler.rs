@@ -610,21 +610,35 @@ impl ClusterScheduler {
                     (base / (1.0 + default_decay(&p.backend) * eff_k)).max(1.0)
                 });
 
-            let expected_out = snap
-                .avg_out_tokens
-                .get(&(p.model.clone(), p.host.clone()))
-                .copied()
-                .unwrap_or(DEFAULT_EXPECTED_OUT_TOKENS)
-                .clamp(512.0, 4096.0);
+            let eff_prefill_tps =
+                (prefill_tps / (1.0 + default_decay(&p.backend) * eff_k)).max(50.0);
+
+            let expected_out = {
+                let model_samples: Vec<f64> = snap
+                    .avg_out_tokens
+                    .iter()
+                    .filter(|((m, _), _)| m == &p.model)
+                    .map(|(_, v)| *v)
+                    .collect();
+                let raw = if !model_samples.is_empty() {
+                    model_samples.iter().sum::<f64>() / model_samples.len() as f64
+                } else if !snap.avg_out_tokens.is_empty() {
+                    snap.avg_out_tokens.values().sum::<f64>() / snap.avg_out_tokens.len() as f64
+                } else {
+                    DEFAULT_EXPECTED_OUT_TOKENS
+                };
+                raw.clamp(512.0, 4096.0)
+            };
 
             let etc_h = if kv_hit {
                 let delta_tokens = req.need_tokens.saturating_sub(prev_kv_tokens).max(512);
-                let t_turn = ((delta_tokens as f64 / prefill_tps) + (expected_out / eff_decode_tps))
+                let t_turn = ((delta_tokens as f64 / eff_prefill_tps)
+                    + (expected_out / eff_decode_tps))
                     * 1000.0;
                 t_load + t_queue + t_stress + h * t_turn
             } else {
-                let t_cold_first = (req.need_tokens.max(512) as f64 / prefill_tps) * 1000.0;
-                let t_inc_rest = (((h - 1.0) * 1024.0) / prefill_tps) * 1000.0;
+                let t_cold_first = (req.need_tokens.max(512) as f64 / eff_prefill_tps) * 1000.0;
+                let t_inc_rest = (((h - 1.0) * 1024.0) / eff_prefill_tps) * 1000.0;
                 let t_dec_all = ((h * expected_out) / eff_decode_tps) * 1000.0;
                 t_load + t_queue + t_stress + t_cold_first + t_inc_rest + t_dec_all
             };
@@ -1721,7 +1735,7 @@ mod tests {
             drop(guard);
         }
 
-        // 4th staggered session still stays fast on studio.
+        // 4th staggered session (3 parked on studio) spills to framework.
         let req3 = ScheduleRequest {
             pool: "local-coder".into(),
             session_key: Some("s-3".into()),
@@ -1729,25 +1743,47 @@ mod tests {
             has_tools: true,
             ..Default::default()
         };
-        let (dec3, guard3) = {
+        let (dec3, _guard3) = {
             let mut st = sched.inner.lock().unwrap();
             sched.try_acquire_locked(&mut st, &req3, &snap, true, 0).unwrap()
         };
-        assert_eq!(dec3.host, "studio", "4th staggered session should stay on studio");
-        drop(guard3);
+        assert_eq!(dec3.host, "framework", "4th staggered session should spill to framework");
+    }
 
-        // 5th staggered session (4 parked on studio) spills to framework.
-        let req4 = ScheduleRequest {
-            pool: "local-coder".into(),
-            session_key: Some("s-4".into()),
-            need_tokens: 8000,
-            has_tools: true,
+    #[test]
+    fn scheduler_scores_idle_host_with_same_expected_out_as_warm_host() {
+        let sched = heterogeneous_scheduler();
+        let snap = TelemetrySnapshot {
+            measured_tps: HashMap::from([
+                (("qwen4-35b".into(), "studio".into()), 75.8),
+                (("qwen4-35b".into(), "framework".into()), 44.1),
+            ]),
+            measured_prefill_tps: HashMap::from([(("qwen4-35b".into(), "studio".into()), 2157.0)]),
+            avg_out_tokens: HashMap::from([(("qwen4-35b".into(), "studio".into()), 512.0)]),
             ..Default::default()
         };
-        let (dec4, _guard4) = {
-            let mut st = sched.inner.lock().unwrap();
-            sched.try_acquire_locked(&mut st, &req4, &snap, true, 0).unwrap()
-        };
-        assert_eq!(dec4.host, "framework", "5th staggered session should spill to framework");
+
+        let mut guards = Vec::new();
+        let mut hosts = Vec::new();
+        for i in 0..6 {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some(format!("realistic-{i}")),
+                need_tokens: 10_000,
+                has_tools: true,
+                ..Default::default()
+            };
+            let (dec, guard) = {
+                let mut st = sched.inner.lock().unwrap();
+                sched.try_acquire_locked(&mut st, &req, &snap, true, 0).unwrap()
+            };
+            hosts.push(dec.host);
+            guards.push(guard);
+        }
+        let framework_count = hosts.iter().filter(|h| h.as_str() == "framework").count();
+        assert!(
+            framework_count >= 2,
+            "expected >=2 of 6 concurrent 10K tool-call leases on framework, got hosts={hosts:?}"
+        );
     }
 }
