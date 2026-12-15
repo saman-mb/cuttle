@@ -10,6 +10,7 @@ const COLD_LOAD_PENALTY_MS: f64 = 25_000.0;
 const QUEUE_SLOT_PENALTY_MS: f64 = 35_000.0;
 const STRESSED_PENALTY_MS: f64 = 60_000.0;
 const SESSION_KV_TTL: Duration = Duration::from_secs(30 * 60);
+const LIVE_SESSION_WINDOW: Duration = Duration::from_secs(90);
 const SESSION_KV_CAP: usize = 512;
 
 fn default_true() -> bool {
@@ -475,6 +476,15 @@ impl ClusterScheduler {
                 .filter(|kv| kv.last_seen.elapsed() < SESSION_KV_TTL)
         });
 
+        let mut live_sessions_by_key: HashMap<PlacementKey, u64> = HashMap::new();
+        for (sk, kv) in &st.session_kv {
+            if kv.last_seen.elapsed() < LIVE_SESSION_WINDOW
+                && req.session_key.as_deref() != Some(sk.as_str())
+            {
+                *live_sessions_by_key.entry(kv.key.clone()).or_insert(0) += 1;
+            }
+        }
+
         let h = if req.has_tools {
             st.migration_horizon_turns.max(1) as f64
         } else {
@@ -564,9 +574,30 @@ impl ClusterScheduler {
                 })
                 .unwrap_or_else(|| default_prefill_tps(&p.backend));
 
+            let duty = if snap.observed_duty_cycle > 0.0 {
+                snap.observed_duty_cycle.clamp(0.25, 0.90)
+            } else {
+                0.50
+            };
+            let parked = if kv_hit {
+                0
+            } else {
+                live_sessions_by_key
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(k)
+            };
+            let eff_k = (k as f64) + (parked as f64) * duty;
+            let eff_k_idx = if parked > 0 {
+                eff_k.round() as u64
+            } else {
+                k
+            };
+
             let eff_decode_tps = snap
                 .measured_tps_by_k
-                .get(&(p.model.clone(), p.host.clone(), k.min(16)))
+                .get(&(p.model.clone(), p.host.clone(), eff_k_idx.min(16)))
                 .copied()
                 .filter(|v| *v > 0.0)
                 .unwrap_or_else(|| {
@@ -576,7 +607,7 @@ impl ClusterScheduler {
                         .copied()
                         .filter(|v| *v > 0.0)
                         .unwrap_or_else(|| default_decode_tps(&p.backend));
-                    (base / (1.0 + default_decay(&p.backend) * (k as f64))).max(1.0)
+                    (base / (1.0 + default_decay(&p.backend) * eff_k)).max(1.0)
                 });
 
             let expected_out = snap
@@ -1658,5 +1689,65 @@ mod tests {
             hosts.iter().any(|h| h == "framework"),
             "expected idle framework node to receive traffic by 4th lease, got hosts={hosts:?}"
         );
+    }
+
+    #[test]
+    fn staggered_fresh_sessions_spill_to_secondary_node_without_hurting_small_runs() {
+        let sched = heterogeneous_scheduler();
+        let snap = TelemetrySnapshot {
+            measured_tps: HashMap::from([
+                (("qwen4-35b".into(), "studio".into()), 75.8),
+                (("qwen4-35b".into(), "framework".into()), 44.1),
+            ]),
+            measured_prefill_tps: HashMap::from([(("qwen4-35b".into(), "studio".into()), 1372.4)]),
+            observed_duty_cycle: 0.50,
+            ..Default::default()
+        };
+
+        // Acquire and drop 3 staggered sessions (active_leases == 0, 3 parked on studio).
+        for i in 0..3 {
+            let req = ScheduleRequest {
+                pool: "local-coder".into(),
+                session_key: Some(format!("s-{i}")),
+                need_tokens: 8000,
+                has_tools: true,
+                ..Default::default()
+            };
+            let (dec, guard) = {
+                let mut st = sched.inner.lock().unwrap();
+                sched.try_acquire_locked(&mut st, &req, &snap, true, 0).unwrap()
+            };
+            assert_eq!(dec.host, "studio", "small run s-{i} should stay on studio");
+            drop(guard);
+        }
+
+        // 4th staggered session still stays fast on studio.
+        let req3 = ScheduleRequest {
+            pool: "local-coder".into(),
+            session_key: Some("s-3".into()),
+            need_tokens: 8000,
+            has_tools: true,
+            ..Default::default()
+        };
+        let (dec3, guard3) = {
+            let mut st = sched.inner.lock().unwrap();
+            sched.try_acquire_locked(&mut st, &req3, &snap, true, 0).unwrap()
+        };
+        assert_eq!(dec3.host, "studio", "4th staggered session should stay on studio");
+        drop(guard3);
+
+        // 5th staggered session (4 parked on studio) spills to framework.
+        let req4 = ScheduleRequest {
+            pool: "local-coder".into(),
+            session_key: Some("s-4".into()),
+            need_tokens: 8000,
+            has_tools: true,
+            ..Default::default()
+        };
+        let (dec4, _guard4) = {
+            let mut st = sched.inner.lock().unwrap();
+            sched.try_acquire_locked(&mut st, &req4, &snap, true, 0).unwrap()
+        };
+        assert_eq!(dec4.host, "framework", "5th staggered session should spill to framework");
     }
 }
