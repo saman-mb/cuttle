@@ -794,7 +794,7 @@ async fn handle_coordinator_proxy(
     let not_found = || {
         (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "unknown host/backend — the proxy only resolves enrolled agents and the site's declared hosts" })),
+            Json(json!({ "error": "unknown host/backend — the proxy only resolves enrolled agents and the site's declared hosts on the coordinator's own machine or local network" })),
         )
             .into_response()
     };
@@ -816,7 +816,13 @@ async fn handle_coordinator_proxy(
         agent_token = Some(agent.agent_token.clone());
     } else if let Some(site_path) = &st.site_path {
         // (b) Site-declared host: resolve only that host's own backends entry,
-        // same closed-set rule the worker's resolve_proxy_target uses.
+        // same closed-set rule the worker's resolve_proxy_target uses, and
+        // only when the base URL is on the coordinator's own machine/local
+        // network (host_is_local) — a non-local site-declared host 404s so the
+        // route stays a local resolver, not an open relay (#118).
+        // Base selection stays gateway_url-first, control_url-fallback: no
+        // consumer needs control-plane paths distinctly from the gateway plane
+        // (decided in #118, closing the open question from #60/#105).
         if let Ok(site) = load_and_validate(site_path) {
             if let Some(entry) = site.host_backend(host, backend) {
                 let url = entry
@@ -825,7 +831,9 @@ async fn handle_coordinator_proxy(
                     .and_then(|v| v.as_str());
                 if let Some(url) = url {
                     let trimmed = url.trim_end_matches('/');
-                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                        && crate::render::host_is_local(url)
+                    {
                         target = format!("{trimmed}/{tail}");
                     }
                 }

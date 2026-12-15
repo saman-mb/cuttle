@@ -1682,3 +1682,33 @@ async fn coordinator_proxy_empty_tail_is_404() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+/// #118: a site-declared host whose gateway_url is NOT on the coordinator's
+/// machine/local network must 404 — the coordinator /proxy stays a local
+/// resolver, not an open relay to arbitrary declared hosts.
+#[tokio::test]
+async fn coordinator_proxy_non_local_site_declared_host_is_404() {
+    let _g = ENV_LOCK.lock().await;
+    let home = TempDir::new().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    spawn_mock_engine(hits.clone()).await;
+    let site_path = home.path().join("cluster.yaml");
+    std::fs::write(
+        &site_path,
+        proxy_site_yaml(1)
+            .replace(
+                r#"llama_swap: {gateway_url: "http://127.0.0.1:1/v1"}"#,
+                r#"llama_swap: {gateway_url: "http://203.0.113.10:4000/v1"}"#,
+            ),
+    )
+    .unwrap();
+    let port = spawn_coordinator_proxy_app(&home, Some(site_path)).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/proxy/studio/llama_swap/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "non-local site-declared host must 404");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
