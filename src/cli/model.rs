@@ -329,6 +329,9 @@ pub(crate) fn cmd_model_add(
         model_query: model_id.to_string(),
         explicit_model: None,
         gguf_path: match model_file {
+            Some(_) if host.is_some_and(|h| !crate::model_get::host_is_local_in_site(&site, h)) => {
+                None
+            }
             Some(raw) => {
                 let p = PathBuf::from(raw);
                 if !p.exists() {
@@ -1070,45 +1073,25 @@ pub(crate) async fn cmd_model_get(
         }
     };
 
-    let (cluster_path, site) = match explicit {
-        Some(path) => {
-            if !path.exists() {
-                eprintln!("error: site file not found: {}", path.display());
+    let cluster_path = explicit
+        .or_else(resolve_cluster_path)
+        .unwrap_or_else(default_cluster_path);
+    let mut site = if matches!(cluster_path.try_exists(), Ok(false)) {
+        None
+    } else {
+        match load_and_validate(&cluster_path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("error: {e}");
                 return 1;
             }
-            match load_and_validate(&path) {
-                Ok(s) => (path, Some(s)),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
-                }
-            }
         }
-        None => match resolve_cluster_path() {
-            Some(path) => match load_and_validate(&path) {
-                Ok(s) => (path, Some(s)),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
-                }
-            },
-            None => (default_cluster_path(), None),
-        },
     };
 
     let mut cfg = HubConfig {
         offline,
         ..Default::default()
     };
-    if let (Some(s), Some(h)) = (site.as_ref(), host) {
-        if let Some(ctrl) = s
-            .host_backend(h, "ollama")
-            .and_then(|b| b.get(serde_yaml_ng::Value::from("control_url")).and_then(|v| v.as_str()))
-        {
-            cfg.ollama_api_base = ctrl.to_string();
-        }
-    }
-
     let client = match hub_http_client(&cfg) {
         Ok(c) => c,
         Err(e) => {
@@ -1125,6 +1108,21 @@ pub(crate) async fn cmd_model_get(
         }
     };
 
+    // Exclude workers without a supported transfer path from automatic selection.
+    // Only the planner sees this view. Placement reopens the full cluster.
+    if host.is_none() && resolved.format != crate::model_get::ModelFormat::Ollama {
+        if let Some(hosts) = site
+            .as_mut()
+            .and_then(|s| s.raw.get_mut("hosts")?.as_mapping_mut())
+        {
+            hosts.retain(|_, h| h.get("agent_url").is_none());
+            if hosts.is_empty() {
+                eprintln!("error: enrolled workers can pull Ollama tags only. Choose an Ollama model or install the weights on a worker and use `cuttle model add`.");
+                return 1;
+            }
+        }
+    }
+
     let plan_opts = PlanOptions {
         target_host: host.map(ToString::to_string),
         engine: parsed_engine,
@@ -1132,7 +1130,13 @@ pub(crate) async fn cmd_model_get(
         context,
         tier: tier.map(ToString::to_string),
     };
-    let mut plan = match build_install_plan(&cfg, &resolved, site.as_ref(), &plan_opts) {
+    let inline_quant = id.rsplit('/').next().is_some_and(|tail| tail.contains(':'));
+    let planned = if quant.is_none() && !inline_quant {
+        crate::model_get::build_auto_install_plan(&cfg, &resolved, site.as_ref(), &plan_opts)
+    } else {
+        build_install_plan(&cfg, &resolved, site.as_ref(), &plan_opts)
+    };
+    let mut plan = match planned {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1140,37 +1144,65 @@ pub(crate) async fn cmd_model_get(
         }
     };
 
-    // #104: remote target host — deliver the weights over ssh instead of
-    // downloading locally. The remote cuttle (installed by `cuttle node
-    // install`) runs its own resolve/plan/download against its ~/.cuttle/models.
-    if !plan.target_host_is_local {
-        let host = plan.target_host.as_str();
-        let remote_argv = remote_model_get_argv(id, engine, quant, name, context, tier);
-        println!("delivering {id} to {host} over ssh");
-        if dry_run {
-            println!("ssh {host} {}", remote_argv.join(" "));
-            return 0;
-        }
-        if let Err(e) = run_remote_model_get(host, &remote_argv) {
-            eprintln!("error: {e}");
+    let host = plan.target_host.as_str();
+    let agent = if plan.target_host_is_local {
+        None
+    } else {
+        let enrolled = crate::nodes::load_enrolled_agents().remove(host);
+        let configured = site
+            .as_ref()
+            .and_then(|s| s.get("hosts")?.get(host)?.get("agent_url")?.as_str());
+        if configured.is_some_and(|url| {
+            enrolled
+                .as_ref()
+                .is_none_or(|a| a.agent_url.trim_end_matches('/') != url.trim_end_matches('/'))
+        }) {
+            eprintln!("error: no matching enrollment for {host}. Rejoin the worker and retry.");
             return 1;
         }
-        println!("delivered {id} to {host}");
-        return 0;
-    }
+        if enrolled.is_some() && plan.engine != TargetEngine::Ollama {
+            eprintln!(
+                "error: worker pulls currently require Ollama. Install {} on {host} using {} and register the result with `cuttle model add --host {host}`.",
+                plan.model_id, plan.engine
+            );
+            return 1;
+        }
+        enrolled
+    };
 
-    if plan.engine == TargetEngine::Ollama {
-        if let Some(s) = site.as_ref() {
-            if let Some(ctrl) = s
-                .host_backend(&plan.target_host, "ollama")
-                .and_then(|b| b.get(serde_yaml_ng::Value::from("control_url")).and_then(|v| v.as_str()))
-            {
-                cfg.ollama_api_base = ctrl.to_string();
-            }
+    if plan.target_host_is_local && plan.engine == TargetEngine::Ollama {
+        if let Some(ctrl) = site.as_ref()
+            .and_then(|s| s.host_backend(host, &plan.backend_key))
+            .and_then(|b| b.get("control_url")?.as_str())
+        {
+            cfg.ollama_api_base = ctrl.to_string();
         }
     }
 
     println!("{}", format_install_plan(&plan));
+    let ssh = if !plan.target_host_is_local && agent.is_none() {
+        let mut args = remote_model_get_argv(
+            &plan.model_id,
+            Some(plan.engine.backend_name()),
+            plan.quant.as_deref(),
+            Some(&plan.model_name),
+            Some(plan.context),
+            tier,
+        );
+        if offline {
+            args.push("--offline".into());
+        }
+        if no_verify {
+            args.push("--no-verify".into());
+        }
+        println!("  worker-only install: ssh {host} {}", args.join(" "));
+        Some(args)
+    } else {
+        None
+    };
+    if agent.is_some() {
+        println!("  delivery: enrolled agent on {host}");
+    }
     if site.is_none() {
         println!(
             "  cluster:  will create starter cluster at {}",
@@ -1211,6 +1243,15 @@ pub(crate) async fn cmd_model_get(
         }
     }
 
+    if let Some(args) = ssh {
+        if let Err(e) = run_remote_model_get(host, &args) {
+            eprintln!("error: {e}");
+        } else {
+            eprintln!("installed {} on {host} only. Coordinator unchanged. Enroll the worker or register the model with `cuttle model add --host {host}`.", plan.model_id);
+        }
+        return 1;
+    }
+
     let engine_outcome = match ensure_engine_installed(&client, &cfg, &plan, site.as_ref()).await {
         Ok(EngineEnsureOutcome::GuidanceRequired { info }) => {
             eprintln!("\nerror: {}", info.guidance);
@@ -1224,6 +1265,9 @@ pub(crate) async fn cmd_model_get(
     };
 
     match &engine_outcome {
+        EngineEnsureOutcome::AlreadyPresent { .. } if agent.is_some() => {
+            println!("requesting {} on {host}", plan.model_id);
+        }
         EngineEnsureOutcome::AlreadyPresent {
             engine,
             location,
@@ -1281,14 +1325,17 @@ pub(crate) async fn cmd_model_get(
         }
     });
 
-    let download = match download_plan_weights(&client, &cfg, &plan, Some(tx)).await {
-        Ok(d) => {
-            let _ = printer.await;
-            d
-        }
+    let result = if let Some(agent) = &agent {
+        drop(tx);
+        crate::agent::pull_worker_model(agent, &plan, !no_verify).await
+    } else {
+        download_plan_weights(&client, &cfg, &plan, Some(tx)).await
+    };
+    let _ = printer.await;
+    let download = match result {
+        Ok(d) => d,
         Err(e) => {
-            let _ = printer.await;
-            eprintln!("error: {e}");
+            eprintln!("error downloading on {host}: {e:#}");
             return 1;
         }
     };
@@ -1376,6 +1423,10 @@ pub(crate) async fn cmd_model_get(
     }
 
     if no_verify {
+        return 0;
+    }
+    if agent.is_some() {
+        println!("verified {} on {host}", plan.model_id);
         return 0;
     }
 

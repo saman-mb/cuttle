@@ -224,10 +224,23 @@ pub async fn place_and_apply(
     )?;
 
     let mut tier_added = None;
-    if let Some(tier) = &plan.tier {
-        if !plan.is_embedding {
-            set_tier(cluster_path, tier, &plan.model_name, true)?;
-            tier_added = Some(tier.clone());
+    if !plan.is_embedding {
+        // Older starter clusters used one synthetic placement to seed the normal tier.
+        let placeholder = plan.model_name != "replace-me"
+            && matches!(site.placements("replace-me").as_slice(),
+                [p] if p.get("model_id").and_then(YamlValue::as_str) == Some("replace-me"));
+        if let Some(tier) = plan.tier.as_deref().or(placeholder.then_some("normal")) {
+            let already_member = site
+                .get("routing")
+                .and_then(|r| r.get("tiers")?.get(tier)?.as_sequence())
+                .is_some_and(|members| members.iter().any(|m| m.as_str() == Some(&plan.model_name)));
+            if !already_member {
+                set_tier(cluster_path, tier, &plan.model_name, true)?;
+                tier_added = Some(tier.to_string());
+            }
+        }
+        if placeholder {
+            crate::cluster_edit::remove_model(cluster_path, "replace-me")?;
         }
     }
 
@@ -291,7 +304,8 @@ pub fn init_minimal_cluster_for_plan(
 
     let os = crate::probe::detect_os();
     let chip = crate::probe::detect_chip();
-    let mem = crate::probe::detect_memory_gb().max(16.0);
+    let detected = plan.host_memory_gb.unwrap_or_else(crate::probe::detect_memory_gb);
+    let mem = if detected > 0.0 { detected } else { 16.0 };
 
     let (backend_entry, port_used) = match plan.engine {
         TargetEngine::LlamaCpp => {
@@ -389,7 +403,7 @@ pub fn init_minimal_cluster_for_plan(
         placement_json["model_file"] = json!(mf);
     }
 
-    let doc = json!({
+    let mut doc = json!({
         "version": 2,
         "name": "my-cluster",
         "hosts": {
@@ -414,13 +428,14 @@ pub fn init_minimal_cluster_for_plan(
             "fallbacks": {},
             "policy": {
                 "idle_minutes": 15,
-                "headroom_gb": 8,
+                "headroom_gb": crate::fit::starter_headroom_gb(plan.host_ceiling_gb.unwrap_or(mem)),
                 "default_tier": "normal",
                 "wait_ms": { "default": 5000, "trivial": 2000, "normal": 6000 },
             }
         }
     });
 
+    crate::fit::enrich_local_hardware(&mut doc["hosts"][&plan.target_host]);
     let yaml_val: YamlValue = serde_json::from_value(doc)?;
     let site = Site::from_value(cluster_path, yaml_val.clone())?;
     let errs = validate_site(&site);
@@ -604,13 +619,32 @@ pub async fn load_and_verify(
         }
     }
 
-    // 2. Send minimal completion (or embedding) probe to verify inference end-to-end.
+    verify_inference(
+        client,
+        gateway_url,
+        api_key,
+        &placement.placement_model_id,
+        plan.is_embedding,
+        loaded,
+    )
+    .await
+}
+
+/// The worker uses the same inference probe before the coordinator commits a placement.
+pub(crate) async fn verify_inference(
+    client: &Client,
+    gateway_url: &str,
+    api_key: Option<&str>,
+    model_id: &str,
+    is_embedding: bool,
+    loaded: bool,
+) -> Result<VerifyOutcome> {
     let v1_base = ensure_v1(gateway_url);
-    let (endpoint, payload) = if plan.is_embedding {
+    let (endpoint, payload) = if is_embedding {
         (
             format!("{v1_base}/embeddings"),
             json!({
-                "model": placement.placement_model_id,
+                "model": model_id,
                 "input": "ok",
             }),
         )
@@ -618,7 +652,7 @@ pub async fn load_and_verify(
         (
             format!("{v1_base}/chat/completions"),
             json!({
-                "model": placement.placement_model_id,
+                "model": model_id,
                 "messages": [{ "role": "user", "content": "Reply with OK." }],
                 "max_tokens": 8,
                 "temperature": 0,
@@ -668,7 +702,7 @@ pub async fn load_and_verify(
                     });
                 }
             };
-            let preview = if plan.is_embedding {
+            let preview = if is_embedding {
                 json_body
                     .get("data")
                     .and_then(|v| v.as_array())
@@ -687,7 +721,7 @@ pub async fn load_and_verify(
                     })
                     .map(|s| s.trim().to_string())
             };
-            let ok = if plan.is_embedding {
+            let ok = if is_embedding {
                 preview.is_some()
             } else {
                 json_body

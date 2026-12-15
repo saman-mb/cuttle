@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
     Json, Router,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -29,6 +29,9 @@ use crate::probe::{
     detect_backends_excluding, detect_chip, detect_memory_gb, detect_models, detect_os,
 };
 use crate::proc;
+
+mod delivery;
+pub use delivery::pull_worker_model;
 
 pub const AGENT_PORT: u16 = 8100;
 pub const DEFAULT_AGENT_HOST: &str = "0.0.0.0";
@@ -316,7 +319,7 @@ pub async fn default_fingerprint_excluding(exclude_ports: &[u16]) -> Value {
         }
         backends_map.insert(name, json!(url));
     }
-    json!({
+    let mut fingerprint = json!({
         "os": detect_os(),
         "chip": detect_chip(),
         "memory_gb": agent_memory_gb(),
@@ -325,7 +328,9 @@ pub async fn default_fingerprint_excluding(exclude_ports: &[u16]) -> Value {
         "version": upgrade::VERSION,
         "backends": Value::Object(backends_map),
         "models": Value::Object(models_map),
-    })
+    });
+    crate::fit::enrich_local_hardware(&mut fingerprint);
+    fingerprint
 }
 
 pub async fn default_fingerprint() -> Value {
@@ -580,6 +585,7 @@ pub fn make_agent_app_with_port(
         .route("/fingerprint", get(handle_fingerprint))
         .route("/probe", get(handle_fingerprint).post(handle_fingerprint))
         .route("/slice", get(handle_get_slice).post(handle_put_slice))
+        .route("/models/pull", post(delivery::handle_pull))
         .route("/status", get(handle_status))
         .route("/proxy/{*rest}", any(handle_proxy))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate))
