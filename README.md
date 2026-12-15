@@ -223,6 +223,28 @@ cause and one concrete fix. Each node carries capability labels so placements
 can select by capability instead of host name. Backends on other machines route
 by URL today; the agent data-plane proxy is on the roadmap.
 
+## TUI Guide (`cuttle top`)
+
+`cuttle top` is a full cluster editor and live cockpit. Every config edit happens in an in-memory draft and stays reversible until you preview and apply it:
+
+- **Safe Draft Workflow:** Press `a` (Author modal on **Tiers**) or `D` (Author modal on **Discovered**). Stage edits across all 8 panes (`Tab` / `Shift+Tab`: **Discovered → Tiers → Policy → Ghosts → Pools → Decisioning → Hosts → PolicyEditor**; `[` / `]` cycles the active model). Press `p` for a YAML diff preview, then `Enter` or `y` to Save & Apply (`r` resets the draft; `Esc` backs out or closes).
+
+| Task | Keys |
+|---|---|
+| Add an existing (discovered) model | `D` → select → `Enter`/`Space` → `p` → `y` |
+| Download a new Hugging Face model | `f` or `H` (HF browser) → search/select → download |
+| Delete a declared model (auto-prunes tiers/pools/fallbacks) | `a` → `[`/`]` to model → `x` (or `d` from **Discovered**) → `p` → `y` |
+| Prune ghost models (deleted from disk) | `a` → `Tab` to **Ghosts** → `x` or `Enter`/`Space` → `p` → `y` |
+| Prune one host placement | `a` (**Tiers**) → `[`/`]` to model → `←`/`→` to host → `w` → `p` → `y` |
+| Edit tiers & priority | `a` (**Tiers**) → `1`/`2`/`3` or `Space` to toggle tier; `m` cycles members, `K`/`J` reorders, `R` removes → `p` → `y` |
+| Manage pools | `a` → `Tab` to **Pools** → `n` new pool, `D` delete pool, `Space`/`Enter` toggle active model, `R` remove member → `p` → `y` |
+| Configure decisioning / router | `a` → `Tab` to **Decisioning** → `Enter`/`Space` to edit `model`/`base_url`, `C` clears to heuristic-only → `p` → `y` |
+| Edit hosts & backends | `a` → `Tab` to **Hosts** → `n` add host, `D` delete host (placement-guarded), `b` add backend, `→`/`←` drill Hosts → Backends → Fields, `Enter`/`e` edit field/RAM, `l` edit ceiling, `x` delete backend, `o`/`O` generate `node probe`/`node remove` commands → `p` → `y` |
+| Edit routing policy | `a` → `Tab` to **PolicyEditor** → `←`/`→` switch Knobs / WarmStandby / WaitMs, `Enter`/`Space` edit/toggle, `n` add `wait_ms` row, `x` remove row → `p` → `y` |
+| Sync harness & view gateway key | `A` (Admin screen) → `↑`/`↓` pick harness (Pi, OpenCode, Claude, Codex), `s` sync, `v` reveal/hide gateway master key, `Esc` exit |
+
+**Main-screen shortcuts:** `l` load · `u`/`U` unload · `z` undo · `s` sweep · `m` metrics · `p` probe · `r` reload · `b` bench · `t` route test · `O` local-only · `:` palette · `?` help.
+
 ## Where it's going
 
 - Agent data-plane proxy for loopback-only engines on remote nodes.
@@ -231,7 +253,7 @@ by URL today; the agent data-plane proxy is on the roadmap.
 
 ## Status
 
-v0.8.14 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
+v0.8.35 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
 `axum` control plane, `cuttled` supervisor). Published on crates.io as
 [`cuttle-local-llm`](https://crates.io/crates/cuttle-local-llm)
 (`cargo install cuttle-local-llm`), with prebuilt GitHub release binaries and
