@@ -553,6 +553,8 @@ impl TelemetryStore {
             upstream_status: 200,
             saw_done: false,
             finished: false,
+            started_at: now,
+            session_key: None,
         }
     }
 
@@ -1105,11 +1107,17 @@ pub struct StreamTracker {
     upstream_status: u16,
     saw_done: bool,
     finished: bool,
+    started_at: Instant,
+    session_key: Option<String>,
 }
 
 impl StreamTracker {
     pub fn set_sse(&mut self, sse: bool) {
         self.is_sse = Some(sse);
+    }
+
+    pub fn set_session_key(&mut self, session_key: Option<String>) {
+        self.session_key = session_key;
     }
 
     pub fn set_upstream_status(&mut self, status: u16) {
@@ -1236,6 +1244,12 @@ impl StreamTracker {
             self.on_json_response(&buf);
         }
         self.store.finish_stream(self.id, status);
+        if status < 400 {
+            if let Some(sk) = self.session_key.as_deref() {
+                let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+                self.store.record_session_turn(sk, elapsed_ms);
+            }
+        }
     }
 }
 
@@ -1651,6 +1665,26 @@ mod tests {
         assert!(
             !store.measured_prefill_tps().contains_key(&("qwen4-35b".into(), "framework".into())),
             "tiny 500-token prompt should not seed placement prefill_tps"
+        );
+    }
+
+    #[test]
+    fn session_turn_records_full_stream_duration_on_finish() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        for _ in 0..4 {
+            let mut tracker = store.begin_stream("qwen4-35b", "studio", None);
+            tracker.set_session_key(Some("sess-duty".into()));
+            tracker.set_sse(true);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            tracker.finish(200);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let guard = store.inner.lock().unwrap();
+        let st = guard.session_turns.get("sess-duty").unwrap();
+        assert!(
+            st.inference_ms_ema >= 25.0,
+            "expected full stream duration >=25ms, got {}",
+            st.inference_ms_ema
         );
     }
 }

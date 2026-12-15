@@ -3084,6 +3084,28 @@ async fn run_action_task(
     run_action(ctx, action, work_id, tx).await;
 }
 
+pub(crate) fn format_capacity_lines(cap: &Value) -> Vec<String> {
+    let Some(pools) = cap.get("pools").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    if pools.is_empty() {
+        return Vec::new();
+    }
+    let mut names: Vec<&String> = pools.keys().collect();
+    names.sort();
+    let mut lines = vec!["pools:".to_string()];
+    for name in names {
+        let pool = &pools[name];
+        let hw_slots = pool.get("hardware_slots").and_then(|v| v.as_u64()).unwrap_or(0);
+        let active = pool.get("active_leases").and_then(|v| v.as_u64()).unwrap_or(0);
+        lines.push(format!(
+            "  pool/{:<23} hardware_slots={:<3} active={}",
+            name, hw_slots, active
+        ));
+    }
+    lines
+}
+
 pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
     let target = match resolve_console_target(coordinator) {
         Ok(target) => target,
@@ -3126,6 +3148,19 @@ pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
             "  {:<28} {:<10} {:>7.1} GB  pid {}",
             row.key, row.state_word, row.loaded_gb, pid_str
         );
+    }
+    let cap_url = format!("http://{}:{}/capacity", target.host, target.router_port);
+    if let Ok(resp) = client
+        .get(&cap_url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+    {
+        if let Ok(cap) = resp.json::<Value>().await {
+            for line in format_capacity_lines(&cap) {
+                println!("{line}");
+            }
+        }
     }
     Ok(0)
 }

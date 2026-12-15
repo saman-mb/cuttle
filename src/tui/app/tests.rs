@@ -2056,4 +2056,19 @@ routing:
             "diff must show the knob edit: {diff:?}"
         );
     }
+
+    #[test]
+    fn format_capacity_lines_prints_sorted_pools_and_slots() {
+        let cap = serde_json::json!({
+            "pools": {
+                "local-review": { "hardware_slots": 12, "active_leases": 1 },
+                "local-coder": { "hardware_slots": 11, "active_leases": 4 }
+            }
+        });
+        let lines = crate::tui::app::format_capacity_lines(&cap);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "pools:");
+        assert!(lines[1].contains("pool/local-coder") && lines[1].contains("hardware_slots=11") && lines[1].contains("active=4"));
+        assert!(lines[2].contains("pool/local-review") && lines[2].contains("hardware_slots=12") && lines[2].contains("active=1"));
+    }
 }

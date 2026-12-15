@@ -12,7 +12,7 @@ use axum::{body::Body, Json, Router as AxumRouter};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 
@@ -313,11 +313,13 @@ pub(crate) async fn handle_model_request(
             node: decision.host.clone(),
             telemetry: Arc::clone(&st.router.telemetry),
         };
-        let tracker = Some(st.router.telemetry.begin_stream(
+        let mut tracker_inner = st.router.telemetry.begin_stream(
             decision.model.clone(),
             decision.host.clone(),
             None,
-        ));
+        );
+        tracker_inner.set_session_key(aff_key.clone());
+        let tracker = Some(tracker_inner);
         let etc_str = decision.etc_ms.to_string();
         let queued_str = decision.queued_ms.to_string();
         let mut resp_headers: Vec<(&str, &str)> = vec![
@@ -334,7 +336,6 @@ pub(crate) async fn handle_model_request(
             resp_headers.push(("x-cuttle-migrated-from", mf));
         }
 
-        let turn_start = Instant::now();
         let resp = if can_direct {
             st.router.counters.lock().unwrap().direct_local += 1;
             resp_headers.push(("x-cuttle-direct", "true"));
@@ -394,11 +395,6 @@ pub(crate) async fn handle_model_request(
             )
             .await
         };
-        if let Some(sk) = aff_key.as_deref() {
-            st.router
-                .telemetry
-                .record_session_turn(sk, turn_start.elapsed().as_secs_f64() * 1000.0);
-        }
         return resp;
     }
 
