@@ -15,7 +15,8 @@ use ratatui::Frame;
 use crate::tui::app::CuttleApp;
 use crate::tui::state::ModelRow;
 use crate::tui::theme::{color_or_reset, ColorDepth, Token};
-use crate::vitals::NodeVitals;
+use crate::tui::vitals::MissTracker;
+use crate::vitals::{ClusterVitals, NodeVitals};
 
 /// Below this width the cockpit stacks vertically (split-pane mode).
 pub const WIDE_MIN_WIDTH: u16 = 108;
@@ -70,6 +71,25 @@ pub fn spotlight(app: &CuttleApp) -> Spotlight {
         cluster_spotlight(app)
     } else {
         model_spotlight(app, models[idx - 1])
+    }
+}
+
+/// Machines `(online, total)` for the metrics-screen counts, with the same
+/// hysteresis semantics as the vitals pane header (#97/#102, see
+/// `render_cluster_vitals_pane`): once any node rows have been observed the
+/// count comes from `MissTracker::machines_count` — a host is offline only
+/// after `CUTTLE_VITALS_OFFLINE_AFTER` consecutive misses, so degraded hosts
+/// (1..threshold-1 misses) still count as online. Before the first node
+/// snapshot there is nothing to track, so fall back to the raw vitals counts.
+fn cockpit_machines_count(
+    misses: &MissTracker,
+    nodes_len: usize,
+    cv: &ClusterVitals,
+) -> (u32, u32) {
+    if nodes_len == 0 {
+        (cv.nodes_online as u32, cv.nodes_total as u32)
+    } else {
+        misses.machines_count(cv.nodes_total as u32)
     }
 }
 
@@ -135,7 +155,10 @@ fn cluster_spotlight(app: &CuttleApp) -> Spotlight {
     let cv = &v.cluster_vitals;
     let subtitle = match single {
         Some(s) => s,
-        None => format!("{}/{} nodes online", cv.nodes_online, cv.nodes_total.max(v.nodes.len())),
+        None => {
+            let (online, total) = cockpit_machines_count(&app.vitals_misses, v.nodes.len(), cv);
+            format!("{online}/{total} nodes online")
+        }
     };
 
     let history = if t.cluster_tps_history_5m.is_empty() {
@@ -757,7 +780,11 @@ fn kpis(app: &CuttleApp, sp: &Spotlight) -> Vec<Kpi> {
         },
         Kpi {
             label: "NODES · POWER",
-            value: format!("{}/{} up", cv.nodes_online, cv.nodes_total.max(app.view.nodes.len())),
+            value: {
+                let (online, total) =
+                    cockpit_machines_count(&app.vitals_misses, app.view.nodes.len(), cv);
+                format!("{online}/{total} up")
+            },
             detail: format!("GPU {power} · {} req", sp.requests),
             tok: Token::Chroma,
         },
@@ -1216,4 +1243,57 @@ fn render_feed(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: Rect) {
         )));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cockpit_machines_count;
+    use crate::tui::vitals::MissTracker;
+    use crate::vitals::ClusterVitals;
+
+    fn cv(nodes_total: usize, nodes_online: usize) -> ClusterVitals {
+        ClusterVitals {
+            nodes_total,
+            nodes_online,
+            mem_used_gb: 0.0,
+            mem_total_gb: 0.0,
+            gpu_mem_used_gb: 0.0,
+            gpu_mem_total_gb: 0.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_nodes_observed_falls_back_to_raw_vitals_counts() {
+        // nodes_len == 0: nothing has been tracked yet, so the raw vitals
+        // counts must be shown unchanged.
+        let misses = MissTracker::with_threshold(3);
+        let vitals = cv(4, 3);
+        assert_eq!(cockpit_machines_count(&misses, 0, &vitals), (3, 4));
+    }
+
+    #[test]
+    fn degraded_host_still_counts_online_until_threshold() {
+        // Miss-threshold semantics (cf. vitals.rs machines_count tests):
+        // 1-2 consecutive misses => Degraded => still online; the Nth miss
+        // => Offline => excluded from the online count.
+        let mut misses = MissTracker::with_threshold(3);
+        let vitals = cv(3, 3);
+        misses.record("a", false);
+        assert_eq!(cockpit_machines_count(&misses, 3, &vitals), (3, 3));
+        misses.record("a", false);
+        assert_eq!(cockpit_machines_count(&misses, 3, &vitals), (3, 3));
+        misses.record("a", false);
+        assert_eq!(cockpit_machines_count(&misses, 3, &vitals), (2, 3));
+    }
+
+    #[test]
+    fn healthy_host_resets_miss_count() {
+        let mut misses = MissTracker::with_threshold(3);
+        let vitals = cv(2, 2);
+        misses.record("a", false);
+        misses.record("a", false);
+        misses.record("a", true);
+        assert_eq!(cockpit_machines_count(&misses, 2, &vitals), (2, 2));
+    }
 }
