@@ -2123,6 +2123,15 @@ async fn unload_reaches_later_placement_when_first_is_not_loaded() {
 async fn state_flags_local_network_privacy_for_blocked_lan_backend() {
     // Issue #78: launchd context + LAN backend connect failure must carry the
     // Local Network Privacy hint, not just a bare transport error.
+    //
+    // Issue #116: some routers answer the probe to 10.255.255.1:9 with an
+    // instant TCP RST (`Connection refused`) instead of silently dropping it.
+    // `lan_privacy_hint` deliberately returns None for refused errors (a RST
+    // proves LAN packets reached the host, so it is not an LNP block), so on
+    // such networks no hint can ever appear and the old unconditional hint
+    // assertion was environment-dependent (~1 in 3 gate runs). We now accept
+    // the refusal class: a non-null probe error is still asserted, but the
+    // hint check only applies to timeout/unreachable-style failures.
     std::env::set_var("CUTTLE_LAUNCH_CONTEXT", "launchd");
     let ctl = Controller::new(json!({
         "models": {
@@ -2147,6 +2156,12 @@ async fn state_flags_local_network_privacy_for_blocked_lan_backend() {
     std::env::remove_var("CUTTLE_LAUNCH_CONTEXT");
     let entry = &state["backends"]["h/llama_swap"];
     assert!(!entry["error"].is_null(), "expected probe error: {state}");
+    let error = entry["error"].as_str().unwrap_or("").to_ascii_lowercase();
+    if error.contains("refused") {
+        // #116: instant refusal — router answered with a RST; LNP hint cannot
+        // and must not trigger. The probe-error assertion above is the check.
+        return;
+    }
     let hint = entry["hint"].as_str().unwrap_or("");
     assert!(
         hint.contains("Local Network"),
