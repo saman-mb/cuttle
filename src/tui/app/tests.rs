@@ -1083,7 +1083,7 @@ routing:
         state.focus = AuthorFocus::Decisioning;
         assert!(state.handle_key(key(KeyCode::Esc)).is_none());
         assert_eq!(state.focus, AuthorFocus::Tiers);
-        // Tab reaches both new panes and cycles back to Discovered.
+        // Tab reaches every pane (Hosts included) and cycles back.
         state.focus = AuthorFocus::Policy;
         state.handle_key(key(KeyCode::Tab));
         assert_eq!(state.focus, AuthorFocus::Ghosts);
@@ -1092,6 +1092,507 @@ routing:
         state.handle_key(key(KeyCode::Tab));
         assert_eq!(state.focus, AuthorFocus::Decisioning);
         state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Hosts);
+        state.handle_key(key(KeyCode::Tab));
         assert_eq!(state.focus, AuthorFocus::Discovered);
+    }
+}
+
+#[cfg(test)]
+mod author_hosts_tests {
+    //! Issue #113: author-screen host/backend CRUD with placement guards and
+    //! generated node-lifecycle commands. All mutations go through the pure
+    //! cluster_edit functions; the TUI layer only dispatches keys and renders.
+    use crate::cluster_edit::{
+        add_backend_from_value, create_host_from_value, delete_backend_from_value,
+        delete_host_from_value, set_backend_field_from_value, set_host_ceiling_from_value,
+        set_host_memory_from_value,
+    };
+    use crate::tui::author::{
+        AuthorFocus, AuthorStage, AuthorState, HostsRegion, TextInputKind, BACKEND_FIELDS,
+    };
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_yaml_ng::Value as YamlValue;
+
+    fn hosts_cluster_yaml() -> YamlValue {
+        serde_yaml_ng::from_str(
+            r#"
+version: 2
+hosts:
+  studio:
+    os: macos
+    memory_gb: 256.0
+    ceiling_gb: 240.0
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+        control_url: http://127.0.0.1:8000
+      llama_swap:
+        gateway_url: http://127.0.0.1:8080/v1
+  mini:
+    os: macos
+    memory_gb: 12.0
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:8000/v1
+models:
+  qwen:
+    memory_gb: 8.0
+    placements:
+      - host: studio
+        backend: omlx
+        model_id: qwen3:32b
+  llama:
+    memory_gb: 6.0
+    placements:
+      - host: mini
+        backend: omlx
+        model_id: llama3:8b
+routing:
+  tiers:
+    fast:
+      - qwen
+"#,
+        )
+        .unwrap()
+    }
+
+    fn hosts_map(raw: &YamlValue) -> &serde_yaml_ng::Mapping {
+        raw.get("hosts").and_then(|h| h.as_mapping()).unwrap()
+    }
+
+    // ---- cluster_edit pure-function coverage ----
+
+    #[test]
+    fn create_host_roundtrip_and_errors() {
+        let mut raw = hosts_cluster_yaml();
+        create_host_from_value(&mut raw, "framework", "linux", 64.0).unwrap();
+        let host = hosts_map(&raw).get(YamlValue::from("framework")).unwrap();
+        assert_eq!(
+            host.get(YamlValue::from("os")).and_then(|v| v.as_str()),
+            Some("linux")
+        );
+        assert_eq!(
+            host.get(YamlValue::from("memory_gb")).and_then(|v| v.as_f64()),
+            Some(64.0)
+        );
+        // Duplicate and empty/whitespace names are refused.
+        assert!(create_host_from_value(&mut raw, "framework", "linux", 64.0).is_err());
+        assert!(create_host_from_value(&mut raw, "", "linux", 64.0).is_err());
+        assert!(create_host_from_value(&mut raw, "my host", "linux", 64.0).is_err());
+        // Non-positive memory is refused.
+        assert!(create_host_from_value(&mut raw, "mini2", "linux", 0.0).is_err());
+        assert!(create_host_from_value(&mut raw, "mini2", "linux", -8.0).is_err());
+        // Empty os is refused.
+        assert!(create_host_from_value(&mut raw, "mini2", "  ", 8.0).is_err());
+    }
+
+    #[test]
+    fn delete_host_refused_while_placements_pin_or_select_it() {
+        let mut raw = hosts_cluster_yaml();
+        // studio is pinned by qwen; mini by llama. Both deletions are refused
+        // and the error names the blocking model.
+        let err = delete_host_from_value(&mut raw, "studio").unwrap_err();
+        assert!(err.to_string().contains("qwen"), "err: {err}");
+        let err = delete_host_from_value(&mut raw, "mini").unwrap_err();
+        assert!(err.to_string().contains("llama"), "err: {err}");
+        // A `select:` placement pins every host it matches.
+        raw["models"]["loose"] = serde_yaml_ng::from_str(
+            "memory_gb: 2.0\nplacements:\n  - select: {os: macos}\n    backend: omlx\n    model_id: x:1b\n",
+        )
+        .unwrap();
+        let err = delete_host_from_value(&mut raw, "mini").unwrap_err();
+        assert!(err.to_string().contains("loose"), "err: {err}");
+        // Unknown host errors distinctly.
+        assert!(delete_host_from_value(&mut raw, "nope")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown host"));
+        // Once placements are gone, deletion succeeds and leaves the tree valid.
+        raw["models"].as_mapping_mut().unwrap().remove(YamlValue::from("qwen"));
+        raw["models"].as_mapping_mut().unwrap().remove(YamlValue::from("loose"));
+        delete_host_from_value(&mut raw, "studio").unwrap();
+        assert!(!hosts_map(&raw).contains_key(YamlValue::from("studio")));
+    }
+
+    #[test]
+    fn host_scalar_edits_validate() {
+        let mut raw = hosts_cluster_yaml();
+        set_host_memory_from_value(&mut raw, "mini", 32.0).unwrap();
+        assert_eq!(
+            hosts_map(&raw)
+                .get(YamlValue::from("mini"))
+                .unwrap()
+                .get(YamlValue::from("memory_gb"))
+                .and_then(|v| v.as_f64()),
+            Some(32.0)
+        );
+        assert!(set_host_memory_from_value(&mut raw, "mini", 0.0).is_err());
+        assert!(set_host_memory_from_value(&mut raw, "nope", 8.0).is_err());
+        set_host_ceiling_from_value(&mut raw, "studio", Some(128.0)).unwrap();
+        assert_eq!(
+            hosts_map(&raw)
+                .get(YamlValue::from("studio"))
+                .unwrap()
+                .get(YamlValue::from("ceiling_gb"))
+                .and_then(|v| v.as_f64()),
+            Some(128.0)
+        );
+        // Empty clears the key back to memory-derived.
+        set_host_ceiling_from_value(&mut raw, "studio", None).unwrap();
+        assert!(hosts_map(&raw)
+            .get(YamlValue::from("studio"))
+            .unwrap()
+            .get(YamlValue::from("ceiling_gb"))
+            .is_none());
+        assert!(set_host_ceiling_from_value(&mut raw, "studio", Some(-1.0)).is_err());
+    }
+
+    #[test]
+    fn backend_add_edit_delete_with_guards() {
+        let mut raw = hosts_cluster_yaml();
+        // Free-form backend names are accepted (schema/doctor fall back to the
+        // generic adapter for unknown kinds).
+        add_backend_from_value(&mut raw, "mini", "myengine", "http://10.0.0.9:9000").unwrap();
+        let entry = hosts_map(&raw)
+            .get(YamlValue::from("mini"))
+            .unwrap()
+            .get(YamlValue::from("backend"))
+            .unwrap()
+            .get(YamlValue::from("myengine"))
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            entry.get(YamlValue::from("gateway_url")).and_then(|v| v.as_str()),
+            Some("http://10.0.0.9:9000/v1")
+        );
+        assert_eq!(
+            entry.get(YamlValue::from("control_url")).and_then(|v| v.as_str()),
+            Some("http://10.0.0.9:9000")
+        );
+        // Duplicate backend, unknown host, empty name, invalid URL all error.
+        assert!(add_backend_from_value(&mut raw, "mini", "myengine", "http://x:1").is_err());
+        assert!(add_backend_from_value(&mut raw, "nope", "x", "http://x:1").is_err());
+        assert!(add_backend_from_value(&mut raw, "mini", "", "http://x:1").is_err());
+        assert!(add_backend_from_value(&mut raw, "mini", "ftpengine", "ftp://x:1").is_err());
+        assert!(add_backend_from_value(&mut raw, "mini", "badurl", "not a url").is_err());
+
+        // Field edits: urls validate, max_parallel is a positive int, api_key/
+        // exclusive_group accept any text; empty clears the optional ones.
+        set_backend_field_from_value(&mut raw, "mini", "myengine", "gateway_url", "https://a.b:2/v1").unwrap();
+        assert!(set_backend_field_from_value(&mut raw, "mini", "myengine", "gateway_url", "gopher://x").is_err());
+        set_backend_field_from_value(&mut raw, "mini", "myengine", "control_url", "https://a.b:2").unwrap();
+        set_backend_field_from_value(&mut raw, "mini", "myengine", "api_key", "sk-1").unwrap();
+        set_backend_field_from_value(&mut raw, "mini", "myengine", "max_parallel", "4").unwrap();
+        set_backend_field_from_value(&mut raw, "mini", "myengine", "exclusive_group", "gpu").unwrap();
+        assert!(set_backend_field_from_value(&mut raw, "mini", "myengine", "max_parallel", "0").is_err());
+        assert!(set_backend_field_from_value(&mut raw, "mini", "myengine", "max_parallel", "x").is_err());
+        assert!(set_backend_field_from_value(&mut raw, "mini", "myengine", "bogus", "v").is_err());
+        assert!(set_backend_field_from_value(&mut raw, "nope", "myengine", "api_key", "v").is_err());
+        set_backend_field_from_value(&mut raw, "mini", "myengine", "api_key", "").unwrap();
+        assert!(hosts_map(&raw)
+            .get(YamlValue::from("mini"))
+            .unwrap()
+            .get(YamlValue::from("backend"))
+            .unwrap()
+            .get(YamlValue::from("myengine"))
+            .unwrap()
+            .get(YamlValue::from("api_key"))
+            .is_none());
+
+        // Delete refused while a placement references the pair, naming models.
+        raw["models"]["pinned"] = serde_yaml_ng::from_str(
+            "memory_gb: 1.0\nplacements:\n  - host: mini\n    backend: omlx\n    model_id: y:1b\n",
+        )
+        .unwrap();
+        let err = delete_backend_from_value(&mut raw, "mini", "omlx").unwrap_err();
+        assert!(err.to_string().contains("pinned"), "err: {err}");
+        delete_backend_from_value(&mut raw, "mini", "myengine").unwrap();
+        assert!(!hosts_map(&raw)
+            .get(YamlValue::from("mini"))
+            .unwrap()
+            .get(YamlValue::from("backend"))
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .contains_key(YamlValue::from("myengine")));
+        // Unknown backend / unknown host error.
+        assert!(delete_backend_from_value(&mut raw, "mini", "nope").is_err());
+        assert!(delete_backend_from_value(&mut raw, "nope", "omlx").is_err());
+    }
+
+    // ---- TUI author-screen dispatch ----
+
+    fn author_state(name: &str, focus: AuthorFocus) -> AuthorState {
+        let dir = std::env::temp_dir().join(format!("cuttle-author-113-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("cluster-{name}.yaml"));
+        std::fs::write(&path, serde_yaml_ng::to_string(&hosts_cluster_yaml()).unwrap()).unwrap();
+        AuthorState::open(
+            Some(path),
+            &crate::tui::state::summarize(&serde_json::json!({}), &serde_json::json!({})),
+            None,
+            focus,
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_text(state: &mut AuthorState, text: &str) {
+        for c in text.chars() {
+            state.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn author_hosts_pane_adds_host_via_prompt_chain() {
+        let mut state = author_state("host-add", AuthorFocus::Hosts);
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.text_input, Some((TextInputKind::HostName, String::new())));
+        type_text(&mut state, "framework");
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(state.text_input, Some((TextInputKind::HostOs, String::new())));
+        type_text(&mut state, "linux");
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(state.text_input, Some((TextInputKind::HostMemoryGb, String::new())));
+        type_text(&mut state, "64");
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.text_input.is_none());
+        assert!(hosts_map(&state.draft_value).contains_key(YamlValue::from("framework")));
+        assert!(state.has_pending_changes());
+        // Duplicate host via the same chain is refused, tree untouched.
+        state.handle_key(key(KeyCode::Char('n')));
+        type_text(&mut state, "framework");
+        state.handle_key(key(KeyCode::Enter));
+        type_text(&mut state, "linux");
+        state.handle_key(key(KeyCode::Enter));
+        type_text(&mut state, "8");
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state
+            .status_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("already exists")));
+        // Esc cancels a chain mid-way.
+        state.handle_key(key(KeyCode::Char('n')));
+        type_text(&mut state, "junk");
+        state.handle_key(key(KeyCode::Esc));
+        assert!(state.text_input.is_none());
+        assert!(!hosts_map(&state.draft_value).contains_key(YamlValue::from("junk")));
+    }
+
+    #[test]
+    fn author_hosts_pane_deletes_host_with_placement_guard() {
+        let mut state = author_state("host-del", AuthorFocus::Hosts);
+        // studio (row 0) is pinned by qwen — [D] is refused, naming the model.
+        state.handle_key(key(KeyCode::Char('D')));
+        assert!(state
+            .status_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("qwen")));
+        assert!(hosts_map(&state.draft_value).contains_key(YamlValue::from("studio")));
+        // After the blocking placement is pruned, deletion goes through.
+        state.focus = AuthorFocus::Tiers;
+        state.active_model = Some("qwen".to_string());
+        state.refresh_derived();
+        state.focus = AuthorFocus::Hosts;
+        state.handle_key(key(KeyCode::Char('w')));
+        // qwen still has mini? no — qwen only had studio; model is now gone.
+        state.handle_key(key(KeyCode::Char('D')));
+        assert!(!hosts_map(&state.draft_value).contains_key(YamlValue::from("studio")));
+        assert!(state.has_pending_changes());
+    }
+
+    #[test]
+    fn author_hosts_pane_edits_host_scalars() {
+        let mut state = author_state("host-edit", AuthorFocus::Hosts);
+        // mini is row 1; [↓] selects it, [e] edits memory_gb.
+        state.handle_key(key(KeyCode::Down));
+        assert_eq!(state.host_selected, 1);
+        state.handle_key(key(KeyCode::Char('e')));
+        assert!(matches!(state.text_input, Some((TextInputKind::HostMemory, _))));
+        // Replace the prefilled value: backspace twice over "12.0" then type.
+        for _ in 0..4 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "32");
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            hosts_map(&state.draft_value)
+                .get(YamlValue::from("mini"))
+                .unwrap()
+                .get(YamlValue::from("memory_gb"))
+                .and_then(|v| v.as_f64()),
+            Some(32.0)
+        );
+        // [l] edits ceiling_gb; empty clears it.
+        state.handle_key(key(KeyCode::Char('l')));
+        assert!(matches!(state.text_input, Some((TextInputKind::HostCeiling, _))));
+        for _ in 0..6 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        state.handle_key(key(KeyCode::Enter));
+        assert!(hosts_map(&state.draft_value)
+            .get(YamlValue::from("mini"))
+            .unwrap()
+            .get(YamlValue::from("ceiling_gb"))
+            .is_none());
+        assert!(state.has_pending_changes());
+    }
+
+    #[test]
+    fn author_hosts_pane_backend_crud_and_field_edit() {
+        let mut state = author_state("backend-crud", AuthorFocus::Hosts);
+        // studio (row 0) has omlx + llama_swap; [b] adds via name → URL chain.
+        state.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(state.text_input, Some((TextInputKind::BackendName, String::new())));
+        type_text(&mut state, "vllm");
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(state.text_input, Some((TextInputKind::BackendUrl, String::new())));
+        type_text(&mut state, "http://10.0.0.30:8001");
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.host_backend_names().contains(&"vllm".to_string()));
+        // Invalid URL in the chain is refused; the tree is untouched.
+        state.handle_key(key(KeyCode::Char('b')));
+        type_text(&mut state, "badengine");
+        state.handle_key(key(KeyCode::Enter));
+        type_text(&mut state, "gopher://x");
+        state.handle_key(key(KeyCode::Enter));
+        assert!(!state.host_backend_names().contains(&"badengine".to_string()));
+
+        // [x] on omlx — pinned by qwen — is refused, naming the model.
+        state.handle_key(key(KeyCode::Char('x')));
+        assert!(state
+            .status_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("qwen")));
+        assert!(state.host_backend_names().contains(&"omlx".to_string()));
+
+        // Enter descends Hosts → Backends; walk to vllm and delete it.
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(state.hosts_region, HostsRegion::Backends);
+        state.handle_key(key(KeyCode::Down)); // llama_swap
+        state.handle_key(key(KeyCode::Down)); // vllm
+        state.handle_key(key(KeyCode::Char('x')));
+        // The add-then-delete nets to zero, so only the removal is asserted.
+        assert!(!state.host_backend_names().contains(&"vllm".to_string()));
+        assert!(!state.has_pending_changes());
+
+        // ← climbs back to Hosts, ↓ walks to mini, Enter descends twice into
+        // the Fields region, ↓ to row 1 (gateway_url), [e] edits it.
+        state.handle_key(key(KeyCode::Left));
+        assert_eq!(state.hosts_region, HostsRegion::Hosts);
+        state.handle_key(key(KeyCode::Down)); // host 1 (mini)
+        state.handle_key(key(KeyCode::Enter)); // Backends
+        state.handle_key(key(KeyCode::Enter)); // Fields
+        assert_eq!(state.hosts_region, HostsRegion::Fields);
+        assert_eq!(state.backend_field_selected, 0); // gateway_url row
+        state.handle_key(key(KeyCode::Char('e')));
+        assert!(matches!(state.text_input, Some((TextInputKind::BackendField, _))));
+        assert!(state
+            .status_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("gateway_url")));
+        for _ in 0..40 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "ftp://nope");
+        state.handle_key(key(KeyCode::Enter));
+        // Invalid URL refused: draft still holds the original gateway_url.
+        assert!(state
+            .status_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("http(s)")));
+        assert_eq!(state.backend_field_value("gateway_url"), "http://127.0.0.1:8000/v1");
+
+        // A valid edit lands in the draft.
+        state.handle_key(key(KeyCode::Char('e')));
+        for _ in 0..40 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "http://10.0.0.9:8000/v1");
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(state.backend_field_value("gateway_url"), "http://10.0.0.9:8000/v1");
+        assert!(state.has_pending_changes());
+    }
+
+    #[test]
+    fn author_hosts_pane_generates_node_lifecycle_commands() {
+        let mut state = author_state("node-cmds", AuthorFocus::Hosts);
+        // [o] generates the probe line for the selected host (studio, row 0).
+        state.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(
+            state.lifecycle_command.as_deref(),
+            Some("cuttle node probe studio")
+        );
+        assert!(state
+            .status_msg
+            .as_deref()
+            .is_some_and(|m| m == "cuttle node probe studio"));
+        // [O] generates the remove line; the command is display-only — the
+        // draft is untouched (no control-plane call happens in the TUI).
+        state.handle_key(key(KeyCode::Char('O')));
+        assert_eq!(
+            state.lifecycle_command.as_deref(),
+            Some("cuttle node remove studio")
+        );
+        assert!(!state.has_pending_changes());
+        assert!(hosts_map(&state.draft_value).contains_key(YamlValue::from("studio")));
+        // Switching hosts changes the generated line.
+        state.handle_key(key(KeyCode::Down));
+        state.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(
+            state.lifecycle_command.as_deref(),
+            Some("cuttle node probe mini")
+        );
+        // The generated-command helpers are pure formatting.
+        assert_eq!(
+            AuthorState::node_lifecycle_command("probe", "framework"),
+            "cuttle node probe framework"
+        );
+        assert_eq!(BACKEND_FIELDS.len(), 5);
+    }
+
+    #[test]
+    fn author_hosts_pane_reaches_diff_preview_and_esc_backs_out() {
+        let mut state = author_state("hosts-nav", AuthorFocus::Tiers);
+        // Tab cycles Tiers → Policy → Ghosts → Pools → Decisioning →
+        // Hosts → Discovered (#113 adds Hosts to the cycle).
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Policy);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Ghosts);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Pools);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Decisioning);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Hosts);
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.focus, AuthorFocus::Discovered);
+        // Esc from Hosts backs out to Tiers instead of closing.
+        state.focus = AuthorFocus::Hosts;
+        assert!(state.handle_key(key(KeyCode::Esc)).is_none());
+        assert_eq!(state.focus, AuthorFocus::Tiers);
+        // A host edit surfaces in the diff preview.
+        state.focus = AuthorFocus::Hosts;
+        state.handle_key(key(KeyCode::Down));
+        state.handle_key(key(KeyCode::Char('e')));
+        for _ in 0..4 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "24");
+        state.handle_key(key(KeyCode::Enter));
+        state.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(state.stage, AuthorStage::DiffPreview);
+        let diff = state.compute_diff();
+        assert!(
+            diff.iter()
+                .any(|l| l.text.contains("memory_gb")),
+            "diff must show the host edit: {diff:?}"
+        );
     }
 }

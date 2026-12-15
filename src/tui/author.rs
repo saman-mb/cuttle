@@ -14,11 +14,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::cluster_edit::set_host_memory_from_value;
 use crate::cluster_edit::{
-    add_pool_model_from_value, add_tier_model_from_value, apply_yaml_value, create_pool_from_value,
-    delete_pool_from_value, ghost_model_names, move_tier_model_from_value,
-    prune_placement_from_value, remove_model_from_value, remove_pool_model_from_value,
-    remove_tier_model_from_value, set_decisioning_from_value, validate_yaml_value,
+    add_backend_from_value, add_pool_model_from_value, add_tier_model_from_value,
+    apply_yaml_value, create_host_from_value, create_pool_from_value, delete_backend_from_value,
+    delete_host_from_value, delete_pool_from_value, ghost_model_names,
+    move_tier_model_from_value, prune_placement_from_value, remove_model_from_value,
+    remove_pool_model_from_value, remove_tier_model_from_value, set_backend_field_from_value,
+    set_decisioning_from_value, set_host_ceiling_from_value, validate_yaml_value,
 };
 use crate::controller::adapters::{adapter_for, BackendModel};
 use crate::probe::DEFAULT_BACKENDS;
@@ -51,15 +54,52 @@ pub enum AuthorFocus {
     Pools,
     /// The `decisioning` classifier model + base_url (#112).
     Decisioning,
+    /// Hosts and their backends — CRUD with placement guards, plus generated
+    /// `cuttle node probe/remove` command lines (#113).
+    Hosts,
 }
 
-/// Which text field the inline prompt is collecting (#112): a new routing
-/// pool name, or a decisioning base_url.
+/// Hosts-pane navigation region (#113).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostsRegion {
+    /// Walking host rows.
+    #[default]
+    Hosts,
+    /// Walking the selected host's backend rows.
+    Backends,
+    /// Walking the selected backend's scalar field rows.
+    Fields,
+}
+
+/// Which text field the inline prompt is collecting (#112/#113).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextInputKind {
     PoolName,
     DecisioningBaseUrl,
+    /// Host create chain: name → os → memory_gb (#113).
+    HostName,
+    HostOs,
+    HostMemoryGb,
+    /// Backend create chain: name → engine URL (#113).
+    BackendName,
+    BackendUrl,
+    /// Backend scalar edit: gateway_url/control_url/api_key/max_parallel/
+    /// exclusive_group (#113).
+    BackendField,
+    /// Host scalar edit: memory_gb or ceiling_gb (#113).
+    HostMemory,
+    HostCeiling,
 }
+
+/// Backend scalars the hosts pane edits in place (#113). Order is the row
+/// order rendered in the backend detail; the yaml key matches the field name.
+pub const BACKEND_FIELDS: [&str; 5] = [
+    "gateway_url",
+    "control_url",
+    "api_key",
+    "max_parallel",
+    "exclusive_group",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthorStage {
@@ -153,6 +193,23 @@ pub struct AuthorState {
     pub pool_member_selected: usize,
     /// Selected decisioning row: 0 = model, 1 = base_url (#112).
     pub decisioning_selected: usize,
+    /// Selected host row in the hosts pane (#113).
+    pub host_selected: usize,
+    /// Selected backend row of the focused host (#113).
+    pub backend_selected: usize,
+    /// Selected scalar field row of the focused backend (#113); only
+    /// meaningful while `hosts_region` is `HostsRegion::Fields`.
+    pub backend_field_selected: usize,
+    /// Hosts-pane navigation region (#113): host rows → backend rows →
+    /// backend field rows, moved with ↑/↓.
+    pub hosts_region: HostsRegion,
+    /// Multi-step prompt chains carry context between steps: hosts pane
+    /// actions stash (host, backend, field) here while the text prompt runs
+    /// (#113). `None` when no chain is active.
+    pub prompt_context: Option<(String, String, String)>,
+    /// Node-lifecycle command lines generated for display (#113) — the TUI
+    /// never runs control-plane calls; the user copies these to a shell.
+    pub lifecycle_command: Option<String>,
     /// Inline text prompt buffer; `None` when not collecting text (#112).
     pub text_input: Option<(TextInputKind, String)>,
     pub focus: AuthorFocus,
@@ -210,6 +267,12 @@ impl AuthorState {
             pool_selected: 0,
             pool_member_selected: 0,
             decisioning_selected: 0,
+            host_selected: 0,
+            backend_selected: 0,
+            backend_field_selected: 0,
+            hosts_region: HostsRegion::Hosts,
+            prompt_context: None,
+            lifecycle_command: None,
             text_input: None,
             focus: initial_focus,
             stage: AuthorStage::Workspace,
@@ -367,6 +430,14 @@ impl AuthorState {
         let pool_members = self.pool_members().len();
         if pool_members > 0 {
             self.pool_member_selected = self.pool_member_selected.min(pool_members - 1);
+        }
+        let hosts = self.host_rows().len();
+        if hosts > 0 {
+            self.host_selected = self.host_selected.min(hosts - 1);
+        }
+        let backends = self.host_backend_names().len();
+        if backends > 0 {
+            self.backend_selected = self.backend_selected.min(backends - 1);
         }
     }
 
@@ -902,13 +973,16 @@ impl AuthorState {
             Some("decisioning base_url — http(s) URL, empty clears (Enter/Esc)".into());
     }
 
-    /// Apply the inline text prompt (#112). Pool names validate non-empty /
+    /// Apply the inline text prompt (#112/#113). Pool names validate non-empty /
     /// whitespace-free; base_url validates as http(s) or clears when empty.
+    /// Host/backend creates are multi-step chains: each step stashes its
+    /// answer in `prompt_context` and re-opens the prompt for the next field.
     pub fn finish_text_input(&mut self, commit: bool) {
         let Some((kind, buffer)) = self.text_input.take() else {
             return;
         };
         if !commit {
+            self.prompt_context = None;
             self.status_msg = Some("Input cancelled".into());
             return;
         }
@@ -937,6 +1011,104 @@ impl AuthorState {
                         Some(model.as_str()),
                         Some(text.as_str()),
                     )
+                }
+            }
+            TextInputKind::HostName => {
+                if text.is_empty() {
+                    Err(anyhow!("host name must not be empty"))
+                } else {
+                    self.prompt_context = Some((text, String::new(), String::new()));
+                    self.text_input = Some((TextInputKind::HostOs, String::new()));
+                    self.status_msg =
+                        Some("Host os (e.g. macos, linux) — Enter next, Esc cancels".into());
+                    return;
+                }
+            }
+            TextInputKind::HostOs => {
+                let Some((name, _, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                if text.is_empty() {
+                    self.prompt_context = Some((name, String::new(), String::new()));
+                    self.text_input = Some((TextInputKind::HostOs, String::new()));
+                    self.status_msg = Some("Host os must not be empty — retry or Esc".into());
+                    return;
+                }
+                self.prompt_context = Some((name, text, String::new()));
+                self.text_input = Some((TextInputKind::HostMemoryGb, String::new()));
+                self.status_msg =
+                    Some("Host memory_gb (GB, > 0) — Enter applies, Esc cancels".into());
+                return;
+            }
+            TextInputKind::HostMemoryGb => {
+                let Some((name, os, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                let parsed: Result<f64, _> = text.parse();
+                match parsed {
+                    Ok(mem) => create_host_from_value(&mut self.draft_value, &name, &os, mem),
+                    Err(_) => Err(anyhow!(
+                        "host '{name}' memory_gb must be a number (GB), got '{text}'"
+                    )),
+                }
+            }
+            TextInputKind::BackendName => {
+                let Some((host, _, _)) = self.prompt_context.as_ref() else {
+                    return;
+                };
+                if text.is_empty() {
+                    Err(anyhow!("backend name must not be empty"))
+                } else if text.chars().any(char::is_whitespace) {
+                    Err(anyhow!(
+                        "backend name '{text}' on host '{host}' must not contain whitespace"
+                    ))
+                } else {
+                    self.prompt_context = Some((host.clone(), text, String::new()));
+                    self.text_input = Some((TextInputKind::BackendUrl, String::new()));
+                    self.status_msg = Some(
+                        "Engine URL (http(s), e.g. http://127.0.0.1:8000) — Enter applies, Esc cancels"
+                            .into(),
+                    );
+                    return;
+                }
+            }
+            TextInputKind::BackendUrl => {
+                let Some((host, backend, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                add_backend_from_value(&mut self.draft_value, &host, &backend, &text)
+            }
+            TextInputKind::BackendField => {
+                let Some((host, backend, field)) = self.prompt_context.take() else {
+                    return;
+                };
+                set_backend_field_from_value(&mut self.draft_value, &host, &backend, &field, &text)
+            }
+            TextInputKind::HostMemory => {
+                let Some((host, _, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                let parsed: Result<f64, _> = text.parse();
+                match parsed {
+                    Ok(mem) => set_host_memory_from_value(&mut self.draft_value, &host, mem),
+                    Err(_) => Err(anyhow!(
+                        "host '{host}' memory_gb must be a number (GB), got '{text}'"
+                    )),
+                }
+            }
+            TextInputKind::HostCeiling => {
+                let Some((host, _, _)) = self.prompt_context.take() else {
+                    return;
+                };
+                if text.is_empty() {
+                    set_host_ceiling_from_value(&mut self.draft_value, &host, None)
+                } else {
+                    match text.parse::<f64>() {
+                        Ok(c) => set_host_ceiling_from_value(&mut self.draft_value, &host, Some(c)),
+                        Err(_) => Err(anyhow!(
+                            "host '{host}' ceiling_gb must be a number (GB) or empty, got '{text}'"
+                        )),
+                    }
                 }
             }
         };
@@ -1019,6 +1191,249 @@ impl AuthorState {
                 self.pool_member_selected = self.pool_member_selected.min(members.len().saturating_sub(2));
                 self.status_msg = Some(format!(
                     "pool {name}: removed {model} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// (name, os, memory_gb) per configured host, in draft order (#113).
+    pub fn host_rows(&self) -> Vec<(String, String, f64)> {
+        let Some(hosts) = self.draft_value.get("hosts").and_then(|h| h.as_mapping()) else {
+            return Vec::new();
+        };
+        hosts
+            .iter()
+            .filter_map(|(k, v)| {
+                let name = k.as_str()?.to_string();
+                let hmap = v.as_mapping()?;
+                let os = hmap
+                    .get(YamlValue::from("os"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string();
+                let mem = hmap
+                    .get(YamlValue::from("memory_gb"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                Some((name, os, mem))
+            })
+            .collect()
+    }
+
+    /// Selected host name in the hosts pane (#113).
+    pub fn selected_host(&self) -> Option<String> {
+        self.host_rows().get(self.host_selected).map(|(n, _, _)| n.clone())
+    }
+
+    /// (backend, gateway_url, control_url) rows of the selected host (#113).
+    pub fn host_backend_rows(&self) -> Vec<(String, String, String)> {
+        let Some(host) = self.selected_host() else {
+            return Vec::new();
+        };
+        let Some(backends) = self
+            .draft_value
+            .get("hosts")
+            .and_then(|h| h.get(YamlValue::from(host.as_str())))
+            .and_then(|h| h.get(YamlValue::from("backend")))
+            .and_then(|v| v.as_mapping())
+        else {
+            return Vec::new();
+        };
+        backends
+            .iter()
+            .filter_map(|(k, v)| {
+                let name = k.as_str()?.to_string();
+                let bmap = v.as_mapping()?;
+                let field = |key: &str| {
+                    bmap.get(YamlValue::from(key))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                Some((name, field("gateway_url"), field("control_url")))
+            })
+            .collect()
+    }
+
+    /// Backend names of the selected host (#113).
+    pub fn host_backend_names(&self) -> Vec<String> {
+        self.host_backend_rows()
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect()
+    }
+
+    /// Selected backend name of the focused host (#113).
+    pub fn selected_backend(&self) -> Option<String> {
+        self.host_backend_rows()
+            .get(self.backend_selected)
+            .map(|(n, _, _)| n.clone())
+    }
+
+    /// Current value of one backend scalar field, for prompt pre-fill (#113).
+    pub fn backend_field_value(&self, field: &str) -> String {
+        let (Some(host), Some(backend)) = (self.selected_host(), self.selected_backend()) else {
+            return String::new();
+        };
+        self.draft_value
+            .get("hosts")
+            .and_then(|h| h.get(YamlValue::from(host.as_str())))
+            .and_then(|h| h.get(YamlValue::from("backend")))
+            .and_then(|b| b.get(YamlValue::from(backend.as_str())))
+            .and_then(|v| v.get(YamlValue::from(field)))
+            .map(|v| match v {
+                YamlValue::String(s) => s.clone(),
+                other => serde_yaml_ng::to_string(other)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Generate the CLI command line for a node-lifecycle action on `host`
+    /// (#113). The TUI displays these for the user to copy — it never makes
+    /// control-plane calls itself.
+    pub fn node_lifecycle_command(action: &str, host: &str) -> String {
+        format!("cuttle node {action} {host}")
+    }
+
+    /// Show the generated `cuttle node probe` line for the selected host (#113).
+    pub fn show_node_probe_command(&mut self) {
+        let Some(host) = self.selected_host() else {
+            self.status_msg = Some("No host selected".into());
+            return;
+        };
+        let cmd = Self::node_lifecycle_command("probe", &host);
+        self.lifecycle_command = Some(cmd.clone());
+        self.status_msg = Some(cmd);
+    }
+
+    /// Show the generated `cuttle node remove` line for the selected host (#113).
+    pub fn show_node_remove_command(&mut self) {
+        let Some(host) = self.selected_host() else {
+            self.status_msg = Some("No host selected".into());
+            return;
+        };
+        let cmd = Self::node_lifecycle_command("remove", &host);
+        self.lifecycle_command = Some(cmd.clone());
+        self.status_msg = Some(cmd);
+    }
+
+    /// Start the host-create prompt chain: name → os → memory_gb (#113).
+    pub fn begin_host_create(&mut self) {
+        self.prompt_context = None;
+        self.text_input = Some((TextInputKind::HostName, String::new()));
+        self.status_msg =
+            Some("New host name (Enter next, Esc cancels)".into());
+    }
+
+    /// Start the backend-create prompt chain: name → engine URL (#113).
+    /// Backend names are free-form (the schema accepts any name); known
+    /// kinds: omlx, vllm, ollama, lmstudio, llama_swap, mtplx, supervised.
+    pub fn begin_backend_create(&mut self) {
+        let Some(host) = self.selected_host() else {
+            self.status_msg = Some("No host selected".into());
+            return;
+        };
+        self.prompt_context = Some((host, String::new(), String::new()));
+        self.text_input = Some((TextInputKind::BackendName, String::new()));
+        self.status_msg = Some("New backend name on host (Enter next, Esc cancels)".into());
+    }
+
+    /// Start the edit prompt for one backend scalar field (#113).
+    pub fn begin_backend_field_edit(&mut self, field: &str) {
+        let (Some(host), Some(backend)) = (self.selected_host(), self.selected_backend()) else {
+            self.status_msg = Some("No backend selected".into());
+            return;
+        };
+        let current = self.backend_field_value(field);
+        let label = format!("{host}/{backend}.{field}");
+        self.prompt_context = Some((host, backend.to_string(), field.to_string()));
+        self.text_input = Some((TextInputKind::BackendField, current));
+        self.status_msg = Some(format!(
+            "{label} — Enter applies, empty clears where allowed, Esc cancels"
+        ));
+    }
+
+    /// Start the host memory_gb edit prompt (#113).
+    pub fn begin_host_memory_edit(&mut self) {
+        let Some(host) = self.selected_host() else {
+            self.status_msg = Some("No host selected".into());
+            return;
+        };
+        let current = self
+            .host_rows()
+            .get(self.host_selected)
+            .map(|(_, _, mem)| format!("{mem}"))
+            .unwrap_or_default();
+        self.prompt_context = Some((host, String::new(), String::new()));
+        self.text_input = Some((TextInputKind::HostMemory, current));
+        self.status_msg =
+            Some("host memory_gb (GB, > 0) — Enter applies, Esc cancels".into());
+    }
+
+    /// Start the host ceiling_gb edit prompt; empty clears the ceiling (#113).
+    pub fn begin_host_ceiling_edit(&mut self) {
+        let Some(host) = self.selected_host() else {
+            self.status_msg = Some("No host selected".into());
+            return;
+        };
+        let current = self
+            .draft_value
+            .get("hosts")
+            .and_then(|h| h.get(YamlValue::from(host.as_str())))
+            .and_then(|h| h.get(YamlValue::from("ceiling_gb")))
+            .map(|v| {
+                serde_yaml_ng::to_string(v)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        self.prompt_context = Some((host, String::new(), String::new()));
+        self.text_input = Some((TextInputKind::HostCeiling, current));
+        self.status_msg =
+            Some("host ceiling_gb (GB; empty clears) — Enter applies, Esc cancels".into());
+    }
+
+    /// Delete the host selected in the hosts pane; refused while placements
+    /// still pin/select it (#113). Pure edit lives in cluster_edit.
+    pub fn delete_selected_host(&mut self) {
+        let Some(name) = self.selected_host() else {
+            self.status_msg = Some("No host selected".into());
+            return;
+        };
+        match delete_host_from_value(&mut self.draft_value, &name) {
+            Ok(()) => {
+                self.host_selected = self.host_selected.min(self.host_rows().len().saturating_sub(1));
+                self.backend_selected = 0;
+                self.backend_field_selected = 0;
+                self.hosts_region = HostsRegion::Hosts;
+                self.status_msg = Some(format!(
+                    "Deleted host {name} — press [p] to preview diff"
+                ));
+            }
+            Err(e) => self.status_msg = Some(e.to_string()),
+        }
+        self.refresh_derived();
+    }
+
+    /// Delete the backend selected under the focused host; refused while any
+    /// placement references the host+backend pair (#113).
+    pub fn delete_selected_backend(&mut self) {
+        let (Some(host), Some(backend)) = (self.selected_host(), self.selected_backend()) else {
+            self.status_msg = Some("No backend selected".into());
+            return;
+        };
+        match delete_backend_from_value(&mut self.draft_value, &host, &backend) {
+            Ok(()) => {
+                self.backend_selected =
+                    self.backend_selected.min(self.host_backend_names().len().saturating_sub(1));
+                self.backend_field_selected = 0;
+                self.hosts_region = HostsRegion::Hosts;
+                self.status_msg = Some(format!(
+                    "Deleted backend {host}/{backend} — press [p] to preview diff"
                 ));
             }
             Err(e) => self.status_msg = Some(e.to_string()),
@@ -1185,9 +1600,13 @@ impl AuthorState {
             AuthorStage::Workspace => match key.code {
                 KeyCode::Esc => {
                     match self.focus {
-                        // Ghosts/Pools/Decisioning are inspection panes: Esc
-                        // backs out instead of closing the modal (#111/#112).
-                        AuthorFocus::Ghosts | AuthorFocus::Pools | AuthorFocus::Decisioning => {
+                        // Ghosts/Pools/Decisioning/Hosts are inspection panes:
+                        // Esc backs out instead of closing the modal
+                        // (#111/#112/#113).
+                        AuthorFocus::Ghosts
+                        | AuthorFocus::Pools
+                        | AuthorFocus::Decisioning
+                        | AuthorFocus::Hosts => {
                             self.focus = AuthorFocus::Tiers;
                         }
                         _ => return Some(AuthorCommand::Close),
@@ -1214,18 +1633,20 @@ impl AuthorState {
                         AuthorFocus::Policy => AuthorFocus::Ghosts,
                         AuthorFocus::Ghosts => AuthorFocus::Pools,
                         AuthorFocus::Pools => AuthorFocus::Decisioning,
-                        AuthorFocus::Decisioning => AuthorFocus::Discovered,
+                        AuthorFocus::Decisioning => AuthorFocus::Hosts,
+                        AuthorFocus::Hosts => AuthorFocus::Discovered,
                     };
                     None
                 }
                 KeyCode::BackTab => {
                     self.focus = match self.focus {
-                        AuthorFocus::Discovered => AuthorFocus::Decisioning,
+                        AuthorFocus::Discovered => AuthorFocus::Hosts,
                         AuthorFocus::Tiers => AuthorFocus::Discovered,
                         AuthorFocus::Policy => AuthorFocus::Tiers,
                         AuthorFocus::Ghosts => AuthorFocus::Policy,
                         AuthorFocus::Pools => AuthorFocus::Ghosts,
                         AuthorFocus::Decisioning => AuthorFocus::Pools,
+                        AuthorFocus::Hosts => AuthorFocus::Decisioning,
                     };
                     None
                 }
@@ -1272,6 +1693,22 @@ impl AuthorState {
                         }
                         AuthorFocus::Decisioning => {
                             self.decisioning_selected = self.decisioning_selected.saturating_sub(1);
+                        }
+                        AuthorFocus::Hosts => {
+                            // Hosts pane: ↑ climbs field rows → backend rows
+                            // → host rows (#113).
+                            match self.hosts_region {
+                                HostsRegion::Fields if self.backend_field_selected > 0 => {
+                                    self.backend_field_selected -= 1;
+                                }
+                                HostsRegion::Backends if self.backend_selected > 0 => {
+                                    self.backend_selected -= 1;
+                                }
+                                HostsRegion::Hosts if self.host_selected > 0 => {
+                                    self.host_selected -= 1;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     None
@@ -1321,6 +1758,32 @@ impl AuthorState {
                             self.decisioning_selected =
                                 (self.decisioning_selected + 1).min(1);
                         }
+                        AuthorFocus::Hosts => {
+                            // Hosts pane: ↓ walks host rows, then descends
+                            // into the selected host's backend rows, then
+                            // into the selected backend's field rows (#113).
+                            // Hosts pane: ↓/↑ move within the current region;
+                            // → descends Hosts → Backends → Fields and ←
+                            // climbs back (#113).
+                            match self.hosts_region {
+                                HostsRegion::Hosts => {
+                                    let hosts = self.host_rows().len();
+                                    self.host_selected =
+                                        (self.host_selected + 1).min(hosts.saturating_sub(1));
+                                }
+                                HostsRegion::Backends => {
+                                    let backends = self.host_backend_names().len();
+                                    self.backend_selected =
+                                        (self.backend_selected + 1).min(backends.saturating_sub(1));
+                                }
+                                HostsRegion::Fields => {
+                                    self.backend_field_selected = (self
+                                        .backend_field_selected
+                                        + 1)
+                                        .min(BACKEND_FIELDS.len());
+                                }
+                            }
+                        }
                     }
                     None
                 }
@@ -1333,6 +1796,15 @@ impl AuthorState {
                                 self.placement_selected =
                                     (self.placement_selected + len - 1) % len;
                             }
+                        }
+                        // Hosts pane: ← climbs field rows → backend rows →
+                        // host rows (#113).
+                        AuthorFocus::Hosts => {
+                            self.hosts_region = match self.hosts_region {
+                                HostsRegion::Fields => HostsRegion::Backends,
+                                HostsRegion::Backends => HostsRegion::Hosts,
+                                HostsRegion::Hosts => HostsRegion::Hosts,
+                            };
                         }
                         _ => {}
                     }
@@ -1347,6 +1819,22 @@ impl AuthorState {
                                 self.placement_selected = (self.placement_selected + 1) % len;
                             }
                         }
+                        // Hosts pane: → descends host rows → backend rows →
+                        // field rows (#113).
+                        AuthorFocus::Hosts => match self.hosts_region {
+                            HostsRegion::Hosts => {
+                                if !self.host_backend_names().is_empty() {
+                                    self.hosts_region = HostsRegion::Backends;
+                                    self.backend_selected = 0;
+                                    self.backend_field_selected = 0;
+                                }
+                            }
+                            HostsRegion::Backends => {
+                                self.hosts_region = HostsRegion::Fields;
+                                self.backend_field_selected = 0;
+                            }
+                            HostsRegion::Fields => {}
+                        },
                         _ => {}
                     }
                     None
@@ -1369,6 +1857,30 @@ impl AuthorState {
                                 self.begin_base_url_edit();
                             }
                         }
+                        // Hosts pane: Enter/Space on a backend field row edits
+                        // that scalar (#113). Field row 0 is the backend itself.
+                        // Hosts pane: ↓/↑ walk the active region; Enter/Space
+                        // descends Hosts → Backends and edits a field row
+                        // once inside Fields (#113).
+                        AuthorFocus::Hosts => match self.hosts_region {
+                            HostsRegion::Hosts => {
+                                if !self.host_backend_names().is_empty() {
+                                    self.hosts_region = HostsRegion::Backends;
+                                    self.backend_selected = 0;
+                                    self.backend_field_selected = 0;
+                                }
+                            }
+                            HostsRegion::Backends => {
+                                self.hosts_region = HostsRegion::Fields;
+                                self.backend_field_selected = 0;
+                            }
+                            HostsRegion::Fields => {
+                                if self.backend_field_selected < BACKEND_FIELDS.len() {
+                                    let field = BACKEND_FIELDS[self.backend_field_selected];
+                                    self.begin_backend_field_edit(field);
+                                }
+                            }
+                        },
                     }
                     None
                 }
@@ -1390,6 +1902,28 @@ impl AuthorState {
                                 self.begin_base_url_edit();
                             }
                         }
+                        // Hosts pane: ↓/↑ walk the active region; Enter/Space
+                        // descends Hosts → Backends and edits a field row
+                        // once inside Fields (#113).
+                        AuthorFocus::Hosts => match self.hosts_region {
+                            HostsRegion::Hosts => {
+                                if !self.host_backend_names().is_empty() {
+                                    self.hosts_region = HostsRegion::Backends;
+                                    self.backend_selected = 0;
+                                    self.backend_field_selected = 0;
+                                }
+                            }
+                            HostsRegion::Backends => {
+                                self.hosts_region = HostsRegion::Fields;
+                                self.backend_field_selected = 0;
+                            }
+                            HostsRegion::Fields => {
+                                if self.backend_field_selected < BACKEND_FIELDS.len() {
+                                    let field = BACKEND_FIELDS[self.backend_field_selected];
+                                    self.begin_backend_field_edit(field);
+                                }
+                            }
+                        },
                     }
                     None
                 }
@@ -1398,6 +1932,7 @@ impl AuthorState {
                     match self.focus {
                         AuthorFocus::Discovered => self.remove_active_model(),
                         AuthorFocus::Ghosts => self.remove_selected_ghost(),
+                        AuthorFocus::Hosts => self.delete_selected_backend(),
                         _ => {
                             self.status_msg = Some(
                                 "[x] removes the active model — press [d] (Discover pane) first"
@@ -1430,14 +1965,18 @@ impl AuthorState {
                 }
                 // #112: routing pools — create via inline prompt, delete selected.
                 KeyCode::Char('n') => {
-                    if self.focus == AuthorFocus::Pools {
-                        self.begin_pool_create();
+                    match self.focus {
+                        AuthorFocus::Pools => self.begin_pool_create(),
+                        AuthorFocus::Hosts => self.begin_host_create(),
+                        _ => {}
                     }
                     None
                 }
                 KeyCode::Char('D') => {
-                    if self.focus == AuthorFocus::Pools {
-                        self.delete_selected_pool();
+                    match self.focus {
+                        AuthorFocus::Pools => self.delete_selected_pool(),
+                        AuthorFocus::Hosts => self.delete_selected_host(),
+                        _ => {}
                     }
                     None
                 }
@@ -1455,6 +1994,46 @@ impl AuthorState {
                 KeyCode::Char('C') => {
                     if self.focus == AuthorFocus::Decisioning {
                         self.clear_decisioning();
+                    }
+                    None
+                }
+                // #113: hosts pane — backend CRUD + generated node commands.
+                KeyCode::Char('b') => {
+                    if self.focus == AuthorFocus::Hosts {
+                        self.begin_backend_create();
+                    }
+                    None
+                }
+                KeyCode::Char('e') => {
+                    match self.focus {
+                        AuthorFocus::Hosts
+                        if self.hosts_region == HostsRegion::Fields
+                            && self.backend_field_selected < BACKEND_FIELDS.len()
+                        => {
+                        let field = BACKEND_FIELDS[self.backend_field_selected];
+                        self.begin_backend_field_edit(field);
+                    }
+                        AuthorFocus::Hosts => self.begin_host_memory_edit(),
+                        _ => {}
+                    }
+                    None
+                }
+                KeyCode::Char('l') => {
+                    if self.focus == AuthorFocus::Hosts {
+                        self.begin_host_ceiling_edit();
+                    }
+                    None
+                }
+                // #113: node lifecycle — generate (never execute) the CLI lines.
+                KeyCode::Char('o') => {
+                    if self.focus == AuthorFocus::Hosts {
+                        self.show_node_probe_command();
+                    }
+                    None
+                }
+                KeyCode::Char('O') => {
+                    if self.focus == AuthorFocus::Hosts {
+                        self.show_node_remove_command();
                     }
                     None
                 }
@@ -2095,6 +2674,13 @@ pub fn render_author_modal(state: &AuthorState, frame: &mut Frame, area: Rect, d
             if state.focus == AuthorFocus::Decisioning {
                 render_decisioning_overlay(state, frame, chunks[1], depth);
             }
+            // Hosts pane (#113) renders over the workspace like the others.
+            if state.focus == AuthorFocus::Hosts {
+                render_hosts_overlay(state, frame, chunks[1], depth);
+            }
+            if let Some(cmd) = &state.lifecycle_command {
+                render_command_overlay(cmd, frame, chunks[1], depth);
+            }
             if let Some((kind, buf)) = &state.text_input {
                 render_text_input_overlay(kind, buf, frame, chunks[1], depth);
             }
@@ -2674,7 +3260,182 @@ fn render_decisioning_overlay(state: &AuthorState, frame: &mut Frame, area: Rect
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-/// Inline text prompt overlay (#112) — pool name or decisioning base_url.
+/// Generated node-lifecycle command overlay (#113): copyable text, no
+/// execution — the user pastes it into a shell.
+fn render_command_overlay(cmd: &str, frame: &mut Frame, area: Rect, depth: ColorDepth) {
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(64).min(area.width) / 2,
+        area.y + area.height.saturating_sub(8).min(area.height) / 2,
+        area.width.saturating_sub(8).min(70),
+        7,
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color_or_reset(Token::Chroma, depth)))
+        .style(Style::default().bg(color_or_reset(Token::Abyss, depth)))
+        .title(Span::styled(
+            " Node lifecycle command (copy to a shell) ",
+            Style::default()
+                .fg(color_or_reset(Token::Chroma, depth))
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 2 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                format!(" {cmd}"),
+                Style::default()
+                    .fg(color_or_reset(Token::Text, depth))
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                " Run it outside the TUI — the author screen never calls the control plane.",
+                Style::default().fg(color_or_reset(Token::Muted, depth)),
+            )),
+        ]),
+        inner,
+    );
+}
+
+/// Hosts pane (#113): host rows on the left; the selected host's backends
+/// and their scalar fields on the right. Mutations: [n] host, [b] backend,
+/// [D]/[x] delete, [e] edit, [l] ceiling, [o]/[O] generated node commands.
+fn render_hosts_overlay(state: &AuthorState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(76).min(area.width) / 2,
+        area.y + area.height.saturating_sub(18).min(area.height) / 2,
+        area.width.saturating_sub(8).min(82),
+        area.height.saturating_sub(6).clamp(10, 20),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color_or_reset(Token::Biolume, depth)))
+        .style(Style::default().bg(color_or_reset(Token::Abyss, depth)))
+        .title(Span::styled(
+            " Hosts & backends ",
+            Style::default()
+                .fg(color_or_reset(Token::Biolume, depth))
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 5 || inner.width < 34 {
+        return;
+    }
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .split(inner);
+
+    // Left: host rows.
+    let rows = state.host_rows();
+    let mut left: Vec<Line> = Vec::new();
+    if rows.is_empty() {
+        left.push(Line::from(Span::styled(
+            "  No hosts — [n] add one",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    } else {
+        for (idx, (name, os, mem)) in rows.iter().enumerate() {
+            let selected = idx == state.host_selected;
+            let style = if selected {
+                Style::default()
+                    .bg(color_or_reset(Token::RowHighlightBg, depth))
+                    .fg(color_or_reset(Token::Biolume, depth))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color_or_reset(Token::Text, depth))
+            };
+            let marker = if selected { "›" } else { " " };
+            left.push(Line::from(Span::styled(
+                format!("{marker} {name} · {os} · {mem:.0}G"),
+                style,
+            )));
+        }
+    }
+    left.push(Line::from(Span::styled(
+        "  [n] Host  [b] Backend  [e] Ed scalar  [l] Ceiling",
+        Style::default().fg(color_or_reset(Token::Muted, depth)),
+    )));
+    left.push(Line::from(Span::styled(
+        "  [D] Del host/backend  [o/O] node cmd  [Esc] Back",
+        Style::default().fg(color_or_reset(Token::Muted, depth)),
+    )));
+    frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), cols[0]);
+
+    // Right: backends of the selected host + field rows of the picked backend.
+    let mut right: Vec<Line> = Vec::new();
+    let backends = state.host_backend_rows();
+    let Some(host) = state.selected_host() else {
+        right.push(Line::from(Span::styled(
+            "  No host selected",
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+        frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
+        return;
+    };
+    if backends.is_empty() {
+        right.push(Line::from(Span::styled(
+            format!("  {host}: no backends — [b] add one"),
+            Style::default().fg(color_or_reset(Token::Muted, depth)),
+        )));
+    } else {
+        for (idx, (name, gateway, _control)) in backends.iter().enumerate() {
+            let selected = idx == state.backend_selected;
+            let style = if selected {
+                Style::default()
+                    .bg(color_or_reset(Token::RowHighlightBg, depth))
+                    .fg(color_or_reset(Token::Chroma, depth))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color_or_reset(Token::Text, depth))
+            };
+            let marker = if selected { "›" } else { " " };
+            right.push(Line::from(Span::styled(
+                format!("{marker} {name}  {gateway}"),
+                style,
+            )));
+            if selected && state.hosts_region == HostsRegion::Fields {
+                // Field rows render under the selected backend once ↓ has
+                // descended into the Fields region; Enter/[e] edits (#113).
+                for (fidx, field) in BACKEND_FIELDS.iter().enumerate() {
+                    let value = state.backend_field_value(field);
+                    let shown = if value.is_empty() { "—" } else { &value };
+                    let field_selected = state.backend_field_selected == fidx;
+                    let style = if field_selected {
+                        Style::default()
+                            .bg(color_or_reset(Token::RowHighlightBg, depth))
+                            .fg(color_or_reset(Token::Biolume, depth))
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(color_or_reset(Token::Muted, depth))
+                    };
+                    let marker = if field_selected { "·›" } else { "  " };
+                    right.push(Line::from(Span::styled(
+                        format!("{marker} {field}: {shown}"),
+                        style,
+                    )));
+                }
+            }
+        }
+    }
+    right.push(Line::from(Span::styled(
+        "  [Enter/e] Edit field · [x] Del backend · ↓ descends",
+        Style::default().fg(color_or_reset(Token::Muted, depth)),
+    )));
+    frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
+}
+
+/// Inline text prompt overlay (#112/#113) — pool name, decisioning base_url,
+/// or a host/backend create/edit step.
 fn render_text_input_overlay(
     kind: &TextInputKind,
     buffer: &str,
@@ -2685,6 +3446,14 @@ fn render_text_input_overlay(
     let (title, hint) = match kind {
         TextInputKind::PoolName => (" New routing pool ", "Enter applies · Esc cancels"),
         TextInputKind::DecisioningBaseUrl => (" decisioning base_url ", "Enter applies · empty clears · Esc cancels"),
+        TextInputKind::HostName => (" New host: name ", "Enter next (os) · Esc cancels"),
+        TextInputKind::HostOs => (" New host: os ", "Enter next (memory_gb) · Esc cancels"),
+        TextInputKind::HostMemoryGb => (" New host: memory_gb ", "Enter applies · Esc cancels"),
+        TextInputKind::BackendName => (" New backend: name ", "Enter next (URL) · Esc cancels"),
+        TextInputKind::BackendUrl => (" New backend: engine URL ", "Enter applies · Esc cancels"),
+        TextInputKind::BackendField => (" Backend field ", "Enter applies · empty clears where allowed · Esc cancels"),
+        TextInputKind::HostMemory => (" Host memory_gb ", "Enter applies · Esc cancels"),
+        TextInputKind::HostCeiling => (" Host ceiling_gb ", "Enter applies · empty clears · Esc cancels"),
     };
     let popup = Rect::new(
         area.x + area.width.saturating_sub(60).min(area.width) / 2,

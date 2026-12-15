@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::nodes;
 use crate::schema::{validate_site, Site};
 
 /// Keep this many backups per cluster file.
@@ -884,10 +885,10 @@ pub fn remove_pool_model_from_value(raw: &mut Value, pool: &str, model: &str) ->
     Ok(())
 }
 
-/// Validate `decisioning.base_url`: must be an http(s) URL with a host
-/// (#112). The schema only checks non-emptiness; this is the TUI's stricter
-/// gate before the edit enters the draft.
-fn validate_decisioning_base_url(url: &str) -> Result<()> {
+/// Validate an engine/backend URL: http(s), strict authority, no whitespace,
+/// userinfo, or control characters. Shared by decisioning base_url (#112) and
+/// backend gateway/control URLs (#113).
+fn validate_engine_url(url: &str) -> Result<()> {
     // The router appends /chat/completions to base_url, so a path (e.g. /v1)
     // is legitimate. Validate the authority (host[:port]) strictly and reject
     // whitespace, userinfo, and control characters anywhere in the URL.
@@ -916,11 +917,20 @@ fn validate_decisioning_base_url(url: &str) -> Result<()> {
         });
     if !valid {
         return Err(anyhow!(
-            "decisioning base_url '{url}' must be an http(s) URL, \
-             e.g. http://127.0.0.1:8000/v1"
+            "'{url}' must be an http(s) URL with a host, e.g. http://127.0.0.1:8000/v1"
         ));
     }
     Ok(())
+}
+
+/// Validate `decisioning.base_url` with the #112-specific message (#112).
+fn validate_decisioning_base_url(url: &str) -> Result<()> {
+    validate_engine_url(url).map_err(|_| {
+        anyhow!(
+            "decisioning base_url '{url}' must be an http(s) URL, \
+             e.g. http://127.0.0.1:8000/v1"
+        )
+    })
 }
 
 /// Set or clear the top-level `decisioning` mapping (#112). `model: None`
@@ -1065,6 +1075,360 @@ pub fn set_policy_value(path: &Path, key: &str, value: Value) -> Result<Change> 
     let policy = map_entry(routing, "policy")?;
     policy.insert(Value::from(key), value);
     commit(path, raw, format!("policy.{key} updated"))
+}
+
+/// Host/backend YAML key rules (#113): non-empty, no whitespace — keys land
+/// unquoted in cluster.yaml and name CLI arguments (`cuttle node probe <name>`).
+fn validate_host_key(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(anyhow!("host name must not be empty"));
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err(anyhow!(
+            "host name '{name}' must not contain whitespace — it names CLI arguments"
+        ));
+    }
+    Ok(())
+}
+
+/// Models whose placements pin `host` by name or select it by labels/os/
+/// memory — the placement guard behind host deletion (#113).
+fn placements_pinning_host(raw: &Value, host: &str) -> Vec<String> {
+    let mut blocking = Vec::new();
+    let Some(models) = raw.get("models").and_then(|m| m.as_mapping()) else {
+        return blocking;
+    };
+    let host_map = raw
+        .get("hosts")
+        .and_then(|h| h.get(host))
+        .and_then(|v| v.as_mapping());
+    for (key, value) in models {
+        let Some(name) = key.as_str() else { continue };
+        let placements = match value
+            .as_mapping()
+            .and_then(|m| m.get(Value::from("placements")))
+            .and_then(|v| v.as_sequence())
+        {
+            Some(seq) => seq,
+            None => continue,
+        };
+        let pins = placements.iter().any(|p| {
+            let Some(pmap) = p.as_mapping() else {
+                return false;
+            };
+            if pmap
+                .get(Value::from("host"))
+                .and_then(|v| v.as_str())
+                == Some(host)
+            {
+                return true;
+            }
+            // A `select:` placement pins every host it matches — replicate
+            // the match_hosts combination (labels + memory_gb + os).
+            let Some(select) = pmap.get(Value::from("select")).and_then(|v| v.as_mapping())
+            else {
+                return false;
+            };
+            let Some(host_map) = host_map else {
+                return false;
+            };
+            let mut combined = std::collections::BTreeMap::new();
+            if let Some(labels) = host_map.get(Value::from("labels")).and_then(|v| v.as_mapping())
+            {
+                for (k, v) in labels {
+                    if let Some(ks) = k.as_str() {
+                        combined.insert(ks.to_string(), v.clone());
+                    }
+                }
+            }
+            if let Some(mem) = host_map.get(Value::from("memory_gb")) {
+                combined.insert("memory_gb".to_string(), mem.clone());
+            }
+            if let Some(os) = host_map.get(Value::from("os")) {
+                combined.insert("os".to_string(), os.clone());
+            }
+            select.iter().all(|(k, v)| {
+                let Some(ks) = k.as_str() else {
+                    return false;
+                };
+                nodes::matches_value(combined.get(ks), v)
+            })
+        });
+        if pins {
+            blocking.push(name.to_string());
+        }
+    }
+    blocking.sort();
+    blocking
+}
+
+/// Create `hosts.<name>` with `os` + `memory_gb` (#113). The schema requires
+/// at least one backend, so a fresh host carries a schema warning until a
+/// backend is added — same draft pattern as empty pools (#112). Pure: no disk.
+pub fn create_host_from_value(raw: &mut Value, name: &str, os: &str, memory_gb: f64) -> Result<()> {
+    validate_host_key(name)?;
+    if os.trim().is_empty() {
+        return Err(anyhow!("host '{name}' needs an os (e.g. macos, linux)"));
+    }
+    if !memory_gb.is_finite() || memory_gb <= 0.0 {
+        return Err(anyhow!(
+            "host '{name}' memory_gb must be > 0, got {memory_gb}"
+        ));
+    }
+    let root = root_mapping(raw)?;
+    let hosts = root
+        .get_mut(Value::from("hosts"))
+        .and_then(|h| h.as_mapping_mut())
+        .ok_or_else(|| anyhow!("no hosts are configured"))?;
+    if hosts.contains_key(Value::from(name)) {
+        return Err(anyhow!("host '{name}' already exists"));
+    }
+    let mut host = Mapping::new();
+    host.insert(Value::from("os"), Value::from(os));
+    host.insert(Value::from("memory_gb"), Value::from(memory_gb));
+    hosts.insert(Value::from(name), Value::Mapping(host));
+    Ok(())
+}
+
+/// Delete `hosts.<name>` (#113). REFUSED while any model placement still
+/// pins or selects it — the error names the blocking models. Pure: no disk.
+pub fn delete_host_from_value(raw: &mut Value, name: &str) -> Result<()> {
+    // Guard pass first, then the mutation: never hold a root borrow across
+    // the placements scan (it re-borrows raw).
+    {
+        let root = root_mapping(raw)?;
+        let known = root
+            .get(Value::from("hosts"))
+            .and_then(|h| h.as_mapping())
+            .is_some_and(|hosts| hosts.contains_key(Value::from(name)));
+        if !known {
+            return Err(anyhow!("unknown host '{name}'"));
+        }
+    }
+    let blocking = placements_pinning_host(raw, name);
+    if !blocking.is_empty() {
+        return Err(anyhow!(
+            "host '{name}' is still referenced by model placement(s): {} — \
+             remove or move those placements first",
+            blocking.join(", ")
+        ));
+    }
+    let root = root_mapping(raw)?;
+    let hosts = root
+        .get_mut(Value::from("hosts"))
+        .and_then(|h| h.as_mapping_mut())
+        .ok_or_else(|| anyhow!("no hosts are configured"))?;
+    hosts.remove(Value::from(name));
+    Ok(())
+}
+
+/// Set `hosts.<name>.memory_gb` (#113). Must stay > 0. Pure: no disk.
+pub fn set_host_memory_from_value(raw: &mut Value, name: &str, memory_gb: f64) -> Result<()> {
+    if !memory_gb.is_finite() || memory_gb <= 0.0 {
+        return Err(anyhow!(
+            "host '{name}' memory_gb must be > 0, got {memory_gb}"
+        ));
+    }
+    let root = root_mapping(raw)?;
+    let host = root
+        .get_mut(Value::from("hosts"))
+        .and_then(|h| h.get_mut(Value::from(name)))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown host '{name}'"))?;
+    host.insert(Value::from("memory_gb"), Value::from(memory_gb));
+    Ok(())
+}
+
+/// Set or clear `hosts.<name>.ceiling_gb` — pure twin of `set_host_ceiling`
+/// (#113). `None` clears the key. Pure: no disk.
+pub fn set_host_ceiling_from_value(raw: &mut Value, name: &str, ceiling_gb: Option<f64>) -> Result<()> {
+    if let Some(c) = ceiling_gb {
+        if !c.is_finite() || c <= 0.0 {
+            return Err(anyhow!("host '{name}' ceiling_gb must be > 0, got {c}"));
+        }
+    }
+    let root = root_mapping(raw)?;
+    let host = root
+        .get_mut(Value::from("hosts"))
+        .and_then(|h| h.get_mut(Value::from(name)))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown host '{name}'"))?;
+    match ceiling_gb {
+        Some(c) => {
+            host.insert(Value::from("ceiling_gb"), Value::from(c));
+        }
+        None => {
+            host.remove(Value::from("ceiling_gb"));
+        }
+    }
+    Ok(())
+}
+
+/// Add `hosts.<host>.<backend>` with a validated gateway/control URL pair
+/// (#113). Backend names are free-form (the schema/doctor accept any name;
+/// unknown kinds fall back to the generic adapter), so only non-empty and
+/// whitespace-free are enforced. Pure: no disk.
+pub fn add_backend_from_value(
+    raw: &mut Value,
+    host: &str,
+    backend: &str,
+    url: &str,
+) -> Result<()> {
+    if backend.is_empty() {
+        return Err(anyhow!("backend name must not be empty"));
+    }
+    if backend.chars().any(char::is_whitespace) {
+        return Err(anyhow!(
+            "backend name '{backend}' must not contain whitespace"
+        ));
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!(
+            "backend {host}/{backend} needs a URL (e.g. http://127.0.0.1:8000)"
+        ));
+    }
+    validate_engine_url(trimmed)?;
+    let root = root_mapping(raw)?;
+    let host_map = root
+        .get_mut(Value::from("hosts"))
+        .and_then(|h| h.get_mut(Value::from(host)))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown host '{host}'"))?;
+    let backends = host_map
+        .entry(Value::from("backend"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    let backends = backends
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("hosts.{host}.backend must be a mapping"))?;
+    if backends.contains_key(Value::from(backend)) {
+        return Err(anyhow!(
+            "host '{host}' already has backend '{backend}'"
+        ));
+    }
+    let (gateway, control) = split_gateway_url(trimmed);
+    let mut entry = Mapping::new();
+    entry.insert(Value::from("gateway_url"), Value::from(gateway));
+    entry.insert(Value::from("control_url"), Value::from(control));
+    backends.insert(Value::from(backend), Value::Mapping(entry));
+    Ok(())
+}
+
+/// Delete `hosts.<host>.backend.<backend>` (#113). REFUSED while any model
+/// placement still references that host+backend pair — the error names the
+/// blocking models. Pure: no disk.
+pub fn delete_backend_from_value(raw: &mut Value, host: &str, backend: &str) -> Result<()> {
+    let root = root_mapping(raw)?;
+    // Guard pass first (immutable), then the mutation: one borrow at a time.
+    let known = root
+        .get(Value::from("hosts"))
+        .and_then(|h| h.get(Value::from(host)))
+        .and_then(|v| v.as_mapping())
+        .and_then(|h| h.get(Value::from("backend")))
+        .and_then(|v| v.as_mapping())
+        .is_some_and(|b| b.contains_key(Value::from(backend)));
+    if !known {
+        return Err(anyhow!(
+            "host '{host}' has no backend '{backend}'"
+        ));
+    }
+    let mut blocking: Vec<String> = Vec::new();
+    if let Some(models) = root.get("models").and_then(|m| m.as_mapping()) {
+        for (key, value) in models {
+            let Some(name) = key.as_str() else { continue };
+            let referenced = value
+                .as_mapping()
+                .and_then(|m| m.get(Value::from("placements")))
+                .and_then(|v| v.as_sequence())
+                .is_some_and(|seq| {
+                    seq.iter().any(|p| {
+                        p.get(Value::from("host")).and_then(|v| v.as_str()) == Some(host)
+                            && p.get(Value::from("backend")).and_then(|v| v.as_str()) == Some(backend)
+                    })
+                });
+            if referenced {
+                blocking.push(name.to_string());
+            }
+        }
+    }
+    if !blocking.is_empty() {
+        blocking.sort();
+        return Err(anyhow!(
+            "backend {host}/{backend} is still used by model placement(s): {} — \
+             remove or move those placements first",
+            blocking.join(", ")
+        ));
+    }
+    let backends = root
+        .get_mut(Value::from("hosts"))
+        .and_then(|h| h.get_mut(Value::from(host)))
+        .and_then(|v| v.as_mapping_mut())
+        .and_then(|h| h.get_mut(Value::from("backend")))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("host '{host}' has no backends"))?;
+    backends.remove(Value::from(backend));
+    Ok(())
+}
+
+/// Edit one scalar/string field of `hosts.<host>.backend.<backend>` (#113):
+/// `gateway_url`/`control_url` validate as http(s), `api_key` and
+/// `exclusive_group` any non-empty text, `max_parallel` a positive integer.
+/// Empty value clears the key. Pure: no disk.
+pub fn set_backend_field_from_value(
+    raw: &mut Value,
+    host: &str,
+    backend: &str,
+    field: &str,
+    value: &str,
+) -> Result<()> {
+    let root = root_mapping(raw)?;
+    let backend_map = root
+        .get_mut(Value::from("hosts"))
+        .and_then(|h| h.get_mut(Value::from(host)))
+        .and_then(|v| v.as_mapping_mut())
+        .and_then(|h| h.get_mut(Value::from("backend")))
+        .and_then(|v| v.as_mapping_mut())
+        .and_then(|b| b.get_mut(Value::from(backend)))
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| anyhow!("unknown host/backend {host}/{backend}"))?;
+    let value = value.trim();
+    match field {
+        "gateway_url" | "control_url" => {
+            if value.is_empty() {
+                return Err(anyhow!(
+                    "backend {host}/{backend}: {field} must not be empty"
+                ));
+            }
+            validate_engine_url(value)?;
+            backend_map.insert(Value::from(field), Value::from(value));
+        }
+        "api_key" | "exclusive_group" => {
+            if value.is_empty() {
+                backend_map.remove(Value::from(field));
+            } else {
+                backend_map.insert(Value::from(field), Value::from(value));
+            }
+        }
+        "max_parallel" => {
+            if value.is_empty() {
+                backend_map.remove(Value::from(field));
+            } else {
+                let n: u64 = value.parse().map_err(|_| {
+                    anyhow!("backend {host}/{backend}: max_parallel must be a number, got '{value}'")
+                })?;
+                if n == 0 {
+                    return Err(anyhow!(
+                        "backend {host}/{backend}: max_parallel must be > 0"
+                    ));
+                }
+                backend_map.insert(Value::from(field), Value::from(n));
+            }
+        }
+        other => {
+            return Err(anyhow!("unknown backend field '{other}'"));
+        }
+    }
+    Ok(())
 }
 
 /// Update or clear `hosts.<host>.ceiling_gb` with full validation and backup protection.
