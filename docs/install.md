@@ -275,7 +275,20 @@ cuttle apply                   # restart children on the new binary
 
 `upgrade` backs up the current binary as `cuttle.prev`, verifies the
 downloaded checksum and runs the new binary with `--version` before the
-atomic rename. A running stack keeps the old code until `cuttle apply`.
+atomic rename. On the coordinator, use `cuttle apply` during an idle window to
+activate the new stack.
+
+Upgrade one enrolled worker at a time. Run `cuttle upgrade` on that worker.
+An active service pointing at the upgraded binary restarts automatically.
+If its health check fails, Cuttle restores the previous binary and retries
+the service. A stopped worker stays stopped. Repeating the installer on a
+paired worker without a new code delegates to the installed upgrade command.
+Older binaries may require a manual service restart on the first upgrade.
+
+Check `cuttle agent service status` on the worker and `cuttle doctor` on the
+coordinator before moving to the next machine. A host entry alone does not
+confirm enrollment. If no enrollment exists, follow the worker pairing
+instructions above. Upgrading a coordinator does not update remote binaries.
 
 A cargo install is left alone: update it the cargo way.
 

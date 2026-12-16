@@ -55,7 +55,15 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 # --- download tool -----------------------------------------------------------
 if command -v curl >/dev/null 2>&1; then
-    fetch() { curl -fsSL "$1" -o "$2"; }
+    # Keep a paired worker on the upgrade path, including its rollback copy.
+# An explicit pairing code still requests enrollment.
+if [ -z "$CODE" ] && [ -f "$HOME/.cuttle/agent/node.json" ] && [ -x "$DEST/cuttle" ]; then
+  set -- upgrade
+  if [ -n "$VERSION" ]; then set -- "$@" --version "${VERSION#v}"; fi
+  exec "$DEST/cuttle" "$@"
+fi
+
+fetch() { curl -fsSL "$1" -o "$2"; }
 elif command -v wget >/dev/null 2>&1; then
     fetch() { wget -qO "$2" "$1"; }
 else

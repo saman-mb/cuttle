@@ -16,6 +16,66 @@ use crate::schema::load_and_validate;
 
 use super::harness::harness_sync;
 
+fn worker_unit_matches(unit: &str, exe: &Path) -> bool {
+    let systemd = format!("ExecStart={} agent run", exe.display());
+    let launchd = format!("<string>{}</string>", exe.display());
+    unit.lines().any(|line| line.trim() == systemd)
+        || (unit.lines().any(|line| line.trim() == launchd)
+            && unit.contains("<string>agent</string>") && unit.contains("<string>run</string>"))
+}
+
+fn running_worker(exe: &Path) -> Option<crate::agent::NodeEnrollment> {
+    let enrollment = crate::agent::load_node_enrollment()?;
+    let unit = std::fs::read_to_string(crate::agent::agent_service_paths().0).ok()?;
+    (worker_unit_matches(&unit, exe) && crate::agent::agent_service_loaded()).then_some(enrollment)
+}
+
+async fn restart_worker(node: &crate::agent::NodeEnrollment) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    let status = tokio::process::Command::new("launchctl")
+        .args(["kickstart", "-k", &format!("gui/{}/{}", nix::unistd::getuid(), crate::agent::AGENT_SERVICE_ID)])
+        .status().await?;
+    #[cfg(not(target_os = "macos"))]
+    let status = tokio::process::Command::new("systemctl")
+        .args(["--user", "restart", crate::agent::AGENT_SYSTEMD_UNIT])
+        .status().await?;
+    anyhow::ensure!(status.success(), "worker service restart failed ({status})");
+    let host = match node.agent_host.as_str() {
+        "0.0.0.0" | "" => "127.0.0.1",
+        "::" => "[::1]",
+        other => other,
+    };
+    let url = format!("http://{host}:{}/healthz", node.agent_port);
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_millis(400)).build()?;
+    for _ in 0..20 {
+        if let Ok(response) = client.get(&url).send().await {
+            if response.status().is_success() {
+                if let Ok(body) = response.json::<Value>().await {
+                    if body["role"] == "agent" && body["status"] == "ok" {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    anyhow::bail!("worker did not become healthy at {url}")
+}
+
+async fn activate_worker<F, Fut, R>(mut restart: F, restore: R) -> anyhow::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+    R: FnOnce() -> anyhow::Result<()>,
+{
+    if let Err(error) = restart().await {
+        restore().map_err(|e| anyhow::anyhow!("{error}. Rollback failed: {e}"))?;
+        restart().await.map_err(|e| anyhow::anyhow!("{error}. Previous binary restored but restart failed: {e}"))?;
+        anyhow::bail!("{error}. Previous worker version restored and healthy")
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_upgrade(version: Option<String>, check: bool, rollback: bool) -> i32 {
     use crate::upgrade::{self, Options, Report, Settings};
 
@@ -36,6 +96,7 @@ pub(crate) async fn cmd_upgrade(version: Option<String>, check: bool, rollback: 
         rollback,
     };
     let settings = Settings::from_env();
+    let worker = if check { None } else { running_worker(&exe) };
     match upgrade::run(&opts, &exe, upgrade::VERSION, &settings).await {
         Ok(Report::UpToDate { current }) => {
             println!("cuttle {current} is up to date");
@@ -46,12 +107,31 @@ pub(crate) async fn cmd_upgrade(version: Option<String>, check: bool, rollback: 
             0
         }
         Ok(Report::Installed { from, to, backup }) => {
+            if let Some(node) = &worker {
+                if let Err(error) = activate_worker(
+                    || restart_worker(node),
+                    || upgrade::rollback(&exe).map(|_| ()),
+                ).await {
+                    eprintln!("error: {error:#}");
+                    return 1;
+                }
+                println!("upgraded cuttle {from} -> {to}. Worker restarted and healthy");
+                return 0;
+            }
             println!("upgraded cuttle {from} → {to}");
             println!("previous binary: {}", backup.display());
             println!("a running stack keeps using the old code until `cuttle apply`");
             0
         }
         Ok(Report::RolledBack { restored, version }) => {
+            if let Some(node) = &worker {
+                if let Err(error) = restart_worker(node).await {
+                    eprintln!("restored {version}, but worker restart failed: {error:#}");
+                    return 1;
+                }
+                println!("restored cuttle {version}. Worker restarted and healthy");
+                return 0;
+            }
             println!("restored {} (cuttle {version})", restored.display());
             println!("a running stack keeps using the old code until `cuttle apply`");
             0
@@ -372,4 +452,34 @@ fn print_no_engines() {
     eprintln!("  llama.cpp   cuttle engine install");
     eprintln!("  LM Studio   https://lmstudio.ai   (start its local server)");
     eprintln!();
+}
+
+#[cfg(test)]
+mod worker_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn only_restart_the_service_bound_to_the_upgraded_binary() {
+        let exe = Path::new("/opt/worker/cuttle");
+        assert!(worker_unit_matches(&crate::agent::render_agent_systemd_unit("/opt/worker/cuttle"), exe));
+        assert!(worker_unit_matches(&crate::agent::render_agent_launchd_plist("/opt/worker/cuttle", Path::new("/tmp"), Path::new("/tmp")), exe));
+        assert!(!worker_unit_matches("ExecStart=/opt/worker/cuttle-old agent run", exe));
+        assert!(!worker_unit_matches("ExecStart=/opt/worker/cuttle up", exe));
+    }
+
+    #[tokio::test]
+    async fn failed_worker_upgrade_restores_binary_and_restarts_previous_version() {
+        use std::cell::Cell;
+        let attempts = Cell::new(0);
+        let restored = Cell::new(false);
+        let result = activate_worker(
+            || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(if restored.get() { Ok(()) } else { Err(anyhow::anyhow!("health failed")) })
+            },
+            || { restored.set(true); Ok(()) },
+        ).await;
+        assert!(result.unwrap_err().to_string().contains("restored"));
+        assert_eq!(attempts.get(), 2);
+    }
 }

@@ -315,3 +315,28 @@ fn versions_and_sums_parse() {
     assert_eq!(sums[0].0, "cuttle-0.6.0-x.tar.gz");
     assert_eq!(sums[0].1, "abc123");
 }
+
+#[cfg(unix)]
+#[test]
+fn installer_reuses_enrolled_worker_upgrade_without_repairing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(home.join(".cuttle/agent")).unwrap();
+    std::fs::write(home.join(".cuttle/agent/node.json"), "{}").unwrap();
+    for (name, command) in [("cuttle", r#"echo "$@""#), ("curl", "exit 12")] {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{command}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = std::process::Command::new("sh")
+        .args(["scripts/install.sh", "--version", "v0.9.1"])
+        .env("HOME", home)
+        .env_remove("CUTTLE_CODE")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "upgrade --version 0.9.1");
+}
