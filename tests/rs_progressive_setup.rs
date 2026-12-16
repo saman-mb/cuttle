@@ -309,3 +309,31 @@ fn setup_defers_a_specific_model_for_a_planned_host() {
     assert_eq!(fs::read(&path).unwrap(), yaml);
     assert!(success(run(&home, &["node", "ls"])).contains("tiny:1b"));
 }
+
+#[test]
+fn skill_install_and_prompt_use_only_the_shared_directory() {
+    let clients = [".pi/agent", ".codex", ".config/opencode", ".claude"];
+    for args in [&["skills", "install"][..], &["install-prompt"][..]] {
+        let home = TempDir::new().unwrap();
+        for client in clients {
+            fs::create_dir_all(home.path().join(client).join("skills")).unwrap();
+        }
+        success(run(&home, args));
+        for name in cuttle::skills::skill_names() {
+            let file = format!("skills/{name}/SKILL.md");
+            assert!(home.path().join(".agents").join(&file).is_file());
+            for client in clients {
+                assert!(!home.path().join(client).join(&file).exists(), "{client}/{file}");
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_skill_destination_is_still_exclusive() {
+    let home = TempDir::new().unwrap();
+    let dest = home.path().join("custom");
+    success(run(&home, &["skills", "install", "--dest", dest.to_str().unwrap()]));
+    assert!(dest.join("cuttle-swarm/SKILL.md").is_file());
+    assert!(!home.path().join(".agents/skills").exists());
+}

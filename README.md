@@ -125,8 +125,8 @@ agent to install, run, and repair the cluster:
 
 ```bash
 cuttle skills list                              # what ships
-cuttle skills install                           # into detected harness skill dirs
-cuttle skills install --dest ~/.claude/skills   # or one explicit directory
+cuttle skills install                  # shared user skills in ~/.agents/skills
+cuttle skills install --dest <dir>     # alternative for clients without shared discovery
 cuttle install-prompt                           # the canonical setup prompt
 ```
 

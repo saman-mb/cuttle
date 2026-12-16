@@ -145,3 +145,12 @@ one alias. Give independently routed precisions separate aliases and update
 tier, fallback, profile and pool references together. Recheck explicit calls.
 The 2026-12-16 inventory found two different precisions behind one logical
 name (e782c32). Higher precision did not consistently improve routing.
+
+- **[skills/discovery] Install once and verify the source.** A client may
+  search both its private skills folder and `~/.agents/skills`. Mirroring
+  Cuttle into both caused six Pi collision warnings and let stale private
+  copies shadow upgrades. Use the shared directory by default for installs,
+  upgrades and install prompts. Reserve `--dest` for an explicit destination.
+  Compare entire trees before moving old copies outside discovery, preserve
+  custom files, then check the resolved paths and startup warnings in a fresh
+  client. A count of six commands alone can hide six skipped duplicates.

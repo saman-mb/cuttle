@@ -423,7 +423,7 @@ pub enum KeyCmd {
 pub enum SkillsCmd {
     /// Show the shipped skills
     List,
-    /// Install the skills into a harness skills directory
+    /// Install skills once in ~/.agents/skills or in the directory given by --dest
     Install {
         #[arg(long)]
         dest: Option<String>,
@@ -1135,19 +1135,14 @@ async fn dispatch(cmd: Commands) -> i32 {
                 return 0;
             }
             let dests = default_dests();
-            if dests.is_empty() {
-                println!("# no agent skills directory detected (looked for ~/.claude, ~/.config/opencode, ~/.agents)");
-                println!("# install into one directory with: cuttle skills install --dest <dir>");
-            } else {
-                for dest in &dests {
-                    match install_skills(dest) {
-                        Ok(names) => println!(
-                            "installed {} into {}",
-                            names.join(", "),
-                            dest
-                        ),
-                        Err(e) => eprintln!("warning: {dest}: {e}"),
-                    }
+            for dest in &dests {
+                match install_skills(dest) {
+                    Ok(names) => println!(
+                        "installed {} into {}",
+                        names.join(", "),
+                        dest
+                    ),
+                    Err(e) => eprintln!("warning: {dest}: {e}"),
                 }
             }
             println!();

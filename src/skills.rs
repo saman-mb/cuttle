@@ -65,24 +65,10 @@ pub fn install_skills(dest: &str) -> Result<Vec<String>> {
     Ok(installed)
 }
 
+/// Clients can discover the same skills from multiple roots. Install one
+/// shared copy even when client-specific configuration directories exist.
 pub fn default_dests() -> Vec<String> {
-    let home = proc::home_dir();
-    let candidates = [
-        home.join(".claude").join("skills"),
-        home.join(".config").join("opencode").join("skills"),
-        home.join(".codex").join("skills"),
-        home.join(".pi").join("agent").join("skills"),
-        home.join(".agents").join("skills"),
-    ];
-    let mut dests: Vec<_> = candidates
-        .into_iter()
-        .filter(|c| c.parent().is_some_and(|p| p.exists()))
-        .map(|c| c.to_string_lossy().into_owned())
-        .collect();
-    if dests.is_empty() {
-        dests.push(home.join(".agents/skills").to_string_lossy().into_owned());
-    }
-    dests
+    vec![proc::home_dir().join(".agents/skills").to_string_lossy().into_owned()]
 }
 
 pub fn write_prompt(path: impl AsRef<Path>) -> Result<PathBuf> {

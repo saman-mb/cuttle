@@ -93,27 +93,23 @@ cuttle skills list
 cuttle skills install
 ```
 
-With no `--dest`, `cuttle skills install` copies into every harness skills
-directory whose parent already exists:
+Both `cuttle skills install` and `cuttle install-prompt` with no output file
+install once in `~/.agents/skills`. Each skill includes its `SKILL.md` and
+bundled references. Reinstalling replaces matching files. Back up local
+customizations first. For a client without shared discovery, use
+`cuttle skills install --dest <directory>` to target that directory alone.
 
-- `~/.claude/skills`
-- `~/.config/opencode/skills`
-- `~/.codex/skills`
-- `~/.pi/agent/skills`
-- `~/.agents/skills` (also the fallback on a clean machine)
+### Upgrading an installation with duplicate skills
 
-Install into one specific directory instead:
+Older versions copied skills into client-specific directories too. If a
+client reports a name collision, compare its active copy with the shared
+one, including references and scripts. Preserve any edits, then move the
+redundant Cuttle directories outside all discovery paths. Leave unrelated
+skills alone. The installer does not delete existing client files.
+Restart the client and confirm each skill resolves once from the shared
+directory. Check any client that relies on a private directory separately.
 
-```bash
-cuttle skills install --dest ~/.claude/skills
-```
-
-The command writes `<dest>/<skill>/SKILL.md` for each skill. It is safe to
-re-run; same-named files are overwritten with the version embedded in the
-binary you are running. If no known directory exists, it exits with the
-explicit `--dest` form to use.
-
-### The canonical install prompt
+### Install prompt
 
 `cuttle install-prompt` prints a ready-to-paste brief for a coding agent:
 
