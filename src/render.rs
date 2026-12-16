@@ -1221,11 +1221,11 @@ pub fn render_pi(site: &Site) -> JsonValue {
 }
 
 /// #34 decision preamble for llama-swap.<host>.yaml: the live config is owned
-/// by llm-host (config.sh + scripts/gen-swap-config.sh + systemd), so the
+/// by the inference service, so the
 /// rendered file must say it is advisory and never applied over the live one.
 pub const LLAMA_SWAP_ADVISORY: &str = "\
-# ADVISORY ONLY — the live llama-swap config is owned by llm-host
-# (config.sh + scripts/gen-swap-config.sh + systemd). Never apply this
+# ADVISORY ONLY — the live llama-swap config is owned by the backend service
+# on the worker. Never apply this
 # file over it. See GitHub issue #34.
 ";
 
@@ -1256,7 +1256,7 @@ pub fn render_all(site: &Site, outdir: impl AsRef<Path>) -> Result<Vec<PathBuf>>
         for (h_key, _) in hosts {
             if let Some(host) = h_key.as_str() {
                 if let Some(doc) = render_llama_swap(site, host)? {
-                    // #34: llm-host owns the live llama-swap config; the
+                    // #34: the backend service owns the live llama-swap config; the
                     // rendered file is advisory only, never applied over it.
                     let path = out.join(format!("llama-swap.{host}.yaml"));
                     let text = format!(

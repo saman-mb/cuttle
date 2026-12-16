@@ -443,10 +443,32 @@ pub async fn detect_backends_with_candidates(
     });
 
     let results = join_all(futs).await;
+    // A swap child exposes its own API on a temporary port. Advertising it
+    // separately bypasses the manager and leaves stale placements on unload.
+    let mut managed = HashSet::new();
+    if results.iter().any(|(_, _, kind)| kind.as_deref() == Some("llama_cpp")) {
+        for (_, base, kind) in &results {
+            if kind.as_deref() != Some("llama_swap") {
+                continue;
+            }
+            if let Some(snapshot) = get_json_with_timeout(
+                &client, &format!("{base}/running"), Duration::from_millis(1500),
+            ).await {
+                for model in snapshot["running"].as_array().into_iter().flatten() {
+                    if let Some(port) = model["proxy"].as_str().and_then(loopback_port) {
+                        managed.insert(port);
+                    }
+                }
+            }
+        }
+    }
     let mut found: Vec<(String, String)> = Vec::new();
     let mut used_names: HashSet<String> = HashSet::new();
     for (port, base, kind) in results {
         let Some(kind) = kind else { continue };
+        if kind == "llama_cpp" && managed.contains(&port) {
+            continue;
+        }
         let key = if used_names.insert(kind.clone()) {
             kind
         } else {
@@ -827,6 +849,34 @@ pub fn starter_site(info: &ProbeInfo, docker: bool) -> Value {
 #[cfg(test)]
 mod managed_port_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_skips_swap_children_but_keeps_independent_servers() {
+        use axum::{routing::get, Json, Router};
+        let mut candidates = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            candidates.push(ListeningPort { port, process: Some("llama-server".into()) });
+            let app = Router::new()
+                .route("/v1/models", get(|| async { Json(json!({"data": []})) }))
+                .route("/props", get(|| async { Json(json!({"total_slots": 3})) }));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        }
+        let child = candidates[0].port;
+        let independent = candidates[1].port;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let swap = listener.local_addr().unwrap().port();
+        candidates.push(ListeningPort { port: swap, process: None });
+        let app = Router::new().route("/running", get(move || async move {
+            Json(json!({"running": [{"model":"example","proxy":format!("http://localhost:{child}")}]}))
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let found = detect_backends_with_candidates(&candidates, &default_probe_ports()).await;
+        let ports: Vec<_> = found.iter().filter_map(|(_, base)| loopback_port(base)).collect();
+        assert!(ports.contains(&swap) && ports.contains(&independent), "{found:?}");
+        assert!(!ports.contains(&child), "{found:?}");
+    }
 
     #[test]
     fn managed_cuttle_ports_in_reads_daemon_state_files() {

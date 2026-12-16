@@ -176,7 +176,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                     rows.extend(served_context_rows(&client, site, host, backend, url).await);
                 }
                 // Issue #109: warn when the live llama-swap config (owned by
-                // llm-host, #34 decision) drifts from cluster.yaml. Read-only.
+                // the backend service, #34 decision) drifts from cluster.yaml. Read-only.
                 // Issue #119: resolve expectations here; the SSH read runs in
                 // the concurrent fan-out after the walk.
                 if backend == "llama_swap" {
@@ -644,16 +644,16 @@ async fn served_context_rows(
     out
 }
 
-/// Issue #109: default live config location on the llm-host side. The backend
+/// Issue #109: default live config location on the backend host. The backend
 /// may override it with an optional `config_path` key.
-const LLAMA_SWAP_DEFAULT_CONFIG_PATH: &str = "~/dev/llm-host/llama-swap.yaml";
+const LLAMA_SWAP_DEFAULT_CONFIG_PATH: &str = "~/.config/llama-swap/config.yaml";
 
 /// Issue #109: one row per host llama_swap backend comparing the live
 /// llama-swap config against cluster.yaml. `expectations` are the
 /// (model_id, declared context) pairs cluster.yaml places on the host; the
-/// live YAML is read over SSH (a read failure is `Err`). Read-only: llm-host
+/// live YAML is read over SSH (a read failure is `Err`). Read-only: the backend service
 /// owns the live config (#34 decision), so doctor never edits it — live-only
-/// models (llm-host's own, always-on groups) never produce a row.
+/// models (the backend service's own, always-on groups) never produce a row.
 fn compare_llama_swap_config(
     host: &str,
     path: &str,
@@ -669,7 +669,7 @@ fn compare_llama_swap_config(
                 ..DoctorRow::new(
                     name,
                     false,
-                    format!("cannot read live config at {path} ({e}); llm-host owns it — drift unverifiable"),
+                    format!("cannot read live config at {path} ({e}); the backend service owns it — drift unverifiable"),
                 )
             }
         }
@@ -678,7 +678,7 @@ fn compare_llama_swap_config(
         Ok(doc) => doc,
         Err(e) => {
             return DoctorRow {
-                fix: Some("fix the YAML on the llm-host side".into()),
+                fix: Some("fix the YAML on the backend host".into()),
                 ..DoctorRow::new(
                     name,
                     false,
@@ -689,7 +689,7 @@ fn compare_llama_swap_config(
     };
     let Some(models) = doc.get(YamlValue::from("models")).and_then(|v| v.as_mapping()) else {
         return DoctorRow {
-            fix: Some("fix the YAML on the llm-host side".into()),
+            fix: Some("fix the YAML on the backend host".into()),
             ..DoctorRow::new(
                 name,
                 false,
@@ -723,7 +723,7 @@ fn compare_llama_swap_config(
 
     if !missing.is_empty() {
         return DoctorRow {
-            fix: Some("add the missing model(s) to the llm-host config".into()),
+            fix: Some("add the missing model(s) to the backend config".into()),
             ..DoctorRow::new(
                 name,
                 false,
@@ -733,7 +733,7 @@ fn compare_llama_swap_config(
     }
     if !mismatched.is_empty() {
         return DoctorRow {
-            fix: Some("reconcile the llm-host config with cluster.yaml".into()),
+            fix: Some("reconcile the backend config with cluster.yaml".into()),
             consequence: Some(
                 "the live config silently serves a different context than cluster.yaml declares".into(),
             ),
@@ -1442,7 +1442,7 @@ models:
 
     #[test]
     fn live_only_models_never_warn() {
-        // kev-9b / nomic-embed-text / always-on groups live only on llm-host:
+        // kev-9b / nomic-embed-text / always-on groups live only on the backend service:
         // FINE by definition — no row content may mention them.
         let row = compare_llama_swap_config(
             "framework",
@@ -1498,14 +1498,14 @@ models:
     fn unparseable_live_config_is_an_unverifiable_row_naming_the_path() {
         let row = compare_llama_swap_config(
             "framework",
-            "~/dev/llm-host/llama-swap.yaml",
+            "~/.config/llama-swap/config.yaml",
             &expectations(),
             Ok("models: [unclosed"),
         );
         assert!(!row.ok, "{row:?}");
         assert!(
             row.detail.contains("cannot parse")
-                && row.detail.contains("~/dev/llm-host/llama-swap.yaml"),
+                && row.detail.contains("~/.config/llama-swap/config.yaml"),
             "{row:?}"
         );
     }
@@ -1514,14 +1514,14 @@ models:
     fn ssh_failure_is_an_unverifiable_row_explaining_llm_host_ownership() {
         let row = compare_llama_swap_config(
             "framework",
-            "~/dev/llm-host/llama-swap.yaml",
+            "~/.config/llama-swap/config.yaml",
             &expectations(),
             Err("ssh exit 255: connect failed".to_string()),
         );
         assert!(!row.ok, "{row:?}");
         assert!(
-            row.detail.contains("llm-host owns it")
-                && row.detail.contains("~/dev/llm-host/llama-swap.yaml")
+            row.detail.contains("the backend service owns it")
+                && row.detail.contains("~/.config/llama-swap/config.yaml")
                 && row.detail.contains("ssh exit 255"),
             "{row:?}"
         );
@@ -1536,7 +1536,7 @@ models:
 "#;
         let row = compare_llama_swap_config(
             "framework",
-            "~/dev/llm-host/llama-swap.yaml",
+            "~/.config/llama-swap/config.yaml",
             &expectations(),
             Ok(live),
         );

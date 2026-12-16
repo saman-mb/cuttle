@@ -94,7 +94,7 @@ fn render_llama_swap_matches_python_contract() {
 }
 
 // #34/#110: the rendered llama-swap.<host>.yaml must open with the advisory
-// header — llm-host owns the live config and this file is never applied over it.
+// header — the backend service owns the live config and this file is never applied over it.
 #[test]
 fn rendered_llama_swap_yaml_carries_the_advisory_header() {
     let site = load_and_validate(example("mac-plus-strix-halo")).unwrap();

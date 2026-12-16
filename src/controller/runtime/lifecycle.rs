@@ -290,15 +290,17 @@ impl Controller {
                                     // Issue #24: warm-standby stays hot.
                                     continue;
                                 }
-                                if busy_ids.iter().any(|b| b == &m.id) {
-                                    // #101: actively serving — never idle-unloaded.
-                                    continue;
-                                }
                                 let key = (
                                     backend.to_string(),
                                     base.to_string(),
                                     m.id.clone(),
                                 );
+                                // Backend activity also covers clients bypassing the router.
+                                // Give a just-finished request a full idle window.
+                                if busy_ids.iter().any(|b| b == &m.id) {
+                                    self.last_touched.lock().await.insert(key, Instant::now());
+                                    continue;
+                                }
                                 match touched.get(&key) {
                                     Some(last)
                                         if idle_secs > 0.0
@@ -322,6 +324,7 @@ impl Controller {
                                 }
                                 match adapter.unload(&self.client, base, &m.id).await {
                                     Ok(()) => {
+                                        self.last_touched.lock().await.remove(&key);
                                         let (name, mem) = id_map
                                             .get(&(backend.to_string(), m.id.clone()))
                                             .cloned()

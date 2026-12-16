@@ -326,12 +326,14 @@ async fn llama_swap_sweep_never_unloads_a_busy_model_even_when_idle_expired() {
     );
     assert!(st.lock().unwrap().unloads.is_empty());
 
-    // Sanity: with no in-flight work (busy slot gone) the aged model IS
-    // sweepable — the guard is the activity signal, not the fixture.
+    // A busy observation starts a new idle window.
     st.lock().unwrap().routes.insert(
         ("GET".into(), "/upstream/m/slots".into()),
         (StatusCode::OK, json!([{"id": 0, "task": []}])),
     );
+    let just_idle = ctl.sweep(None).await;
+    assert!(just_idle["unloaded"].as_array().unwrap().is_empty(), "{just_idle}");
+    ctl.age_last_touched("llama_swap", &base, "m", Duration::from_secs(960)).await;
     let sw3 = ctl.sweep(None).await;
     assert_eq!(sw3["unloaded"][0]["model"], "m", "{sw3}");
     assert_eq!(st.lock().unwrap().unloads, vec!["m"]);

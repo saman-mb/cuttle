@@ -405,6 +405,7 @@ fn skills_ship_install_and_prompt() {
         names,
         vec![
             "cuttle-admin",
+            "cuttle-benchmark",
             "cuttle-dream",
             "cuttle-setup",
             "cuttle-swarm",
