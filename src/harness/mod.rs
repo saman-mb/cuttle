@@ -4,6 +4,7 @@ pub mod opencode;
 pub mod pi;
 pub mod readiness;
 pub mod receipt;
+pub mod swarm;
 
 pub use claude::ClaudeInstallResult;
 pub use codex::CodexInstallResult;

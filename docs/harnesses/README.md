@@ -102,3 +102,6 @@ configuration revisions in the identity when using alternate discovery paths
 or additional client overrides. Skip reuse if these cannot be determined.
 Receipts contain a fingerprint, timestamp and access level. They contain no
 prompts, raw client settings or credentials.
+
+See [offline swarm compatibility](swarm-offline.md) for experimental worker
+configuration fragments, acceptance checks and recovery.

@@ -35,7 +35,7 @@ Prefer direct native subagent calls. Reuse the current session's successful capa
    - If a repo cannot use worktrees (dirty tree or non-git), fall back to shared cwd with strictly disjoint `OWNED FILES`.
 6. **Active supervision (check, steer, unblock).**
    - While Doers are in flight, periodically check active workers (~every 2–3 minutes via your harness's native status/inspect tool + non-blocking timer if supported, and on every completion wakeup — never a blocking bash `sleep` loop).
-   - Leave workers making real progress alone; steer off-track or looping workers via your harness's native message/steer tool; unblock any waiting on a merge or decision; cancel and re-dispatch stalled workers with a tighter brief.
+   - Track actual progress per worker using changed files, tool calls, test output and streaming activity. Elapsed time alone never means stalled. Keep productive workers running. Check the client deadline before launch and choose a sufficient budget where supported. Prefer independently verifiable slices and incremental checkpoints.
 7. **Respect Cuttle guards.** Never bypass 409 busy, memory ceiling, or context-window errors by killing, unloading, or restarting backends. Report blockers cleanly.
 
 ## Workflow
@@ -45,6 +45,6 @@ Prefer direct native subagent calls. Reuse the current session's successful capa
 3. **Dispatch rolling Doers:** Fill up to `hardware_slots` using [references/worker-brief.md](references/worker-brief.md) verbatim. Launch individual async subagents so each completion wakes you immediately.
 4. **Refill, review & integrate on every completion:**
    - First, if an independent queued slice is waiting, dispatch it into the freed slot immediately.
-   - Then check the finished slice's diff against `OWNED FILES`, run/verify its scoped test command, integrate/merge according to the repo's `AGENTS.md` (default: clean fast-forward merge when linear history is required), and clean up the finished worktree.
-   - If a worker fails or stalls, retry once with tighter instructions; if it fails twice, finish the slice yourself or escalate to the user.
+   - Before accepting a result, inspect the actual diff including new files and commits against the slice base. Confirm ownership and the required deliverables, then independently verify the scoped checks. Only integrate verified work under the repo rules. Preserve incomplete worktrees.
+   - Apply [worker recovery](references/recovery.md) independently on timeout, stall, partial work or missing edits. Keep healthy work running and refill independent slots. Pause all dispatch only for a shared blocker or an explicit stop.
 5. **Final report:** Summarize what landed, verification results, any failed/escalated slices, and which cluster hosts served the work.

@@ -12,6 +12,8 @@ WORKTREE & OWNED FILES:
   - <path/to/test_file>
 
 INSTRUCTIONS:
+- For an implementation task, make the requested edits in the assigned worktree. A plan alone is incomplete. If editing is impossible, return ESCALATE with the precise blocker.
+- For long tasks, save each working increment and report the next unfinished item. Keep existing partial changes. Verify the final diff and actual command exit status before claiming success.
 - <exact files/symbols/lines to modify and what to implement>
 - Reuse existing helpers; do not duplicate logic or touch unrelated files.
 - Begin editing promptly; do not run repo-wide surveys or full test suites.

@@ -791,6 +791,10 @@ pub enum HarnessTarget {
 
 #[derive(Subcommand)]
 pub enum HarnessCmd {
+    /// Render offline worker configuration fragments without installing
+    WorkerPlan(crate::harness::swarm::WorkerPlan),
+    /// Choose the next action for one worker without changing its state
+    Recover(crate::harness::swarm::Recovery),
     /// Check, record or invalidate a local swarm probe receipt
     Readiness(crate::harness::readiness::Readiness),
     /// Configure detected harnesses (or one named target)
@@ -1713,6 +1717,20 @@ async fn dispatch(cmd: Commands) -> i32 {
             .await
         }
         Commands::Harness { cmd } => match cmd {
+            HarnessCmd::Recover(args) => {
+                println!("{}", args.decision());
+                0
+            }
+            HarnessCmd::WorkerPlan(args) => match args.render() {
+                Ok(plan) => {
+                    println!("{plan}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            },
             HarnessCmd::Readiness(args) => {
                 let site = match site_or_default(args.site.clone()) {
                     Ok(path) => path,
