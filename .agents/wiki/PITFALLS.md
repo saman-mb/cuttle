@@ -105,3 +105,43 @@ failure.** Rule: correlate across traces before declaring a node down; probe
 error causes were being swallowed into false "unreachable" hints. Evidence:
 commits `9f039c0` (false 499 telemetry), `9c48e6b` (false unreachable/privacy
 hints, Closes #106).
+
+## Model selection and swarm evaluation
+
+**[routing/stages] Score the swarm objective and worker tasks separately.**
+Resolve the profile once per swarm. Test simple tasks inside complex projects
+and short requests that require implementation. Check the actual pool and
+host returned by the gateway. Report profile, tier and worker-role errors
+separately because multiple tiers can map to the same pool.
+Evidence from the 2026-12-16 live trials (#122, implementation 470855e)
+showed correct profile choices alongside routine jobs sent to fast workers.
+
+**[routing/benchmark] Freeze the prompt and reserve unseen cases.**
+Record the rendered criteria, model revision, precision, decoding settings
+and output format for each run. Compare adapters against the same base with
+the same prompt. Count invalid answers and heuristic fallbacks. Keep tuning
+examples separate from the final evaluation and report warm and cold latency.
+In the 2026-12-16 paired evaluation (#122), two extra correct tier choices
+in 200 cases came with one more profile error and higher median latency.
+
+**[models/compatibility] Verify the exact inference path before switching.**
+Track download, load, valid inference and live routing as separate milestones.
+Test the expected response schema and confirm which classifier handled the
+request. Keep a working fallback until the replacement passes. Check resident
+memory with the classifier, cache and OS reserves included before a load.
+In the 2026-12-16 compatibility trials (#122), a loaded classifier refused
+all 40 native decisions despite working with its dedicated readout.
+
+**[swarm/capacity] Measure correct completions per minute under shared load.**
+Compare fixed batches on each host, mixed models on one host and split work
+across hosts. Check output validity, per-slot context, tail latency, memory
+pressure and swap before raising limits. Repeat at several concurrency levels.
+In the 2026-12-16 trials (#122), mixing models on one device reduced throughput
+while splitting a structured extraction batch across hosts cut elapsed time.
+
+**[models/precision] Keep precision visible and engine IDs stable.**
+Check the weight metadata for each placement before grouping models under
+one alias. Give independently routed precisions separate aliases and update
+tier, fallback, profile and pool references together. Recheck explicit calls.
+The 2026-12-16 inventory found two different precisions behind one logical
+name (e782c32). Higher precision did not consistently improve routing.
