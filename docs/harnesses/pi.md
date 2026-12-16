@@ -91,3 +91,16 @@ confirm a scope error before inference. Repeat after project overrides,
 profile changes or extension updates. Reapply the opt-in command after
 changing available pools. Uninstall restores the prior subagent object
 only if it still matches what Cuttle wrote.
+
+### Worker discovery and readiness
+
+Use `--client pi` with the active Pi and pi-subagents versions in the
+[readiness identity](README.md#swarm-probe-reuse). The adapter also tracks
+the installed extension manifest, user and project settings, models, worker
+and reviewer definitions, and routing configuration. After updating, start a
+fresh session so the loaded tools match the installation.
+
+Use the native subagent tool directly. If capabilities are unknown, request
+`{"action":"list"}` once. Reuse the result for the session. Avoid guessing
+scripting tool names and optional output formats. The adapter returns this
+guidance on both cache hits and misses.

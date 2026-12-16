@@ -879,3 +879,24 @@ mod local_workers_tests {
         assert_eq!(restored, old);
     }
 }
+
+pub(super) const WORKER_GUIDANCE: &str = "Use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
+
+pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let agent = std::env::var_os("PI_CODING_AGENT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".pi/agent"));
+    let mut files = [
+        "install/current-version",
+        "npm/node_modules/pi-subagents/package.json",
+        "extensions/subagent/config.json",
+        "extensions/cuttle-router.ts",
+        "cuttle-router.json",
+    ].map(|p| agent.join(p)).to_vec();
+    for root in [agent, cwd.join(".pi")] {
+        for name in ["settings.json", "models.json", "agents/worker.md", "agents/reviewer.md"] {
+            files.push(root.join(name));
+        }
+    }
+    files
+}

@@ -2,6 +2,7 @@ pub mod claude;
 pub mod codex;
 pub mod opencode;
 pub mod pi;
+pub mod readiness;
 pub mod receipt;
 
 pub use claude::ClaudeInstallResult;

@@ -337,3 +337,43 @@ fn explicit_skill_destination_is_still_exclusive() {
     assert!(dest.join("cuttle-swarm/SKILL.md").is_file());
     assert!(!home.path().join(".agents/skills").exists());
 }
+
+#[test]
+fn swarm_readiness_is_scoped_and_invalidates_on_change_or_failure() {
+    let home = TempDir::new().unwrap();
+    let site = fixture(&home);
+    let settings = home.path().join(".pi/agent/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "{}").unwrap();
+    let invoke = |action: &str, access: &str, pool: &str, token: &str| {
+        let mut args = vec!["harness", "readiness", action, "--client", "pi", "--identity",
+            "client-1-extension-2", "--pool", pool, "--access", access, "--site", site.to_str().unwrap()];
+        if !token.is_empty() {
+            args.extend(["--token", token]);
+        }
+        run(&home, &args)
+    };
+    let pool = "pool/local-worker-speed";
+    let check = |access, pool| -> serde_json::Value {
+        serde_json::from_str(&success(invoke("check", access, pool, ""))).unwrap()
+    };
+    let initial = check("read", pool);
+    assert_eq!(initial["cached"], false);
+    let token = initial["token"].as_str().unwrap();
+    success(invoke("record", "read", pool, token));
+    assert_eq!(check("read", pool)["cached"], true);
+    assert_eq!(check("write", pool)["cached"], false);
+    assert_eq!(check("read", "pool/local-worker-intelligence")["cached"], false);
+    let write = check("write", pool);
+    success(invoke("record", "write", pool, write["token"].as_str().unwrap()));
+    assert_eq!(check("write", pool)["cached"], true);
+    fs::write(&settings, r#"{"changed":true}"#).unwrap();
+    assert_eq!(check("write", pool)["cached"], false);
+    assert!(!invoke("record", "read", pool, token).status.success());
+    let changed = check("write", pool);
+    success(invoke("record", "write", pool, changed["token"].as_str().unwrap()));
+    assert_eq!(check("read", pool)["cached"], true);
+    success(invoke("invalidate", "read", pool, ""));
+    assert_eq!(check("read", pool)["cached"], false);
+    assert_eq!(check("write", pool)["cached"], false);
+}

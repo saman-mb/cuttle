@@ -173,7 +173,7 @@ fn cuttle_swarm_skill_is_embedded_with_references() {
     let dir = tempfile::tempdir().unwrap();
     cuttle::skills::install_skills(dir.path().to_str().unwrap()).unwrap();
     let audit = std::fs::read_to_string(dir.path().join("cuttle-swarm/references/readiness.md")).unwrap();
-    for required in ["cuttle harness status", "cuttle skills list", "provider-qualified", "cuttle doctor", "cuttle mode resolve"] {
+    for required in ["cuttle harness status", "cuttle skills list", "provider-qualified", "cuttle harness readiness check", "cuttle harness readiness record", "cuttle harness readiness invalidate", "cuttle doctor", "cuttle mode resolve"] {
         assert!(audit.contains(required), "missing {required}");
     }
     for client in ["codex exec", "pi-subagents", "opencode", "claude code"] {

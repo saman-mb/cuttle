@@ -11,7 +11,10 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 
 ## Before dispatch
 
-Follow the [readiness checklist](references/readiness.md) after setup, changes or failures. Use the client's subagent tool with a fresh context, a concise brief and the provider-qualified worker pool resolved for this swarm. Verify both provider and pool for each worker. If the client cannot enforce both, use a verified asynchronous client adapter or stop and report the limitation. Never inherit the coordinator model or fall back to a remote worker. Give each editing worker its own worktree and only the permissions needed. Keep read-only work read-only and avoid recursive swarms.
+Use the [readiness checklist](references/readiness.md) fast path before dispatch. Resolve the objective once and reuse that result. A valid readiness receipt skips disposable probes. Always check live health and free slots.
+
+Prefer direct native subagent calls. Reuse the current session's successful capability lookup. Discover missing capabilities once through the registered schema. Never guess scripting aliases, parameters or output formats. If validation rejects a call, correct it from the schema before retrying. Check whether a worker already started before repeating a launch.
+ Use the client's subagent tool with a fresh context, a concise brief and the provider-qualified worker pool resolved for this swarm. Verify both provider and pool for each worker. If the client cannot enforce both, use a verified asynchronous client adapter or stop and report the limitation. Never inherit the coordinator model or fall back to a remote worker. Give each editing worker its own worktree and only the permissions needed. Keep read-only work read-only and avoid recursive swarms.
 
 ## Core Rules
 

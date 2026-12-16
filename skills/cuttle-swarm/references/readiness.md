@@ -1,6 +1,28 @@
 # Check a swarm installation
 
-Run the full audit after installation, an upgrade, a harness change or a failed dispatch. For an unchanged installation before a swarm, confirm current health, the selected pool and available capacity. Reuse a recent successful smoke test only for the same client, gateway, binary and skill versions.
+## Fast path for a swarm
+
+From the project root, check `cuttle status --json` and `cuttle top --plain`. Resolve the objective once using `cuttle mode resolve --context "$objective"`. Reuse its exact pool, confirm available slots and stop if unhealthy. Check that the active client can enforce local worker routing.
+
+Use the same project root and arguments throughout. Set `client` to the stable lowercase client name, `identity` to a stable nonsecret combination of client version, delegation extension version and any custom settings revision, `pool` to the resolved pool and `access` to `read` or `write`. For an unknown identity or untracked overrides, skip cache reuse and recording. Use the full checks below if the command is unavailable.
+
+```sh
+cuttle harness readiness check --client "$client" --identity "$identity" --pool "$pool" --access "$access"
+```
+
+Follow any returned adapter guidance. With `cached: true`, skip the remaining audit and probes. On a miss, check only the selected pool for this swarm. Reserve the full multi-profile audit for installation, upgrades or diagnosis. Run the read probe and, for editing, the write probe. After independently verifying the required results and local routing, pass the exact check token as `token`. Never record a failed, skipped or unverified probe.
+
+```sh
+cuttle harness readiness record --client "$client" --identity "$identity" --pool "$pool" --access "$access" --token "$token"
+```
+
+If routing, worker launch or tool execution fails, invalidate before diagnosing and rechecking. An ordinary failing project test is not a transport failure.
+
+```sh
+cuttle harness readiness invalidate --client "$client" --identity "$identity" --pool "$pool" --access "$access"
+```
+
+## Full audit
 
 ## Establish what is installed
 
@@ -14,7 +36,7 @@ Run `cuttle validate`, `cuttle doctor`, `cuttle status --json`, `cuttle model li
 
 ## Exercise the real client
 
-Use synthetic input in an isolated scratch directory. Skip a busy cluster and report the test as pending. Respect memory limits. Resolve a simple and a demanding objective with `cuttle mode resolve --context "$objective"`. Manual mode may return the same pool twice. Check the exact pool in live capacity output. Verify independent requests for each configured profile without switching the global mode.
+Use synthetic input in an isolated scratch directory. Skip a busy cluster and report the test as pending. Respect memory limits. For a full audit only, resolve a simple and a demanding objective with `cuttle mode resolve --context "$objective"`. Manual mode may return the same pool twice. Check the exact pool in live capacity output. For a full audit only, verify each configured profile without switching the global mode.
 
 Use the same subagent path and request protocol as real work. Verify the provider-qualified pool is registered in the current project. Check user and project settings, role overrides and fallback rules. Keep the coordinator independent. Set a strict worker allowlist covering only the local pools. Check a disallowed local ID is rejected before inference. Do not test with a remote ID.
 

@@ -79,3 +79,26 @@ all other user settings intact.
 After installing, restart the harness (or start a new session) so it picks up
 the updated provider, then send a prompt with `model: "auto"` (or `cuttle/auto`
 in Pi).
+
+## Swarm probe reuse
+
+The swarm skill uses `cuttle harness readiness check` before launching disposable
+workers. The coordinator must still check live health, capacity and routing on
+every run. A receipt represents the coordinator's report of successful tool
+probes. It neither starts a client nor certifies its availability.
+
+Run from the same project root. Supply the lowercase client name, a nonsecret
+client and extension version identifier, the resolved local pool, and read or
+write access. A check returns JSON with a cache decision and a token. After
+verifying a read probe and any required write probe, use `record` with the same
+arguments and token. Use `invalidate` after a routing or execution failure.
+See the [worker readiness checklist](../../skills/cuttle-swarm/references/readiness.md)
+for the commands.
+
+Receipts under `~/.cuttle/readiness` expire after 24 hours. Write verification
+covers read access. Changing project root, pool, cluster configuration, binary,
+client identity or tracked skill files forces a new check. Include custom
+configuration revisions in the identity when using alternate discovery paths
+or additional client overrides. Skip reuse if these cannot be determined.
+Receipts contain a fingerprint, timestamp and access level. They contain no
+prompts, raw client settings or credentials.

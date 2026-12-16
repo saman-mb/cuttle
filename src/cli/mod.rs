@@ -791,6 +791,8 @@ pub enum HarnessTarget {
 
 #[derive(Subcommand)]
 pub enum HarnessCmd {
+    /// Check, record or invalidate a local swarm probe receipt
+    Readiness(crate::harness::readiness::Readiness),
     /// Configure detected harnesses (or one named target)
     Install {
         /// pi, opencode, claude, codex, or all (default: all detected)
@@ -1711,6 +1713,25 @@ async fn dispatch(cmd: Commands) -> i32 {
             .await
         }
         Commands::Harness { cmd } => match cmd {
+            HarnessCmd::Readiness(args) => {
+                let site = match site_or_default(args.site.clone()) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                match args.run(&site) {
+                    Ok(result) => {
+                        println!("{result}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                }
+            }
             HarnessCmd::Install {
                 target,
                 site,
