@@ -79,7 +79,7 @@ to identify who actually served the request.
 - **Harness cannot reach the gateway or key is rejected.** Run
   `cuttle harness status`, verify the gateway is up (`cuttle status`), and
   re-run `cuttle harness install` (idempotent; merges only cuttle keys and
-  verifies the gateway for Claude Code, Codex, OpenCode, and Pi).
+  verifies the gateway for installed clients).
 - **The gateway does not answer.** `cuttle status`; if children are down,
   `cuttle up`. If it is up but slow, check `cuttle top --plain` for a backend
   stuck loading.

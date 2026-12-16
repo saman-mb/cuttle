@@ -806,6 +806,9 @@ pub enum HarnessCmd {
         codex_config: Option<PathBuf>,
         #[arg(long)]
         no_set_default: bool,
+        /// Restrict pi-subagents to local worker pools and preserve the parent model
+        #[arg(long)]
+        local_workers: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -889,7 +892,7 @@ async fn dispatch(cmd: Commands) -> i32 {
             }
             Box::pin(dispatch(Commands::Harness { cmd: HarnessCmd::Install {
                 target, site: cluster, pi_agent_dir: None, claude_settings: None,
-                codex_config: None, no_set_default: false, dry_run,
+                codex_config: None, no_set_default: false, local_workers: false, dry_run,
             }})).await
         }
         Commands::Probe { docker } => {
@@ -1720,6 +1723,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                 claude_settings,
                 codex_config,
                 no_set_default,
+                local_workers,
                 dry_run,
             } => {
                 let site_path = match site_or_default(site) {
@@ -1737,6 +1741,10 @@ async fn dispatch(cmd: Commands) -> i32 {
                     }
                 };
                 let target = target.unwrap_or(HarnessTarget::All);
+                if local_workers && !matches!(target, HarnessTarget::Pi) {
+                    eprintln!("error: use harness install pi --local-workers");
+                    return 1;
+                }
                 let want_pi = matches!(target, HarnessTarget::All | HarnessTarget::Pi);
                 let want_opencode =
                     matches!(target, HarnessTarget::All | HarnessTarget::Opencode);
@@ -1756,7 +1764,12 @@ async fn dispatch(cmd: Commands) -> i32 {
                 let mut code = 0;
 
                 if want_pi && pi_present {
-                    match install_pi(&s, pi_agent_dir.as_deref(), !no_set_default, dry_run) {
+                    let installation = if local_workers {
+                        crate::harness::pi::install_local_workers(&s, pi_agent_dir.as_deref(), dry_run)
+                    } else {
+                        install_pi(&s, pi_agent_dir.as_deref(), !no_set_default, dry_run)
+                    };
+                    match installation {
                         Ok(res) => {
                             for a in res.actions {
                                 println!("{a}");
@@ -2014,6 +2027,9 @@ async fn dispatch(cmd: Commands) -> i32 {
                         "not detected"
                     }
                 );
+                if pi_present {
+                    println!("  Pi worker settings: {}", crate::harness::pi::local_worker_status(&s, &pi_dir));
+                }
                 println!(
                     "opencode  {}",
                     if oc_configured {

@@ -66,7 +66,7 @@ cuttle agent service status
 cuttle agent service install
 cuttle agent service uninstall
 
-# Check or refresh coding harness integrations (Claude Code, Codex, OpenCode, Pi)
+# Check or refresh coding client integrations
 cuttle harness status
 cuttle harness install
 cuttle harness uninstall

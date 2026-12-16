@@ -53,3 +53,41 @@ Routing decisions come from the router alone; router health reports
 `down (heuristic fallback)` when the `decisioning:` model is unavailable. If
 `classifier:` is configured, install also registers that model with Pi's
 classifier slot — it has no effect on routing.
+
+## Keep the current coordinator and use local workers
+
+For Pi with the `pi-subagents` extension, enable worker profiles on the
+cluster first. Check the extension is installed and enabled in Pi.
+Cuttle does not install third-party packages.
+
+```sh
+cuttle harness install pi --local-workers --dry-run
+cuttle harness install pi --local-workers
+cuttle harness status
+```
+
+This keeps the current parent provider and model. It sets the user-level
+subagent default to `gateway/pool/local-worker` and replaces the shared
+model allowlist with the available local worker pools, with strict
+enforcement. This affects all Pi subagents using those user settings.
+Existing child extension preferences are preserved. The default for a
+new installation is an empty list. Check for project-level overrides,
+role-specific models and additional restrictions before dispatch.
+The parent still sees worker results. Choose a local parent too if the
+entire conversation must stay on the machine.
+
+Start a new Pi session in the target project. Use the installed swarm
+skill with the task objective. For an explicit test, run
+`cuttle mode resolve --context "$objective"` once and give each fresh
+`worker` the returned pool prefixed with `gateway/`, for example
+`gateway/pool/local-worker-speed`. Use the subagent tool, one call per
+worker. Do not use `cuttle/auto` as the worker ID.
+
+Status checks user settings and registered model cards only. Verify a
+fresh worker can return the contents of a disposable file using a tool.
+Confirm the provider and pool in its result and local execution in
+`cuttle top --plain`. Try a local model ID outside the allowlist and
+confirm a scope error before inference. Repeat after project overrides,
+profile changes or extension updates. Reapply the opt-in command after
+changing available pools. Uninstall restores the prior subagent object
+only if it still matches what Cuttle wrote.

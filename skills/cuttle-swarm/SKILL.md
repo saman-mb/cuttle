@@ -11,7 +11,7 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 
 ## Before dispatch
 
-Follow the [readiness checklist](references/readiness.md). Use the full audit after changes or failures. Verify the active client can select a local provider and the resolved pool. In Codex, if native subagents cannot explicitly select both, use separate asynchronous Codex CLI executions with the provider override and resolved pool shown in the checklist. Pass the complete brief to each process in its own worktree. Use read-only access for inspection or workspace-write for authorized edits. Omit the scratch-only Git check bypass for real work. Avoid recursive swarms, client defaults and cloud fallback. Keep one pending process per slice and collect completions independently.
+Follow the [readiness checklist](references/readiness.md) after setup, changes or failures. Use the client's subagent tool with a fresh context, a concise brief and the provider-qualified worker pool resolved for this swarm. Verify both provider and pool for each worker. If the client cannot enforce both, use a verified asynchronous client adapter or stop and report the limitation. Never inherit the coordinator model or fall back to a remote worker. Give each editing worker its own worktree and only the permissions needed. Keep read-only work read-only and avoid recursive swarms.
 
 ## Core Rules
 

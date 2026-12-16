@@ -29,7 +29,7 @@ to check the coordinator and continue setup on that coordinator.
    that answered. An online agent alone proves only reachability. If verification
    fails use `cuttle doctor` and the cuttle-troubleshoot skill.
 5. Offer `cuttle connect --dry-run`. With approval run `cuttle connect` on
-   the coordinator or specify one client, for example `cuttle connect codex`.
+   the coordinator or choose a specific client listed by the command help.
    Test a short prompt in that client when available.
 
 ## Add another machine at any time

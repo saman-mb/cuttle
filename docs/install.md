@@ -219,6 +219,8 @@ the harness, merges only the cuttle provider/keys, backs up the existing file
 only when changed, verifies the gateway, and is strictly idempotent. Full
 reference: [docs/harnesses/](harnesses/README.md).
 
+To keep your existing Pi coordinator and route subagents through local worker pools, see [Pi local workers](harnesses/pi.md#keep-the-current-coordinator-and-use-local-workers).
+
 ## Prebuilt binary (no Rust toolchain)
 
 CI attaches a binary and the bootstrap installer to every GitHub release. Use

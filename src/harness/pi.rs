@@ -11,9 +11,9 @@ use crate::harness::{model_capabilities, receipt};
 use crate::proc;
 use crate::schema::Site;
 
-/// settings.json keys cuttle writes when `set_default` is on; the receipt
+/// Settings managed by optional parent and worker configuration. The receipt
 /// (#72) tracks exactly these so uninstall can restore a prior model.
-const MANAGED_SETTINGS_KEYS: &[&str] = &["defaultProvider", "defaultModel"];
+const MANAGED_SETTINGS_KEYS: &[&str] = &["defaultProvider", "defaultModel", "subagents"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PiInstallResult {
@@ -234,6 +234,138 @@ fn backup_file(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(backup))
 }
 
+fn same_worker_pools(allow: &Value, pools: &[String]) -> bool {
+    allow.as_array().is_some_and(|ids| {
+        ids.len() == pools.len() && pools.iter().all(|id| ids.iter().any(|value| value == id))
+    })
+}
+
+fn local_worker_settings(path: &Path, pools: &[String]) -> Result<Map<String, Value>> {
+    let default_pool = "gateway/pool/local-worker";
+    if !pools.iter().any(|p| p == default_pool) {
+        return Err(anyhow!("enable worker profiles before installing local Pi workers"));
+    }
+    let mut settings: Map<String, Value> = if path.exists() {
+        serde_json::from_str(&fs::read_to_string(path)?)?
+    } else {
+        Map::new()
+    };
+    let workers = settings.entry("subagents").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or_else(|| anyhow!("expected an object for Pi subagents"))?;
+    workers.insert("defaultModel".into(), json!(default_pool));
+    workers.entry("defaultExtensions").or_insert_with(|| json!([]));
+    let scope = workers.entry("modelScope").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or_else(|| anyhow!("expected an object for Pi modelScope"))?;
+    scope.insert("enforce".into(), json!(true));
+    scope.insert("strict".into(), json!(true));
+    if !same_worker_pools(scope.get("allow").unwrap_or(&Value::Null), pools) {
+        scope.insert("allow".into(), json!(pools));
+    }
+    Ok(settings)
+}
+
+fn local_worker_pools(site: &Site) -> Vec<String> {
+    gateway_models(site).iter()
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| matches!(*id, "pool/local-worker" | "pool/local-worker-speed" | "pool/local-worker-intelligence"))
+        .map(|id| format!("gateway/{id}")).collect()
+}
+
+fn pi_gateway_url(site: &Site) -> String {
+    let gw_map = site.gateway_map();
+    if gw_map.is_some_and(|g| g.get("public_base").is_some()) {
+        return super::gateway_v1_url(site);
+    }
+    let port = gw_map
+        .and_then(|g| g.get(YamlValue::from("port")))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(4000);
+    format!("http://localhost:{port}/v1")
+}
+
+/// Static user configuration only. Project overrides and runtime reachability
+/// require an actual child request from the target project.
+pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
+    let read = |name: &str| -> Option<Value> {
+        serde_json::from_str(&fs::read_to_string(agent.join(name)).ok()?).ok()
+    };
+    let Some(settings) = read("settings.json") else {
+        return "settings missing or invalid";
+    };
+    let workers = &settings["subagents"];
+    if workers.is_null() {
+        return "local restriction not configured";
+    }
+    let pools = local_worker_pools(site);
+    let scope = &workers["modelScope"];
+    if workers["defaultModel"] != "gateway/pool/local-worker"
+        || !pools.iter().any(|p| p == "gateway/pool/local-worker")
+        || scope["enforce"] != true
+        || scope["strict"] != true
+        || !same_worker_pools(&scope["allow"], &pools)
+    {
+        return "check worker default and strict model scope";
+    }
+    let models = read("models.json").unwrap_or_default();
+    let gateway = &models["providers"]["gateway"];
+    if gateway["baseUrl"] != pi_gateway_url(site)
+        || gateway["api"] != "openai-completions"
+        || !gateway["models"].as_array().is_some_and(|cards| {
+            pools.iter().all(|id| cards.iter().any(|m| m["id"] == id.trim_start_matches("gateway/")))
+        })
+    {
+        return "check gateway and worker pools";
+    }
+    "local pools configured"
+}
+
+pub fn install_local_workers(
+    site: &Site,
+    pi_agent_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<PiInstallResult> {
+    let agent = pi_agent_dir.map(Path::to_path_buf)
+        .unwrap_or_else(|| proc::home_dir().join(".pi/agent"));
+    let path = agent.join("settings.json");
+    let pools = local_worker_pools(site);
+    let models = agent.join("models.json");
+    if models.exists() {
+        let root: Map<String, Value> = serde_json::from_str(&fs::read_to_string(models)?)?;
+        if let Some(providers) = root.get("providers") {
+            if !providers.is_object() || providers.get("gateway").is_some_and(|g| {
+                !g.is_object() || g.get("api").is_some_and(|api| api != "openai-completions")
+            }) {
+                return Err(anyhow!("check the gateway provider in Pi models.json before installing local workers"));
+            }
+        }
+    }
+    let settings = local_worker_settings(&path, &pools)?;
+    let mut result = install_pi(site, Some(&agent), false, dry_run)?;
+    result.actions.push(format!(
+        "Pi subagents: restrict children to {} and preserve the parent model. Requires pi-subagents. Check project overrides.",
+        pools.join(", ")
+    ));
+    if !dry_run {
+        let old: Map<String, Value> = if path.exists() {
+            serde_json::from_str(&fs::read_to_string(&path)?)?
+        } else {
+            Map::new()
+        };
+        if old != settings {
+            if let Some(backup) = backup_file(&path)? {
+                result.backups.push(backup.to_string_lossy().into_owned());
+            }
+            let mut r = receipt::load_receipt(&path).unwrap_or_default();
+            let mut projection = Map::new();
+            projection.insert("subagents".into(), settings["subagents"].clone());
+            receipt::record_replaced(&mut r, &old, &projection);
+            fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&settings)?))?;
+            receipt::save_receipt(&path, &r)?;
+        }
+    }
+    Ok(result)
+}
+
 pub fn install_pi(
     site: &Site,
     pi_agent_dir: Option<&Path>,
@@ -293,18 +425,8 @@ pub fn install_pi(
     }
     let providers = providers_val.as_object_mut().unwrap();
 
-    let gw_map = site.gateway_map();
-    let gw_port = gw_map
-        .and_then(|g| g.get(YamlValue::from("port")))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(4000);
     let gw_key = super::gateway_master_key(site);
-    let gw_url = if gw_map.is_some_and(|g| g.get("public_base").is_some()) {
-        super::gateway_v1_url(site)
-    } else {
-        format!("http://localhost:{gw_port}/v1")
-    };
-
+    let gw_url = pi_gateway_url(site);
     let gateway_entry = providers.entry("gateway").or_insert_with(|| {
         json!({
             "name": "Local Gateway (LiteLLM)",
@@ -689,5 +811,71 @@ mod receipt_tests {
         // cuttle's own projection with no prior value, so it is stripped.
         assert_eq!(settings["defaultModel"], json!("llama-local"));
         assert!(!settings.contains_key("defaultProvider"));
+    }
+}
+
+#[cfg(test)]
+mod local_workers_tests {
+    use super::*;
+
+    #[test]
+    fn local_workers_leave_parent_and_other_settings_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = json!({"defaultProvider":"preferred","defaultModel":"large",
+            "subagents":{"other":true,"defaultModel":"original"}});
+        fs::write(&path, old.to_string()).unwrap();
+        let settings = local_worker_settings(&path, &["gateway/pool/local-worker".to_string()]).unwrap();
+        assert_eq!(settings["defaultProvider"], "preferred");
+        assert_eq!(settings["defaultModel"], "large");
+        assert_eq!(settings["subagents"]["defaultModel"], "gateway/pool/local-worker");
+        assert_eq!(settings["subagents"]["other"], true);
+        assert_eq!(settings["subagents"]["modelScope"]["strict"], true);
+        assert_eq!(settings["subagents"]["modelScope"]["allow"], json!(["gateway/pool/local-worker"]));
+        assert_eq!(fs::read_to_string(path).unwrap(), old.to_string());
+    }
+
+    #[test]
+    fn local_workers_refuse_missing_pools_and_invalid_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(local_worker_settings(&path, &[]).is_err());
+        fs::write(&path, "broken").unwrap();
+        assert!(local_worker_settings(&path, &["gateway/pool/local-worker".to_string()]).is_err());
+    }
+
+    #[test]
+    fn allowlist_order_is_irrelevant_but_extra_entries_are_not() {
+        let pools = vec!["one".to_string(), "two".to_string()];
+        assert!(same_worker_pools(&json!(["two", "one"]), &pools));
+        assert!(!same_worker_pools(&json!(["one", "two", "*"]), &pools));
+        assert!(!same_worker_pools(&json!(["one", "one"]), &pools));
+    }
+
+    #[test]
+    fn worker_install_is_reversible_and_detects_drift() {
+        let site = Site::from_value("cluster.yaml", serde_yaml_ng::from_str(
+            "version: 2\nname: demo\nhosts: {}\nmodels: {}\nrouting:\n  pools:\n    local-worker: {models: [test]}\n    other: {models: [test]}\n",
+        ).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path();
+        let path = agent.join("settings.json");
+        let old = json!({"defaultModel":"parent","subagents":{"custom":true}});
+        fs::write(&path, old.to_string()).unwrap();
+        install_local_workers(&site, Some(agent), true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), old.to_string());
+        assert!(!agent.join("models.json").exists());
+        for _ in 0..2 {
+            install_local_workers(&site, Some(agent), false).unwrap();
+            assert_eq!(local_worker_status(&site, agent), "local pools configured");
+        }
+        let models = agent.join("models.json");
+        let original = fs::read_to_string(&models).unwrap();
+        fs::write(&models, "{}").unwrap();
+        assert_eq!(local_worker_status(&site, agent), "check gateway and worker pools");
+        fs::write(&models, original).unwrap();
+        uninstall_pi(Some(agent)).unwrap();
+        let restored: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(restored, old);
     }
 }

@@ -16,13 +16,9 @@ Run `cuttle validate`, `cuttle doctor`, `cuttle status --json`, `cuttle model li
 
 Use synthetic input in an isolated scratch directory. Skip a busy cluster and report the test as pending. Respect memory limits. Resolve a simple and a demanding objective with `cuttle mode resolve --context "$objective"`. Manual mode may return the same pool twice. Check the exact pool in live capacity output. Verify independent requests for each configured profile without switching the global mode.
 
-Use the client's own provider and request protocol. For Codex, assign the exact resolved pool to the shell variable `pool`. With the Cuttle provider installed, run from the scratch directory containing a new probe.txt with an unpredictable value.
+Use the same subagent path and request protocol as real work. Verify the provider-qualified pool is registered in the current project. Check user and project settings, role overrides and fallback rules. Keep the coordinator independent. Set a strict worker allowlist covering only the local pools. Check a disallowed local ID is rejected before inference. Do not test with a remote ID.
 
-```sh
-codex exec --ephemeral --skip-git-repo-check --sandbox read-only \
-  -c 'model_provider="cuttle"' -m "$pool" \
-  'Read probe.txt with a tool and return just its value. Do not edit anything.'
-```
+Create a disposable directory with a file named `probe.txt` containing a new unpredictable value. Launch one fresh read-only worker with the selected pool. Ask it to read the file with a tool and return only the value. Keep the answer out of the prompt. If a client lacks per-worker selection, consult its integration guide and verify any alternative with the same probe.
 
 Confirm the tool ran, the exact value came back and gateway activity matches the selected pool. A process exit alone is insufficient. For a writing workflow, also test creating and verifying one disposable file inside an isolated writable worktree. Never grant wider permissions just to pass the probe. For other clients use their equivalent per-run provider and model controls. Do not count a native subagent as local unless its provider and pool are verifiable. Distinguish missing client binaries, unsupported request fields, timeouts and incorrect answers.
 
