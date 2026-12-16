@@ -47,7 +47,7 @@ impl CuttleApp {
         let narrow = area.width < RAIL_MIN_WIDTH;
 
         let mut v_constraints = vec![
-            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Length(fleet_height),
             Constraint::Min(6),
         ];
@@ -61,7 +61,12 @@ impl CuttleApp {
             .constraints(v_constraints)
             .split(area);
 
-        self.render_header(frame, chunks[0]);
+        self.render_header(frame, Rect { height: chunks[0].height.min(1), ..chunks[0] });
+        let button = Rect { y: chunks[0].y.saturating_add(1), height: chunks[0].height.saturating_sub(1), ..chunks[0] };
+        self.layout.engine_button = button;
+        let title = if self.worker {" Decision engine"} else {" [Decision engine ▾]"};
+        frame.render_widget(Paragraph::new(format!("{title} {}", self.engine_label))
+            .style(Style::default().fg(color_or_reset(Token::Biolume, d))), button);
         self.render_fleet(frame, chunks[1]);
 
         self.layout.drawer_tabs.clear();
@@ -114,6 +119,17 @@ impl CuttleApp {
         }
 
         self.effects.process(elapsed, frame.buffer_mut(), area);
+        self.layout.engine_rows.clear();
+        if let Some(items) = &self.engine_menu {
+            let rows = area.height.saturating_sub(3) as usize;
+            for (i, name) in items.iter().skip(self.engine_offset).take(rows).enumerate() {
+                let row = Rect::new(area.x,area.y+2+i as u16,area.width.min(72),1);
+                frame.render_widget(ratatui::widgets::Clear, row);
+                frame.render_widget(Paragraph::new(format!("  › {name}")).style(
+                    Style::default().fg(color_or_reset(Token::Abyss,d)).bg(color_or_reset(Token::Biolume,d))), row);
+                self.layout.engine_rows.push((name.clone(),row));
+            }
+        }
 
         if self.modal.is_some() {
             self.render_modal(frame, area);
@@ -146,7 +162,7 @@ impl CuttleApp {
                 Style::default().fg(color_or_reset(Token::Muted, d)),
             ),
         ];
-        if matches!(self.active_mode.as_str(), "speed" | "intelligence") {
+        if matches!(self.active_mode.as_str(), "speed" | "intelligence" | "auto") {
             left_spans.push(Span::raw(format!("[{}] ", self.active_mode)));
         }
             left_spans.push(Span::raw("  "));

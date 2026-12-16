@@ -89,6 +89,8 @@ pub struct PlacementSpec {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PoolSpec {
     #[serde(default)]
+    pub limits: HashMap<String, u64>,
+    #[serde(default)]
     pub hosts: HashMap<String, Vec<String>>,
     pub name: String,
     pub models: Vec<String>,
@@ -99,6 +101,10 @@ pub struct PoolSpec {
 }
 
 impl PoolSpec {
+    fn limit(&self, p: &PlacementSpec) -> u64 {
+        p.max_parallel.min(self.limits.get(&p.host).copied().unwrap_or(u64::MAX)).max(1)
+    }
+
     fn accepts(&self, p: &PlacementSpec) -> bool {
         self.models.contains(&p.model) && self.hosts.get(&p.model).is_none_or(|hosts| hosts.contains(&p.host))
     }
@@ -291,6 +297,7 @@ impl ClusterScheduler {
                     pools.insert(
                         name.clone(),
                         PoolSpec {
+                            limits: serde_json::from_value(val["limits"].clone()).unwrap_or_default(),
                             hosts: serde_json::from_value(val["hosts"].clone()).unwrap_or_default(),
                             name: name.clone(),
                             models,
@@ -588,7 +595,7 @@ impl ClusterScheduler {
 
             let key = (p.model.clone(), p.host.clone(), p.backend.clone());
             let k = active_counts.get(&key).copied().unwrap_or(0);
-            let m = p.max_parallel.max(1);
+            let m = pool_models.map_or(p.max_parallel.max(1), |pool| pool.limit(p));
 
             let loaded = p.loaded_on(b_state);
             let t_load = if loaded { 0.0 } else { COLD_LOAD_PENALTY_MS };
@@ -688,7 +695,11 @@ impl ClusterScheduler {
                 t_load + t_queue + t_stress + t_cold_first + t_inc_rest + t_dec_all
             };
 
-            scored.push((etc_h.round() as u64, p.clone(), loaded, k, kv_hit));
+            let mut placement = p.clone();
+            if let Some(pool) = pool_models {
+                placement.max_parallel = pool.limit(p);
+            }
+            scored.push((etc_h.round() as u64, placement, loaded, k, kv_hit));
         }
 
         scored.sort_by(|a, b| {
@@ -1061,7 +1072,7 @@ impl ClusterScheduler {
                 let key = (p.model.clone(), p.host.clone(), p.backend.clone());
                 let active = active_counts.get(&key).copied().unwrap_or(0);
                 pool_active += active;
-                let mp = p.max_parallel.max(1);
+                let mp = pool.limit(p);
                 if healthy {
                     if let Some(grp) = p.exclusive_group.as_deref() {
                         let e = excl_max

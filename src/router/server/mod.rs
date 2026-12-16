@@ -327,6 +327,7 @@ struct Counters {
 
 #[derive(Debug, Default, Clone)]
 struct DecisioningHealth {
+    last_engine: Option<String>,
     state: Option<String>,
     down_since: Option<Instant>,
     last_probe: Option<Instant>,
@@ -483,7 +484,10 @@ impl RouterService {
         self.scheduler.reload(&config);
         let next = RouterConfig::from_value(&config);
         let mut guard = self.config.write().await;
-        let routing_changed = guard.routing_hash != next.routing_hash;
+        let routing_changed = guard.routing_hash != next.routing_hash
+            || guard.decisioning_model != next.decisioning_model
+            || guard.decisioning_url != next.decisioning_url
+            || guard.decision_method != next.decision_method;
         *guard = next;
         *self.decisioning_health.lock().unwrap() = DecisioningHealth::default();
         // Clear before releasing the write lock so a request that observes the
@@ -809,9 +813,13 @@ impl RouterService {
     /// classification.
     async fn classify_tracked(&self, prompt: &str) -> (String, f64, bool) {
         let cfg = self.config.read().await.clone();
+        let record = |engine: &str| {
+            self.decisioning_health.lock().unwrap().last_engine = Some(engine.to_owned());
+        };
         // Local-only mode: a cloud classifier would leak the prompt, which is
         // exactly what the mode forbids. Degrade to the heuristic.
         if cfg.decision_method == "heuristic" || (!crate::render::host_is_local(&cfg.decisioning_url)) {
+            record("heuristic");
             return (Self::heuristic(&cfg, prompt), 0.5, false);
         }
         if !cfg.decisioning_url.is_empty() && !cfg.decisioning_model.is_empty() {
@@ -819,11 +827,14 @@ impl RouterService {
             // serving host (e.g. solo GLM-5.3) where doing so could trigger eviction.
             if self.decisioning_fits_without_eviction(&cfg).await {
                 if let Some(hit) = self.classify_structured(&cfg, prompt).await {
-                    return (hit.0, hit.1, false);
+                    record(&cfg.decisioning_model);
+                return (hit.0, hit.1, false);
                 }
             }
+            record("heuristic");
             return (Self::heuristic(&cfg, prompt), 0.5, true);
         }
+        record("heuristic");
         (Self::heuristic(&cfg, prompt), 0.5, false)
     }
 
@@ -1722,6 +1733,9 @@ impl RouterService {
             "classifier": classifier,
             "decisioning": dec,
             "decisioning_state": dec,
+            "decisioning_model": cfg.decisioning_model,
+            "decisioning_method": cfg.decision_method,
+            "decisioning_last": self.decisioning_health.lock().unwrap().last_engine,
             "tiers": cfg.tier_order,
         })
     }

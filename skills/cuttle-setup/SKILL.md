@@ -69,3 +69,7 @@ Run `cuttle setup --dry-run --json` first. Inspect inventory, devices, worker_ca
 Ask only what discovery did not answer. Establish the user's workloads, quality and latency goals, memory to reserve for other applications, intermittent machines, download budget and privacy constraints. Offer Speed, Intelligence or both. Compare installed models first. Check current release dates and engine support before suggesting alternatives. Distinguish measured throughput from estimates. Remaining memory before cache still needs runtime, context and OS reserves.
 
 Recommend fast, routine and deep candidates and explain the compromises. Use host lists for placement constraints. Preview routing.modes as described in docs/routing.md. Offer an optional local decision model, check the endpoint with labelled examples and compare accuracy and latency against heuristics. Obtain approval for downloads and setup changes. Never assume a classifier is installed. Verify each host and test the actual worker pool after setup.
+
+## Automatic profile selection
+
+Offer `cuttle mode set auto --dry-run` after checking both profiles. With Auto active, run `cuttle mode resolve --context "<swarm objective and constraints>"` once and use the returned pool and its capacity for that swarm. Cuttle classifies each worker task separately. Keep manual Speed and Intelligence available. Click Decision engine in the coordinator TUI to select a local classifier. Check for heuristic fallback after a test request.

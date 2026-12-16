@@ -47,6 +47,10 @@ async fn handle_route(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
+    if let Some(objective) = body["swarm_context"].as_str() {
+        let (tier, _) = st.router.classify(objective).await;
+        return (StatusCode::OK, Json(json!({"worker_mode":crate::modes::profile_for_tier(&tier)})));
+    }
     let res = st.router.route_payload(&body, tier_hdr.as_deref()).await;
     (StatusCode::OK, Json(res))
 }
@@ -192,6 +196,7 @@ pub(crate) async fn handle_model_request(
     // transcript (capped, would under-count) and not just the last user turn
     // (a 200k-token transcript ending in "ok" is still a 200k-token request).
     let empty_msgs: Vec<Value> = Vec::new();
+    let swarm_context = body.as_object_mut().and_then(|o| o.remove("swarm_context"));
     let body_msgs = body
         .get("messages")
         .and_then(|v| v.as_array())
@@ -212,9 +217,32 @@ pub(crate) async fn handle_model_request(
         .strip_prefix("pool/")
         .map(ToString::to_string)
         .or(pool_header);
-    if pool_name.as_deref() == Some("local-worker") {
+    if let Some(worker @ ("local-worker" | "local-worker-speed" | "local-worker-intelligence")) = pool_name.as_deref() {
         let mode = st.router.config.read().await.active_mode.clone();
-        if !mode.is_empty() {
+        if mode == "auto" {
+            // A resolved pool pins the whole swarm. Unqualified clients may supply
+            // a shared objective, otherwise use their first user turn.
+            let objective = swarm_context.as_ref().and_then(Value::as_str).filter(|v| !v.trim().is_empty())
+                .or_else(|| body_msgs.iter().find(|v| v["role"] == "user").and_then(|v| v["content"].as_str()))
+                .unwrap_or(&prompt);
+            let mut classified = None;
+            let profile = if let Some(profile) = worker.strip_prefix("local-worker-") {
+                profile
+            } else {
+                let (tier, _) = st.router.classify(objective).await;
+                let profile = crate::modes::profile_for_tier(&tier);
+                if objective == prompt {
+                    classified = Some(tier);
+                }
+                profile
+            };
+            let tier = match classified {
+                Some(tier) => tier,
+                None => st.router.classify(&prompt).await.0,
+            };
+            let role = crate::modes::worker_pool(profile, &tier);
+            pool_name = Some(format!("{role}-{profile}"));
+        } else if worker == "local-worker" && !mode.is_empty() {
             let (tier, _) = st.router.classify(&prompt).await;
             pool_name = Some(crate::modes::worker_pool(&mode, &tier).to_string());
         }

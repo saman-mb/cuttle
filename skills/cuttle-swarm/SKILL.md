@@ -15,7 +15,7 @@ Follow the repository's `AGENTS.md` and any other active skills for engineering 
 2. **Use your harness's native async subagent tool.** Make N separate async subagent tool calls in one turn (one call per worker) — never bundle multiple workers as a list/array inside a single batch or parallel-workflow call, which suppresses per-worker wakeups until the slowest worker finishes, and never use bash `sleep` polling loops.
 3. **Bind workers to Cuttle's local pool — never `auto`.**
    - Discover live cluster state first via `cuttle status --json`, `cuttle model list`, and `cuttle top --plain`.
-   - Bind all workers to `pool/local-worker` when a mode is active. On legacy clusters use `pool/local-coder`. If neither exists, report the missing pool. Cuttle alone chooses models and machines.
+   - Run `cuttle mode resolve --context "<overall objective, constraints and risks>"` once per swarm. Pass its exact pool name to every worker and use only that pool’s live hardware_slots. Keep the selection for follow-ups. Never pick individual models or change the global mode to route a job. On older clusters use pool/local-worker when profiles are enabled or pool/local-coder otherwise.
    - Never bind workers to `auto`, and never hardcode host names, model names, or slot counts.
    - Let Cuttle set reasoning effort and thinking budgets from the active mode and task. Describe the actual requirements in each brief.
 4. **Target `hardware_slots` with continuous rolling refill (refill first, review second).**

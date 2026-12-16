@@ -105,6 +105,22 @@ mod poll_age_tests {
             .join("\n")
     }
 
+    #[test]
+    fn decision_menu_tracks_fallback_and_clicks_the_selected_engine() {
+        let mut app = CuttleApp::new("example", true);
+        app.apply_poll(json!({}), json!({"decisioning_model":"small","decisioning_last":"heuristic"}), vec![]);
+        assert!(render_text(&mut app,100,30).contains("small · last: heuristic"));
+        let click = |row| MouseEvent { kind:MouseEventKind::Down(MouseButton::Left),
+            column:4,row,modifiers:KeyModifiers::NONE };
+        app.engine_menu = Some(vec!["one".into(),"two".into()]);
+        render_text(&mut app,100,30);
+        assert_eq!(app.handle_mouse(click(3)),Some(AppAction::SetEngine("two".into())));
+        assert!(app.engine_menu.is_none());
+        app.worker = true;
+        assert_eq!(app.handle_mouse(click(1)),None);
+        assert!(app.engine_menu.is_none());
+    }
+
     fn sample_backend_ctl(ts: f64) -> Value {
         json!({
             "ts": ts,

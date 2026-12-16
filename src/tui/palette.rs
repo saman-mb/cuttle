@@ -93,6 +93,10 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "open gateway OpenAPI /docs in your browser",
     },
     CommandDef {
+        name: "mode-auto",
+        description: "choose worker profile per swarm objective",
+    },
+    CommandDef {
         name: "mode-speed",
         description: "Switch local workers to speed mode",
     },

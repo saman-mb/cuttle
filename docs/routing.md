@@ -141,3 +141,22 @@ Omitted lists inherit local-coder, local-fast and local-review membership, falli
 The existing structured classifier remains the default. For a compatible local model set `decisioning.method` to `decisions` with its model and API base ending in `/v1`. Cuttle submits a choice question to `/decisions`. Invalid answers fall back to heuristics. Use `heuristic` to skip inference.
 
 Run `cuttle bench --mode speed` on an active Speed cluster or `cuttle bench --model small --workers 4` for a local model. The short exact-output test stops at errors or marginal gains of 5% or less. Confirm performance with representative work before adjusting limits. The command does not change engine settings.
+
+## Choosing a profile per swarm
+
+Enable with `cuttle mode set auto`. Run `cuttle mode resolve --context "the overall goal and constraints"` once per swarm. Give every worker the returned pool and use its advertised capacity. Cuttle maps trivial and normal objectives to Speed and harder objectives to Intelligence. Each worker then gets a separate task classification within those host, model and thinking limits. Both profiles share hardware leases. Concurrent swarms do not rewrite the cluster configuration.
+
+For direct API clients using `pool/local-worker`, pass a shared `swarm_context` string in the request body. Cuttle removes it before forwarding. Without that field the router uses the first user turn or the task itself. The resolved pool avoids repeating the profile decision. Manual Speed and Intelligence stay fixed until changed.
+
+Click **Decision engine** in the coordinator TUI, then select a local classifier. The header shows the configured model and the engine used for the last classification, including heuristic fallback. The selector uses local placements by default. To curate choices, configure a top-level `decision_engines` mapping. Each entry uses the same fields as `decisioning`. Only use a native endpoint that supports the decisions API.
+
+```yaml
+decision_engines:
+  General:
+    model: local-chat
+    base_url: http://127.0.0.1:8000/v1
+  Dedicated:
+    model: local-classifier
+    base_url: http://127.0.0.1:8001/v1
+    method: decisions
+```

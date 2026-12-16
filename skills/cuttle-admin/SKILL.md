@@ -147,3 +147,7 @@ until `cuttle apply`.
 ## Worker modes
 
 Use `cuttle mode status`, `cuttle mode list` and `cuttle mode set speed --dry-run` or `cuttle mode set intelligence --dry-run`. Confirm active work drains, review eligibility and apply the selected mode. Check `cuttle top --plain`. Use `cuttle bench --mode speed` for the active profile or `cuttle bench --model NAME --workers N` for an isolated local model. Compare repeats with representative tasks and monitor memory, swap and errors. Apply only sustainable limits. Check speculative decoding support before comparing identical workloads with it on and off. Restore the original settings after testing.
+
+## Automatic profile selection
+
+Offer `cuttle mode set auto --dry-run` after checking both profiles. With Auto active, run `cuttle mode resolve --context "<swarm objective and constraints>"` once and use the returned pool and its capacity for that swarm. Cuttle classifies each worker task separately. Keep manual Speed and Intelligence available. Click Decision engine in the coordinator TUI to select a local classifier. Check for heuristic fallback after a test request.

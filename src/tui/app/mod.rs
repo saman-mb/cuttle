@@ -82,6 +82,7 @@ pub enum AppAction {
     Probe,
     Reload,
     SetMode(&'static str),
+    SetEngine(String),
     Bench(String),
     RouteTest(String),
     OpenGateway,
@@ -151,6 +152,8 @@ pub enum Modal {
 
 #[derive(Debug, Default, Clone)]
 pub struct LayoutCache {
+    engine_button: Rect,
+    engine_rows: Vec<(String, Rect)>,
     pub fleet_body: Rect,
     pub models_body: Rect,
     pub drawer_tabs: Vec<(DrawerTab, Rect)>,
@@ -262,6 +265,9 @@ pub struct CuttleApp {
     /// Selected harness card index in the admin sync pane.
     pub admin_harness_idx: usize,
 
+    engine_label: String,
+    engine_menu: Option<Vec<String>>,
+    engine_offset: usize,
     pub active_mode: String,
     pub cluster_path: Option<PathBuf>,
     /// Cached host -> routing-tiers map for the fleet fit catalog (#64).
@@ -323,6 +329,9 @@ impl CuttleApp {
             admin_mode: false,
             admin_key_revealed: false,
             admin_harness_idx: 0,
+            engine_label: "waiting for router".into(),
+            engine_menu: None,
+            engine_offset: 0,
             active_mode: String::new(),
             cluster_path: None,
             controller_port: 8099,
@@ -557,6 +566,15 @@ impl CuttleApp {
             self.last_snapshot_ts = Some(ts);
         }
 
+        self.engine_label = match health["decisioning_model"].as_str() {
+            Some("") => "heuristic".into(),
+            Some(_) if health["decisioning_method"] == "heuristic" => "heuristic".into(),
+            Some(model) => {
+                let last = health["decisioning_last"].as_str().unwrap_or("no requests yet");
+                format!("{model} · last: {last}")
+            }
+            None => health["decisioning"].as_str().unwrap_or("unknown").into(),
+        };
         let mut new_view = summarize(&ctl, &health);
         if self.last_telemetry.as_object().is_some_and(|o| !o.is_empty()) {
             apply_telemetry(&mut new_view, &self.last_telemetry);
@@ -739,6 +757,7 @@ impl CuttleApp {
                 self.modal = Some(Modal::ConfirmUnloadAll);
                 None
             }
+            "mode-auto" => Some(AppAction::SetMode("auto")),
             "mode-speed" => Some(AppAction::SetMode("speed")),
             "mode-intelligence" => Some(AppAction::SetMode("intelligence")),
             "reload" => Some(AppAction::Reload),
@@ -832,6 +851,9 @@ impl CuttleApp {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AppAction> {
         if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if self.engine_menu.take().is_some() && key.code == KeyCode::Esc {
             return None;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -1283,6 +1305,31 @@ impl CuttleApp {
             col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
         };
 
+        if let Some(items) = &self.engine_menu {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => self.engine_offset = (self.engine_offset+1).min(items.len().saturating_sub(1)),
+                MouseEventKind::ScrollUp => self.engine_offset = self.engine_offset.saturating_sub(1),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.engine_menu = None;
+                    return self.layout.engine_rows.iter().find(|(_,r)|in_rect(*r))
+                        .map(|(name,_)|AppAction::SetEngine(name.clone()));
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if !self.worker && mouse.kind == MouseEventKind::Down(MouseButton::Left) && in_rect(self.layout.engine_button) {
+            if let Some(site) = self.cluster_path.as_deref().and_then(|p|crate::schema::load_and_validate(p).ok()) {
+                let items = crate::modes::engines(&site.raw);
+                if !items.is_empty() {
+                    self.engine_menu = Some(items.into_keys().collect());
+                    self.engine_offset = 0;
+                    return None;
+                }
+            }
+            self.set_toast(ToastLevel::Warn, "No local decision engines");
+            return None;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if in_rect(self.layout.models_body) {
@@ -1966,6 +2013,7 @@ async fn run_action(
                 | AppAction::OpenGateway
                 | AppAction::OpenDashboard
                 | AppAction::SetMode(_)
+                | AppAction::SetEngine(_)
                 | AppAction::Reload
                 | AppAction::DiscoverModels
                 | AppAction::AuthorSaveApply { .. }
@@ -2148,10 +2196,11 @@ async fn run_action(
                 },
             }
         }
-        AppAction::SetMode(mode) => {
-            let result = match cluster_path {
-                Some(cp) => crate::modes::switch(cp,mode,false).await,
-                None => Err(anyhow::anyhow!("missing cluster path")),
+        action @ (AppAction::SetMode(_) | AppAction::SetEngine(_)) => {
+            let result = match (cluster_path, action) {
+                (Some(cp), AppAction::SetMode(mode)) => crate::modes::switch(cp,mode,false).await,
+                (Some(cp), AppAction::SetEngine(name)) => crate::modes::select_engine(cp,&name).await,
+                _ => Err(anyhow::anyhow!("missing cluster path")),
             };
             let ok=result.is_ok();
             let msg=result.unwrap_or_else(|err|err.to_string());
@@ -2427,6 +2476,7 @@ fn action_label(action: &AppAction) -> String {
         AppAction::Sweep => "sweeping idle models".to_string(),
         AppAction::UnloadAll => "unloading all models".to_string(),
         AppAction::Probe => "probing backends".to_string(),
+        AppAction::SetEngine(name) => format!("switching classifier to {name}"),
         AppAction::SetMode(mode) => format!("switching to {mode}"),
         AppAction::Reload => "reloading config".to_string(),
         AppAction::Bench(m) => format!("benching {m}"),

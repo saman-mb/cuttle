@@ -11,6 +11,50 @@ pub fn worker_pool(mode: &str, tier: &str) -> &'static str {
     }
 }
 
+/// Resolve the overall objective separately from the worker's own task.
+pub fn profile_for_tier(tier: &str) -> &'static str {
+    match tier {
+        "trivial" | "normal" => "speed",
+        _ => "intelligence",
+    }
+}
+
+pub async fn resolve(path: &Path, context: &str) -> Result<String> {
+    let active = current(path)?;
+    if active != "auto" {
+        return Ok(if active == "legacy" {
+            "pool/local-coder"
+        } else {
+            "pool/local-worker"
+        }
+        .into());
+    }
+    ensure!(
+        !context.trim().is_empty(),
+        "supply the swarm objective with --context"
+    );
+    let port = crate::daemon::cluster_ports(Some(path)).0;
+    let answer = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(16))
+        .build()?
+        .post(format!("http://127.0.0.1:{port}/route"))
+        .json(&json!({"swarm_context":context}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let mode = answer["worker_mode"]
+        .as_str()
+        .context("router did not resolve a swarm profile")?;
+    ensure!(
+        matches!(mode, "speed" | "intelligence"),
+        "invalid worker mode"
+    );
+    Ok(format!("pool/local-worker-{mode}"))
+}
+
 pub fn compile(raw: &Value, cfg: &mut Value) -> Result<()> {
     let routing = &raw["routing"];
     if routing["active_mode"].is_null() {
@@ -19,6 +63,37 @@ pub fn compile(raw: &Value, cfg: &mut Value) -> Result<()> {
     let mode = routing["active_mode"]
         .as_str()
         .context("mode must be a string")?;
+    if mode == "auto" {
+        // Share leases across profiles. The ordinary pool advertises the speed ceiling.
+        let mut speed = cfg.clone();
+        let mut deep = cfg.clone();
+        for (profile, target) in [("speed", &mut speed), ("intelligence", &mut deep)] {
+            let mut settings = raw.clone();
+            settings["routing"]["active_mode"] = json!(profile);
+            compile(&settings, target)?;
+        }
+        for p in cfg["placements"]
+            .as_array_mut()
+            .context("missing placements")?
+        {
+            if p["exclusive_group"].is_null() {
+                p["exclusive_group"] = json!("mode-engine");
+            }
+        }
+        for (profile, target) in [("speed", speed), ("intelligence", deep)] {
+            for role in ["worker", "fast", "coder", "review"] {
+                let key = format!("local-{role}");
+                let mut pool = target["pools"][&key].clone();
+                pool["limits"] = routing["modes"][profile]["limits"].clone();
+                if profile == "speed" {
+                    cfg["pools"][&key] = pool.clone();
+                }
+                cfg["pools"][format!("{key}-{profile}")] = pool;
+            }
+        }
+        cfg["active_mode"] = json!("auto");
+        return Ok(());
+    }
     ensure!(
         matches!(mode, "speed" | "intelligence"),
         "unknown active mode"
@@ -121,8 +196,7 @@ pub fn compile(raw: &Value, cfg: &mut Value) -> Result<()> {
             513..=2048 => "medium",
             _ => "high",
         };
-        cfg["pools"][pool] =
-            json!({"models":names,"thinking_budget":b,"reasoning_effort":effort});
+        cfg["pools"][pool] = json!({"models":names,"thinking_budget":b,"reasoning_effort":effort});
     }
     cfg["pools"]["local-worker"] = json!({"models":all});
     for pool in ["local-worker", "local-fast", "local-coder", "local-review"] {
@@ -145,20 +219,114 @@ pub async fn switch(path: &Path, mode: &str, dry: bool) -> Result<String> {
     let errors = crate::schema::validate_site(&next);
     ensure!(errors.is_empty(), "{}", errors.join(", "));
     let cfg = crate::router::routing_config(&next);
-    let preview = format!(
-        "{mode} workers {} limits {} hosts {}",
-        cfg["pools"]["local-worker"]["models"],
-        next.raw["routing"]["modes"][mode]["limits"]
-            .as_mapping()
-            .map_or_else(
-                || "inherited".to_owned(),
-                |m| serde_json::to_string(m).unwrap_or_default()
-            ),
-        cfg["pools"]["local-worker"]["hosts"]
-    );
+    let preview = if mode == "auto" {
+        format!(
+            "auto: speed workers {} · intelligence workers {}",
+            cfg["pools"]["local-worker-speed"]["models"],
+            cfg["pools"]["local-worker-intelligence"]["models"]
+        )
+    } else {
+        format!(
+            "{mode} workers {} limits {} hosts {}",
+            cfg["pools"]["local-worker"]["models"],
+            next.raw["routing"]["modes"][mode]["limits"]
+                .as_mapping()
+                .map_or_else(
+                    || "inherited".to_owned(),
+                    |m| serde_json::to_string(m).unwrap_or_default()
+                ),
+            cfg["pools"]["local-worker"]["hosts"]
+        )
+    };
     if dry {
         return Ok(preview);
     }
+    activate(path, &site, &next).await?;
+    Ok(preview)
+}
+
+/// Names are UI labels only. Keep credentials and URLs out of actions and logs.
+pub fn engines(
+    raw: &serde_yaml_ng::Value,
+) -> std::collections::BTreeMap<String, serde_yaml_ng::Value> {
+    use serde_yaml_ng::Value as Y;
+    let mut names = std::collections::BTreeMap::new();
+    if let Some(choices) = raw["decision_engines"].as_mapping() {
+        for (label, choice) in choices {
+            if let Some(name) = label.as_str() {
+                names.insert(name.to_owned(), choice.clone());
+            }
+        }
+    } else if let Some(models) = raw["models"].as_mapping() {
+        for (alias, model) in models {
+            if model["embedding"] == true {
+                continue;
+            }
+            for p in model["placements"].as_sequence().into_iter().flatten() {
+                let (Some(host), Some(backend)) = (p["host"].as_str(), p["backend"].as_str())
+                else {
+                    continue;
+                };
+                let endpoint = &raw["hosts"][host]["backend"][backend];
+                let Some(url) = p["gateway_url"]
+                    .as_str()
+                    .or_else(|| endpoint["gateway_url"].as_str())
+                else {
+                    continue;
+                };
+                let Some(id) = p["model_id"].as_str().or_else(|| alias.as_str()) else {
+                    continue;
+                };
+                let mut entry = Y::Mapping(Default::default());
+                entry["model"] = id.into();
+                entry["base_url"] = url.into();
+                for key in ["api_key", "api_key_env"] {
+                    if p["gateway_url"].is_null() && !endpoint[key].is_null() {
+                        entry[key] = endpoint[key].clone();
+                    }
+                }
+                names.insert(format!("{id} @ {host}/{backend}"), entry);
+            }
+        }
+    }
+    let current = &raw["decisioning"];
+    if let Some(model) = current["model"]
+        .as_str()
+        .filter(|_| !names.values().any(|v| v == current))
+    {
+        let mut name = model.to_owned();
+        while names.contains_key(&name) {
+            name.push('*');
+        }
+        names.insert(name, current.clone());
+    }
+    names
+}
+
+pub async fn select_engine(path: &Path, name: &str) -> Result<String> {
+    let site = load_and_validate(path)?;
+    let choices = engines(&site.raw);
+    let choice = choices
+        .get(name)
+        .context("decision engine no longer available")?;
+    ensure!(choice.is_mapping(), "invalid decision engine");
+    let mut next = site.clone();
+    next.raw["decision_engines"] = serde_yaml_ng::to_value(&choices)?;
+    next.raw["decisioning"] = choice.clone();
+    let errors = crate::schema::validate_site(&next);
+    ensure!(errors.is_empty(), "{}", errors.join(", "));
+    activate(path, &site, &next).await?;
+    Ok(format!("Decision engine: {name}"))
+}
+
+async fn activate(
+    path: &Path,
+    site: &crate::schema::Site,
+    next: &crate::schema::Site,
+) -> Result<()> {
+    let mode = next.raw["routing"]["active_mode"]
+        .as_str()
+        .unwrap_or_default();
     let port = crate::daemon::cluster_ports(Some(path)).0;
     let url = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::builder()
@@ -181,13 +349,13 @@ pub async fn switch(path: &Path, mode: &str, dry: bool) -> Result<String> {
         "running router lacks mode support"
     );
     let commit = |from: &crate::schema::Site, to: &crate::schema::Site| {
-        crate::cluster_edit::update_yaml(path, "worker mode", |raw| {
+        crate::cluster_edit::update_yaml(path, "routing settings", |raw| {
             ensure!(*raw == from.raw, "cluster changed, retry");
             *raw = to.raw.clone();
             Ok(())
         })
     };
-    commit(&site, &next)?;
+    commit(site, next)?;
     let reload = || async {
         let r = client
             .post(format!("{url}/reload"))
@@ -206,11 +374,11 @@ pub async fn switch(path: &Path, mode: &str, dry: bool) -> Result<String> {
         );
         Ok(())
     }) {
-        commit(&next, &site)?;
+        commit(next, site)?;
         reload().await.context("rollback reload failed")?;
         return Err(err);
     }
-    Ok(preview)
+    Ok(())
 }
 
 pub async fn bench(
@@ -363,6 +531,45 @@ mod tests {
         raw["routing"]["modes"]["speed"]["fast"] = json!(["absent"]);
         assert!(compile(&raw, &mut cfg).is_err());
     }
+    #[test]
+    fn swarm_profiles_keep_independent_hosts_budgets_and_caps() {
+        let raw = json!({"routing":{"active_mode":"auto","modes":{
+            "speed":{"limits":{"one":4},"hosts":{"a":["one"]}},
+            "intelligence":{"limits":{"one":1},"thinking":{"deep":3000}}
+        }}});
+        let mut cfg = json!({"pools":{"local-coder":{"models":["a"]}},"placements":[
+            {"host":"one","model":"a","max_parallel":6,"context":2048,"model_id":"x","memory_gb":1,"backend":"omlx","family":"a"}]});
+        compile(&raw, &mut cfg).unwrap();
+        assert_eq!(profile_for_tier("normal"), "speed");
+        assert_eq!(profile_for_tier("heavy"), "intelligence");
+        assert_eq!(
+            cfg["pools"]["local-review-intelligence"]["thinking_budget"],
+            3000
+        );
+        assert_eq!(cfg["pools"]["local-fast-speed"]["thinking_budget"], 0);
+        assert_eq!(
+            cfg["pools"]["local-worker-speed"]["hosts"]["a"],
+            json!(["one"])
+        );
+        let scheduler = crate::router::ClusterScheduler::from_router_config(&cfg);
+        let cap = scheduler.capacity_snapshot(&Default::default());
+        for (mode, limit) in [("speed", 4), ("intelligence", 1)] {
+            assert_eq!(
+                cap["pools"][format!("local-worker-{mode}")]["placements"][0]["max_parallel"],
+                limit
+            );
+        }
+        assert_eq!(cfg["placements"][0]["max_parallel"], 6);
+    }
+
+    #[test]
+    fn engine_choices_keep_native_method_and_existing_configuration() {
+        let raw=serde_yaml_ng::from_str("decisioning: {model: original, base_url: 'http://localhost/v1'}\ndecision_engines:\n  fast: {model: small, base_url: 'http://localhost:8001/v1', method: decisions}").unwrap();
+        let choices = engines(&raw);
+        assert_eq!(choices["fast"]["method"], "decisions");
+        assert_eq!(choices["original"], raw["decisioning"]);
+    }
+
     #[test]
     fn existing_config_unchanged() {
         let mut cfg = json!({"pools":{}});
