@@ -220,6 +220,8 @@ fn clean_home_has_a_setup_skill_and_a_matching_install_prompt() {
 fn connect_preview_does_not_create_client_settings() {
     let home = TempDir::new().unwrap();
     fixture(&home);
+    // Simulate an installed client even on builders with no client binary.
+    fs::create_dir(home.path().join(".codex")).unwrap();
     success(run(&home, &["connect", "codex", "--dry-run"]));
     assert!(!home.path().join(".codex/config.toml").exists());
 }
