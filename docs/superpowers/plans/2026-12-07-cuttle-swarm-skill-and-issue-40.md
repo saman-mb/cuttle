@@ -19,7 +19,7 @@ skill packaging for Part B; `pi-subagents` (external, not modified) as the swarm
 - Issue #40: https://github.com/saman-mb/cuttle/issues/40 (body is the design; copied below).
 - Swarm methodology: https://github.com/MICAHFANG/agy-swarm-forge (MIT), read in full 2026-12-07;
   port of its `grill-spec` / `swarm-delivery` / `strict-review` skills.
-- Supersedes `~/dev/samans-useful-skills-library/docs/superpowers/plans/2026-12-07-swarm-delivery-skill.md`
+- Supersedes `the previous skills repository at docs/superpowers/plans/2026-12-07-swarm-delivery-skill.md`
   (that plan targets the skills library; this one ships inside cuttle and binds to cluster models).
 
 ## Global Constraints

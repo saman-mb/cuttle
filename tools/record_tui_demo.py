@@ -20,10 +20,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = Path(os.environ.get("CUTTLE_OUT_CAST", str(ROOT / "docs" / "assets" / "tui-demo-v0.4.cast")))
-CLUSTER_DIR = Path(os.environ.get("CUTTLE_CLUSTER_DIR", "/Users/saman/dev/local-llm-setup"))
+CLUSTER_DIR = Path(os.environ.get("CUTTLE_CLUSTER_DIR", Path.home() / ".cuttle"))
 CONTROLLER_PORT = int(os.environ.get("CUTTLE_CONTROLLER_PORT", "8099"))
 ROUTER_PORT = int(os.environ.get("CUTTLE_ROUTER_PORT", "4000"))
-CUTTLE_BIN = os.environ.get("CUTTLE_BIN", shutil.which("cuttle") or "/Users/saman/.local/bin/cuttle")
+CUTTLE_BIN = os.environ.get("CUTTLE_BIN", shutil.which("cuttle") or str(Path.home() / ".local/bin/cuttle"))
 MASTER_KEY = os.environ.get("CUTTLE_MASTER_KEY", "sk-local-gateway")
 
 WIDTH, HEIGHT = 168, 42
@@ -34,21 +34,21 @@ KEYS: list[tuple[float, str]] = [
     # Beat 1 (0.0-3.2s): Boot cleanly into Models-first view with header vitals & historic TOK/S
     (2.0, "\x1b[B"),  # local model
     (2.6, "\x1b[B"),  # glm-4.7-flash
-    # Beat 2 (3.2-8.2s): Move to qwen4-35b -> load (Chromatophore rainbow ribbon) + non-blocking nav
+    # Beat 2 (3.2-8.2s): Move to the demo model -> load (Chromatophore rainbow ribbon) + non-blocking nav
     (3.3, "\x1b[B"),  # glm-5.3-flash
     (3.6, "\x1b[B"),  # inkling-2-mini
     (3.9, "\x1b[B"),  # muse-glimmer
     (4.2, "\x1b[B"),  # nomic-embed
-    (4.5, "\x1b[B"),  # qwen4-35b
-    (5.0, "l"),       # Load qwen4-35b
+    (4.5, "\x1b[B"),  # the demo model
+    (5.0, "l"),       # Load the demo model
     (5.8, "\x1b[A"),  # Move up while loading
-    (6.8, "\x1b[B"),  # Back to qwen4-35b
+    (6.8, "\x1b[B"),  # Back to the demo model
     # Beat 3 (8.2-15.0s): Stream live completions + inspect [4] Live tab & active ⚡ tok/s pulse
     (8.6, "4"),       # Switch drawer to [4] Live
     # Beat 4 (15.0-20.5s): Inspect [5] Nodes cluster & per-node hardware vitals + Fleet Inspector
     (15.0, "5"),      # Switch drawer to [5] Nodes
-    (18.0, "\t"),     # Focus Fleet (framework/llama_swap)
-    (18.3, "1"),      # Fleet [1] Inspector shows remote framework Silicon/GPU/Temp/Power
+    (18.0, "\t"),     # Focus Fleet (selected backend)
+    (18.3, "1"),      # Fleet [1] Inspector shows remote node Silicon/GPU/Temp/Power
     # Beat 5 (20.5-25.5s): Back to Models Inspector (historic + sparkline) -> [t] Route Test
     (20.6, "\t\t"),   # Cycle Drawer -> Models
     (21.4, "t"),      # Open Route Test modal
@@ -110,7 +110,10 @@ def _fire_stream(model: str, prompt: str, max_tokens: int = 160) -> None:
 
 
 def main() -> None:
-    _unload_demo_model("qwen4-35b")
+    model = os.environ.get("CUTTLE_DEMO_MODEL")
+    if not model:
+        raise SystemExit("Set CUTTLE_DEMO_MODEL to the model alias to unload and record")
+    _unload_demo_model(model)
     time.sleep(0.5)
 
     master, slave = pty.openpty()
@@ -152,7 +155,7 @@ def main() -> None:
                 threading.Thread(
                     target=_fire_stream,
                     args=(
-                        "qwen4-35b",
+                        model,
                         "Write a detailed technical explanation of KV caching in LLM inference, with concrete examples.",
                         900,
                     ),
@@ -162,7 +165,7 @@ def main() -> None:
                 fired_streams = True
                 threading.Thread(
                     target=_fire_stream,
-                    args=("qwen4-35b", "Explain lock-free ring buffers concisely in 5 bullet points.", 220),
+                    args=(model, "Explain lock-free ring buffers concisely in 5 bullet points.", 220),
                     daemon=True,
                 ).start()
                 threading.Timer(

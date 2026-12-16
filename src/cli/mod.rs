@@ -626,7 +626,7 @@ pub enum EngineCmd {
     Install,
     /// Install (or remove) the login autostart for a non-supervised local engine
     Autostart {
-        /// host/backend pair (e.g. studio/omlx), or a bare backend for the local host
+        /// host/backend pair (e.g. node-a/omlx), or a bare backend for the local host
         target: String,
         /// Remove the login item instead of installing it
         #[arg(long)]

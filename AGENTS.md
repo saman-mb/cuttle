@@ -1,5 +1,9 @@
 # Repository Rules
 
+- **Keep all distributed skills harness-agnostic.** This includes every reference, example and install prompt. Describe capabilities, inputs, outcomes and recovery using the Cuttle CLI. Put client names, extension APIs, tool schemas, client-specific commands, settings and installation paths in harness adapters or client documentation only. A new client must be usable without editing a shared skill.
+- **Keep Cuttle cluster-agnostic.** Discover topology, roles, engines, models, capacity and routes from configuration, capabilities and live state. Never key behavior on a particular operator's hostname, model inventory, hardware, paths, network addresses or benchmarks. Keep real deployment details in private local configuration. Use synthetic examples and fixtures. Check changes to defaults, UI, tooling and documentation for portability before release.
+
+
 - **Read `.agents/wiki/PITFALLS.md` before dispatching swarm workers or editing under a worktree** — it lists audited failure patterns for this repo.
 
 - **Trunk-based development on `main`:** `main` is trunk. No long-lived branches, no pull requests — every change lands as a fast-forward merge into `main`.

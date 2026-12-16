@@ -32,7 +32,7 @@ pub(crate) struct ForwardCtx<'a> {
     router: &'a RouterService,
 }
 
-/// Issue #33: litellm echoes the deployment alias (e.g. `qwen4-35b@framework`)
+/// Issue #33: litellm echoes the deployment alias (e.g. `example-model@node-b`)
 /// in response `model` fields. The client-facing name is the canonical
 /// requested model with any `@host` suffix stripped, so strip the alias off
 /// the echoed value. When the echoed field carries no '@' the value passes

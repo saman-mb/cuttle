@@ -119,10 +119,10 @@ fn acceptance_every_failure_mode_prints_named_cause_and_one_fix_without_tcpdump(
             "tailscale down",
             VerdictKind::TailscaleDown,
             classify_probe(
-                &parse_target("100.114.191.57:8099", None, None).unwrap(),
+                &parse_target("100.64.0.10:8099", None, None).unwrap(),
                 &lan_env(),
                 &ProbeObservation::Probed {
-                    resolved_ip: "100.114.191.57".parse().unwrap(),
+                    resolved_ip: "100.64.0.10".parse().unwrap(),
                     tcp: TcpOutcome::TimedOut,
                     ping_ok: Some(false),
                     arp: ArpStatus::Unknown,

@@ -191,7 +191,7 @@ async fn pairing_code_is_single_use_and_mutually_consumes_token() {
 fn coordinator_url_normalization() {
     assert_eq!(normalize_coordinator_url("10.0.0.30", 8099).unwrap(), "http://10.0.0.30:8099");
     assert_eq!(normalize_coordinator_url("10.0.0.30:9100", 8099).unwrap(), "http://10.0.0.30:9100");
-    assert_eq!(normalize_coordinator_url("http://100.76.188.34:8099/", 8099).unwrap(), "http://100.76.188.34:8099");
+    assert_eq!(normalize_coordinator_url("http://100.64.0.30:8099/", 8099).unwrap(), "http://100.64.0.30:8099");
     assert_eq!(normalize_coordinator_url("https://coord.ts.net", 8099).unwrap(), "https://coord.ts.net:8099");
     assert_eq!(normalize_coordinator_url("[fd7a:115c:a1e0::1]:8099", 8099).unwrap(), "http://[fd7a:115c:a1e0::1]:8099");
     assert!(normalize_coordinator_url("", 8099).is_err());
@@ -208,13 +208,13 @@ fn tailscale_status_json_parses_online_peers_and_prefers_active_ipv4() {
         "BackendState": "Running",
         "Self": {
             "HostName": "worker-laptop",
-            "TailscaleIPs": ["100.114.191.57"],
+            "TailscaleIPs": ["100.64.0.10"],
             "Online": true
         },
         "Peer": {
             "nodekey:offline": {
                 "HostName": "asleep-nas",
-                "TailscaleIPs": ["100.116.143.100"],
+                "TailscaleIPs": ["100.64.0.11"],
                 "Online": false,
                 "Active": false
             },
@@ -225,9 +225,9 @@ fn tailscale_status_json_parses_online_peers_and_prefers_active_ipv4() {
                 "Active": false
             },
             "nodekey:active": {
-                "HostName": "samans-mac-studio",
-                "DNSName": "samans-mac-studio.tail1234.ts.net.",
-                "TailscaleIPs": ["100.76.188.34", "fd7a:115c:a1e0::30"],
+                "HostName": "demo-node",
+                "DNSName": "demo-node.tail1234.ts.net.",
+                "TailscaleIPs": ["100.64.0.30", "fd7a:115c:a1e0::30"],
                 "Online": true,
                 "Active": true
             },
@@ -244,9 +244,9 @@ fn tailscale_status_json_parses_online_peers_and_prefers_active_ipv4() {
     let peers = parse_tailscale_status_json(sample, 8099);
     assert_eq!(peers.len(), 3, "offline peer must be skipped: {peers:?}");
     // Active peer first, preferring IPv4
-    assert_eq!(peers[0].url, "http://100.76.188.34:8099");
+    assert_eq!(peers[0].url, "http://100.64.0.30:8099");
     assert_eq!(peers[0].method, DiscoveryMethod::Tailscale);
-    assert_eq!(peers[0].name.as_deref(), Some("samans-mac-studio"));
+    assert_eq!(peers[0].name.as_deref(), Some("demo-node"));
     // Idle IPv4 peer second (IPv4 preferred even when listed after IPv6)
     assert_eq!(peers[1].url, "http://100.64.0.9:8099");
     assert_eq!(peers[1].name.as_deref(), Some("mac-mini"));
@@ -255,7 +255,7 @@ fn tailscale_status_json_parses_online_peers_and_prefers_active_ipv4() {
     assert_eq!(peers[2].name.as_deref(), Some("v6box.tail1234.ts.net"));
 
     // Stopped Tailscale returns empty
-    let stopped = r#"{"BackendState": "Stopped", "Peer": {"k": {"Online": true, "TailscaleIPs": ["100.76.188.34"]}}}"#;
+    let stopped = r#"{"BackendState": "Stopped", "Peer": {"k": {"Online": true, "TailscaleIPs": ["100.64.0.30"]}}}"#;
     assert!(parse_tailscale_status_json(stopped, 8099).is_empty());
 
     // Malformed JSON returns empty without panicking
@@ -309,10 +309,10 @@ Timestamp     A/R    Flags  if Domain               Service Type         Instanc
 12:00:01.000  Add        2  15 local.               _cuttle._tcp.        home-cluster\n";
     assert_eq!(parse_dnssd_browse_instances(dnssd_browse), vec!["home-cluster"]);
 
-    let dnssd_lookup = "12:00:02.000  home-cluster._cuttle._tcp.local. can be reached at Samans-Mac-Studio.local.:8099 (interface 15)\n";
+    let dnssd_lookup = "12:00:02.000  home-cluster._cuttle._tcp.local. can be reached at Demo-Node.local.:8099 (interface 15)\n";
     assert_eq!(
         parse_dnssd_lookup_output(dnssd_lookup),
-        Some(("Samans-Mac-Studio.local".to_string(), 8099))
+        Some(("Demo-Node.local".to_string(), 8099))
     );
 }
 
@@ -421,7 +421,7 @@ async fn discovery_strictly_follows_tailscale_then_mdns_then_udp_then_prompt() {
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
         );
-        let ts_url = "http://100.76.188.34:8099".to_string();
+        let ts_url = "http://100.64.0.30:8099".to_string();
         let res = resolve_coordinator_with(
             &base_cfg,
             &MockTailscale {
@@ -467,7 +467,7 @@ async fn discovery_strictly_follows_tailscale_then_mdns_then_udp_then_prompt() {
             &base_cfg,
             &MockTailscale {
                 candidates: vec![DiscoveredCoordinator {
-                    url: "http://100.76.188.99:8099".into(),
+                    url: "http://100.64.0.99:8099".into(),
                     method: DiscoveryMethod::Tailscale,
                     name: Some("phone".into()),
                 }],

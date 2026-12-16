@@ -11,7 +11,7 @@ classifier:
   base_url: http://localhost:9931/v1
 
 hosts:
-  studio:
+  node-a:
     os: macos
     chip: apple-m5-ultra
     memory_gb: 256
@@ -30,14 +30,14 @@ models:
   glm-4.7-flash:
     memory_gb: 16.5
     placements:
-      - host: studio
+      - host: node-a
         backend: omlx
         model_id: GLM-4.7-Flash-4bit
 
   qwen4-35b:
     memory_gb: 34
     placements:
-      - host: studio
+      - host: node-a
         backend: omlx
         model_id: Qwen4-35B-A3B-oQ4e-mtp
 

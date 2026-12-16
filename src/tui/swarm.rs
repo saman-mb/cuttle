@@ -55,7 +55,6 @@ pub struct Agent {
     /// `model@node` lane this agent runs on.
     pub lane: String,
     pub family: Token,
-    pub framework: bool,
     pub first_ms: u64,
     pub last_ms: u64,
     pub tokens: u64,
@@ -193,7 +192,6 @@ impl SwarmState {
                     slot,
                     lane: lane.clone(),
                     family: family_token(&row.model),
-                    framework: row.node.contains("framework"),
                     first_ms: now,
                     last_ms: now,
                     tokens: row.completion_tokens,
@@ -654,9 +652,9 @@ mod tests {
     #[test]
     fn spawns_accumulates_and_earns_fade() {
         let mut s = state();
-        s.ingest(&[row(1, "qwen4-35b", "studio", 100, 70.0)]);
+        s.ingest(&[row(1, "qwen-demo", "node-a", 100, 70.0)]);
         assert_eq!(s.agents.len(), 1);
-        s.ingest(&[row(2, "qwen4-35b", "studio", 900, 65.0)]);
+        s.ingest(&[row(2, "qwen-demo", "node-a", 900, 65.0)]);
         let a = &s.agents[0];
         assert_eq!(a.tokens, 1000);
         assert_eq!(a.requests, 2);
@@ -668,21 +666,21 @@ mod tests {
     #[test]
     fn watermark_skips_replayed_rows() {
         let mut s = state();
-        s.ingest(&[row(7, "qwen4-35b", "studio", 10, 1.0)]);
-        s.ingest(&[row(7, "qwen4-35b", "studio", 10, 1.0)]);
+        s.ingest(&[row(7, "qwen-demo", "node-a", 10, 1.0)]);
+        s.ingest(&[row(7, "qwen-demo", "node-a", 10, 1.0)]);
         assert_eq!(s.agents[0].tokens, 10);
     }
 
     #[test]
     fn quiet_lane_dies_blooms_fades_settles() {
         let mut s = state();
-        s.ingest(&[row(1, "qwen4-35b", "studio", 1000, 70.0)]);
+        s.ingest(&[row(1, "qwen-demo", "node-a", 1000, 70.0)]);
         // Quiet past the death line → bloom.
         s.now_ms += IDLE_DEATH_MS + 1;
         s.ingest(&[]);
         assert_eq!(s.agents[0].phase, Phase::Bloom);
         // A late completion revives it.
-        s.ingest(&[row(2, "qwen4-35b", "studio", 50, 70.0)]);
+        s.ingest(&[row(2, "qwen-demo", "node-a", 50, 70.0)]);
         assert_eq!(s.agents[0].phase, Phase::Active);
         // Let it die again and walk through the funeral.
         s.now_ms += IDLE_DEATH_MS + 1;
@@ -700,14 +698,14 @@ mod tests {
     #[test]
     fn lanes_are_separate_agents_and_slots_are_reused() {
         let mut s = state();
-        s.ingest(&[row(1, "qwen4-35b", "studio", 10, 1.0), row(2, "qwen4-35b", "framework", 10, 1.0)]);
+        s.ingest(&[row(1, "qwen-demo", "node-a", 10, 1.0), row(2, "qwen-demo", "node-b", 10, 1.0)]);
         assert_eq!(s.agents.len(), 2);
         assert_ne!(s.agents[0].slot, s.agents[1].slot);
-        assert!(s.agents.iter().any(|a| a.framework));
+        assert_ne!(s.agents[0].lane, s.agents[1].lane);
         // First agent settles; its slot frees for a new lane burst.
         s.now_ms += IDLE_DEATH_MS + BLOOM_MS + FADE_MAX_MS + 10;
         s.ingest(&[]);
-        s.ingest(&[row(3, "glm-4.7-flash", "studio", 10, 1.0)]);
+        s.ingest(&[row(3, "glm-4.7-flash", "node-a", 10, 1.0)]);
         assert!(s
             .agents
             .iter()
@@ -718,7 +716,7 @@ mod tests {
     fn sediment_ring_is_capped() {
         let mut s = state();
         for i in 0..(SEDIMENT_CAP as u64 + 10) {
-            s.ingest(&[row(i + 1, "qwen4-35b", "studio", 10, 1.0)]);
+            s.ingest(&[row(i + 1, "qwen-demo", "node-a", 10, 1.0)]);
             s.now_ms += IDLE_DEATH_MS + BLOOM_MS + FADE_MAX_MS + 10;
             s.ingest(&[]);
         }
@@ -731,8 +729,8 @@ mod tests {
         use ratatui::backend::TestBackend;
         let mut s = state();
         s.planner_label = "grok-4.7".into();
-        for (i, lane) in ["qwen4-35b", "glm-4.7-flash", "inkling-2-mini"].iter().enumerate() {
-            s.ingest(&[row(i as u64 + 1, lane, "studio", 500 * (i + 1) as u64, 60.0 - 10.0 * i as f64)]);
+        for (i, lane) in ["qwen-demo", "glm-4.7-flash", "inkling-2-mini"].iter().enumerate() {
+            s.ingest(&[row(i as u64 + 1, lane, "node-a", 500 * (i + 1) as u64, 60.0 - 10.0 * i as f64)]);
         }
         s.now_ms += IDLE_DEATH_MS + 1;
         s.ingest(&[]);

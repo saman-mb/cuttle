@@ -118,7 +118,7 @@ async fn dashboard_save_model_local_cloud_and_available_models() {
     let res = dash
         .save_model(&json!({
             "name": "new-local",
-            "host": "studio",
+            "host": "node-a",
             "backend": "omlx",
             "model_id": "New-4bit",
             "memory_gb": 12,

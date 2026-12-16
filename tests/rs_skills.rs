@@ -211,3 +211,19 @@ fn install_skills_writes_reference_files() {
     assert!(dir.path().join("cuttle-dream/SKILL.md").exists());
     assert!(dir.path().join("cuttle-dream/references/schedule.md").exists());
 }
+
+#[test]
+fn all_distributed_skills_and_references_are_portable() {
+    use cuttle::assets::SkillsAssets;
+    let specific = Regex::new(
+        r"(?i)\b(pi|pi-subagents|codex|opencode|claude|cursor|windsurf|copilot|gemini|cuttle_swarm)\b|/Users/[^/]+/|/home/[^/]+/|--host\s+[a-zA-Z0-9_-]+\s+--backend",
+    ).unwrap();
+    assert!(!specific.is_match(INSTALL_PROMPT), "client or site-specific install prompt");
+    for path in SkillsAssets::iter() {
+        let file = SkillsAssets::get(&path).unwrap();
+        let body = std::str::from_utf8(&file.data).unwrap();
+        if let Some(found) = specific.find(body) {
+            panic!("{path} contains client or site-specific guidance: {}", found.as_str());
+        }
+    }
+}

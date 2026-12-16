@@ -58,7 +58,7 @@ fn render_litellm_matches_python_contract() {
         })
         .collect();
     assert_eq!(qwen4.len(), 2);
-    assert!(names.contains("qwen4-35b@framework"), "{names:?}");
+    assert!(names.contains("qwen4-35b@node-b"), "{names:?}");
     assert_eq!(
         model_list
             .iter()
@@ -81,7 +81,7 @@ fn render_litellm_matches_python_contract() {
 #[test]
 fn render_llama_swap_matches_python_contract() {
     let site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
-    let doc = render_llama_swap(&site, "framework").unwrap().unwrap();
+    let doc = render_llama_swap(&site, "node-b").unwrap().unwrap();
     let models = doc["models"].as_object().unwrap();
     assert!(models.contains_key("qwen4-35b"));
     assert!(models.contains_key("inkling-2-mini"));
@@ -100,7 +100,7 @@ fn rendered_llama_swap_yaml_carries_the_advisory_header() {
     let site = load_and_validate(example("mac-plus-strix-halo")).unwrap();
     let dir = TempDir::new().unwrap();
     let written = render_all(&site, dir.path()).unwrap();
-    let path = dir.path().join("llama-swap.framework.yaml");
+    let path = dir.path().join("llama-swap.node-b.yaml");
     assert!(written.iter().any(|p| p == &path), "{written:?}");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
@@ -462,7 +462,7 @@ fn multi_host_model_gets_a_pinnable_alias_per_host() {
         m.insert(
             YamlValue::from("placements"),
             serde_yaml_ng::from_str(
-                "- host: studio\n  backend: omlx\n  model_id: Qwen4-35B-A3B-oQ4e-mtp\n- host: second\n  backend: omlx\n  model_id: Qwen4-35B-A3B-oQ4e-mtp\n",
+                "- host: node-a\n  backend: omlx\n  model_id: Qwen4-35B-A3B-oQ4e-mtp\n- host: second\n  backend: omlx\n  model_id: Qwen4-35B-A3B-oQ4e-mtp\n",
             )
             .unwrap(),
         );

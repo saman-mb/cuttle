@@ -11,7 +11,7 @@ classifier:
   base_url: http://localhost:9931/v1
 
 hosts:
-  studio:
+  node-a:
     os: macos
     chip: apple-m5-ultra
     memory_gb: 256
@@ -26,7 +26,7 @@ hosts:
         manual: true
         max_parallel: 4
 
-  framework:
+  node-b:
     os: linux
     gpu: gfx1151
     memory_gb: 124
@@ -42,17 +42,17 @@ models:
   glm-4.7-flash:
     memory_gb: 16.5
     placements:
-      - host: studio
+      - host: node-a
         backend: omlx
         model_id: GLM-4.7-Flash-4bit
 
   qwen4-35b:
     memory_gb: 34
     placements:
-      - host: studio
+      - host: node-a
         backend: omlx
         model_id: Qwen4-35B-A3B-oQ4e-mtp
-      - host: framework
+      - host: node-b
         backend: llama_swap
         model_id: qwen4-35b
         model_file: /models/qwen4-35b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
@@ -63,10 +63,10 @@ models:
   inkling-2-mini:
     memory_gb: 20
     placements:
-      - host: studio
+      - host: node-a
         backend: mtplx
         model_id: mtplx-inkling-2-mini-optimized-quality
-      - host: framework
+      - host: node-b
         backend: llama_swap
         model_id: inkling-2-mini
         model_file: /models/inkling-2-mini/Inkling-2-Mini-Q4_K_M.gguf
@@ -75,7 +75,7 @@ models:
   muse-glimmer:
     memory_gb: 17
     placements:
-      - host: framework
+      - host: node-b
         backend: llama_swap
         model_id: muse-glimmer
         model_file: /models/muse-glimmer/Muse-Glimmer-30B-Q4_K_M.gguf
@@ -85,7 +85,7 @@ models:
     memory_gb: 0.14
     embedding: true
     placements:
-      - host: framework
+      - host: node-b
         backend: llama_swap
         model_id: nomic-embed-text
         model_file: /models/nomic-embed-text/nomic-embed-text-v1.5.Q8_0.gguf
@@ -96,7 +96,7 @@ models:
   glm-5.3-flash:
     memory_gb: 181
     placements:
-      - host: studio
+      - host: node-a
         backend: omlx
         model_id: GLM-5.3-Flash-oQ4e-mtp
 

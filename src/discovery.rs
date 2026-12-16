@@ -656,7 +656,7 @@ pub fn decode_mdns_response(packet: &[u8], fallback_ip: IpAddr) -> Option<Discov
 }
 
 /// Parse `avahi-browse -r -t -p _cuttle._tcp` parseable output lines.
-/// Example line: `=;eth0;IPv4;my-cluster;_cuttle._tcp;local;studio.local;10.0.0.30;8099;"role=coordinator"`
+/// Example line: `=;eth0;IPv4;my-cluster;_cuttle._tcp;local;node-a.local;10.0.0.30;8099;"role=coordinator"`
 pub fn parse_avahi_browse_output(text: &str) -> Vec<DiscoveredCoordinator> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -713,7 +713,7 @@ pub fn parse_dnssd_browse_instances(text: &str) -> Vec<String> {
 }
 
 /// Parse `host:port` from `dns-sd -L <instance> _cuttle._tcp local` output.
-/// Matches lines like: `... can be reached at Samans-Mac-Studio.local.:8099 (interface 15)`
+/// Matches lines like: `... can be reached at Demo-Node.local.:8099 (interface 15)`
 pub fn parse_dnssd_lookup_output(text: &str) -> Option<(String, u16)> {
     for line in text.lines() {
         let Some((_, after)) = line.split_once("can be reached at ") else {

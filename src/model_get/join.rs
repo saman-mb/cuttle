@@ -25,7 +25,7 @@ use super::types::*;
 /// True for ids the pull path can actually resolve/download: HF `org/repo`
 /// names (contain '/') and explicit Ollama forms (`ollama:...`, `library/...`,
 /// or bare `<name>:<tag>`, mirroring `normalize_ollama_tag`). Bare local
-/// engine ids from cluster placement (e.g. `qwen4-35b`) are NOT downloadable
+/// engine ids from cluster placement (e.g. `example-model`) are NOT downloadable
 /// and must never be re-queried as HF repos (issue #103).
 pub fn is_downloadable_id(name: &str) -> bool {
     let trimmed = name.trim();

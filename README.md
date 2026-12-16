@@ -178,7 +178,7 @@ validate → backup → reload.
 ```yaml
 version: 2
 hosts:
-  studio:
+  node-a:
     os: macos
     memory_gb: 256
     backend:
@@ -187,7 +187,7 @@ models:
   qwen4-35b:
     memory_gb: 34
     placements:
-      - {host: studio, backend: omlx, model_id: Qwen4-35B-A3B-oQ4e-mtp}
+      - {host: node-a, backend: omlx, model_id: Qwen4-35B-A3B-oQ4e-mtp}
 routing:
   tiers: {trivial: [glm-4.7-flash], normal: [qwen4-35b]}
 ```
@@ -252,12 +252,11 @@ by URL today; the agent data-plane proxy is on the roadmap.
 
 ## Status
 
-v0.8.35 — single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
+Cuttle is a single self-contained Rust binary (`ratatui` + `tachyonfx` TUI,
 `axum` control plane, `cuttled` supervisor). Published on crates.io as
 [`cuttle-local-llm`](https://crates.io/crates/cuttle-local-llm)
 (`cargo install cuttle-local-llm`), with prebuilt GitHub release binaries and
-`cuttle upgrade`. Running in production on a two-machine home cluster
-(M5 Ultra Studio + AMD Framework). Full guide:
+`cuttle upgrade`. See the installation guide at
 [docs/install.md](docs/install.md).
 
 ## License

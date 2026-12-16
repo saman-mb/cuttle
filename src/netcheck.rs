@@ -1654,9 +1654,9 @@ mod tests {
 
     #[test]
     fn verdict_tailscale_down() {
-        let target = parse_target("100.76.188.34:8099", None, None).unwrap();
+        let target = parse_target("100.64.0.30:8099", None, None).unwrap();
         let obs = ProbeObservation::Probed {
-            resolved_ip: "100.76.188.34".parse().unwrap(),
+            resolved_ip: "100.64.0.30".parse().unwrap(),
             tcp: TcpOutcome::TimedOut,
             ping_ok: Some(false),
             arp: ArpStatus::Unknown,
@@ -1743,7 +1743,7 @@ mod tests {
         assert!(is_private_lan_ip("10.0.0.50".parse().unwrap()));
         assert!(is_private_lan_ip("192.168.1.10".parse().unwrap()));
         assert!(is_private_lan_ip("172.16.5.2".parse().unwrap()));
-        assert!(!is_private_lan_ip("100.76.188.34".parse().unwrap()));
+        assert!(!is_private_lan_ip("100.64.0.30".parse().unwrap()));
         assert!(!is_private_lan_ip("8.8.8.8".parse().unwrap()));
     }
 

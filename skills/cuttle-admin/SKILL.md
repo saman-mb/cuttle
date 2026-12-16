@@ -79,13 +79,11 @@ cuttle netcheck
 
 ```bash
 # A machine and its engine URL (the /v1 is added if you paste a bare URL)
-cuttle host add worker --url http://10.0.0.50:8080 --backend llama_swap --memory-gb 124
-
-# A model, or another placement for an existing model
-cuttle model add qwen4-35b --host worker --backend llama_swap --model-id qwen4-35b \
-  --memory-gb 34 --context 262144 --model-file /models/qwen4-35b.gguf
-
-cuttle tier add normal qwen4-35b
+# Use values from the selected host, engine and model metadata
+cuttle host add "$host" --url "$control_url" --backend "$backend" --memory-gb "$host_memory_gb"
+cuttle model add "$alias" --host "$host" --backend "$backend" --model-id "$model_id" \
+  --memory-gb "$model_memory_gb" --context "$context" --model-file "$model_path"
+cuttle tier add normal "$alias"
 cuttle model remove old-model          # also prunes tiers and fallbacks
 
 # Model, placement, host, or fallback changes need a render + restart:
