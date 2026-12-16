@@ -2819,8 +2819,8 @@ fn status_render_passes_host_health_through() {
 #[tokio::test]
 async fn state_bounds_a_hanging_backend_probe() {
     use tokio::io::AsyncReadExt;
-    let port = free_port();
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {

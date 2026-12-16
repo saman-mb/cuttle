@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -341,6 +341,17 @@ pub fn install_local_workers(
     }
     let settings = local_worker_settings(&path, &pools)?;
     let mut result = install_pi(site, Some(&agent), false, dry_run)?;
+    let bridge = agent.join("extensions/cuttle-swarm.ts");
+    let template = HarnessAssets::get("pi_swarm.ts").context("missing swarm bridge")?;
+    if fs::read(&bridge).ok().as_deref() != Some(template.data.as_ref()) {
+        result.actions.push(format!("write {}", bridge.display()));
+        if !dry_run {
+            if let Some(backup) = backup_file(&bridge)? {
+                result.backups.push(backup.to_string_lossy().into_owned());
+            }
+            fs::write(&bridge, template.data.as_ref())?;
+        }
+    }
     result.actions.push(format!(
         "Pi subagents: restrict children to {} and preserve the parent model. Requires pi-subagents. Check project overrides.",
         pools.join(", ")
@@ -532,6 +543,16 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
         None => proc::home_dir().join(".pi").join("agent"),
     };
     let mut actions = Vec::new();
+    let bridge = agent_dir.join("extensions/cuttle-swarm.ts");
+    if bridge.exists() {
+        let template = HarnessAssets::get("pi_swarm.ts").context("missing swarm bridge")?;
+        if fs::read(&bridge)? == template.data.as_ref() {
+            fs::remove_file(&bridge)?;
+            actions.push(format!("removed {}", bridge.display()));
+        } else {
+            actions.push(format!("preserved modified {}", bridge.display()));
+        }
+    }
     let targets = [
         agent_dir.join("cuttle-router.json"),
         agent_dir.join("extensions").join("cuttle-router.ts"),
@@ -865,8 +886,11 @@ mod local_workers_tests {
         install_local_workers(&site, Some(agent), true).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), old.to_string());
         assert!(!agent.join("models.json").exists());
+        let bridge = agent.join("extensions/cuttle-swarm.ts");
+        assert!(!bridge.exists());
         for _ in 0..2 {
             install_local_workers(&site, Some(agent), false).unwrap();
+            assert!(bridge.is_file());
             assert_eq!(local_worker_status(&site, agent), "local pools configured");
         }
         let models = agent.join("models.json");
@@ -875,12 +899,13 @@ mod local_workers_tests {
         assert_eq!(local_worker_status(&site, agent), "check gateway and worker pools");
         fs::write(&models, original).unwrap();
         uninstall_pi(Some(agent)).unwrap();
+        assert!(!bridge.exists());
         let restored: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(restored, old);
     }
 }
 
-pub(super) const WORKER_GUIDANCE: &str = "Use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
+pub(super) const WORKER_GUIDANCE: &str = "For an authorized swarm use cuttle_swarm when registered. Inspect before resuming. Start with data={pool,slots,tasks:[{id,cwd,task,after,read_only}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
 
 pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
     let agent = std::env::var_os("PI_CODING_AGENT_DIR")
@@ -891,6 +916,7 @@ pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
         "npm/node_modules/pi-subagents/package.json",
         "extensions/subagent/config.json",
         "extensions/cuttle-router.ts",
+        "extensions/cuttle-swarm.ts",
         "cuttle-router.json",
     ].map(|p| agent.join(p)).to_vec();
     for root in [agent, cwd.join(".pi")] {

@@ -16,6 +16,14 @@ Use the [readiness checklist](references/readiness.md) fast path before dispatch
 Prefer direct native subagent calls. Reuse the current session's successful capability lookup. Discover missing capabilities once through the registered schema. Never guess scripting aliases, parameters or output formats. If validation rejects a call, correct it from the schema before retrying. Check whether a worker already started before repeating a launch.
  Use the client's subagent tool with a fresh context, a concise brief and the provider-qualified worker pool resolved for this swarm. Verify both provider and pool for each worker. If the client cannot enforce both, use a verified asynchronous client adapter or stop and report the limitation. Never inherit the coordinator model or fall back to a remote worker. Give each editing worker its own worktree and only the permissions needed. Keep read-only work read-only and avoid recursive swarms.
 
+## Keep a recoverable queue
+
+When the client provides a session queue, use it as the sole dispatcher for an authorized swarm. Follow the readiness guidance for its schema. Register tasks in dependency order with the resolved local pool, current free slots, exclusive working directories and acceptance checks. The queue issues separate native calls as slots open. Never launch a second copy manually. Otherwise use individual native calls and maintain the same ledger.
+
+On resume, inspect the existing run first. For a session predating the queue, reconcile the original plan, transcripts, active jobs, worktrees, uncommitted changes and landed commits. Register only remaining work after checking ownership. Follow [recovery](references/recovery.md) on each wake. Report isolated failures promptly and continue independent work when permitted. Honor any client stop requirement.
+
+Before ending, account for every planned slice. If work is actionable, continue. Yield for native wakes while workers are running. If stopped or blocked, state what remains and how to resume. Claim completion only after all required checks and integrations pass.
+
 ## Core Rules
 
 1. **Brain plans & reviews; Doers execute.** Never push open-ended design, repo surveys, or issue-tracker lookups onto local workers. Write execution-ready briefs with exact file paths, symbols, and scoped test commands. If verification fails or a bug surfaces, take at most 2 quick inspection turns to identify the root cause, then dispatch a Doer subagent to fix it — never disappear into multi-turn hand-debugging while queued work waits.

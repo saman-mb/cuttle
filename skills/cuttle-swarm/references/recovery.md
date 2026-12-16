@@ -30,3 +30,9 @@ Invalidate readiness on a genuine routing or execution failure. If a
 shared dependency or local-only policy fails, pause affected dispatches.
 Otherwise keep independent work moving. On older binaries follow the
 same rules without the decision command.
+
+## Session queue
+
+Use the registered queue actions when available. Inspect the terminal worker's diff, requested outputs and checks independently. Use verify with evidence for accepted work, retry with evidence and a narrower task for one incomplete attempt, or block with the reason. A plan without required edits needs recovery. A live or uncertain writer retains ownership. Reconcile missing launch acknowledgements against native jobs before releasing anything.
+
+For a saved run, use `cuttle swarm status --run RUN_ID` from the original project. The inspect action includes private briefs and paths. Pause stops new dispatch only. After explicit permission to resume, recheck capacity and native jobs and resume through the client adapter. CLI state changes alone never launch workers. Never reset a run to bypass the attempt limit.

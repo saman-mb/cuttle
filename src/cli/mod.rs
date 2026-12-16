@@ -71,6 +71,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Persistent local swarm queue. Action payloads are JSON on stdin.
+    Swarm(crate::swarm_queue::Args),
     /// Start with this machine and gradually add more computers
     Setup(setup::SetupArgs),
     /// Inspect or switch local worker profiles.
@@ -1716,6 +1718,16 @@ async fn dispatch(cmd: Commands) -> i32 {
             )
             .await
         }
+        Commands::Swarm(args) => match args.run() {
+            Ok(result) => {
+                println!("{result}");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
         Commands::Harness { cmd } => match cmd {
             HarnessCmd::Recover(args) => {
                 println!("{}", args.decision());

@@ -32,3 +32,5 @@ pub mod upgrade;
 pub mod vitals;
 
 mod modes;
+
+pub mod swarm_queue;

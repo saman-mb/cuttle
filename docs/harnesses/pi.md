@@ -104,3 +104,24 @@ Use the native subagent tool directly. If capabilities are unknown, request
 `{"action":"list"}` once. Reuse the result for the session. Avoid guessing
 scripting tool names and optional output formats. The adapter returns this
 guidance on both cache hits and misses.
+
+## Recovering a swarm
+
+Installing with `--local-workers` adds a queue adapter named `cuttle_swarm`. It uses the existing pi-subagents v1 event bus. Reload extensions and skills in an idle session before using it. Use one queue per session. The parent retains its provider. Each independent native child receives fresh context and a gateway-qualified local pool. Check the project's model scope, permissions and runtime timeout before dispatch. The adapter never changes runtime deadlines.
+
+After authorization, call the tool with action `start` and data such as the following, substituting the resolved pool, available slot count and existing directories.
+
+```json
+{"pool":"pool/local-worker-speed","slots":1,"tasks":[
+  {"id":"edit","cwd":"./work","task":"Implement the assigned change and run the scoped test"},
+  {"id":"review","cwd":"./work","task":"Check the result against the acceptance criteria","after":["edit"],"read_only":true}
+]}
+```
+
+Each task has an exclusive working directory unless all overlapping jobs are read-only. A successful child moves to review. Use `verify`, `retry` or `block` with data containing its id and evidence. A retry can supply a revised task. Review the native worker output and actual changes before deciding. A single continuation per actionable revision reminds the parent about unfinished work. Runtime safety rules still apply. Escape pauses new dispatch. Use native controls to stop running jobs.
+
+From the original project use `cuttle swarm status --run SESSION_ID` or `inspect` to review the private ledger under `~/.cuttle/swarm`. On reload inspect live jobs before explicitly calling the tool's `resume`. A missing worker in a snapshot cannot prove termination. If a launch acknowledgement was lost, use CLI action `started` with JSON input containing id and worker to attach the confirmed native ID. Only after confirming no launch, use `unclaimed` with id and evidence. For a missed terminal event, `ended` takes worker and boolean success. CLI mutations update the ledger only. Never manually relaunch an ambiguous writer.
+
+While workers run, the adapter checks native status every two minutes. It prompts for inspection after two unchanged intervals and reconciles missed terminal events. A quiet worker retains its slot and ownership. The monitor never kills or replaces a job based on elapsed time.
+
+To exercise recovery without a cluster, build the debug CLI and run `node --experimental-strip-types --test tools/test_pi_swarm.mjs` with a recent Node.js version supporting mock timers.
