@@ -999,6 +999,9 @@ impl Controller {
                     arr.iter()
                         .map(|p| {
                             let mut obj = Map::new();
+                            if let Some(label) = p.get("display_name") {
+                                obj.insert("display_name".into(), label.clone());
+                            }
                             obj.insert("host".into(), p.get("host").cloned().unwrap_or(Value::Null));
                             obj.insert(
                                 "backend".into(),

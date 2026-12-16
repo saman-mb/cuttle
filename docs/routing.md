@@ -160,3 +160,7 @@ decision_engines:
     base_url: http://127.0.0.1:8001/v1
     method: decisions
 ```
+
+## Local model names
+
+Use a precision suffix such as `-4bit` or `-8bit` on Cuttle aliases. Give different precisions separate aliases when they should be routed independently. Generated names retain variant information such as the GGUF quant. The console and dashboard display known precision while preserving the engine’s original model ID. For custom aliases, supply `--quant` when adding a model whose ID and file name do not identify its precision. Unknown depth is left unspecified.

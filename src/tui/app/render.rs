@@ -534,7 +534,7 @@ impl CuttleApp {
 
                 let mut cells = vec![
                     Cell::from(dot).style(Style::default().fg(st_col)),
-                    Cell::from(m.name.clone()).style(Style::default().fg(color_or_reset(Token::Text, d))),
+                    Cell::from(m.display_name.clone()).style(Style::default().fg(color_or_reset(Token::Text, d))),
                 ];
                 if show_node {
                     let is_coordinator = self.view.coordinator.as_deref() == Some(m.host.as_str());
@@ -908,7 +908,7 @@ impl CuttleApp {
             );
             lines.push(Line::from(vec![
                 Span::styled(
-                    m.name.clone(),
+                    m.display_name.clone(),
                     Style::default()
                         .fg(color_or_reset(Token::Text, d))
                         .add_modifier(Modifier::BOLD),

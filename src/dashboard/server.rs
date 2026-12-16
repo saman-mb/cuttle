@@ -103,6 +103,13 @@ impl DashboardService {
 
         let mut guard = self.cache.write().await;
         guard.models = to_json("models");
+        if let Some(models) = guard.models.as_object_mut() {
+            for (name, model) in models {
+                if model.is_object() {
+                    model["display_name"] = json!(crate::model_get::fleet_label(name, &model["placements"]));
+                }
+            }
+        }
         guard.routing = to_json("routing");
         guard.hosts = to_json("hosts");
         guard.gateway_key = key;
@@ -479,6 +486,7 @@ impl DashboardService {
                                 "host": host,
                                 "backend": backend,
                                 "model_id": m.id,
+                    "suggested_alias": crate::tui::author::sanitize_alias(&m.id),
                                 "memory_gb": mem_gb,
                                 "loaded": m.loaded,
                             }));

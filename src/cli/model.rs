@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::apply::apply_rendered_cluster;
-use crate::cluster_edit::{add_model,remove_model,set_tier};
+use crate::cluster_edit::{add_model_with_quant,remove_model,set_tier};
 use crate::daemon::{cluster_ports, default_cluster_path, port_in_use, resolve_cluster_path};
 use crate::fit::{
     day1_tps_priors, host_spec_from_site, rank_engines, recommend_placement,
@@ -452,7 +452,7 @@ pub(crate) fn cmd_model_add(
     };
 
     let resolved_mem = memory_gb.or(inferred_mem);
-    match add_model(
+    match add_model_with_quant(
         &path,
         name,
         &chosen_host,
@@ -462,6 +462,7 @@ pub(crate) fn cmd_model_add(
         context,
         model_file,
         embedding,
+        quant,
     ) {
         Ok(change) => {
             if let Some(note) = &change.model_file_note {
@@ -669,6 +670,9 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
                 placement_obj.insert("host".into(), json!(host));
                 placement_obj.insert("backend".into(), json!(backend));
                 placement_obj.insert("model_id".into(), json!(model_id));
+                let hint = |key: &str| p.get(key).and_then(serde_yaml_ng::Value::as_str).unwrap_or("");
+                placement_obj.insert("display_name".into(), json!(crate::model_get::precision_label(
+                    name, &[hint("quant"), hint("model_file"), model_id.unwrap_or("")])));
                 placement_obj.insert(
                     "context".into(),
                     json!(p.get(serde_yaml_ng::Value::from("context")).and_then(|v| v.as_u64())),
@@ -858,6 +862,7 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
                     .collect()
             })
             .unwrap_or_default();
+        let name = crate::model_get::fleet_label(name, &m["placements"]);
         println!("{name:<24} {mem:<10} {}", placements.join(", "));
     }
     for (host, backend, url) in empty_discovered_backends {

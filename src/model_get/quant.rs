@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
-use std::collections::BTreeMap;
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use super::types::*;
@@ -21,9 +21,7 @@ fn quant_regex() -> &'static Regex {
 
 fn shard_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)[-_.](\d{5})-of-(\d{5})\.gguf$").expect("valid shard regex")
-    })
+    RE.get_or_init(|| Regex::new(r"(?i)[-_.](\d{5})-of-(\d{5})\.gguf$").expect("valid shard regex"))
 }
 
 fn param_regex() -> &'static Regex {
@@ -35,7 +33,9 @@ fn param_regex() -> &'static Regex {
 
 fn moe_active_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[-_/])a(\d+(?:\.\d+)?)[bm](?:[-_/]|$)").expect("moe regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[-_/])a(\d+(?:\.\d+)?)[bm](?:[-_/]|$)").expect("moe regex")
+    })
 }
 
 /// Returns true if `path` refers to a multimodal projector GGUF (`mmproj*.gguf`).
@@ -293,6 +293,48 @@ pub fn estimate_memory_gb(
     (total * 100.0).round() / 100.0
 }
 
+/// Show every known depth when one logical alias spans multiple placements.
+pub fn fleet_label(name: &str, placements: &serde_json::Value) -> String {
+    let labels: std::collections::BTreeSet<_> = placements
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let hint = |key: &str| p[key].as_str().unwrap_or("");
+            if let Some(label) = p["display_name"].as_str() {
+                label.to_owned()
+            } else {
+                precision_label(name, &[hint("quant"), hint("model_file"), hint("model_id")])
+            }
+        })
+        .collect();
+    if labels.is_empty() {
+        name.to_owned()
+    } else {
+        labels.into_iter().collect::<Vec<_>>().join(" / ")
+    }
+}
+
+/// Nominal precision from an explicit quant, an engine ID or a weight filename.
+/// Do not infer precision from parameter counts, model generations or file size.
+pub fn precision_label(name: &str, hints: &[&str]) -> String {
+    static PRECISION: OnceLock<Regex> = OnceLock::new();
+    let re = PRECISION.get_or_init(|| Regex::new(
+        r"(?i)(?:^|[-_./: ])(?:(?:o|i|t)?q([1-8](?:\.[0-9]+)?)[eh]?|(?:bf|fp|f|mxfp)(4|8|16|32)|([1-8](?:\.[0-9]+)?|16|32)[- ]?bits?)(?:$|[-_./: ])"
+    ).expect("precision pattern"));
+    let lower = name.to_ascii_lowercase();
+    if (lower.ends_with("bit") || lower.ends_with("bits")) && re.is_match(name) {
+        return name.to_owned();
+    }
+    for hint in hints.iter().copied().chain(std::iter::once(name)) {
+        if let Some(c) = re.captures(hint) {
+            let bits = c.iter().skip(1).flatten().next().unwrap().as_str();
+            return format!("{name}-{bits}bit");
+        }
+    }
+    name.to_owned()
+}
+
 /// Derive a clean `cluster.yaml` model key from an HF repo id or Ollama tag.
 pub fn derive_logical_model_name(display_id: &str, quant: Option<&str>) -> String {
     let tail = display_id.rsplit('/').next().unwrap_or(display_id);
@@ -322,10 +364,10 @@ pub fn derive_logical_model_name(display_id: &str, quant: Option<&str>) -> Strin
     if let Some(q) = quant {
         let q_lower = q.to_ascii_lowercase().replace('_', "-");
         if !slug.contains(&q_lower) && !slug.ends_with("-latest") {
-            return format!("{slug}-{q_lower}");
+            return precision_label(&format!("{slug}-{q_lower}"), &[q]);
         }
     }
-    slug
+    precision_label(&slug, &[quant.unwrap_or(""), tail])
 }
 
 /// Format a byte count into a concise human-readable size string.
@@ -348,3 +390,35 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(test)]
+mod naming {
+    use super::*;
+    #[test]
+    fn depth_is_explicit_idempotent_and_not_a_parameter_count() {
+        for (hint, expected) in [
+            ("x-oQ4e-mtp", "x-4bit"),
+            ("x-oQ2.5h-ngram", "x-2.5bit"),
+            ("x-UD-Q8_K_XL.gguf", "x-8bit"),
+            ("IQ3_XS", "x-3bit"),
+            ("mlx-4bit", "x-4bit"),
+            ("x-BF16", "x-16bit"),
+            ("x-15B-A2.5B", "x"),
+            ("Qwen4-35B", "x"),
+            ("model-00004-of-00016.gguf", "x"),
+        ] {
+            assert_eq!(precision_label("x", &[hint]), expected);
+            assert_eq!(precision_label(expected, &[hint]), expected);
+        }
+        assert_eq!(
+            fleet_label(
+                "x",
+                &serde_json::json!([{"model_id":"x-oQ4e"},{"model_file":"x-Q8_0.gguf"}])
+            ),
+            "x-4bit / x-8bit"
+        );
+        assert_eq!(
+            derive_logical_model_name("org/Tiny-GGUF", Some("Q4_K_M")),
+            "tiny-q4-k-m-4bit"
+        );
+    }
+}

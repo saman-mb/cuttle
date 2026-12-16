@@ -373,6 +373,22 @@ pub fn add_model(
     model_file: Option<&str>,
     embedding: bool,
 ) -> Result<Change> {
+    add_model_with_quant(path, name, host, backend, model_id, memory_gb, context, model_file, embedding, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_model_with_quant(
+    path: &Path,
+    name: &str,
+    host: &str,
+    backend: &str,
+    model_id: &str,
+    memory_gb: Option<f64>,
+    context: Option<u64>,
+    model_file: Option<&str>,
+    embedding: bool,
+    quant: Option<&str>,
+) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
     if !host_backend_exists(&raw, host, backend) {
@@ -451,6 +467,12 @@ pub fn add_model(
 
     if let Some(existing) = existing {
         if let Some(map) = existing.as_mapping_mut() {
+            if map.get("model_id").and_then(Value::as_str) != Some(model_id) {
+                map.remove("quant");
+            }
+            if let Some(q) = quant {
+                map.insert("quant".into(), q.into());
+            }
             map.insert(Value::from("model_id"), Value::from(model_id));
             if let Some(mem) = placement_memory_gb {
                 map.insert(Value::from("memory_gb"), Value::from(mem));
@@ -467,6 +489,9 @@ pub fn add_model(
         placement.insert(Value::from("host"), Value::from(host));
         placement.insert(Value::from("backend"), Value::from(backend));
         placement.insert(Value::from("model_id"), Value::from(model_id));
+        if let Some(q) = quant {
+            placement.insert("quant".into(), q.into());
+        }
         if let Some(mem) = placement_memory_gb {
             placement.insert(Value::from("memory_gb"), Value::from(mem));
         }

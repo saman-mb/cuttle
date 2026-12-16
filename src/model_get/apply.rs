@@ -9,7 +9,7 @@ use std::path::Path;
 use reqwest::StatusCode;
 use std::time::{Duration, Instant};
 
-use crate::cluster_edit::{add_host, add_model, set_tier};
+use crate::cluster_edit::{add_host, add_model_with_quant, set_tier};
 use crate::controller::adapters::{adapter_for, ensure_v1, strip_v1};
 use crate::proc;
 use crate::render::render_all;
@@ -211,7 +211,7 @@ pub async fn place_and_apply(
         ),
     };
 
-    let change = add_model(
+    let change = add_model_with_quant(
         cluster_path,
         &plan.model_name,
         &plan.target_host,
@@ -221,6 +221,7 @@ pub async fn place_and_apply(
         Some(real_context),
         model_file.as_deref(),
         plan.is_embedding,
+        plan.quant.as_deref(),
     )?;
 
     let mut tier_added = None;

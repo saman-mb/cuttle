@@ -571,7 +571,9 @@ impl CuttleApp {
             Some(_) if health["decisioning_method"] == "heuristic" => "heuristic".into(),
             Some(model) => {
                 let last = health["decisioning_last"].as_str().unwrap_or("no requests yet");
-                format!("{model} · last: {last}")
+                let label = crate::model_get::precision_label(model, &[]);
+                let last = if last == model { "model" } else { last };
+                format!("{label} · last: {last}")
             }
             None => health["decisioning"].as_str().unwrap_or("unknown").into(),
         };

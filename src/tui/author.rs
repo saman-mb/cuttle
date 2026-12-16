@@ -2445,7 +2445,7 @@ pub fn sanitize_alias(model_id: &str) -> String {
     if trimmed.is_empty() || !trimmed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
         format!("model-{trimmed}")
     } else {
-        trimmed
+        crate::model_get::precision_label(&trimmed, &[tail])
     }
 }
 

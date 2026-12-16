@@ -285,7 +285,11 @@ pub fn engines(
                         entry[key] = endpoint[key].clone();
                     }
                 }
-                names.insert(format!("{id} @ {host}/{backend}"), entry);
+                let label = crate::model_get::precision_label(
+                    alias.as_str().unwrap_or(id),
+                    &[p["quant"].as_str().unwrap_or(""), p["model_file"].as_str().unwrap_or(""), id],
+                );
+                names.insert(format!("{label} @ {host}/{backend}"), entry);
             }
         }
     }

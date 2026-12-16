@@ -382,7 +382,7 @@ function renderRoster(data, idx) {
       : tier ? `<span class="tier-pill" style="--seg:${color}">${tier}</span>`
       : `<span class="tier-pill">—</span>`;
     row.innerHTML = `
-      <span class="model-name" title="${esc(name)}">${esc(name)}</span>
+      <span class="model-name" title="${esc(meta.display_name || name)}">${esc(meta.display_name || name)}</span>
       <span class="state ${st.key}" title="${esc(st.title)}">${st.label}</span>
       ${pill}
       <span class="model-place" title="${esc(place)}">${esc(place)}</span>
@@ -559,7 +559,7 @@ function renderSettings(cfg) {
       const on = (tiers[t] || []).includes(name) ? "checked" : "";
       return `<span class="matrix-cell"><input type="checkbox" data-model="${esc(name)}" data-tier="${t}" ${on} aria-label="${esc(name)} in ${t}"></span>`;
     }).join("");
-    return `<div class="matrix-row"><span class="m-name" title="${esc(name)}">${esc(name)}</span>${cells}</div>`;
+    return `<div class="matrix-row"><span class="m-name" title="${esc(name)}">${esc(state.idx?.meta[name]?.display_name || name)}</span>${cells}</div>`;
   }).join("");
   $("#tier-matrix").innerHTML = head + rows;
 
@@ -696,7 +696,7 @@ $("#detect-model").addEventListener("change", (e) => {
   $("#new-model-id").value = item.model_id;
   if (item.memory_gb) $("#new-memory").value = item.memory_gb;
   if (!$("#new-name").value) {
-    $("#new-name").value = item.model_id.split("/").pop().replace(/[:. ]+/g, "-").toLowerCase();
+    $("#new-name").value = item.suggested_alias || item.model_id.split("/").pop().replace(/[:. ]+/g, "-").toLowerCase();
   }
   $("#model-file-row").classList.toggle("hidden", item.backend !== "llama_swap");
 });

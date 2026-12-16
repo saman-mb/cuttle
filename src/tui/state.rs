@@ -107,6 +107,7 @@ pub struct BackendRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRow {
+    pub display_name: String,
     pub key: (String, String),
     pub name: String,
     pub memory_gb: Option<f64>,
@@ -386,6 +387,8 @@ pub fn summarize(controller_state: &Value, router_health: &Value) -> ViewState {
                 }
 
                 models.push(ModelRow {
+                display_name: p["display_name"].as_str().map(str::to_owned)
+                    .unwrap_or_else(||crate::model_get::precision_label(name, &[&model_id])),
                     key: (name.clone(), bkey),
                     name: name.clone(),
                     memory_gb: mem,

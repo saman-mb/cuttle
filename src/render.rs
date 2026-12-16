@@ -795,6 +795,10 @@ pub fn render_controller(site: &Site) -> Result<JsonValue> {
                     let mut rendered = Map::new();
                     rendered.insert("host".into(), JsonValue::String(host));
                     rendered.insert("backend".into(), JsonValue::String(backend_name.clone()));
+                    let file = opt_yaml_str(p, "model_file").unwrap_or_default();
+                    let quant = opt_yaml_str(p, "quant").unwrap_or_default();
+                    let label = crate::model_get::precision_label(name, &[&quant, &file, &model_id]);
+                    rendered.insert("display_name".into(), JsonValue::String(label));
                     rendered.insert("model_id".into(), JsonValue::String(model_id));
                     rendered.insert("control_url".into(), JsonValue::String(control_url));
                     rendered.insert("gateway_url".into(), JsonValue::String(gateway_url));

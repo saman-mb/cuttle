@@ -828,7 +828,7 @@ impl RouterService {
             if self.decisioning_fits_without_eviction(&cfg).await {
                 if let Some(hit) = self.classify_structured(&cfg, prompt).await {
                     record(&cfg.decisioning_model);
-                return (hit.0, hit.1, false);
+                    return (hit.0, hit.1, false);
                 }
             }
             record("heuristic");
