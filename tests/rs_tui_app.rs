@@ -787,7 +787,7 @@ fn metrics_cockpit_toggle_spotlight_and_responsive_layouts() {
         }
         if w == 120 {
             assert!(s.contains("RANGE"), "120x34: {s}");
-            assert!(s.contains("peak qwen4-35b @ studio"), "120x34: {s}");
+            assert!(s.contains("5m active / session") && !s.contains("peak qwen4-35b"), "120x34: {s}");
         }
         if h >= 28 {
             assert!(s.contains("DECODE TOK/S"), "{w}x{h}: {s}");

@@ -95,22 +95,15 @@ fn cockpit_machines_count(
 fn cluster_spotlight(app: &CuttleApp) -> Spotlight {
     let v = &app.view;
     let t = &v.telemetry;
-    let mut weighted_avg = 0.0;
     let mut weighted_ttft = 0.0;
     let mut weighted_kv = 0.0;
-    let mut avg_w = 0u64;
     let mut ttft_w = 0u64;
     let mut kv_w = 0u64;
-    let mut peak: Option<(f64, Option<String>)> = None;
     let mut requests = 0;
     for m in &v.models {
         let mt = &m.telemetry;
         let w = mt.requests.max(1);
         requests += mt.requests;
-        if let Some(a) = mt.avg_tps {
-            weighted_avg += a * w as f64;
-            avg_w += w;
-        }
         if let Some(tt) = mt.ttft_p50_ms {
             weighted_ttft += tt * w as f64;
             ttft_w += w;
@@ -118,12 +111,6 @@ fn cluster_spotlight(app: &CuttleApp) -> Spotlight {
         if let Some(k) = mt.cache_hit_pct {
             weighted_kv += k * w as f64;
             kv_w += w;
-        }
-        if let Some(p) = mt.max_tps {
-            if peak.as_ref().is_none_or(|(cur, _)| p > *cur) {
-                let node = mt.max_tps_node.clone().or_else(|| Some(m.host.clone()));
-                peak = Some((p, node.map(|n| format!("{} @ {n}", m.name))));
-            }
         }
     }
 
@@ -172,9 +159,9 @@ fn cluster_spotlight(app: &CuttleApp) -> Spotlight {
         live_tps: t.cluster_live_tps,
         phase,
         active_streams: t.active_count as u64,
-        avg_tps: (avg_w > 0).then(|| weighted_avg / avg_w as f64),
-        peak_tps: peak.as_ref().map(|p| p.0),
-        peak_node: peak.and_then(|p| p.1),
+        avg_tps: app.cluster_rates.average(),
+        peak_tps: app.cluster_rates.peak,
+        peak_node: None,
         ttft_ms: live_ttft.or((ttft_w > 0).then(|| weighted_ttft / ttft_w as f64)),
         kv_pct: live_kv.or((kv_w > 0).then(|| weighted_kv / kv_w as f64)),
         prefill_tps: t.cluster_avg_prefill_tps,
@@ -634,6 +621,7 @@ fn render_speedometer(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: 
         let stat = match (sp.avg_tps, sp.peak_tps) {
             (Some(a), Some(p)) => format!("avg {} · peak {}", fmt_num(a), fmt_num(p)),
             (Some(a), None) => format!("avg {}", fmt_num(a)),
+            (None, Some(p)) => format!("peak {}", fmt_num(p)),
             _ => "press b to bench".to_string(),
         };
         lines.push(Line::from(Span::styled(stat, Style::default().fg(c(Token::Muted, d)))));
@@ -761,11 +749,11 @@ fn kpis(app: &CuttleApp, sp: &Spotlight) -> Vec<Kpi> {
                 (None, Some(p)) => format!("- / {}", fmt_num(p)),
                 _ => "-".to_string(),
             },
-            detail: sp
-                .peak_node
-                .clone()
-                .map(|n| format!("peak {n}"))
-                .unwrap_or_else(|| "tok/s".to_string()),
+            detail: if sp.model_name.is_none() {
+                "5m active / session".to_string()
+            } else {
+                sp.peak_node.clone().map(|n| format!("peak {n}")).unwrap_or_else(|| "tok/s".to_string())
+            },
             tok: Token::Violet,
         },
         Kpi {
@@ -1294,5 +1282,23 @@ mod tests {
         misses.record("a", false);
         misses.record("a", true);
         assert_eq!(cockpit_machines_count(&misses, 2, &vitals), (2, 2));
+    }
+}
+
+#[cfg(test)]
+mod cluster_rate_tests {
+    use super::*;
+
+    #[test]
+    fn gauge_uses_active_cluster_samples_and_session_peak() {
+        let mut app = CuttleApp::new("test", false);
+        for rate in [530.0, 0.0, 240.0] {
+            app.apply_telemetry_json(serde_json::json!({"cluster_live_tps":rate}));
+        }
+        let sp = cluster_spotlight(&app);
+        assert_eq!(sp.avg_tps, Some(385.0));
+        assert_eq!(sp.peak_tps, Some(530.0));
+        assert_eq!(sp.peak_node, None);
+        assert_eq!(cluster_spotlight(&CuttleApp::new("test", false)).peak_tps, None);
     }
 }

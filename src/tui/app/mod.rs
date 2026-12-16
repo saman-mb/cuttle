@@ -212,11 +212,14 @@ pub struct ActiveDownload {
     pub progress: DownloadProgress,
 }
 
+mod rates;
+
 pub struct CuttleApp {
     pub cluster_name: String,
     pub depth: ColorDepth,
     pub reduced_motion: bool,
     pub view: ViewState,
+    pub(crate) cluster_rates: rates::ClusterRates,
     pub focus: FocusPane,
     pub drawer_tab: DrawerTab,
     pub narrow_drawer_open: bool,
@@ -294,6 +297,7 @@ impl CuttleApp {
             depth: detect_depth(),
             reduced_motion,
             view: summarize(&json!({}), &json!({})),
+            cluster_rates: rates::ClusterRates::default(),
             focus: FocusPane::Models,
             drawer_tab: DrawerTab::Inspector,
             narrow_drawer_open: false,
@@ -546,6 +550,7 @@ impl CuttleApp {
         if telemetry.as_object().is_some_and(|o| !o.is_empty()) {
             self.last_telemetry = telemetry;
             apply_telemetry(&mut self.view, &self.last_telemetry);
+            self.cluster_rates.record(Instant::now(), self.view.telemetry.cluster_live_tps);
             self.record_vitals_samples();
         }
     }
