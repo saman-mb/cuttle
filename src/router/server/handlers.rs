@@ -48,8 +48,8 @@ async fn handle_route(
             .map(str::to_string)
     };
     if let Some(objective) = body["swarm_context"].as_str() {
-        let (tier, _) = st.router.classify(objective).await;
-        return (StatusCode::OK, Json(json!({"worker_mode":crate::modes::profile_for_tier(&tier)})));
+        let tier = st.router.swarm_tier(objective, "trivial").await;
+        return (StatusCode::OK, Json(json!({"worker_mode":crate::modes::profile_for_tier(tier)})));
     }
     let res = st.router.route_payload(&body, tier_hdr.as_deref()).await;
     (StatusCode::OK, Json(res))
@@ -218,6 +218,9 @@ pub(crate) async fn handle_model_request(
         .map(ToString::to_string)
         .or(pool_header);
     if let Some(worker @ ("local-worker" | "local-worker-speed" | "local-worker-intelligence")) = pool_name.as_deref() {
+        let tools = body["tools"].as_array().is_some_and(|v| !v.is_empty());
+        let user = super::classify::extract_last_user(body_msgs);
+        let floor = crate::modes::worker_floor(if user.is_empty() { &prompt } else { &user }, tools);
         let mode = st.router.config.read().await.active_mode.clone();
         if mode == "auto" {
             // A resolved pool pins the whole swarm. Unqualified clients may supply
@@ -229,22 +232,22 @@ pub(crate) async fn handle_model_request(
             let profile = if let Some(profile) = worker.strip_prefix("local-worker-") {
                 profile
             } else {
-                let (tier, _) = st.router.classify(objective).await;
-                let profile = crate::modes::profile_for_tier(&tier);
+                let tier = st.router.swarm_tier(objective, "trivial").await;
+                let profile = crate::modes::profile_for_tier(tier);
                 if objective == prompt {
-                    classified = Some(tier);
+                    classified = Some(crate::modes::reviewed_tier(tier, None, floor));
                 }
                 profile
             };
             let tier = match classified {
                 Some(tier) => tier,
-                None => st.router.classify(&prompt).await.0,
+                None => st.router.swarm_tier(&prompt, floor).await,
             };
-            let role = crate::modes::worker_pool(profile, &tier);
+            let role = crate::modes::worker_pool(profile, tier);
             pool_name = Some(format!("{role}-{profile}"));
         } else if worker == "local-worker" && !mode.is_empty() {
-            let (tier, _) = st.router.classify(&prompt).await;
-            pool_name = Some(crate::modes::worker_pool(&mode, &tier).to_string());
+            let tier = st.router.swarm_tier(&prompt, floor).await;
+            pool_name = Some(crate::modes::worker_pool(&mode, tier).to_string());
         }
     }
     let is_explicit_local_scheduled = pool_name.is_none()

@@ -838,6 +838,32 @@ impl RouterService {
         (Self::heuristic(&cfg, prompt), 0.5, false)
     }
 
+    /// Review ambiguous swarm choices once, without affecting normal chat routing.
+    async fn swarm_tier(&self, prompt: &str, floor: &str) -> &'static str {
+        let (tier, confidence, failed) = self.classify_tracked(prompt).await;
+        let uncertain = confidence < 0.8;
+        let mut review = None;
+        if !failed && uncertain {
+            let cfg = self.config.read().await.clone();
+            if cfg.decision_method != "heuristic"
+                && !cfg.decisioning_model.is_empty()
+                && crate::render::host_is_local(&cfg.decisioning_url)
+                && self.decisioning_fits_without_eviction(&cfg).await
+            {
+                let question = format!(
+                    "Independently assess the requested action. Reserve trivial for direct extraction, formatting or simple facts. Code execution, changes and multi-step calculations require at least normal. Classify the request below.\n{prompt}"
+                );
+                review = self.classify_structured(&cfg, &question).await;
+            }
+        }
+        let effective = if failed || (uncertain && review.as_ref().is_none_or(|(_, score)| *score < 0.8)) {
+            "normal"
+        } else {
+            floor
+        };
+        crate::modes::reviewed_tier(&tier, review.as_ref().map(|(t, _)| t.as_str()), effective)
+    }
+
     async fn decisioning_fits_without_eviction(&self, cfg: &RouterConfig) -> bool {
         if !crate::render::host_is_local(&cfg.decisioning_url) || cfg.controller_url.is_empty() {
             return true;

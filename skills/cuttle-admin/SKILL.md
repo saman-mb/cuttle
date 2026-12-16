@@ -151,3 +151,7 @@ Use `cuttle mode status`, `cuttle mode list` and `cuttle mode set speed --dry-ru
 ## Automatic profile selection
 
 Offer `cuttle mode set auto --dry-run` after checking both profiles. With Auto active, run `cuttle mode resolve --context "<swarm objective and constraints>"` once and use the returned pool and its capacity for that swarm. Cuttle classifies each worker task separately. Keep manual Speed and Intelligence available. Click Decision engine in the coordinator TUI to select a local classifier. Check for heuristic fallback after a test request.
+
+## Client and worker readiness
+
+When installing, upgrading, auditing or diagnosing a client or worker, follow the [shared readiness checklist](../cuttle-swarm/references/readiness.md). Verify skill discovery, enrollment, provider selection and a real client request before declaring a harness ready. Preserve local customizations.

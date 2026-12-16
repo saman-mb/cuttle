@@ -3,6 +3,33 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
+// Only inspect the requested action. Quoted source data must not set the floor.
+pub(crate) fn worker_floor(prompt: &str, tools: bool) -> &'static str {
+    let first = prompt.trim_start().lines().next().unwrap_or_default();
+    let lower = first.chars().take(240).collect::<String>().to_lowercase();
+    let action = lower.trim_start_matches("goal:").trim_start()
+        .trim_start_matches("please ").trim_start();
+    let verb = action.split_whitespace().next().unwrap_or_default();
+    if tools || matches!(verb,
+        "add" | "apply" | "build" | "calculate" | "change" | "compute" | "configure"
+        | "create" | "debug" | "deploy" | "design" | "diagnose" | "edit" | "execute"
+        | "fix" | "implement" | "install" | "investigate" | "modify" | "patch"
+        | "refactor" | "remove" | "review" | "run" | "test" | "trace" | "update"
+        | "use" | "verify" | "write")
+        || (verb == "read" && action.contains("calculate"))
+    {
+        "normal"
+    } else {
+        "trivial"
+    }
+}
+
+pub(crate) fn reviewed_tier(first: &str, review: Option<&str>, floor: &str) -> &'static str {
+    ["extreme", "heavy", "normal", "trivial"].into_iter()
+        .find(|tier| first == *tier || review == Some(*tier) || floor == *tier)
+        .unwrap_or("normal")
+}
+
 pub fn worker_pool(mode: &str, tier: &str) -> &'static str {
     match (mode, tier) {
         (_, "trivial") => "local-fast",
@@ -580,5 +607,31 @@ mod tests {
         let orig = cfg.clone();
         compile(&json!({}), &mut cfg).unwrap();
         assert_eq!(orig, cfg);
+    }
+}
+
+#[cfg(test)]
+mod swarm_route_tests {
+    use super::*;
+
+    #[test]
+    fn worker_floor_protects_short_actions_and_quoted_text() {
+        for prompt in ["Fix the typo in the changelog file", "Write a unit test",
+                       "Run the formatter", "Calculate the total after a discount",
+                       "Read this Python snippet and calculate the result",
+                       "GOAL: Update the schema", "Implement a helper", "Use git to list commits"] {
+            assert_eq!(worker_floor(prompt, false), "normal", "{prompt}");
+        }
+        assert_eq!(worker_floor("Uppercase 'fix the file'", false), "trivial");
+        assert_eq!(worker_floor("Return the date", true), "normal");
+        assert_eq!(worker_floor("Return the date", false), "trivial");
+    }
+
+    #[test]
+    fn uncertain_worker_reviews_preserve_higher_tiers() {
+        assert_eq!(reviewed_tier("trivial", Some("heavy"), "normal"), "heavy");
+        assert_eq!(reviewed_tier("extreme", Some("normal"), "normal"), "extreme");
+        assert_eq!(reviewed_tier("trivial", None, "normal"), "normal");
+        assert_eq!(reviewed_tier("trivial", Some("trivial"), "trivial"), "trivial");
     }
 }

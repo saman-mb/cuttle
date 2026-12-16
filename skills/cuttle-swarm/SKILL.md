@@ -9,10 +9,14 @@ You (the main session model) are the **Brain**. Local subagents are **Doers**, n
 You read files, design, slice, review diffs, and merge; local Doers execute scoped edits in parallel.
 Follow the repository's `AGENTS.md` and any other active skills for engineering process, specs, git merge rules, and verification.
 
+## Before dispatch
+
+Follow the [readiness checklist](references/readiness.md). Use the full audit after changes or failures. Verify the active client can select a local provider and the resolved pool. In Codex, if native subagents cannot explicitly select both, use separate asynchronous Codex CLI executions with the provider override and resolved pool shown in the checklist. Pass the complete brief to each process in its own worktree. Use read-only access for inspection or workspace-write for authorized edits. Omit the scratch-only Git check bypass for real work. Avoid recursive swarms, client defaults and cloud fallback. Keep one pending process per slice and collect completions independently.
+
 ## Core Rules
 
 1. **Brain plans & reviews; Doers execute.** Never push open-ended design, repo surveys, or issue-tracker lookups onto local workers. Write execution-ready briefs with exact file paths, symbols, and scoped test commands. If verification fails or a bug surfaces, take at most 2 quick inspection turns to identify the root cause, then dispatch a Doer subagent to fix it — never disappear into multi-turn hand-debugging while queued work waits.
-2. **Use your harness's native async subagent tool.** Make N separate async subagent tool calls in one turn (one call per worker) — never bundle multiple workers as a list/array inside a single batch or parallel-workflow call, which suppresses per-worker wakeups until the slowest worker finishes, and never use bash `sleep` polling loops.
+2. **Use native async subagents when they support explicit local routing, or the verified CLI method above.** Make N separate asynchronous dispatches in one turn (one call per worker) — never bundle multiple workers as a list/array inside a single batch or parallel-workflow call, which suppresses per-worker wakeups until the slowest worker finishes, and never use bash `sleep` polling loops.
 3. **Bind workers to Cuttle's local pool — never `auto`.**
    - Discover live cluster state first via `cuttle status --json`, `cuttle model list`, and `cuttle top --plain`.
    - Run `cuttle mode resolve --context "<overall objective, constraints and risks>"` once per swarm. Pass its exact pool name to every worker and use only that pool’s live hardware_slots. Keep the selection for follow-ups. Never pick individual models or change the global mode to route a job. On older clusters use pool/local-worker when profiles are enabled or pool/local-coder otherwise.

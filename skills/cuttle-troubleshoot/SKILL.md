@@ -101,3 +101,7 @@ first. Never remove model files or engine configs.
 ## Worker routing
 
 Check `cuttle mode status`, `cuttle status --json` and `cuttle top --plain`. For missing slots inspect the active profile's hosts, pool membership, memory, context and backend health. Let requests drain before a mode switch. If classification falls back, check the configured endpoint supports the selected method and returns a known tier. Never evict active models to load a classifier.
+
+## Client and worker readiness
+
+When installing, upgrading, auditing or diagnosing a client or worker, follow the [shared readiness checklist](../cuttle-swarm/references/readiness.md). Verify skill discovery, enrollment, provider selection and a real client request before declaring a harness ready. Preserve local customizations.

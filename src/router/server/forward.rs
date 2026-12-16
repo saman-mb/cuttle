@@ -166,9 +166,28 @@ pub(super) fn apply_pool_thinking_controls(
     let Some(obj) = body.as_object_mut() else {
         return;
     };
+    // A Responses client can send a nested effort as well as the flat
+    // chat field. A template may reject either even with a numeric budget.
+    let llama = matches!(backend, "llama_swap" | "llama_cpp");
+    if thinking_budget.is_some() || reasoning_effort.is_some() {
+        if let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+            reasoning.remove("effort");
+            if reasoning.is_empty() {
+                obj.remove("reasoning");
+            }
+        }
+    }
+    if llama && thinking_budget.is_some() {
+        obj.remove("reasoning_effort");
+    }
     if thinking_budget == Some(0) || reasoning_effort == Some("none") {
         obj.insert("enable_thinking".into(), json!(false));
-        obj.insert("reasoning_effort".into(), json!("none"));
+        if llama {
+            obj.remove("reasoning_effort");
+            obj.insert("reasoning_budget".into(), json!(0));
+        } else {
+            obj.insert("reasoning_effort".into(), json!("none"));
+        }
         let ctk = obj
             .entry("chat_template_kwargs")
             .or_insert_with(|| json!({}));
@@ -181,6 +200,7 @@ pub(super) fn apply_pool_thinking_controls(
         match backend {
             "llama_swap" | "llama_cpp" => {
                 obj.insert("reasoning_budget".into(), json!(budget));
+                return;
             }
             _ => {
                 obj.insert("thinking_budget".into(), json!(budget));
@@ -527,4 +547,20 @@ pub(crate) async fn stream_upstream_response(
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
     resp
+}
+
+#[cfg(test)]
+mod worker_reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn worker_budget_supersedes_unsupported_effort_on_responses() {
+        for backend in ["llama_swap", "llama_cpp"] {
+            let mut body = json!({"input":"task","reasoning":{"effort":"medium","summary":"auto"},"reasoning_effort":"medium"});
+            apply_pool_thinking_controls(&mut body, backend, Some(8192), Some("medium"));
+            assert_eq!(body["reasoning_budget"], 8192);
+            assert!(body.get("reasoning_effort").is_none());
+            assert_eq!(body["reasoning"], json!({"summary":"auto"}));
+        }
+    }
 }
