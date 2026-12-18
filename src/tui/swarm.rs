@@ -115,11 +115,12 @@ enum Map {
     Voxel,
     Halftone,
     Ascii,
+    Bioluminescence,
 }
 
 impl Map {
     fn dots(self) -> bool {
-        matches!(self, Self::Halftone | Self::Ascii)
+        matches!(self, Self::Halftone | Self::Ascii | Self::Bioluminescence)
     }
 }
 
@@ -446,6 +447,7 @@ impl SwarmState {
                     Char('v' | 'V') if !self.control && self.map == Voxel => Some(Neural),
                     Char('v' | 'V') => Some(Voxel),
                     Char('d' | 'D') if !self.control && self.map == Halftone => Some(Ascii),
+                    Char('d' | 'D') if !self.control && self.map == Ascii => Some(Bioluminescence),
                     Char('d' | 'D') => Some(Halftone),
                     _ => None,
                 };

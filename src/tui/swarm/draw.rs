@@ -85,6 +85,13 @@ impl Signal {
             Self::Failed => Magma,
         }
     }
+    fn map_tint(self, map: Map) -> Token {
+        match (map, self) {
+            (Map::Bioluminescence, Self::Dispatch) => Biolume,
+            (Map::Bioluminescence, Self::SteerRequested | Self::SteerDelivered) => Gold,
+            _ => self.tint(),
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::Dispatch => "Task sent",
@@ -241,6 +248,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
             match s.map {
                 Map::Halftone => "HALFTONE",
                 Map::Ascii => "ASCII",
+                Map::Bioluminescence => "BIOLUMINESCENCE",
                 _ => "VOXEL",
             }
         } else {
@@ -311,7 +319,15 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     } else {
         2
     };
-    let body = Rect::new(a.x, a.y + 2, a.width, a.height - 2 - footer);
+    let mut body = Rect::new(a.x, a.y + 2, a.width, a.height - 2 - footer);
+    let waves = projected && s.map == Map::Bioluminescence && footer >= 5 && a.height >= 32;
+    if waves {
+        body.height -= 3;
+        voxel::waves::divider(
+            f, Rect::new(body.x, body.bottom(), a.width, 3), d, s.phase,
+            tel.cluster_live_tps, tel.active_streams.len(),
+        );
+    }
     if control {
         table(s, v, d, f, body)
     } else if projected {
@@ -339,7 +355,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                strong(event.tint(), d, format!("  {route}   {}", event.label())),
+                strong(event.map_tint(s.map), d, format!("  {route}   {}", event.label())),
                 text(Muted, d, format!("   {}", q.tasks[id].label())),
             ])),
             row(a, a.height - 2),
@@ -381,21 +397,16 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         let mut traffic = vec![
             text(Muted, d, "  CLUSTER  "),
             strong(
-                Biolume,
+                if waves { Violet } else { Biolume },
                 d,
-                format!(
-                    "{} stream{}   {:.1} tok/s   ",
-                    tel.active_streams.len(),
-                    if tel.active_streams.len() == 1 {
-                        ""
-                    } else {
-                        "s"
-                    },
-                    tel.cluster_live_tps.abs()
-                ),
+                format!("{} stream{}   ", tel.active_streams.len(),
+                    if tel.active_streams.len() == 1 { "" } else { "s" }),
             ),
-            text(Irid, d, sparkline_str(&tel.cluster_tps_history, w / 4)),
+            strong(Biolume, d, format!("{:.1} tok/s   ", tel.cluster_live_tps.abs())),
         ];
+        if !waves {
+            traffic.push(text(Irid, d, sparkline_str(&tel.cluster_tps_history, w / 4)));
+        }
         for st in tel.active_streams.iter().filter(|_| lanes == 0) {
             traffic.push(text(
                 if st.phase == "prefill" {
@@ -480,7 +491,11 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         };
         add("Tab", next);
         if !control && can_project {
-            add("D", if s.map == Map::Halftone { "ASCII" } else { "Halftone" });
+            add("D", match s.map {
+                Map::Halftone => "ASCII",
+                Map::Ascii => "Bioluminescence",
+                _ => "Halftone",
+            });
             if s.map == Map::Neural {
                 add("V", "Voxel");
             }

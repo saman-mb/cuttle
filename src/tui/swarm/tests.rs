@@ -476,7 +476,7 @@ fn voxel_keeps_one_hundred_labels_and_pages_on_resize() {
             assert!(frame.contains(&format!("W{id:02} Caption")), "missing {id}");
         }
     }
-    for style in ["HALFTONE", "ASCII"] {
+    for style in ["HALFTONE", "ASCII", "BIOLUMINESCENCE"] {
         key(&mut app, KeyCode::Char('d'));
         let frame = draw(&app, 180, 60);
         assert!(frame.contains(style));
@@ -621,4 +621,56 @@ fn fresh_replacement_keeps_terminal_run_visible_without_editing_history() {
     assert!(draw(&app, 160, 50).contains("W01"));
     app.swarm.refresh(dir.path(), now+65_000);
     assert!(app.swarm.queue.tasks.is_empty());
+}
+
+#[test]
+fn bioluminescence_cycles_and_renders_only_actual_traffic() {
+    let (_dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    app.swarm.reduced = false;
+    app.swarm.now = 4000;
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Char('d'));
+    }
+    let idle = draw(&app, 180, 60);
+    assert!(idle.contains("BIOLUMINESCENCE"));
+    let tips = |app: &CuttleApp| {
+        draw(app, 180, 60).chars().filter(|c| "▸◂▴▾".contains(*c)).collect::<String>()
+    };
+    assert_eq!(tips(&app), "");
+    app.swarm.queue.tasks[0].started_ms = Some(2200);
+    assert_eq!(tips(&app), "▸");
+    app.swarm.queue.tasks[0].state = "review".into();
+    app.swarm.queue.tasks[0].ended_ms = Some(2200);
+    assert_eq!(tips(&app), "◂");
+    key(&mut app, KeyCode::Char(' '));
+    let frozen = draw(&app, 180, 60);
+    app.swarm.tick(Duration::from_secs(1));
+    assert_eq!(frozen, draw(&app, 180, 60));
+    key(&mut app, KeyCode::Char(' '));
+    app.swarm.reduced = true;
+    assert_eq!(tips(&app), "");
+    key(&mut app, KeyCode::Char('d'));
+    assert!(draw(&app, 180, 60).contains("HALFTONE"));
+}
+
+#[test]
+fn bioluminescence_divider_tracks_traffic_even_without_workers() {
+    let mut app = CuttleApp::new("demo", false);
+    app.depth = ColorDepth::TrueColor;
+    app.swarm_mode = true;
+    app.swarm.map = Map::Bioluminescence;
+    let divider = |app: &CuttleApp| {
+        draw(app, 180, 60).chars().skip(52 * 180).take(3 * 180).collect::<String>()
+    };
+    let quiet = divider(&app);
+    app.view.telemetry.cluster_live_tps = 100.;
+    let active = divider(&app);
+    assert_ne!(quiet, active);
+    app.swarm.tick(Duration::from_millis(400));
+    assert_ne!(active, divider(&app));
+    app.swarm.reduced = true;
+    let fixed = divider(&app);
+    app.swarm.tick(Duration::from_secs(1));
+    assert_eq!(fixed, divider(&app));
 }

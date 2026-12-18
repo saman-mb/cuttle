@@ -2,6 +2,7 @@
 mod halftone;
 mod pixels;
 mod shells;
+pub(super) mod waves;
 use super::*;
 use pixels::{color, mix, Camera, Canvas as Grid, Point, Rgb, BG, WHITE};
 use std::f64::consts::{FRAC_PI_4, PI};
@@ -120,7 +121,7 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
                     }
                 },
                 live: task.active() && !s.stale,
-                color: pigment(signal.map_or_else(|| tint(s, task), |(event, _)| event.tint())),
+                color: pigment(signal.map_or_else(|| tint(s, task), |(event, _)| event.map_tint(s.map))),
                 signal: signal.filter(|_| !s.reduced),
             }
         })

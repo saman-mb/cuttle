@@ -1,4 +1,5 @@
 //! Depth-tested character shading. One character cell spans two vertical units.
+mod bio;
 use super::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -65,6 +66,7 @@ struct Scene<'a> {
     depth: Vec<f64>,
     colors: ColorDepth,
     ascii: bool,
+    bio: bool,
 }
 
 impl Scene<'_> {
@@ -94,6 +96,7 @@ impl Scene<'_> {
     fn sphere(&mut self, node: &Node, r: f64, t: f64) {
         let (x, y) = node.pos;
         let extent = r.ceil() as i32;
+        let flash = if self.bio { bio::arrival(node) } else { 0. };
         let phase = if node.live { t } else { 0. };
         for j in -extent / 2..=extent / 2 {
             for i in -extent..=extent {
@@ -109,7 +112,7 @@ impl Scene<'_> {
                 self.point(
                     (x + f64::from(i), y + f64::from(2 * j)),
                     60. + node.depth * 35. + w * r,
-                    shade * (0.91 + 0.27 * node.depth),
+                    shade * (0.91 + 0.27 * node.depth) + flash * 0.45,
                     node.color,
                     None,
                 );
@@ -124,7 +127,8 @@ impl Scene<'_> {
         let base = if self.ascii { '.' } else { '·' };
         let signal = node.signal.map(|(event, age)| {
             let sign = if event.incoming() { -1 } else { 1 };
-            let travel = (age / 3.5 * f64::from(steps)).round() as i32;
+            let duration = if self.bio { bio::TRAVEL } else { 3.5 };
+            let travel = (age / duration * f64::from(steps)).round() as i32;
             let tip = if event.incoming() {
                 steps - travel
             } else {
@@ -160,8 +164,12 @@ impl Scene<'_> {
                     }
                 }
             };
-            (tip, sign, arrow, pigment(event.tint()))
+            (tip, sign, arrow, event)
         });
+        if self.bio {
+            self.pulse(origin, node, t, steps, signal);
+            return;
+        }
         for i in 0..steps {
             let u = f64::from(i) / f64::from(steps);
             let offset = (u * PI).sin()
@@ -173,10 +181,10 @@ impl Scene<'_> {
             let mut light = if node.live { 0.28 } else { 0.13 };
             let mut glyph = base;
             let mut hue = MINT;
-            if let Some((tip, sign, arrow, tint)) = signal {
+            if let Some((tip, sign, arrow, event)) = signal {
                 let behind = (tip - i) * sign;
                 if (0..=7).contains(&behind) {
-                    hue = tint;
+                    hue = pigment(event.tint());
                     light = 0.96 - 0.085 * f64::from(behind);
                     glyph = match behind {
                         0 => arrow,
@@ -193,11 +201,17 @@ impl Scene<'_> {
 
     fn brain(&mut self, layout: &Layout, s: &SwarmState) {
         let t = s.mantle_phase;
-        let (body, edge) = palette(s);
+        let bio = self.bio;
+        let (body, edge, beat) = if bio {
+            bio::skin(s)
+        } else {
+            let (body, edge) = palette(s);
+            (body, edge, 0.)
+        };
         let settled = matches!(s.mantle, Mantle::Complete | Mantle::Waiting);
         let sway = if settled { 0.45 } else { 1. };
         let (sn, cs) = (0.45 * sway * (t * 0.69).sin()).sin_cos();
-        let size = scale(layout);
+        let size = scale(layout) * (1. + 0.055 * beat);
         let (cx, cy) = layout.origin;
         let lift = -3. + 1.15 * sway * (t * 2.1).sin();
         let eye = if self.ascii {
@@ -262,13 +276,19 @@ impl Scene<'_> {
                 let lum = 0.18
                     + 0.62 * rim
                     + 0.32 * (-u * 0.55 - v * 0.65 + w * 0.45).max(0.)
-                    + 0.29 * glow;
+                    + 0.29 * glow + beat * 0.13;
                 project(
                     x,
                     y,
                     w * 11.,
                     if j == 58 { 0.97 } else { lum },
-                    if j < 51 { body } else { edge },
+                    if bio && j < 51 {
+                        mix(body, edge, glow.powi(3))
+                    } else if j < 51 {
+                        body
+                    } else {
+                        edge
+                    },
                     None,
                 );
             }
@@ -295,6 +315,7 @@ pub(super) fn render<'a>(
         depth: vec![f64::NEG_INFINITY; a.width as usize * a.height as usize],
         colors: d,
         ascii: s.map == Map::Ascii,
+        bio: s.map == Map::Bioluminescence,
     };
     let t = s.phase;
     let mut seed = 122_u32;
@@ -311,6 +332,10 @@ pub(super) fn render<'a>(
             CYAN,
             Some('.'),
         );
+    }
+    if scene.bio {
+        scene.contours(layout, nodes, t);
+        scene.ripples(layout, nodes);
     }
     for node in links {
         scene.stream(layout.origin, node, t);
