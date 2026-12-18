@@ -20,6 +20,8 @@ Prefer direct native subagent calls. Reuse the current session's successful capa
 
 When the client provides a session queue, use it as the sole dispatcher for an authorized swarm. Follow the readiness guidance for its schema. Register tasks in dependency order with the resolved local pool, current free slots, exclusive working directories and acceptance checks. The queue issues separate native calls as slots open. Never launch a second copy manually. Otherwise use individual native calls and maintain the same ledger.
 
+When registering a run with `cuttle swarm start --run RUN_ID`, include a short `title` and a one-sentence `objective` for each task in the JSON on stdin. For example, use `"title": "Check imports"` and `"objective": "List unused imports in the parser."` Keep detailed instructions and acceptance checks in `task`. Use `cuttle swarm inspect --run RUN_ID` to check the assignments from the project directory.
+
 On resume, inspect the existing run first. For a session predating the queue, reconcile the original plan, transcripts, active jobs, worktrees, uncommitted changes and landed commits. Register only remaining work after checking ownership. Follow [recovery](references/recovery.md) on each wake. Report isolated failures promptly and continue independent work when permitted. Honor any client stop requirement.
 
 Before ending, account for every planned slice. If work is actionable, continue. Yield for native wakes while workers are running. If stopped or blocked, state what remains and how to resume. Claim completion only after all required checks and integrations pass.

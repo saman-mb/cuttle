@@ -25,6 +25,10 @@ struct Queue {
 #[serde(deny_unknown_fields)]
 struct Spec {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective: Option<String>,
     task: String,
     cwd: PathBuf,
     #[serde(default)]
@@ -39,7 +43,17 @@ struct Task {
     state: String,
     attempts: u8,
     worker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_ms: Option<u64>,
     evidence: String,
+}
+fn now_ms() -> Option<u64> {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .ok()
+        .map(|d| d.as_millis() as u64)
 }
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
@@ -87,6 +101,8 @@ impl Queue {
                 state: "queued".into(),
                 attempts: 0,
                 worker: None,
+                started_ms: None,
+                ended_ms: None,
                 evidence: String::new(),
             });
         }
@@ -138,6 +154,7 @@ impl Queue {
                 else {
                     return Ok(());
                 };
+                task.ended_ms = now_ms();
                 task.state = if data["success"] == true {
                     "review"
                 } else {
@@ -172,6 +189,7 @@ impl Queue {
                     }
                     "started" if t.state == "launching" => {
                         t.worker = Some(field(data, "worker")?.into());
+                        t.started_ms = now_ms();
                         t.state = "running".into();
                     }
                     "unclaimed" if t.state == "launching" => {
@@ -198,6 +216,8 @@ impl Queue {
                                 t.spec.task = brief.into();
                             }
                             t.worker = None;
+                            t.started_ms = None;
+                            t.ended_ms = None;
                             t.state = "queued".into();
                         }
                     }

@@ -25,6 +25,47 @@ fn step(home: &std::path::Path, action: &str, data: Value) -> Result<Value, Stri
     Ok(serde_json::from_slice(&out.stdout).unwrap())
 }
 #[test]
+fn inspect_reports_assignment_and_current_attempt_times_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |a, d| step(temp.path(), a, d).unwrap();
+    let inspect = || run("inspect", json!({}))["tasks"][0].clone();
+    run(
+        "start",
+        json!({"pool":"pool/local-worker","slots":1,"tasks":[
+            {"id":"a","title":"Check imports","objective":"Find unused imports.",
+             "task":"Read the source tree and list unused imports.","cwd":"."}
+        ]}),
+    );
+    run("claim", json!({"id":"a"}));
+    assert!(inspect().get("started_ms").is_none());
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    run("started", json!({"id":"a","worker":"w"}));
+    let running = inspect();
+    assert_eq!(running["title"], "Check imports");
+    assert_eq!(running["objective"], "Find unused imports.");
+    let started = running["started_ms"].as_u64().unwrap();
+    assert!(started >= before);
+    assert!(running.get("ended_ms").is_none());
+    let status = run("status", json!({}));
+    assert_eq!(
+        status["tasks"][0],
+        json!({"id":"a","state":"running","worker":"w","attempts":1})
+    );
+
+    run("ended", json!({"worker":"w","success":false}));
+    let failed = inspect();
+    assert_eq!(failed["started_ms"], started);
+    assert!(failed["ended_ms"].as_u64().unwrap() >= started);
+    run("retry", json!({"id":"a","evidence":"interrupted"}));
+    let queued = inspect();
+    assert!(queued.get("started_ms").is_none() && queued.get("ended_ms").is_none());
+    assert_eq!(queued["title"], running["title"]);
+}
+
+#[test]
 fn restarted_queue_recovers_one_worker_without_blocking_others() {
     let temp = tempfile::tempdir().unwrap();
     let run = |a, d| step(temp.path(), a, d).unwrap();
@@ -47,8 +88,14 @@ fn restarted_queue_recovers_one_worker_without_blocking_others() {
     run("claim", json!({"id":"a"}));
     run("started", json!({"id":"a","worker":"2"}));
     run("ended", json!({"worker":"1","success":false}));
+    assert!(run("inspect", json!({}))["tasks"][0]
+        .get("ended_ms")
+        .is_none());
     assert!(step(temp.path(), "verify", json!({"id":"a","evidence":"x"})).is_err());
     run("ended", json!({"worker":"2","success":true}));
+    let finished = &run("inspect", json!({}))["tasks"][0];
+    assert!(finished.get("title").is_none() && finished.get("objective").is_none());
+    assert!(finished["ended_ms"].is_u64());
     let x = run(
         "verify",
         json!({"id":"a","evidence":"diff and tests passed"}),
