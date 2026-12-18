@@ -368,7 +368,9 @@ test("active queue owns interrupts, resumes and direct replacement spawns",async
   assert.equal(await call({action:"status",id:"1"}),undefined);
   assert.equal(await call({action:"interrupt",id:"unrelated"}),undefined);
   await f.call("pause");
-  assert.equal(await call({action:"interrupt",id:"1"}),undefined);
+  assert.equal((await call({action:"interrupt",id:"1"})).block,true);
+  assert.equal((await call({action:"resume",id:"1"})).block,true);
+  assert.equal((await call({agent:"cuttle-audit",task:"duplicate"})).block,true);
   f.done("1",false,"Stopped by user");
   assert.equal((await f.call("status")).paused,true);
   assert.equal(f.jobs.length,1);
@@ -476,4 +478,49 @@ test("a cancelled native job is paused even if completion was missed",async t=>{
   assert.equal(q.paused,true);
   assert.equal(q.tasks[0].state,"failed");
   assert.equal(f.jobs.length,1);
+});
+
+test("ownership survives pause, reload, native revival chains and queue retry",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  const blocked=async id=>(await f.hooks.tool_call({toolName:"subagent",input:{action:"resume",id}},f.ctx))?.block;
+  f.done("1",false,"worker error");
+  await f.call("status");
+  assert.equal(await blocked("1"),true);
+  await f.call("pause");
+  f.hooks.session_shutdown();
+  f.ctx.sessionManager.getBranch=()=>[["2","abc"],["abc","xyz"],["other","outside"]].flatMap(([id,next])=>[
+    {type:"message",message:{role:"assistant",content:[{type:"toolCall",name:"subagent",id:"call"+id,arguments:{action:"resume",id}}]}},
+    {type:"message",message:{role:"toolResult",toolName:"subagent",toolCallId:"call"+id,details:{runId:next}}}
+  ]);
+  assert.equal(await blocked("2"),true);
+  assert.equal(await blocked("xyz"),true);
+  assert.equal(await blocked("outside"),undefined);
+  assert.equal(f.jobs.length,2);
+});
+
+test("untracked revivals cannot be duplicated through a queue retry",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",false,"Stopped by user");
+  await f.call("status");
+  f.ctx.sessionManager.getBranch=()=>[
+    {message:{role:"assistant",content:[{type:"toolCall",id:"c",name:"subagent",arguments:{action:"resume",id:"1"}}]}},
+    {message:{role:"toolResult",toolName:"subagent",toolCallId:"c",details:{asyncId:"revived"}}}
+  ];
+  f.mock.runs=[{id:"revived",state:"running"}];
+  await assert.rejects(f.call("retry",{id:"edges",evidence:"retry"}),/ownership|replacement/);
+  assert.equal(f.jobs.length,1);
+});
+
+test("direct legacy swarm children stay protected without claiming unrelated agents",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.ctx.sessionManager.getBranch=()=>["cuttle-audit","other"].flatMap(agent=>[
+    {message:{role:"assistant",content:[{type:"toolCall",id:agent,name:"subagent",arguments:{agent,task:"x"}}]}},
+    {message:{role:"toolResult",toolName:"subagent",toolCallId:agent,details:{asyncId:"run-"+agent}}}
+  ]);
+  const stop=id=>f.hooks.tool_call({toolName:"subagent",input:{action:"interrupt",id}},f.ctx);
+  assert.equal((await stop("run-cuttle-audit")).block,true);
+  assert.equal(await stop("run-other"),undefined);
 });

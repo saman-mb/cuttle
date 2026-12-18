@@ -1,7 +1,7 @@
 // The existing pi-subagents runtime owns execution. Only the coordinator owns the queue.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, lstatSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, lstatSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -94,6 +94,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   let coordinator:any;
   let brain:string | undefined;
   let running=new Set<string>();
+  const assigned=new Map<string,string>();
   let workers=new Map<string,ReturnType<typeof workerActivity>>();
   let refreshing=false, lastPoll=0;
 
@@ -121,7 +122,11 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     }
     workers=next;
   }
+  function remember(q:any) {
+    for (const t of q.tasks) if (t.worker) assigned.set(t.worker,t.id);
+  }
   function track(q:any,snapshot?:any) {
+    remember(q);
     running=new Set(q.tasks.filter((t:Task)=>t.state==="running").map((t:Task)=>t.worker));
     for (const id of workers.keys()) if (!running.has(id)) workers.delete(id);
     if (snapshot) observe(snapshot);
@@ -341,28 +346,69 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     return queue(s,"status");
   }
 
-  // Direct native lifecycle changes bypass queue ownership and can leave
-  // the ledger showing failed workers that are still serving requests.
+  const managed=(v:any)=>[v?.agent,v?.action].some(x=>typeof x==="string" && x.startsWith("cuttle-"))
+      || v?.model==="gateway/pool/local-worker-swarm";
+
+  // Reconstruct older native resumes from structured calls and receipts.
+  // Never infer ownership from a task title, worker output or command text.
+  function lineage(q:any,ctx:any) {
+    const owners=new Map<string,string>(active?.id===q.run ? assigned : []);
+    for (const t of q.tasks) if (t.worker) owners.set(t.worker,t.id);
+    const calls=new Map<string,string>();
+    const direct=new Set<string>();
+    const revived=new Map<string,string>();
+    for (const entry of ctx.sessionManager.getBranch?.() ?? []) {
+      const m=entry.message;
+      if (m?.role==="assistant" && Array.isArray(m.content)) {
+        for (const c of m.content) {
+          if (c.type!=="toolCall" || c.name!=="subagent") continue;
+          if (c.arguments?.action!=="resume") {
+            if (managed(c.arguments)) direct.add(c.id);
+            continue;
+          }
+          const origin=c.arguments.id ?? c.arguments.asyncId;
+          if (typeof origin==="string") calls.set(c.id,origin);
+        }
+      } else if (m?.role==="toolResult" && m.toolName==="subagent" && !m.isError) {
+        const parent=calls.get(m.toolCallId);
+        const id=m.details?.runId ?? m.details?.asyncId;
+        if (typeof id!=="string" || !id || id===parent) continue;
+        if (!parent) {
+          if (direct.has(m.toolCallId) && !owners.has(id)) owners.set(id,"");
+          continue;
+        }
+        const task=owners.get(parent);
+        if (task!==undefined) {
+          owners.set(id,task);
+          revived.set(id,task);
+          revived.delete(parent);
+        }
+      }
+    }
+    return {owners,revived};
+  }
+
+  // A queue pause stops dispatch. It never hands control to model-issued
+  // native lifecycle calls. Operator controls remain available outside tools.
   pi.on("tool_call",async(event:any,ctx:any)=>{
-    const s=active;
-    if (!s || event.toolName!=="subagent" || session(ctx).id!==s.id) return;
+    if (event.toolName!=="subagent") return;
     const input=event.input ?? {};
     const lifecycle=["interrupt","resume","retry","stop","cancel"].includes(input.action);
-    const managed=(v:any)=>[v?.agent,v?.action].some(x=>typeof x==="string" && x.startsWith("cuttle-"))
-      || v?.model==="gateway/pool/local-worker-swarm";
     const spawning=managed(input) || [input.tasks,input.chain].some(list=>Array.isArray(list) && list.some(managed));
     if (!lifecycle && !spawning) return;
     await pending;
-    if (s!==active) return;
+    const s=session(ctx);
+    if (active?.id!==s.id && !existsSync(join(homedir(),".cuttle","swarm",s.id+".json"))) return;
     const q=queue(s,"status");
-    if (q.paused || q.complete || q.pool!=="pool/local-worker-swarm") return;
-    if (!spawning && !q.tasks.some((t:Task)=>t.worker && t.worker===(input.id ?? input.asyncId))) return;
-    return {block:true,reason:"Cuttle owns this swarm. Use cuttle_swarm status and inspect. Resolve failed tasks through retry, verify or block. Pause the queue before manual worker intervention."};
+    if (q.pool!=="pool/local-worker-swarm") return;
+    if (!spawning && !lineage(q,ctx).owners.has(input.id ?? input.asyncId)) return;
+    if (spawning && q.complete && !lifecycle) return;
+    return {block:true,reason:"Cuttle owns this swarm even while paused. Inspect cuttle_swarm and use queue actions only. Leave running workers alone. Do not pause or bypass the queue to replace a worker."};
   });
 
   pi.registerTool({
     name:"cuttle_swarm", label:"Cuttle swarm",
-    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Swarm edits and tests require one target file. Mark rescued:true when the Brain supplies the solution. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch.",
+    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Swarm edits and tests require one target file. Mark rescued:true when the Brain supplies the solution. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch. Always use the queue for recovery, including while paused. Never interrupt a quiet worker based on elapsed time.",
     parameters:{type:"object",required:["action"],additionalProperties:false,properties:{
       action:{type:"string",enum:actions},
       data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. verify/retry/block: {id,evidence,rescued?:boolean,task?:updated retry brief}."}
@@ -372,9 +418,24 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       return serialize(async()=>{
         const {action,data}=params;
         if (!actions.includes(action) || signal?.aborted) throw new Error("Invalid or cancelled queue action");
+        if (action==="retry") {
+          const q=queue(s,"status");
+          if (q.pool==="pool/local-worker-swarm") {
+            const replacements=[...lineage(q,ctx).revived].filter(([,task])=>task===data?.id);
+            if (replacements.length) {
+              const snapshot=(await rpc("status",{})).asyncSnapshot;
+              for (const [id] of replacements) {
+                const matches=snapshot?.runs?.filter((r:any)=>r.id===id);
+                if (matches?.length!==1 || !["failed","partial","stopped","rejected","complete"].includes(matches[0].state))
+                  throw new Error("Resolve native replacement ownership before retrying this task.");
+              }
+            }
+          }
+        }
         const snapshot=action==="resume" ? await reconcile(s) : undefined;
         let result = queue(s,action,data);
         if (action==="start" || action==="resume") {
+          if (active?.id!==s.id) assigned.clear();
           active=s;
           select(ctx);
           clearInterval(heartbeat);
@@ -460,6 +521,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     running.clear();
     lastPoll=0;
     monitor=undefined;
+    assigned.clear();
     reportedFailures.clear();
     ownershipWarning=false;
     active=undefined;
