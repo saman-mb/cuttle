@@ -30,6 +30,12 @@ Record baseline state and a restoration plan privately. Check active jobs, memor
 
 Compare the same unseen jobs against an established baseline, varying the order across trials. Include exact read answers, file edits, and independent negative checks. Record first-pass validity, retries, final validity, stale writes, admission errors and verified completions per minute. Distinguish child processes, active gateway requests, simultaneous token generation and waiting work. Check every serving layer for a lower concurrency limit. A model can ignore a request to disable thinking, so inspect the response. Keep experimental profiles manual until representative evidence supports promotion.
 
+## Measure work saved
+
+Run matched unseen tasks with the coordinator alone and with workers. Include one-file fixes, tests of existing interfaces, small features, refactors and recovery from stale inputs. In separate negative trials remove a required tool or file and confirm the worker returns a blocker promptly. Use fresh directories and include a real repository holdout. Keep reference solutions private. Reject unrelated changes and check the intended behavior independently.
+
+Measure coordinator input, cached input and output separately, including planning, dispatch, review, retries and repairs. Count failed tool calls, context exhaustion and coordinator-supplied solutions even when a later check passes. Compare total coordinator tokens only at equal final quality. A scripted dispatcher can measure worker accuracy and throughput but cannot establish coordinator savings. Record the active decoding budget and observed reasoning separately. Do not promote a profile on throughput or scripted checks alone.
+
 ## Hand back a reproducible result
 
 Save a private run manifest with versions, settings, seeds, case labels, placement, per-request timings, errors and scoring rules. Report sample sizes, limits, proposed model and worker counts per host, confidence and rollback. Mark untested configurations explicitly. Restore temporary state, verify cluster health and distinguish proposals from applied changes. After an authorized rollout, verify both profiles, automatic selection and fallback with a real request.

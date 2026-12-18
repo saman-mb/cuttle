@@ -1,7 +1,8 @@
+import guardWorker from "../assets/harness/agents/cuttle-guard.ts";
 // Run after cargo build --bin cuttle. Use a disposable HOME and the real queue.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { writeFileSync, existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EventEmitter } from "node:events";
@@ -207,9 +208,10 @@ test("bounded roles verify exact replies and retry only on a permitted stronger 
 });
 test("missing Swarm capacity cannot fall back to the parent model",async t=>{
   const {call,jobs,mock}=fixture(t);
+  writeFileSync(join(process.env.HOME,"file.txt"),"line");
   mock.capacity={};
   const q=await call("start",{pool:"pool/local-worker-swarm",slots:5,
-    tasks:[{id:"a",cwd:".",kind:"edit",task:"Edit one line"}]});
+    tasks:[{id:"a",cwd:".",kind:"edit",target:"file.txt",task:"Edit one line"}]});
   assert.equal(q.paused,true);
   assert.equal(jobs.length,0);
 });
@@ -235,6 +237,50 @@ test("operator stop pauses checked work without redispatch", async t=>{
   assert.equal(q.paused,true);
   assert.equal(jobs.length,1);
   assert.equal(q.tasks[0].state,"failed");
+});
+
+function workerHooks(t) {
+  const hooks={};
+  guardWorker({on:(k,f)=>hooks[k]=f});
+  const cwd=mkdtempSync(join(tmpdir(),"worker-"));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const ctx={model:{provider:"gateway",id:"pool/local-worker-swarm"},
+    sessionManager:{getSessionFile:()=>join(cwd,"session.jsonl")},
+    abort:()=>ctx.stopped=true,stopped:false};
+  return {ctx,turn:(bad,toolName="read")=>hooks.turn_end({
+    message:{content:[]},toolResults:[{toolName,isError:bad}]},ctx)};
+}
+test("worker stops alternating failures but respects a successful recovery",t=>{
+  const {ctx,turn}=workerHooks(t);
+  turn(true);turn(true);turn(false);
+  for(let i=0;i<3;i++)turn(true,i%2?"bash":"read");
+  assert.equal(ctx.stopped,false);
+  turn(true,"bash");
+  assert.equal(ctx.stopped,true);
+});
+test("worker preserves a context reserve without stopping general workers",t=>{
+  const {ctx,turn}=workerHooks(t);
+  ctx.getContextUsage=()=>({tokens:7800,contextWindow:8192});
+  ctx.model.id="pool/local-worker-speed";
+  turn(true);
+  assert.equal(ctx.stopped,false);
+  ctx.model.id="pool/local-worker-swarm";
+  turn(true);
+  assert.equal(ctx.stopped,true);
+});
+
+test("a guarded abort does not pause independent work",async t=>{
+  const {call,ctx,jobs,mock,bus}=fixture(t);
+  mock.capacity={"pool/local-worker-swarm":1};
+  await call("start",{pool:"pool/local-worker-swarm",slots:1,
+    tasks:["one","two"].map(id=>({id,kind:"extract",read_only:true,cwd:".",task:"Read count"}))});
+  const path=join(ctx.cwd,"session.jsonl");
+  writeFileSync(path+".cuttle-stop","tool_loop");
+  bus.emit("subagent:async-complete",{id:"1",success:false,aborted:true,results:[{sessionPath:path}]});
+  const q=await call("status");
+  assert.equal(q.paused,false);
+  assert.equal(q.metrics.guard_stops,1);
+  assert.equal(jobs.length,2);
 });
 
 test("steering reports timestamps for owned runs without message previews",async t=>{

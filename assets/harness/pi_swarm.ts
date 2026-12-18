@@ -1,12 +1,12 @@
 // The existing pi-subagents runtime owns execution. Only the coordinator owns the queue.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, lstatSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 type Session = { id: string, cwd: string };
-type Task = { id: string, state: string, task: string, cwd: string, worker?: string, read_only?: boolean, pool?: string, kind?: string, check?: unknown, escalate_to?: string };
+type Task = { target?: string, id: string, state: string, task: string, cwd: string, worker?: string, read_only?: boolean, pool?: string, kind?: string, check?: unknown, escalate_to?: string };
 const actions = ["start","status","inspect","pause","resume","verify","retry","block"];
 const session = (ctx: any): Session => ({id:ctx.sessionManager.getSessionId(), cwd:ctx.cwd});
 
@@ -72,6 +72,17 @@ function capacity(s: Session): Record<string,number> {
   return JSON.parse(execFileSync("cuttle",["mode","capacity"],{
     cwd:s.cwd,encoding:"utf8",timeout:5000,stdio:["ignore","pipe","pipe"]
   }));
+}
+
+function workerStop(file:unknown) {
+  if (typeof file!=="string") return;
+  try {
+    const path=file+".cuttle-stop";
+    const info=lstatSync(path);
+    if (!info.isFile() || info.size>32) return;
+    const reason=readFileSync(path,"utf8");
+    if (reason==="tool_loop" || reason==="context_limit") return reason;
+  } catch { /* Most completions have no guard record. */ }
 }
 
 export default function install(pi: any, readCapacity: typeof capacity = capacity) {
@@ -250,8 +261,12 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         const result = await rpc("spawn",{
           agent:next.kind ? "cuttle-"+next.kind : next.read_only ? "reviewer" : "worker",
           async:true, context:"fresh",
-          ...(next.check ? {acceptance:{level:"none",reason:"Cuttle independently verifies this task against its declared check."}} : {}),
-          model:"gateway/"+pool, cwd:next.cwd, task:next.task
+          ...(next.check || pool==="pool/local-worker-swarm"
+            ? {acceptance:{level:"none",reason:"Cuttle requires a separate independent check or coordinator review."}}
+            : {}),
+          model:"gateway/"+pool, cwd:next.cwd,
+          task:pool==="pool/local-worker-swarm" && next.target
+            ? "Only writable file: "+JSON.stringify(next.target)+". "+next.task : next.task
         });
         const worker = result.details?.runId || result.details?.asyncId;
         if (!worker) throw new Error("No worker ID. Check native jobs before recovery.");
@@ -266,10 +281,10 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
 
   pi.registerTool({
     name:"cuttle_swarm", label:"Cuttle swarm",
-    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch.",
+    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Swarm edits and tests require one target file. Mark rescued:true when the Brain supplies the solution. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch.",
     parameters:{type:"object",required:["action"],additionalProperties:false,properties:{
       action:{type:"string",enum:actions},
-      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. verify/retry/block: {id,evidence,task?:updated retry brief}."}
+      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. verify/retry/block: {id,evidence,rescued?:boolean,task?:updated retry brief}."}
     }},
     async execute(_id:string,params:any,signal:any,_update:any,ctx:any) {
       const s = session(ctx);
@@ -302,12 +317,13 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       if (s!==active) return;
       const q=queue(s,"status");
       if (!q.tasks.some((t:Task)=>t.state==="running" && t.worker===event.id)) return;
-      const stopped=event.cancelled===true || event.aborted===true ||
+      const guard=workerStop(event.results?.[0]?.sessionPath);
+      const stopped=!guard && (event.cancelled===true || event.aborted===true ||
         ["rejected","stopped","cancelled","canceled","aborted"].includes(event.state) ||
-        (!event.success && /stopped by user|cancel[le]*d|aborted|rejected/i.test(event.summary || ""));
+        (!event.success && /stopped by user|cancel[le]*d|aborted|rejected/i.test(event.summary || "")));
       const unavailable=!event.success && /gateway unavailable|no healthy (backend|worker)|unauthorized|connection refused|ECONNREFUSED/i.test(event.summary || "");
       const output=event.results?.length===1 ? event.results[0]?.output : undefined;
-      queue(s,"ended",{worker:event.id,success:!stopped && event.success===true,runtime_failure:unavailable || stopped,
+      queue(s,"ended",{worker:event.id,guard,success:!guard && !stopped && event.success===true,runtime_failure:unavailable || stopped,
         output:typeof output==="string" && output.length<=65536 ? output : undefined});
       if (unavailable || stopped) {
         queue(s,"pause");

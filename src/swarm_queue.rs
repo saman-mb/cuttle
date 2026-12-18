@@ -29,6 +29,8 @@ struct Spec {
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     objective: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<PathBuf>,
     task: String,
     cwd: PathBuf,
     #[serde(default)]
@@ -68,6 +70,21 @@ impl Spec {
                     Some("extract" | "audit" | "edit" | "test")
                 ),
                 "use a general pool for open-ended work"
+            );
+        }
+        if micro && !self.read_only {
+            let checked = match &self.check {
+                Some(Check::File { file, .. }) => Some(file),
+                _ => None,
+            };
+            let target = self.target.as_ref().or(checked)
+                .context("Swarm edits and tests need one relative target file. Keep open-ended work with the coordinator")?;
+            ensure!(
+                target.file_name().is_some()
+                    && target.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && !target.to_string_lossy().contains(['*', '?', '\n', '\r', '\0'])
+                    && checked.is_none_or(|file| file == target),
+                "expected one relative target file matching the independent check"
             );
         }
         if let Some(next) = &self.escalate_to {
@@ -137,6 +154,10 @@ struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     ended_ms: Option<u64>,
     evidence: String,
+    #[serde(default)]
+    guard_stops: u8,
+    #[serde(default)]
+    rescued: bool,
 }
 fn now_ms() -> Option<u64> {
     std::time::UNIX_EPOCH
@@ -157,6 +178,12 @@ impl Task {
     fn finish(&mut self, data: &Value) {
         let success = data["success"] == true;
         self.state = if success { "review" } else { "failed" }.into();
+        if let Some(reason @ ("tool_loop" | "context_limit")) = data["guard"].as_str() {
+            self.guard_stops += 1;
+            self.evidence = format!("worker stopped by guard ({reason}), inspect changes before retry");
+            self.state = "failed".into();
+            return;
+        }
         let Some(check) = &self.spec.check else {
             return;
         };
@@ -224,6 +251,19 @@ impl Queue {
             }
             spec.cwd = spec.cwd.canonicalize().context("missing task directory")?;
             ensure!(spec.cwd.is_dir(), "expected task directory");
+            if pool == crate::modes::SWARM_POOL && !spec.read_only {
+                if let Some(Check::File { file, .. }) = &spec.check {
+                    spec.target = Some(file.clone());
+                }
+                let target = spec.cwd.join(spec.target.as_ref().context("missing target")?);
+                let parent = target.parent().context("missing parent")?.canonicalize()
+                    .context("target directory must already exist")?;
+                ensure!(parent.is_dir() && parent.starts_with(&spec.cwd), "target outside work directory");
+                ensure!(!target.is_symlink(), "target must not be a symlink");
+                if spec.kind.as_deref() == Some("edit") || target.try_exists()? {
+                    ensure!(target.is_file(), "expected an existing file for this change");
+                }
+            }
             tasks.push(Task {
                 spec,
                 state: "queued".into(),
@@ -232,6 +272,8 @@ impl Queue {
                 started_ms: None,
                 ended_ms: None,
                 evidence: String::new(),
+                guard_stops: 0,
+                rescued: false,
             });
         }
         Ok(Self {
@@ -339,9 +381,11 @@ impl Queue {
                                             .passed(&t.spec.cwd, data["output"].as_str())),
                                 "independent check failed"
                             );
+                            t.rescued |= data["rescued"] == true;
                             t.state = "verified".into();
                         } else {
                             ensure!(t.attempts < 2, "retry budget exhausted");
+                            t.rescued |= data["rescued"] == true;
                             if let Some(brief) =
                                 data["task"].as_str().filter(|x| !x.trim().is_empty())
                             {
@@ -420,6 +464,9 @@ impl Args {
             "run": self.run, "pool": q.pool, "revision": q.revision, "paused": q.paused,
             "slots": q.slots, "ready": q.ready(), "tasks": tasks,
             "metrics":{
+                "guard_stops":q.tasks.iter().map(|t|u64::from(t.guard_stops)).sum::<u64>(),
+                "rescued":q.tasks.iter().filter(|t|t.rescued).count(),
+                "first_pass":q.tasks.iter().filter(|t|t.state=="verified" && t.attempts==1 && !t.rescued).count(),
                 "verified":q.tasks.iter().filter(|t|t.state=="verified").count(),
                 "retries":q.tasks.iter().filter(|t|t.attempts>1).count(),
                 "failed":q.tasks.iter().filter(|t|t.state=="failed").count()

@@ -72,3 +72,31 @@ python3 tools/swarm_bench.py ./trial --receipts ./receipts.jsonl --seconds 120
 ```
 
 Supply actual measured wall time. Compare matched seeds and concurrency in alternating order. Keep first attempts and retries separate. These fixtures vary data across five templates. Include unfamiliar repository tasks and judge the full diff before trusting the result on a real project. The pilot targets 98% first-pass validity, 99% after recovery, no stranded jobs or gateway capacity failures and a 25% increase in verified jobs per minute over the established baseline. There is no automatic promotion.
+
+### Measure independent edits
+
+For a Swarm edit or test, send a single relative `target` in the assigned directory.
+An independent `check.file` can supply the same path. This identifies ownership.
+Use isolated working directories and inspect the complete diff before accepting it.
+Mark a retry or verification with `rescued: true` when the coordinator supplies
+the solution. Queue metrics count verified first attempts, rescues and guard stops separately.
+Review any partial changes before retrying a guard stop.
+
+```sh
+python3 tools/edit_bench.py ./edits --count 100 --slots 8 --seed 731
+python3 tools/edit_bench.py ./edits --receipts ./attempts.jsonl --seconds 120
+```
+
+Between these commands submit the generated queue as above. Record one JSON line
+per attempt in completion order. Include `id`, boolean `success`, optional boolean
+`rescued` and numeric counts `errors` and `context_errors`. The scorer checks the final
+file set, source dependencies and expected Python syntax without executing generated code.
+It counts a first pass only when there is exactly one unassisted attempt.
+The fixtures use small parameterized edits. Equivalent implementations with different
+syntax can fail this strict check. Review mismatches separately. Follow up with real
+repository tests, unavailable tools and missing dependencies before deployment.
+
+Compare coordinator-only and assisted runs using the same tasks and final acceptance
+criteria. Count all coordinator tokens through review and repair, separating cache reads
+from fresh inputs and outputs. A replay with a scripted coordinator cannot measure
+coordinator token savings.

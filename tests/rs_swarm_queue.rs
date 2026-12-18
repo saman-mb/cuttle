@@ -199,12 +199,13 @@ fn swarm_rejects_unsafe_contracts_and_never_verifies_a_stale_file() {
 #[test]
 fn checked_jobs_keep_ownership_and_stop_after_two_attempts() {
     let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("count.txt"), "0").unwrap();
     let run = |a, v| step(t.path(), a, v).unwrap();
     run(
         "start",
         json!({"pool":"pool/local-worker-swarm","slots":2,"tasks":[
         {"id":"a","kind":"extract","read_only":true,"task":"return count","cwd":".","check":{"equals":"77"}},
-        {"id":"b","kind":"edit","task":"change count","cwd":".","after":["a"]}]}),
+        {"id":"b","kind":"edit","target":"count.txt","task":"change count","cwd":".","after":["a"]}]}),
     );
     for id in ["first", "second"] {
         run("claim", json!({"id":"a"}));
@@ -218,4 +219,43 @@ fn checked_jobs_keep_ownership_and_stop_after_two_attempts() {
     assert_eq!(q["ready"], json!([]));
     assert!(step(t.path(), "retry", json!({"id":"a","evidence":"retry"})).is_err());
     assert!(step(t.path(), "verify", json!({"id":"a","evidence":"trust me"})).is_err());
+}
+
+#[test]
+fn swarm_writes_need_one_owned_file_and_report_rescues() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = |extra: Value| {
+        let mut job = json!({"id":"a","cwd":".","kind":"test","task":"cover a boundary"});
+        job.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        step(tmp.path(), "start", json!({"pool":"pool/local-worker-swarm","slots":1,"tasks":[job]}))
+    };
+    assert!(start(json!({})).is_err());
+    for invalid in ["../file", "/file", ".", "", "tests/*.py"] {
+        assert!(start(json!({"target":invalid})).is_err());
+    }
+    start(json!({"target":"test.py"})).unwrap();
+    let run = |a, v| step(tmp.path(), a, v).unwrap();
+    run("claim", json!({"id":"a"}));
+    run("started", json!({"id":"a","worker":"w"}));
+    let q = run("ended", json!({"worker":"w","success":false,"guard":"tool_loop"}));
+    assert_eq!(q["metrics"]["guard_stops"], 1);
+    assert_eq!(q["tasks"][0]["state"], "failed");
+    let q = run("verify", json!({"id":"a","evidence":"coordinator supplied correction","rescued":true}));
+    assert_eq!(q["metrics"]["rescued"], 1);
+    assert_eq!(q["metrics"]["first_pass"], 0);
+    assert_eq!(q["metrics"]["guard_stops"], 1);
+}
+
+#[test]
+fn bounded_edits_cannot_silently_invent_missing_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = |name: &str| step(tmp.path(), "start", json!({
+        "pool":"pool/local-worker-swarm","slots":1,
+        "tasks":[{"id":"fix","cwd":".","kind":"edit","target":name,"task":"Fix the boundary"}]
+    }));
+    assert!(start("missing.py").is_err());
+    std::fs::create_dir(tmp.path().join("src")).unwrap();
+    assert!(start("src").is_err());
+    std::fs::write(tmp.path().join("src/code.py"), "pass").unwrap();
+    start("src/code.py").unwrap();
 }
