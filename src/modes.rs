@@ -82,7 +82,77 @@ pub async fn resolve(path: &Path, context: &str) -> Result<String> {
     Ok(format!("pool/local-worker-{mode}"))
 }
 
+pub const SWARM_POOL: &str = "pool/local-worker-swarm";
+
+pub fn worker_pool_id(id: &str) -> bool {
+    matches!(id, "pool/local-worker" | "pool/local-worker-speed" | "pool/local-worker-intelligence" | SWARM_POOL)
+}
+
+/// Explicit selection never changes the daemon-wide profile or the classifier.
+pub fn explicit_worker(path: &Path, name: &str) -> Result<String> {
+    let site = load_and_validate(path)?;
+    let pool = format!("local-worker-{name}");
+    let cfg = crate::router::routing_config(&site);
+    ensure!(cfg["pools"][&pool].is_object(), "profile {name} is not configured for this cluster");
+    Ok(format!("pool/{pool}"))
+}
+
+pub async fn capacity(path: &Path) -> Result<String> {
+    let port = crate::daemon::cluster_ports(Some(path)).0;
+    let cap = reqwest::Client::builder().no_proxy()
+        .timeout(std::time::Duration::from_secs(3)).build()?
+        .get(format!("http://127.0.0.1:{port}/capacity"))
+        .send().await?.error_for_status()?.json::<Value>().await?;
+    let mut slots = json!({});
+    for (name, pool) in cap["pools"].as_object().context("router has no pools")? {
+        let id = format!("pool/{name}");
+        if worker_pool_id(&id) {
+            slots[id] = json!(pool["hardware_slots"].as_u64().unwrap_or(0));
+        }
+    }
+    Ok(slots.to_string())
+}
+
 pub fn compile(raw: &Value, cfg: &mut Value) -> Result<()> {
+    let swarm = &raw["routing"]["modes"]["swarm"];
+    if !swarm.is_null() {
+        // Keep this pool separate from the two classifier targets. It goes directly
+        // through the local scheduler and needs no additional model per request.
+        let profile = swarm.as_object().context("invalid swarm profile")?;
+        ensure!(profile.keys().all(|k| matches!(k.as_str(), "models" | "hosts" | "limits")),
+            "swarm accepts models, hosts and limits only");
+        let names = swarm["models"].as_array().filter(|v| !v.is_empty())
+            .context("swarm requires explicit local models")?;
+        let placements = cfg["placements"].as_array().context("missing placements")?;
+        for name in names {
+            ensure!(name.is_string() && placements.iter().any(|p| p["model"] == *name),
+                "missing local swarm placement for {name}");
+        }
+        for key in ["hosts", "limits"] {
+            ensure!(swarm[key].is_null() || swarm[key].is_object(), "invalid swarm {key}");
+        }
+        let hosts = &swarm["hosts"];
+        for (name, ids) in hosts.as_object().into_iter().flatten() {
+            ensure!(names.iter().any(|v| v == name) && ids.as_array().is_some_and(|list|
+                !list.is_empty() && list.iter().all(|id| id.is_string() && placements.iter()
+                    .any(|p| p["model"] == *name && p["host"] == *id))), "invalid swarm hosts for {name}");
+        }
+        for (host, limit) in swarm["limits"].as_object().into_iter().flatten() {
+            ensure!(limit.as_u64().is_some_and(|n| n > 0) && placements.iter().any(|p| {
+                let model = &p["model"];
+                p["host"] == *host && names.contains(model)
+                    && hosts[model.as_str().unwrap_or_default()].as_array().is_none_or(|a| a.contains(&p["host"]))
+            }), "invalid swarm limit for {host}");
+        }
+        cfg["pools"]["local-worker-swarm"] = json!({
+            "models":names,"hosts":hosts,"limits":swarm["limits"],
+            "thinking_budget":0,"reasoning_effort":"none"
+        });
+    }
+    compile_defaults(raw, cfg)
+}
+
+fn compile_defaults(raw: &Value, cfg: &mut Value) -> Result<()> {
     let routing = &raw["routing"];
     if routing["active_mode"].is_null() {
         return Ok(());
@@ -97,7 +167,7 @@ pub fn compile(raw: &Value, cfg: &mut Value) -> Result<()> {
         for (profile, target) in [("speed", &mut speed), ("intelligence", &mut deep)] {
             let mut settings = raw.clone();
             settings["routing"]["active_mode"] = json!(profile);
-            compile(&settings, target)?;
+            compile_defaults(&settings, target)?;
         }
         for p in cfg["placements"]
             .as_array_mut()
@@ -634,4 +704,30 @@ mod swarm_route_tests {
         assert_eq!(reviewed_tier("trivial", None, "normal"), "normal");
         assert_eq!(reviewed_tier("trivial", Some("trivial"), "trivial"), "trivial");
     }
+}
+
+#[test]
+fn manual_swarm_requires_explicit_models_and_preserves_auto() {
+    let mut raw=json!({"routing":{"active_mode":"auto","modes":{}}});
+    let base=json!({"pools":{"local-coder":{"models":["main"]}},"placements":[
+        {"host":"worker","model":"tiny","backend":"omlx","max_parallel":6,"model_id":"small","memory_gb":1,"context":2048},
+        {"host":"worker","model":"main","backend":"omlx","max_parallel":4,"model_id":"large","memory_gb":2,"context":2048}]});
+    let mut cfg=base.clone();
+    compile(&raw,&mut cfg).unwrap();
+    assert!(cfg["pools"]["local-worker-swarm"].is_null());
+    let previous=cfg["pools"]["local-worker"].clone();
+    for bad in [json!({}),json!({"models":["absent"]}),json!({"models":["tiny"],"limits":{"worker":0}}),
+        json!({"models":["tiny"],"thinking":{"fast":1}}),json!({"models":["tiny"],"hosts":{"tiny":["unknown"]}})] {
+        raw["routing"]["modes"]["swarm"]=bad;
+        assert!(compile(&raw,&mut base.clone()).is_err());
+    }
+    raw["routing"]["modes"]["swarm"]=json!({"models":["tiny"],"limits":{"worker":3},"hosts":{"tiny":["worker"]}});
+    let mut cfg=base;
+    compile(&raw,&mut cfg).unwrap();
+    assert_eq!(cfg["pools"]["local-worker"],previous);
+    let p=&cfg["pools"]["local-worker-swarm"];
+    assert_eq!(p["thinking_budget"],0);
+    assert_eq!(p["models"],json!(["tiny"]));
+    assert_eq!(p["limits"]["worker"],3);
+    assert_eq!(cfg["placements"][0]["max_parallel"],6);
 }

@@ -24,7 +24,7 @@ function fixture(t) {
   let tool;
   const mock = {runs:[], down:false, messages:[]};
   install({sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
-    events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}});
+    events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity);
   bus.on("subagents:rpc:v1:request", ({method,params,requestId})=>{
     if (method==="spawn") jobs.push(params);
     bus.emit("subagents:rpc:v1:reply:"+requestId, mock.down ? {success:false,error:{message:"gateway unavailable"}} :
@@ -35,7 +35,7 @@ function fixture(t) {
     mkdirSync(join(cwd,id));return {id,cwd:join(cwd,id),task:"edit "+id};
   })});
   return {jobs,hooks,ctx,call,start,mock,bus,live,readLive:()=>JSON.parse(readFileSync(live,"utf8")),
-    done:(id,success,summary)=>bus.emit("subagent:async-complete",{id,success,summary})};
+    done:(id,success,summary,output)=>bus.emit("subagent:async-complete",{id,success,summary,results:[{output}]})};
 }
 test("private live snapshot follows the coordinator across model changes, reload and resume",async t=>{
   const {hooks,ctx,start,call,live,readLive}=fixture(t);
@@ -183,4 +183,33 @@ test("monitor asks once about quiet jobs, never kills them, and recovers a misse
   assert.equal((await call("status")).tasks[0].state,"failed");
   assert.equal(jobs.length,2);
   hooks.session_shutdown();
+});
+
+test("bounded roles verify exact replies and retry only on a permitted stronger pool", async t=>{
+  const {call,jobs,done,mock}=fixture(t);
+  mock.capacity={"pool/local-worker-swarm":1,"pool/local-worker-intelligence":1};
+  const q=await call("start",{pool:"pool/local-worker-swarm",slots:50,tasks:[
+    {id:"a",cwd:".",kind:"extract",read_only:true,task:"Return count",check:{equals:"42"},escalate_to:"pool/local-worker-intelligence"},
+    {id:"b",cwd:".",kind:"audit",read_only:true,task:"Inspect metadata"}]});
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].agent,"cuttle-extract");
+  assert.equal(jobs[0].model,"gateway/pool/local-worker-swarm");
+  assert.ok(!JSON.stringify(jobs[0]).includes("42"));
+  done("1",true,"done","count: 42");
+  await call("status");
+  assert.equal(jobs[1].model,"gateway/pool/local-worker-intelligence");
+  done("2",true,"done","42");
+  const state=await call("status");
+  assert.equal(state.tasks[0].state,"verified");
+  assert.equal(state.metrics.retries,1);
+  assert.equal(jobs[2].agent,"cuttle-audit");
+  assert.equal(q.tasks.length,2);
+});
+test("missing Swarm capacity cannot fall back to the parent model",async t=>{
+  const {call,jobs,mock}=fixture(t);
+  mock.capacity={};
+  const q=await call("start",{pool:"pool/local-worker-swarm",slots:5,
+    tasks:[{id:"a",cwd:".",kind:"edit",task:"Edit one line"}]});
+  assert.equal(q.paused,true);
+  assert.equal(jobs.length,0);
 });

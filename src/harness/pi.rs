@@ -267,7 +267,7 @@ fn local_worker_settings(path: &Path, pools: &[String]) -> Result<Map<String, Va
 fn local_worker_pools(site: &Site) -> Vec<String> {
     gateway_models(site).iter()
         .filter_map(|m| m["id"].as_str())
-        .filter(|id| matches!(*id, "pool/local-worker" | "pool/local-worker-speed" | "pool/local-worker-intelligence"))
+        .filter(|id| crate::modes::worker_pool_id(id))
         .map(|id| format!("gateway/{id}")).collect()
 }
 
@@ -285,6 +285,38 @@ fn pi_gateway_url(site: &Site) -> String {
 
 /// Static user configuration only. Project overrides and runtime reachability
 /// require an actual child request from the target project.
+fn worker_assets() -> impl Iterator<Item = (String, Vec<u8>)> {
+    HarnessAssets::iter()
+        .filter(|name| name.starts_with("agents/cuttle-") && name.ends_with(".md"))
+        .map(|name| {
+            let bytes = HarnessAssets::get(&name).expect("embedded agent").data.into_owned();
+            (name.into_owned(),bytes)
+        })
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest,Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn worker_changes(agent:&Path) -> Result<Vec<(PathBuf,Vec<u8>)>> {
+    let mut changes=vec![];
+    let receipt=receipt::load_receipt(&agent.join("settings.json")).unwrap_or_default();
+    for (name,bytes) in worker_assets() {
+        let path=agent.join(&name);
+        if path.is_symlink() {return Err(anyhow!("refusing symlink {}",path.display()));}
+        if path.try_exists()? {
+            let old=fs::read(&path)?;
+            if old==bytes {continue}
+            if receipt.projection.get(&name).and_then(Value::as_str)!=Some(digest(&old).as_str()) {
+                return Err(anyhow!("preserving customized worker {}",path.display()));
+            }
+        }
+        changes.push((path,bytes));
+    }
+    Ok(changes)
+}
+
 pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
     let read = |name: &str| -> Option<Value> {
         serde_json::from_str(&fs::read_to_string(agent.join(name)).ok()?).ok()
@@ -316,6 +348,9 @@ pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
     {
         return "check gateway and worker pools";
     }
+    if !matches!(worker_changes(agent),Ok(v) if v.is_empty()) {
+        return "repair: local worker definitions";
+    }
     "local pools configured"
 }
 
@@ -339,8 +374,16 @@ pub fn install_local_workers(
             }
         }
     }
+    let changes=worker_changes(&agent)?;
     let settings = local_worker_settings(&path, &pools)?;
     let mut result = install_pi(site, Some(&agent), false, dry_run)?;
+    for (file,bytes) in changes {
+        result.actions.push(format!("write {}",file.display()));
+        if !dry_run {
+            fs::create_dir_all(agent.join("agents"))?;
+            crate::harness::write_atomic_text(&file,std::str::from_utf8(&bytes)?)?;
+        }
+    }
     let bridge = agent.join("extensions/cuttle-swarm.ts");
     let template = HarnessAssets::get("pi_swarm.ts").context("missing swarm bridge")?;
     if fs::read(&bridge).ok().as_deref() != Some(template.data.as_ref()) {
@@ -373,6 +416,14 @@ pub fn install_local_workers(
             fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&settings)?))?;
             receipt::save_receipt(&path, &r)?;
         }
+    }
+    if !dry_run {
+        let mut r=receipt::load_receipt(&path).unwrap_or_default();
+        let before=r.projection.clone();
+        for (name,bytes) in worker_assets(){
+            r.projection.insert(name,json!(digest(&bytes)));
+        }
+        if before!=r.projection {receipt::save_receipt(&path,&r)?;}
     }
     Ok(result)
 }
@@ -543,6 +594,18 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
         None => proc::home_dir().join(".pi").join("agent"),
     };
     let mut actions = Vec::new();
+    let worker_receipt=receipt::load_receipt(&agent_dir.join("settings.json")).unwrap_or_default();
+    for (name,_) in worker_assets(){
+        let path=agent_dir.join(&name);
+        if let Ok(bytes)=fs::read(&path) {
+            if worker_receipt.projection.get(&name).and_then(Value::as_str)==Some(digest(&bytes).as_str()) {
+                fs::remove_file(&path)?;
+                actions.push(format!("removed {}",path.display()));
+            }else{
+                actions.push(format!("preserved modified {}",path.display()));
+            }
+        }
+    }
     let bridge = agent_dir.join("extensions/cuttle-swarm.ts");
     if bridge.exists() {
         let template = HarnessAssets::get("pi_swarm.ts").context("missing swarm bridge")?;
@@ -891,6 +954,7 @@ mod local_workers_tests {
         for _ in 0..2 {
             install_local_workers(&site, Some(agent), false).unwrap();
             assert!(bridge.is_file());
+            assert!(agent.join("agents/cuttle-extract.md").is_file());
             assert_eq!(local_worker_status(&site, agent), "local pools configured");
         }
         let models = agent.join("models.json");
@@ -898,7 +962,13 @@ mod local_workers_tests {
         fs::write(&models, "{}").unwrap();
         assert_eq!(local_worker_status(&site, agent), "check gateway and worker pools");
         fs::write(&models, original).unwrap();
+        let custom=agent.join("agents/cuttle-audit.md");
+        fs::write(&custom,"custom").unwrap();
+        assert_eq!(local_worker_status(&site, agent),"repair: local worker definitions");
+        assert!(install_local_workers(&site,Some(agent),false).is_err());
         uninstall_pi(Some(agent)).unwrap();
+        assert_eq!(fs::read_to_string(custom).unwrap(),"custom");
+        assert!(!agent.join("agents/cuttle-edit.md").exists());
         assert!(!bridge.exists());
         let restored: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(restored, old);

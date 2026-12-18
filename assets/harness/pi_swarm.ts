@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 type Session = { id: string, cwd: string };
-type Task = { id: string, state: string, task: string, cwd: string, worker?: string, read_only?: boolean };
+type Task = { id: string, state: string, task: string, cwd: string, worker?: string, read_only?: boolean, pool?: string, kind?: string, check?: unknown, escalate_to?: string };
 const actions = ["start","status","inspect","pause","resume","verify","retry","block"];
 const session = (ctx: any): Session => ({id:ctx.sessionManager.getSessionId(), cwd:ctx.cwd});
 
@@ -65,7 +65,13 @@ function writeLive(id:string, report?:object) {
   }
 }
 
-export default function install(pi: any) {
+function capacity(s: Session): Record<string,number> {
+  return JSON.parse(execFileSync("cuttle",["mode","capacity"],{
+    cwd:s.cwd,encoding:"utf8",timeout:5000,stdio:["ignore","pipe","pipe"]
+  }));
+}
+
+export default function install(pi: any, readCapacity: typeof capacity = capacity) {
   if (Number(process.env.PI_SUBAGENT_DEPTH) > 0) return;
   let active: Session | undefined;
   let reminded = "";
@@ -199,12 +205,12 @@ export default function install(pi: any) {
         const old=progress.get(run.id);
         const quiet=old?.mark===mark ? old.quiet+1 : 0;
         progress.set(run.id,{mark,quiet});
-        if (quiet===2 && active===s && !queue(s,"status").paused) {
+        if ((quiet===2 || (run.activity?.state==="needs_attention" && quiet===0)) && active===s && !queue(s,"status").paused) {
           pi.sendMessage({customType:"cuttle-quiet",content:"No new progress reported for worker "+run.id+". Check native tools, generation and worktree activity before steering. Leave productive work running.",display:true},{triggerTurn:true,deliverAs:"followUp"});
         }
       }
       if (["failed","partial","complete","stopped","rejected"].includes(run.state)) {
-        queue(s,"ended",{worker:run.id,success:run.state==="complete"});
+        queue(s,"ended",{worker:run.id,success:run.state==="complete",reconciled:true});
       }
     }
     // Missing or truncated snapshots are not evidence that a writer stopped.
@@ -212,6 +218,7 @@ export default function install(pi: any) {
   }
 
   async function refill(s: Session) {
+    let limits: Record<string,number> | undefined;
     while (active===s) {
       const q = queue(s,"inspect");
       const next: Task | undefined = q.tasks.find((t:Task)=>t.id===q.ready[0]);
@@ -219,11 +226,28 @@ export default function install(pi: any) {
         if (!monitor && q.tasks.some((t:Task)=>t.state==="running")) watch(s);
         break;
       }
+      const pool=next.pool ?? q.pool;
+      if (q.pool==="pool/local-worker-swarm" || pool!==q.pool || next.escalate_to) {
+        // Re-read on each refill. Use the per-pool hardware ceiling, never
+        // interpret a queued client or a worker between tools as a free slot.
+        try {
+          limits ??= readCapacity(s);
+          for (const id of [q.pool,pool,next.escalate_to].filter(Boolean)) {
+            if (!Number.isSafeInteger(limits[id]) || limits[id]<1) throw new Error("No live capacity for "+id);
+          }
+        } catch (error) {
+          return {...queue(s,"pause"),warning:String(error)};
+        }
+        const live=q.tasks.filter((t:Task)=>t.state==="running" || t.state==="launching");
+        if (live.length>=limits[q.pool] || live.filter((t:Task)=>t.pool===pool).length>=limits[pool]) break;
+      }
       queue(s,"claim",{id:next.id});
       try {
         const result = await rpc("spawn",{
-          agent:next.read_only ? "reviewer" : "worker", async:true, context:"fresh",
-          model:"gateway/"+q.pool, cwd:next.cwd, task:next.task
+          agent:next.kind ? "cuttle-"+next.kind : next.read_only ? "reviewer" : "worker",
+          async:true, context:"fresh",
+          ...(next.check ? {acceptance:{level:"none",reason:"Cuttle independently verifies this task against its declared check."}} : {}),
+          model:"gateway/"+pool, cwd:next.cwd, task:next.task
         });
         const worker = result.details?.runId || result.details?.asyncId;
         if (!worker) throw new Error("No worker ID. Check native jobs before recovery.");
@@ -241,7 +265,7 @@ export default function install(pi: any) {
     description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch.",
     parameters:{type:"object",required:["action"],additionalProperties:false,properties:{
       action:{type:"string",enum:actions},
-      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,after?:string[],read_only?:boolean}]}, dependencies first. verify/retry/block: {id,evidence,task?:updated retry brief}."}
+      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. verify/retry/block: {id,evidence,task?:updated retry brief}."}
     }},
     async execute(_id:string,params:any,signal:any,_update:any,ctx:any) {
       const s = session(ctx);
@@ -274,8 +298,11 @@ export default function install(pi: any) {
       if (s!==active) return;
       const q=queue(s,"status");
       if (!q.tasks.some((t:Task)=>t.state==="running" && t.worker===event.id)) return;
-      queue(s,"ended",{worker:event.id,success:event.success===true});
-      if (!event.success && /gateway unavailable|no healthy (backend|worker)|unauthorized|connection refused|ECONNREFUSED/i.test(event.summary || "")) {
+      const unavailable=!event.success && /gateway unavailable|no healthy (backend|worker)|unauthorized|connection refused|ECONNREFUSED/i.test(event.summary || "");
+      const output=event.results?.length===1 ? event.results[0]?.output : undefined;
+      queue(s,"ended",{worker:event.id,success:event.success===true,runtime_failure:unavailable,
+        output:typeof output==="string" && output.length<=65536 ? output : undefined});
+      if (unavailable) {
         queue(s,"pause");
       } else await refill(s);
     }).catch(error=>console.error("Cuttle queue reconciliation failed",error));

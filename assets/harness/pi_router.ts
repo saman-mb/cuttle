@@ -30,7 +30,7 @@ interface RouterState {
   lastModel: string;
 }
 
-const CONFIG_PATH = join(homedir(), ".pi/agent/cuttle-router.json");
+const CONFIG_PATH = join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent"), "cuttle-router.json");
 const CONFIG = JSON.parse(readFileSync(CONFIG_PATH, "utf8")) as RouterConfig;
 
 function userTexts(messages: readonly Message[]): string[] {

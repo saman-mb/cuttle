@@ -62,10 +62,7 @@ impl WorkerPlan {
     pub fn render(&self) -> Result<Value> {
         let pool = &self.pool;
         ensure!(
-            matches!(
-                pool.as_str(),
-                "pool/local-worker" | "pool/local-worker-speed" | "pool/local-worker-intelligence"
-            ),
+            crate::modes::worker_pool_id(pool.as_str()),
             "expected a local worker pool"
         );
         ensure!(

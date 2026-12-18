@@ -119,7 +119,7 @@ pub fn validate_site(site: &Site) -> Vec<String> {
         }
     }
 
-    if !site.raw["routing"]["active_mode"].is_null() {
+    if !site.raw["routing"]["active_mode"].is_null() || !site.raw["routing"]["modes"]["swarm"].is_null() {
         let cfg = crate::router::routing_config(site);
         if let Some(err) = cfg["mode_error"].as_str() {
             errors.push(format!("routing.active_mode: {err}"));

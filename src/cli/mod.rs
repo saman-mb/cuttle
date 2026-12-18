@@ -77,12 +77,12 @@ pub enum Commands {
     Setup(setup::SetupArgs),
     /// Inspect or switch local worker profiles.
     Mode {
-        #[arg(value_parser = ["list","status","set","resolve"])]
+        #[arg(value_parser = ["list","status","set","resolve","capacity"])]
         action: String,
         /// Overall objective for this swarm (mode resolve only).
         #[arg(long)]
         context: Option<String>,
-        #[arg(value_parser = ["speed","intelligence","auto"])]
+        #[arg(value_parser = ["speed","intelligence","auto","swarm"])]
         name: Option<String>,
         #[arg(long)]
         cluster: Option<PathBuf>,
@@ -876,10 +876,13 @@ pub fn run() -> ExitCode {
 async fn dispatch(cmd: Commands) -> i32 {
     match cmd {
         Commands::Mode {action,name,cluster,dry_run,context} => {
-            if action=="list" {println!("speed\nintelligence\nauto");return 0}
+            if action=="list" {println!("speed\nintelligence\nauto\nswarm (per run only)");return 0}
             let path=match site_or_default(cluster){Ok(p)=>p,Err(e)=>{eprintln!("{e}");return 1}};
             let result=match (action.as_str(),name) {
                 ("status",None)=>crate::modes::current(&path),
+                ("capacity",None)=>crate::modes::capacity(&path).await,
+                ("resolve",Some(n)) if n!="auto"=>crate::modes::explicit_worker(&path,&n),
+                ("set",Some(n)) if n=="swarm"=>Err(anyhow::anyhow!("swarm is opt-in per run: use cuttle mode resolve swarm")),
                 ("resolve",None)=>crate::modes::resolve(&path,context.as_deref().unwrap_or_default()).await,
                 ("set",Some(n))=>crate::modes::switch(&path,&n,dry_run).await,
                 _=>{eprintln!("use mode status or mode set <name>");return 1}

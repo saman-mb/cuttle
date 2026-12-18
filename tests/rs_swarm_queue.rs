@@ -126,3 +126,51 @@ fn excludes_alias_writers_and_refuses_untrusted_or_ambiguous_dispatch() {
     let result = run("verify", json!({"id":"one","evidence":"test passed"})).unwrap();
     assert_eq!(result["ready"], json!(["two"]));
 }
+
+#[test]
+fn checked_swarm_uses_one_stronger_retry_and_keeps_verifier_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let call = |a, v| step(tmp.path(), a, v).unwrap();
+    call("start", json!({"pool":"pool/local-worker-swarm","slots":1,
+        "tasks":[{"id":"a","cwd":".","task":"look up the count","kind":"extract",
+        "read_only":true,"check":{"equals":"73"},"escalate_to":"pool/local-worker-intelligence"}]}));
+    for (i, worker) in ["first","second"].into_iter().enumerate() {
+        call("claim",json!({"id":"a"}));
+        call("started",json!({"id":"a","worker":worker}));
+        let state=call("ended",json!({"worker":worker,"success":true,"output":if i==0 {"count: 73"}else{"73"}}));
+        if i==0 {
+            assert_eq!(state["ready"],json!(["a"]));
+            assert_eq!(state["tasks"][0]["pool"],"pool/local-worker-intelligence");
+            assert!(!state.to_string().contains("count: 73"));
+        }else{
+            assert_eq!(state["complete"],true);
+            assert_eq!(state["metrics"]["retries"],1);
+            assert_eq!(state["metrics"]["verified"],1);
+        }
+    }
+}
+
+#[test]
+fn swarm_rejects_unsafe_contracts_and_never_verifies_a_stale_file() {
+    let tmp=tempfile::tempdir().unwrap();
+    let start=|extra:Value| {
+        let mut spec=json!({"id":"a","task":"edit","kind":"edit","cwd":"."});
+        spec.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        step(tmp.path(),"start",json!({"pool":"pool/local-worker-swarm","slots":1,"tasks":[spec]}))
+    };
+    for bad in [json!({"kind":"implement"}),json!({"kind":"extract"}),json!({"escalate_to":"auto"}),
+        json!({"check":{"file":"../outside","sha256":"0".repeat(64)}}),
+        json!({"check":{"equals":"DONE"}}),json!({"check":{"file":"a","sha256":"xxx"}})] {
+        assert!(start(bad).is_err());
+    }
+    let f=tmp.path().join("a");
+    std::fs::write(&f,"abc").unwrap();
+    start(json!({"check":{"file":"a","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}})).unwrap();
+    for w in ["1","2"] {
+        step(tmp.path(),"claim",json!({"id":"a"})).unwrap();
+        step(tmp.path(),"started",json!({"id":"a","worker":w})).unwrap();
+        if w=="1" {std::fs::write(&f,"bad").unwrap();}else{std::fs::write(&f,"abc").unwrap();}
+        let q=step(tmp.path(),"ended",json!({"worker":w,"success":true})).unwrap();
+        assert_eq!(q["complete"],w=="2");
+    }
+}
