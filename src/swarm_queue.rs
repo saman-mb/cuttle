@@ -1,4 +1,4 @@
-//! Session-owned worker ledger. Clients own dispatch and verify the actual diff.
+//! Session-owned worker ledger. Cuttle schedules work. Clients launch native workers and verify the actual diff.
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6,7 +6,7 @@ use std::{collections::HashSet, fs, path::PathBuf};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
-    #[arg(value_parser=["start","reprofile","claim","started","unclaimed","ended","retry","verify","block","pause","resume","inspect","status"])]
+    #[arg(value_parser=["start","reprofile","dispatch","claim","started","unclaimed","ended","retry","verify","block","pause","resume","inspect","status"])]
     action: String,
     /// Stable session identifier. Supply action data as JSON on stdin.
     #[arg(long)]
@@ -150,6 +150,9 @@ struct Task {
     attempts: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_pool: Option<String>,
+    // Two attempts maximum. Retain the original owner across retries and client reloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_worker: Option<String>,
     worker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     started_ms: Option<u64>,
@@ -175,6 +178,13 @@ impl Task {
         } else {
             default
         }
+    }
+
+    fn requeue(&mut self) {
+        self.previous_worker = self.worker.take();
+        self.started_ms = None;
+        self.ended_ms = None;
+        self.state = "queued".into();
     }
 
     fn finish(&mut self, data: &Value) {
@@ -203,10 +213,7 @@ impl Task {
             }
             .into();
             if self.attempts < 2 {
-                self.worker = None;
-                self.started_ms = None;
-                self.ended_ms = None;
-                self.state = "queued".into();
+                self.requeue();
             } else {
                 self.state = "failed".into();
             }
@@ -271,6 +278,7 @@ impl Queue {
                 state: "queued".into(),
                 attempts: 0,
                 previous_pool: None,
+                previous_worker: None,
                 worker: None,
                 started_ms: None,
                 ended_ms: None,
@@ -314,6 +322,58 @@ impl Queue {
             .map(|t| t.spec.id.clone())
             .collect()
     }
+    // Select and reserve one launch under the ledger lock. Never expose the verifier.
+    fn dispatch(&mut self, capacity: &Value) -> Result<Value> {
+        let ready = self.ready();
+        let live: Vec<_> = self.tasks.iter()
+            .filter(|t| matches!(t.state.as_str(), "running" | "launching"))
+            .collect();
+        let limit = |pool: &str| capacity[pool].as_u64().unwrap_or_default() as usize;
+        for id in ready {
+            let task = self.tasks.iter().find(|t| t.spec.id == id).unwrap();
+            let pool = task.pool(&self.pool);
+            if limit(&self.pool) == 0 || limit(pool) == 0
+                || task.spec.escalate_to.as_deref().is_some_and(|p| limit(p) == 0)
+            {
+                self.update("pause", &Value::Null)?;
+                return Ok(Value::Null);
+            }
+            if live.len() >= limit(&self.pool) {
+                break;
+            }
+            if live.iter().filter(|t| t.pool(&self.pool) == pool).count() >= limit(pool) {
+                continue;
+            }
+            let mut brief = task.spec.task.clone();
+            if pool == crate::modes::SWARM_POOL {
+                if let Some(target) = &task.spec.target {
+                    brief = format!("Only writable file: {}. {brief}", json!(target));
+                }
+            }
+            let launch = json!({
+                "id": id, "pool": pool, "cwd": task.spec.cwd, "task": brief,
+                "kind": task.spec.kind, "read_only": task.spec.read_only,
+                "independent_review": task.spec.check.is_some() || pool == crate::modes::SWARM_POOL
+            });
+            self.update("claim", &launch)?;
+            return Ok(launch);
+        }
+        Ok(Value::Null)
+    }
+
+    fn notice(&self, worker: &str) -> Value {
+        let Some(t) = self.tasks.iter().find(|t| t.worker.as_deref() == Some(worker)) else {
+            return Value::Null;
+        };
+        match t.state.as_str() {
+            "failed" => json!({"kind":"failed","id":t.spec.id,"exhausted":t.attempts >= 2}),
+            "review" if self.tasks.iter().filter(|x| x.state == "review").count() == 1
+                || !self.tasks.iter().any(|x| x.state == "running") =>
+                json!({"kind":"review","id":t.spec.id}),
+            _ => Value::Null,
+        }
+    }
+
     fn update(&mut self, action: &str, data: &Value) -> Result<()> {
         match action {
             "pause" => self.paused = true,
@@ -352,6 +412,16 @@ impl Queue {
                 };
                 task.ended_ms = now_ms();
                 task.finish(data);
+                if data["runtime_failure"] == true {
+                    self.paused = true;
+                } else if !self.paused && self.pool == crate::modes::SWARM_POOL
+                    && task.state == "failed" && task.spec.read_only && task.attempts == 1
+                    && (task.guard_stops > 0 || (task.spec.check.is_none() && data["confirmed"] == true))
+                {
+                    task.evidence = "Confirmed read-only failure. One bounded retry.".into();
+                    task.spec.task.push_str("\nRecovery: narrow reads to the requested evidence. Avoid repeated queries. Return findings or a concrete blocker within eight tool calls.");
+                    task.requeue();
+                }
             }
             _ => {
                 let id = field(data, "id")?;
@@ -364,7 +434,7 @@ impl Queue {
                         !self
                             .tasks
                             .iter()
-                            .any(|t| t.worker.as_deref() == Some(worker)),
+                            .any(|t| t.worker.as_deref() == Some(worker) || t.previous_worker.as_deref() == Some(worker)),
                         "worker already assigned"
                     );
                 }
@@ -418,10 +488,7 @@ impl Queue {
                             {
                                 t.spec.task = brief.into();
                             }
-                            t.worker = None;
-                            t.started_ms = None;
-                            t.ended_ms = None;
-                            t.state = "queued".into();
+                            t.requeue();
                         }
                     }
                     _ => bail!("invalid transition from {}", t.state),
@@ -472,24 +539,48 @@ impl Args {
             serde_json::from_slice::<Queue>(&fs::read(&path)?)?
         };
         ensure!(q.project == project, "wrong project for this run");
+        let before = q.revision;
+        let paused = q.paused;
+        let mut launch = Value::Null;
+        let mut notice = Value::Null;
         if !read {
-            if action != "start" {
-                q.update(action, &data)?;
+            match action {
+                "start" => (),
+                "dispatch" => launch = q.dispatch(&data["capacity"])?,
+                _ => q.update(action, &data)?,
             }
-            crate::router::telemetry::write_atomic(&path, &serde_json::to_vec(&q)?)?;
+            if action == "start" || before != q.revision {
+                crate::router::telemetry::write_atomic(&path, &serde_json::to_vec(&q)?)?;
+                if !paused && q.paused && (action == "dispatch" || data["unavailable"] == true) {
+                    notice = json!({"kind":"paused","reason":if action == "dispatch" {
+                        "Worker capacity is unavailable."
+                    } else {
+                        "Worker gateway unavailable."
+                    }});
+                } else if action == "ended" && !q.paused {
+                    notice = q.notice(field(&data, "worker")?);
+                }
+            }
         }
         let tasks = q
             .tasks
             .iter()
             .map(|t| {
-                json!({
+                let mut item = json!({
                     "id": t.spec.id, "state": t.state, "attempts": t.attempts, "worker": t.worker
-                })
+                });
+                if let Some(owner) = &t.previous_worker {
+                    item["previous_worker"] = json!(owner);
+                }
+                item
             })
             .collect::<Vec<_>>();
         let mut output = json!({
             "run": self.run, "pool": q.pool, "revision": q.revision, "paused": q.paused,
             "slots": q.slots, "ready": q.ready(), "tasks": tasks,
+            "launch": launch, "notice": notice,
+            "attention": q.tasks.iter().filter(|t| matches!(t.state.as_str(), "failed" | "review"))
+                .map(|t| &t.spec.id).collect::<Vec<_>>(),
             "metrics":{
                 "guard_stops":q.tasks.iter().map(|t|u64::from(t.guard_stops)).sum::<u64>(),
                 "rescued":q.tasks.iter().filter(|t|t.rescued).count(),

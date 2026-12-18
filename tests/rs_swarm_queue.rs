@@ -287,3 +287,54 @@ fn reprofile_preserves_results_and_attempts_and_rejects_live_workers() {
     run("retry",json!({"id":"b","evidence":"confirmed stopped"})).unwrap();
     assert_eq!(run("inspect",json!({})).unwrap()["tasks"][1]["pool"],"pool/local-worker-speed");
 }
+
+#[test]
+fn dispatch_owns_capacity_claims_and_keeps_checks_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |a, v| step(tmp.path(), a, v).unwrap();
+    let pool = "pool/local-worker-speed";
+    run("start", json!({"pool":pool,"slots":4,"tasks":[
+        {"id":"a","cwd":".","task":"count","read_only":true,"check":{"equals":"secret"}},
+        {"id":"b","cwd":".","task":"inspect","read_only":true}
+    ]}));
+    let limits = json!({"capacity":{(pool):1}});
+    let first = run("dispatch", limits.clone());
+    assert_eq!(first["launch"]["id"], "a");
+    assert_eq!(first["launch"]["pool"], pool);
+    assert!(!first.to_string().contains("secret"));
+    assert!(run("dispatch", limits.clone())["launch"].is_null());
+    run("started", json!({"id":"a","worker":"one"}));
+    assert!(run("dispatch", limits.clone())["launch"].is_null());
+    run("ended", json!({"worker":"one","success":true,"output":"secret"}));
+    assert_eq!(run("dispatch", limits)["launch"]["id"], "b");
+}
+
+#[test]
+fn recovery_is_durable_bounded_and_duplicate_safe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |a, v| step(tmp.path(), a, v).unwrap();
+    let pool = "pool/local-worker-swarm";
+    run("start", json!({"pool":pool,"slots":1,"tasks":[
+        {"id":"a","cwd":".","kind":"audit","task":"check","read_only":true}
+    ]}));
+    let limits = json!({"capacity":{(pool):1}});
+    assert!(run("dispatch", json!({"capacity":{}}))["paused"] == true);
+    run("resume", json!({}));
+    run("dispatch", limits.clone());
+    run("started", json!({"id":"a","worker":"first"}));
+    let failed = json!({"worker":"first","success":false,"confirmed":true});
+    let retry = run("ended", failed.clone());
+    assert_eq!(retry["ready"], json!(["a"]));
+    assert!(retry["notice"].is_null());
+    assert_eq!(run("status",json!({}))["tasks"][0]["previous_worker"], "first");
+    let second = run("dispatch", limits);
+    assert!(second["launch"]["task"].as_str().unwrap().contains("narrow"));
+    assert!(step(tmp.path(),"started",json!({"id":"a","worker":"first"})).is_err());
+    run("started", json!({"id":"a","worker":"second"}));
+    assert!(run("ended", failed)["notice"].is_null());
+    let terminal = json!({"worker":"second","success":false,"confirmed":true});
+    let q = run("ended", terminal.clone());
+    assert_eq!(q["notice"]["kind"],"failed");
+    assert_eq!(q["attention"],json!(["a"]));
+    assert!(run("ended",terminal)["notice"].is_null());
+}

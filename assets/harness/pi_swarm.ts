@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
 type Session = { id: string, cwd: string };
-type Task = { target?: string, id: string, state: string, task: string, cwd: string, worker?: string, read_only?: boolean, pool?: string, kind?: string, check?: unknown, escalate_to?: string };
+type Task = { id: string, state: string, worker?: string, previous_worker?: string };
 const actions = ["start","status","inspect","pause","resume","verify","retry","block"];
 const session = (ctx: any): Session => ({id:ctx.sessionManager.getSessionId(), cwd:ctx.cwd});
 
@@ -94,7 +94,6 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   let coordinator:any;
   let brain:string | undefined;
   let running=new Set<string>();
-  const assigned=new Map<string,string>();
   let workers=new Map<string,ReturnType<typeof workerActivity>>();
   let refreshing=false, lastPoll=0;
 
@@ -141,11 +140,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     }
     workers=next;
   }
-  function remember(q:any) {
-    for (const t of q.tasks) if (t.worker) assigned.set(t.worker,t.id);
-  }
   function track(q:any,snapshot?:any) {
-    remember(q);
     running=new Set(q.tasks.filter((t:Task)=>t.state==="running").map((t:Task)=>t.worker));
     for (const id of workers.keys()) if (!running.has(id)) workers.delete(id);
     if (snapshot) observe(snapshot);
@@ -196,20 +191,14 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     wake(s,"cuttle-paused",reason+" Inspect the queue and report the blocker. Keep dispatch paused until resolved.");
     return q;
   }
-  const reportedFailures=new Set<string>();
-  function reportFailures(s:Session,q:any) {
-    if (active!==s || q.paused) return false;
-    const failed=q.tasks.filter((t:Task)=>t.state==="failed");
-    const key=(t:Task)=>JSON.stringify([s.id,t.id,t.worker]);
-    const fresh=failed.filter((t:Task)=>!reportedFailures.has(key(t)));
-    if (fresh.length) {
-      const ids=fresh.map((t:any)=>t.id+(t.attempts>=2?" (retry exhausted)":"")).join(", ");
-      pi.sendMessage({customType:"cuttle-failed",content:"Failed tasks: "+ids+". Act now in cuttle_swarm. Inspect evidence and any partial work. Verify completed work, retry eligible failures once through the queue or block with a reason. Resolve exhausted tasks yourself or report the blocker. Leave productive workers running.",display:true},{triggerTurn:true,deliverAs:"followUp"});
-      for (const t of fresh) reportedFailures.add(key(t));
-    }
-    return failed.length>0;
+  // Only the queue transition that creates actionable work emits a notice.
+  function notify(s:Session,q:any) {
+    const n=q.notice;
+    if (n?.kind==="paused") wake(s,"cuttle-paused",n.reason+" Inspect the queue before resuming.");
+    if (n?.kind==="failed") wake(s,"cuttle-failed","Failed task "+n.id+(n.exhausted?" (retry exhausted)":"")+
+      ". Inspect cuttle_swarm and any partial work. Verify, retry eligible work through the queue or block with evidence. Leave productive workers running.");
+    if (n?.kind==="review") wake(s,"cuttle-review","Worker output awaits review. Inspect the queue and verify or resolve pending results.");
   }
-  const progress = new Map<string, {mark:string, quiet:number}>();
   let pending = Promise.resolve();
   function serialize<T>(fn: () => Promise<T>) {
     const result = pending.then(fn);
@@ -235,7 +224,6 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
 
   function watch(s: Session) {
     clearInterval(monitor);
-    progress.clear();
     monitor = setInterval(()=>{
       void serialize(async()=>{
         if (active!==s) return;
@@ -246,29 +234,10 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
           return;
         }
         await reconcile(s,true);
-        if (active!==s) return;
-        const after = queue(s,"status");
-        const failures=reportFailures(s,after);
-        if (after.paused || before.revision===after.revision) return;
-        await refill(s);
-        if (!failures && active===s && !queue(s,"status").paused) {
-          pi.sendMessage({customType:"cuttle-reconcile",content:"Recovered a missed worker result. Inspect the queue and verify its output.",display:true},{triggerTurn:true,deliverAs:"followUp"});
-        }
+        if (active===s) await refill(s,queue(s,"status"));
       }).catch(()=>uncertain(s));
     },120000);
     monitor.unref?.();
-  }
-
-  // A blind retry can duplicate writes. Only a terminal, first-attempt,
-  // unchecked read-only failure can be recovered here. Checked tasks already
-  // have their own retry policy in the queue.
-  function recoverAudit(s:Session,worker:string) {
-    const q=queue(s,"inspect");
-    if (q.paused || q.pool!=="pool/local-worker-swarm") return;
-    const t=q.tasks.find((x:Task)=>x.worker===worker && x.state==="failed");
-    if (!t?.read_only || (t.check && !t.guard_stops) || t.attempts!==1) return;
-    queue(s,"retry",{id:t.id,evidence:"Read-only worker failed. One fresh attempt with narrower reads.",
-      task:t.task+"\nRecovery: narrow searches to the requested evidence. Read short ranges. If a lookup repeats, change the query or stop. Return supported findings or a precise blocker within eight tool calls."});
   }
 
   function liveRun(run:any) {
@@ -287,82 +256,53 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       !snapshot.runs.some((run:any)=>run.id===t.worker));
     if (missing && observe) uncertain(s);
     else if (!missing) ownershipWarning=false;
-    const hasFailure=current.tasks.some((t:Task)=>t.state==="failed") ||
-      (snapshot?.runs ?? []).some((r:any)=>["failed","partial"].includes(r.state) &&
-        current.tasks.some((t:Task)=>t.state==="running" && t.worker===r.id));
-    for (const run of snapshot?.runs ?? []) {
+    let interrupted=false;
+    for (const run of snapshot.runs) {
       if (!current.tasks.some((t:Task)=>t.state==="running" && t.worker===run.id)) continue;
-      if (observe && run.state==="running") {
-        // A quiet snapshot prompts inspection only. Never cancel based on age.
-        const activity=workerActivity(run,[]);
-        const mark=JSON.stringify([run.progressUpdatedAt,run.progressText,activity.updated_ms,activity.activity]);
-        const old=progress.get(run.id);
-        const quiet=old?.mark===mark ? old.quiet+1 : 0;
-        progress.set(run.id,{mark,quiet});
-        if (!hasFailure && (quiet===2 || (run.activity?.state==="needs_attention" && quiet===0)) && active===s && !queue(s,"status").paused) {
-          pi.sendMessage({customType:"cuttle-quiet",content:"No new progress reported for worker "+run.id+". Silence alone cannot establish a stall. Check prefill, generation, tools and worktree progress. Never interrupt or resume a managed worker based on silence.",display:true},{triggerTurn:true,deliverAs:"followUp"});
-        }
-      }
       const stopped=["stopped","rejected","cancelled","canceled","aborted"].includes(run.state);
       if (stopped || ["failed","partial","complete"].includes(run.state)) {
         if (snapshot.runs.some((r:any)=>r.id===run.id && liveRun(r))) {
           uncertain(s);
           continue;
         }
-        queue(s,"ended",{worker:run.id,success:run.state==="complete",reconciled:true});
-        if (stopped) queue(s,"pause");
-        else if (run.state==="failed" && observe) recoverAudit(s,run.id);
+        const q=queue(s,"ended",{worker:run.id,success:run.state==="complete",reconciled:true,
+          runtime_failure:stopped,confirmed:run.state==="failed"});
+        interrupted ||= stopped && q.paused;
+        if (observe) notify(s,q);
       }
     }
     // Missing or truncated snapshots are not evidence that a writer stopped.
-    return snapshot;
+    return {snapshot,interrupted};
   }
 
-  async function refill(s: Session) {
+  async function refill(s:Session,q:any) {
     let limits: Record<string,number> | undefined;
-    while (active===s) {
-      const q = queue(s,"inspect");
-      const next: Task | undefined = q.tasks.find((t:Task)=>t.id===q.ready[0]);
-      if (!next) {
-        if (!monitor && q.tasks.some((t:Task)=>t.state==="running")) watch(s);
-        break;
-      }
-      const pool=next.pool ?? q.pool;
-      if (q.pool==="pool/local-worker-swarm" || pool!==q.pool || next.escalate_to) {
-        // Re-read on each refill. Use the per-pool hardware ceiling, never
-        // interpret a queued client or a worker between tools as a free slot.
-        try {
-          limits ??= readCapacity(s);
-          for (const id of [q.pool,pool,next.escalate_to].filter(Boolean)) {
-            if (!Number.isSafeInteger(limits[id]) || limits[id]<1) throw new Error("No live capacity for "+id);
-          }
-        } catch (error) {
-          return {...pauseWithWarning(s,"Worker capacity is unavailable."),warning:String(error)};
-        }
-        const live=q.tasks.filter((t:Task)=>t.state==="running" || t.state==="launching");
-        if (live.length>=limits[q.pool] || live.filter((t:Task)=>t.pool===pool).length>=limits[pool]) break;
-      }
-      queue(s,"claim",{id:next.id});
+    while (active===s && q.ready.length) {
+      try { limits ??= readCapacity(s); } catch { limits={}; }
+      q=queue(s,"dispatch",{capacity:limits});
+      notify(s,q);
+      const next=q.launch;
+      if (!next) break;
       try {
         const result = await rpc("spawn",{
           agent:next.kind ? "cuttle-"+next.kind : next.read_only ? "reviewer" : "worker",
           async:true, context:"fresh",
-          ...(next.check || pool==="pool/local-worker-swarm"
+          ...(next.independent_review
             ? {acceptance:{level:"none",reason:"Cuttle requires a separate independent check or coordinator review."}}
             : {}),
-          model:"gateway/"+pool, cwd:next.cwd,
-          task:pool==="pool/local-worker-swarm" && next.target
-            ? "Only writable file: "+JSON.stringify(next.target)+". "+next.task : next.task
+          model:"gateway/"+next.pool, cwd:next.cwd,
+          task:next.task
         });
         const worker = result.details?.runId || result.details?.asyncId;
         if (!worker) throw new Error("No worker ID. Check native jobs before recovery.");
-        queue(s,"started",{id:next.id,worker});
+        q=queue(s,"started",{id:next.id,worker});
       } catch (error) {
         // A lost acknowledgement can hide a running writer. Never release its claim.
         return {...pauseWithWarning(s,"Launch acknowledgement lost. Confirm native ownership before any retry."),warning:String(error)};
       }
     }
-    return queue(s,"status");
+    if (!monitor && running.size && !q.paused) watch(s);
+    return q;
   }
 
   const managed=(v:any)=>[v?.agent,v?.action].some(x=>typeof x==="string" && x.startsWith("cuttle-"))
@@ -371,8 +311,11 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   // Reconstruct older native resumes from structured calls and receipts.
   // Never infer ownership from a task title, worker output or command text.
   function lineage(q:any,ctx:any) {
-    const owners=new Map<string,string>(active?.id===q.run ? assigned : []);
-    for (const t of q.tasks) if (t.worker) owners.set(t.worker,t.id);
+    const owners=new Map<string,string>();
+    for (const t of q.tasks) {
+      if (t.worker) owners.set(t.worker,t.id);
+      if (t.previous_worker) owners.set(t.previous_worker,t.id);
+    }
     const calls=new Map<string,string>();
     const direct=new Set<string>();
     const revived=new Map<string,string>();
@@ -490,20 +433,20 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
             if (original) replacements.set(id,original);
           }
         }
-        const snapshot=action==="resume" ? await reconcile(s) : undefined;
-        let result = queue(s,action,data);
+        const observed=action==="resume" ? await reconcile(s) : undefined;
+        // A stop observed during this request wins over the earlier resume intent.
+        let result = observed?.interrupted ? queue(s,"status") : queue(s,action,data);
         if (action==="start" || action==="resume") {
-          if (active?.id!==s.id) assigned.clear();
           active=s;
           select(ctx);
           clearInterval(heartbeat);
           heartbeat=setInterval(()=>{publish();void refresh()},2500);
           heartbeat.unref?.();
-          track(result,snapshot);
+          track(result,observed?.snapshot);
           watch(s);
         }
         if (active?.id===s.id && !["pause","status","inspect"].includes(action)) {
-          result = await refill(active);
+          result = await refill(active,result);
         }
         return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
       });
@@ -522,10 +465,8 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         ["rejected","stopped","cancelled","canceled","aborted"].includes(event.state) ||
         (!event.success && /stopped by user|cancel[le]*d|aborted|rejected/i.test(event.summary || "")));
       const unavailable=!event.success && /gateway unavailable|no healthy (backend|worker)|unauthorized|connection refused|ECONNREFUSED/i.test(event.summary || "");
-      const recover=q.pool==="pool/local-worker-swarm" && !q.paused &&
-        event.success===false && !stopped && !guard && !unavailable;
       let confirmed=false;
-      if (recover) {
+      if (!q.paused && event.success===false && !stopped && !guard && !unavailable) {
         const snapshot=(await rpc("status",{})).asyncSnapshot;
         if (active!==s) return;
         if (!Array.isArray(snapshot?.runs)) return uncertain(s);
@@ -534,23 +475,11 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         confirmed=true;
       }
       const output=event.results?.length===1 ? event.results[0]?.output : undefined;
-      queue(s,"ended",{worker:event.id,guard,success:!guard && !stopped && event.success===true,runtime_failure:unavailable || stopped,
+      const after=queue(s,"ended",{worker:event.id,guard,confirmed,unavailable,
+        success:!guard && !stopped && event.success===true,runtime_failure:unavailable || stopped,
         output:typeof output==="string" && output.length<=65536 ? output : undefined});
-      if (unavailable || stopped) {
-        if (unavailable && !q.paused) pauseWithWarning(s,"Worker gateway unavailable.");
-        else queue(s,"pause");
-      } else {
-        if (confirmed || (guard && !q.paused)) recoverAudit(s,event.id);
-        await refill(s);
-      }
-      const after=queue(s,"status");
-      if (after.paused || reportFailures(s,after)) return;
-      // Wake once for a batch, including when the last active job ends.
-      const reviews=after.tasks.filter((t:Task)=>t.state==="review");
-      if (reviews.length && after.tasks.some((t:Task)=>t.worker===event.id && t.state==="review")
-          && (reviews.length===1 || !after.tasks.some((t:Task)=>t.state==="running"))) {
-        wake(s,"cuttle-review","Worker output awaits review. Inspect the queue, check evidence and verify or resolve each result.");
-      }
+      notify(s,after);
+      await refill(s,after);
     }).catch(()=>uncertain(s));
   });
   pi.on("agent_before_settle",async(event:any,ctx:any)=>{
@@ -559,10 +488,8 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     await pending;
     if (active!==s) return;
     const q=queue(s,"status");
-    const key=s.id+"/"+q.revision;
-    if (q.paused || q.complete || key===reminded) return;
-    const reviews=q.tasks.filter((t:Task)=>["failed","review"].includes(t.state));
-    if (!reviews.length && !q.ready.length) return;
+    const key=JSON.stringify([s.id,q.attention,q.ready]);
+    if (q.paused || q.complete || key===reminded || !(q.attention.length || q.ready.length)) return;
     reminded=key;
     return {entries:[...event.entries,{type:"custom_message",customType:"cuttle-review",display:false,
       content:"The Cuttle queue still has actionable work. Inspect cuttle_swarm, report failed slices, check diffs and tests, verify or retry eligible terminal work once. Block exhausted work. Respect stops and runtime failures. Never claim completion while incomplete."}],continue:true};
@@ -581,8 +508,6 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     monitor=undefined;
     reportReplacements(undefined);
     replacements.clear();
-    assigned.clear();
-    reportedFailures.clear();
     ownershipWarning=false;
     active=undefined;
     reminded="";

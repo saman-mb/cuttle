@@ -130,7 +130,9 @@ On start or resume, Pi reports the selected coordinator provider and model, foll
 
 Worker activity comes from native status snapshots for jobs in this queue. The file can include the step model, known tool names, turn and tool counts, timestamps and recent activity. It excludes prompts, tool arguments, free-form progress and output. Native snapshots do not identify the serving node or context usage by worker ID.
 
-Separately, the adapter checks for missed terminal events every two minutes. It prompts for inspection after two unchanged intervals. A quiet worker retains its slot and ownership. The monitor never kills or replaces a job based on elapsed time.
+Cuttle chooses the next eligible task and reserves its slot in one operation. The adapter supplies the current capacity, launches the selected native worker and returns its ID. Cuttle retains both attempt IDs across reloads. If a launch acknowledgement is lost, dispatch pauses until ownership is resolved.
+
+The adapter checks for missed terminal events every two minutes. Silence alone never triggers a prompt or a replacement. The queue handles confirmed failures and decides when to request review. A cancelled worker pauses dispatch even when discovered during resume. Inspect the queue before resuming again.
 
 To exercise recovery without a cluster, build the debug CLI and run `node --experimental-strip-types --test tools/test_pi_swarm.mjs` with a recent Node.js version supporting mock timers.
 

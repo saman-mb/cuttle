@@ -23,7 +23,7 @@ function fixture(t) {
     else process.env.HOME=home;
   });
   let tool;
-  const mock = {runs:[], down:false, messages:[]};
+  const mock = {runs:[], down:false, messages:[], capacity:{"pool/local-worker-speed":8,"pool/local-worker":8}};
   install({sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
     events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity);
   bus.on("subagents:rpc:v1:request", ({method,params,requestId})=>{
@@ -168,7 +168,7 @@ test("unknown and still-running jobs are never given to another writer",async t=
   assert.equal((await call("resume")).tasks[0].state,"running");
   assert.equal(jobs.length,1);
 });
-test("monitor asks once about quiet jobs, never kills them, and recovers a missed completion",async t=>{
+test("monitor stays silent on quiet jobs, never kills them, and recovers a missed completion",async t=>{
   t.mock.timers.enable({apis:["setInterval"]});
   const {jobs,start,call,mock,hooks}=fixture(t);
   await start();
@@ -177,7 +177,7 @@ test("monitor asks once about quiet jobs, never kills them, and recovers a misse
     t.mock.timers.tick(120000);
     assert.equal((await call("status")).tasks[0].state,"running");
   }
-  assert.equal(mock.messages.length,1);
+  assert.equal(mock.messages.length,0);
   assert.equal(jobs.length,1);
   mock.runs[0].state="failed";
   t.mock.timers.tick(120000);
@@ -665,4 +665,37 @@ test("reload requires matching terminal proof for a missing native replacement",
   await assert.rejects(resume,/ownership/);
   f.mock.runs=[];
   assert.equal((await resume()).pool,pool);
+});
+
+for (const profile of ["speed","intelligence","swarm"]) {
+  test(profile+" honours the live ceiling, refills and remembers the first owner after reload", async t=>{
+    const f=fixture(t);
+    const pool="pool/local-worker-"+profile;
+    f.mock.capacity={[pool]:1};
+    await f.call("start",{pool,slots:4,tasks:["a","b"].map(id=>({
+      id,kind:"audit",cwd:".",read_only:true,task:"Inspect "+id
+    }))});
+    assert.equal(f.jobs.length,1);
+    f.done("1",true);
+    assert.equal((await f.call("status")).tasks[1].worker,"2");
+    await f.call("retry",{id:"a",evidence:"missing result"});
+    assert.equal(f.jobs.length,2);
+    f.done("2",true);
+    const q=await f.call("status");
+    assert.equal(q.tasks[0].worker,"3");
+    assert.equal(f.jobs[2].model,"gateway/"+pool);
+    f.hooks.session_shutdown();
+    const call=id=>f.hooks.tool_call({toolName:"subagent",input:{action:"resume",id}},f.ctx);
+    assert.equal((await call("1")).block,true);
+    assert.equal(await call("other"),undefined);
+  });
+}
+
+test("resume cannot silently undo a newly observed operator stop",async t=>{
+  const f=fixture(t);
+  await f.start();
+  f.mock.runs=[{id:"1",state:"cancelled"}];
+  const q=await f.call("resume");
+  assert.equal(q.paused,true);
+  assert.equal(f.jobs.length,1);
 });
