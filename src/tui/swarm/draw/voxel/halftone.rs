@@ -41,16 +41,21 @@ fn palette(s: &SwarmState) -> (Rgb, Rgb) {
 }
 
 pub(super) fn scale(layout: &Layout) -> f64 {
-    ((layout.height as f64 - 6.) / 28.).min(if layout.orbit { 1. } else { 0.88 })
+    let max = if layout.orbit {
+        1.
+    } else if layout.small {
+        0.68
+    } else {
+        0.88
+    };
+    ((layout.height as f64 - 6.) / 28.).min(max)
 }
 
 pub(super) fn radius(layout: &Layout, node: &Node) -> f64 {
     if layout.orbit {
         6.8 + 1.45 * (node.pos.1 - layout.origin.1) / (layout.height as f64 - 12.)
-    } else if layout.small {
-        2.8
     } else {
-        5.3
+        node.size
     }
 }
 
@@ -103,8 +108,8 @@ impl Scene<'_> {
                 let shade = 0.19 + 0.72 * light + 0.24 * (1. - w).powi(3) + 0.13 * band * light;
                 self.point(
                     (x + f64::from(i), y + f64::from(2 * j)),
-                    w * r,
-                    shade,
+                    60. + node.depth * 35. + w * r,
+                    shade * (0.91 + 0.27 * node.depth),
                     node.color,
                     None,
                 );

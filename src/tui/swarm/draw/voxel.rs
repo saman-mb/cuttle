@@ -1,6 +1,7 @@
 //! Isometric Colony map. Text stays on the cell grid above the projected scene.
 mod halftone;
 mod pixels;
+mod shells;
 use super::*;
 use pixels::{color, mix, Camera, Canvas as Grid, Point, Rgb, BG, WHITE};
 use std::f64::consts::{FRAC_PI_4, PI};
@@ -98,26 +99,22 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
         2 * layout.rows * layout.cols
     };
     let (ids, start, total) = window(s, cap);
-    let nodes: Vec<_> = ids
+    let mut nodes: Vec<_> = ids
         .iter()
         .enumerate()
         .map(|(i, &id)| {
             let task = &s.queue.tasks[id];
             let signal = recent(s, task);
             Node {
+                size: 0.,
+                depth: 0.,
                 id,
-                pos: {
+                pos: if dots && !layout.orbit {
+                    (0., 0.) // Assigned together by shells::place.
+                } else {
                     let (x, y) = layout.position(i, ids.len());
                     if dots {
-                        // Align the sphere and its caption to the same cell row.
-                        let shift = if layout.orbit {
-                            2.
-                        } else if layout.small {
-                            3.
-                        } else {
-                            5.
-                        };
-                        (x.round(), ((y - shift) / 2.).round() * 2.)
+                        (x.round(), ((y - 2.) / 2.).round() * 2.)
                     } else {
                         (x, y)
                     }
@@ -128,6 +125,10 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
             }
         })
         .collect();
+    let shells = dots && !layout.orbit;
+    if shells {
+        shells::place(&layout, &mut nodes, t, s.selected);
+    }
     // Keep simultaneous dispatches from obscuring the dense map. All workers
     // still show their own event colour, even when their link isn't drawn.
     let mut links: Vec<_> = nodes
@@ -206,16 +207,11 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     };
     let brain = s.brain();
     let name = brain.rsplit('/').next().unwrap_or(&brain);
-    let title = if count == 0 && !s.queue.finished() {
-        "Cluster"
-    } else {
-        name
-    };
     label(
         cx,
         title_y,
         32,
-        Line::from(strong(Gold, d, clip(title, 28))),
+        Line::from(strong(Gold, d, clip(name, 28))),
     );
     if total > cap {
         label(
@@ -236,6 +232,7 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
             Line::from(text(Muted, d, neural::summary(&s.queue))),
         );
     }
+    let mut captions = shells.then(|| shells::Captions::new(&layout, &nodes, title_y));
     for node in &nodes {
         let (mut x, y) = node.pos;
         let top = y + if dots {
@@ -273,6 +270,15 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
                 .fg(color(if selected { GOLD } else { node.color }, d))
                 .add_modifier(Modifier::BOLD),
         );
+        let (x, top) = if let Some(captions) = &mut captions {
+            captions.place(
+                x,
+                top,
+                width.min(id.width() + Line::from(job.as_str()).width() + 2),
+            )
+        } else {
+            (x, top)
+        };
         label(
             x,
             top,
@@ -374,6 +380,8 @@ fn platform(grid: &mut Grid, cam: &Camera, width: f64, c: Rgb, power: f64) {
 }
 
 struct Node {
+    size: f64,
+    depth: f64,
     id: usize,
     pos: Point,
     color: Rgb,

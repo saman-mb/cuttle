@@ -30,6 +30,23 @@ fn key(app: &mut CuttleApp, k: KeyCode) {
     app.handle_key(crossterm::event::KeyEvent::from(k));
 }
 #[test]
+fn halftone_hub_keeps_live_model_between_assignments() {
+    let (dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    key(&mut app, KeyCode::Char('d'));
+    fs::write(dir.path().join("demo.json"), r#"{"pool":"demo","slots":2,"tasks":[]}"#).unwrap();
+    fs::write(
+        dir.path().join("demo.live.json"),
+        r#"{"run":"demo","brain":"demo/Orca","updated_ms":1000}"#,
+    ).unwrap();
+    app.swarm.refresh(dir.path(), 1100);
+    assert_eq!(draw(&app, 160, 50).matches("Orca").count(), 2);
+    app.swarm.refresh(dir.path(), 90000);
+    assert!(!draw(&app, 160, 50).contains("Orca"));
+    assert!(!draw(&app, 160, 50).contains("Cluster"));
+}
+
+#[test]
 fn session_model_changes_and_expires() {
     let (dir, mut app) = fixture();
     let path = dir.path().join("demo.live.json");
@@ -546,4 +563,37 @@ fn halftone_signal_has_one_directional_tip_and_no_idle_tip() {
     assert_eq!(tips(&app), "◂");
     app.swarm.tick(Duration::from_secs(4));
     assert_eq!(tips(&app), "");
+}
+
+#[test]
+fn dense_orbits_move_without_losing_worker_labels() {
+    let (_dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    app.swarm.reduced = false;
+    key(&mut app, KeyCode::Char('d'));
+    for n in [20, 50, 100] {
+        app.swarm.queue.tasks = (0..n).map(|_| Task {
+            title: Some("Caption".into()),
+            state: "running".into(),
+            ..Task::default()
+        }).collect();
+        let positions = |app: &CuttleApp| {
+            let frame = draw(app, 180, 60);
+            (1..=n).map(|i| {
+                let label = format!("W{i:02} Caption");
+                let offset = frame.find(&label).expect("missing label");
+                frame[..offset].chars().count()
+            }).collect::<Vec<_>>()
+        };
+        let initial = positions(&app);
+        for _ in 0..5 {
+            app.swarm.tick(Duration::from_secs(2));
+            assert_ne!(initial, positions(&app));
+        }
+        key(&mut app, KeyCode::Char(' '));
+        let frozen = positions(&app);
+        app.swarm.tick(Duration::from_secs(3));
+        assert_eq!(frozen, positions(&app));
+        key(&mut app, KeyCode::Char(' '));
+    }
 }

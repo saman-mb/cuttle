@@ -851,13 +851,15 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
         } else {
             "Run ended".into()
         }
-    } else if total > cap {
-        format!("{}–{} of {total}", start + 1, start + ids.len())
-    } else if s.live.brain.is_empty() {
-        "Coordinator".into()
     } else {
-        clip(s.live.brain.rsplit('/').next().unwrap_or_default(), 20)
+        let brain = s.brain();
+        clip(brain.rsplit('/').next().unwrap_or(&brain), 20)
     };
+    if total > cap {
+        let page = Rect::new(hub.x, hub.y + 1, hub.width, 1);
+        neural::erase(f, page, d);
+        center(f, page, vec![text(Muted, d, format!("{}–{} of {total}", start + 1, start + ids.len()))]);
+    }
     if total == 0 {
         let summary = Rect::new(hub.x - 20, hub.y + 1, 60, 1);
         neural::erase(f, summary, d);
@@ -1087,12 +1089,12 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
     f.render_widget(canvas, field);
     let label_rect = neural::caption(field);
     neural::erase(f, label_rect, d);
-    let label = "CLUSTER";
+    let label = s.brain();
 
     center(
         f,
         label_rect,
-        vec![strong(Gold, d, clip(label, label_rect.width as usize))],
+        vec![strong(Gold, d, clip(&label, label_rect.width as usize))],
     );
     let sub = if total > cap {
         format!("1–{} of {total}", ids.len())

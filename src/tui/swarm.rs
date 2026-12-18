@@ -292,25 +292,29 @@ impl SwarmState {
             })
             .find_map(|(_, ts, id)| {
                 let q = read::<Queue>(&dir.join(format!("{id}.json")))?;
-                (!q.tasks.is_empty()).then_some((*ts, id.clone(), q))
+                let live = read::<Session>(&dir.join(format!("{id}.live.json")))
+                    .filter(|s| s.run == *id);
+                // A coordinator can report its model before assigning the first task.
+                let reporting = live.as_ref().is_some_and(|s| {
+                    !s.brain.is_empty() && now.saturating_sub(s.updated_ms) <= 60_000
+                });
+                (reporting || !q.tasks.is_empty()).then_some((*ts, id.clone(), q, live))
             });
         // Expire by the ledger write, even when a coordinator keeps heartbeating.
-        let choice = choice.filter(|(_, id, q)| {
+        let choice = choice.filter(|(_, id, q, _)| {
             self.pinned.is_some()
                 || self.inspect
                 || self.control
                 || !q.finished()
                 || now.saturating_sub(modified(&dir.join(format!("{id}.json")))) < 8000
         });
-        let (stamp, id, queue) = choice.unwrap_or_default();
+        let (stamp, id, queue, live) = choice.unwrap_or_default();
         if id != self.run {
             self.positions.get_mut().reset();
             self.selected = queue.tasks.iter().position(Task::active).unwrap_or(0);
             self.inspect = false;
             self.scroll = 0;
         }
-        let live = read::<Session>(&dir.join(format!("{id}.live.json")))
-            .filter(|s| !id.is_empty() && s.run == id);
         self.stale = now.saturating_sub(live.as_ref().map_or(stamp, |s| s.updated_ms)) > 60_000;
         self.live = live.filter(|_| !self.stale).unwrap_or_default();
         self.run = id;
