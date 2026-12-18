@@ -422,13 +422,15 @@ fn voxel_switches_and_tracks_the_same_workers() {
     app.depth = ColorDepth::TrueColor;
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::BackTab);
+    assert!(draw(&app, 168, 48).contains("HALFTONE"));
+    key(&mut app, KeyCode::BackTab);
     let frame = draw(&app, 168, 48);
     assert!(frame.contains("VOXEL") && frame.contains('▀'));
     assert!(frame.contains("API routing") && frame.contains("CLI tests"));
     key(&mut app, KeyCode::Enter);
     assert!(draw(&app, 168, 48).contains("W02  CLI tests"));
     key(&mut app, KeyCode::Esc);
-    for mode in ["NEURAL", "CONTROL", "VOXEL"] {
+    for mode in ["HALFTONE", "NEURAL", "CONTROL", "VOXEL"] {
         key(&mut app, KeyCode::Tab);
         assert!(draw(&app, 168, 48).contains(mode));
         assert_eq!(app.swarm.selected, 1);
@@ -457,6 +459,15 @@ fn voxel_keeps_one_hundred_labels_and_pages_on_resize() {
             assert!(frame.contains(&format!("W{id:02} Caption")), "missing {id}");
         }
     }
+    for style in ["HALFTONE", "ASCII"] {
+        key(&mut app, KeyCode::Char('d'));
+        let frame = draw(&app, 180, 60);
+        assert!(frame.contains(style));
+        for id in 1..=100 {
+            assert!(frame.contains(&format!("W{id:02} Caption")), "missing {id}");
+        }
+    }
+    key(&mut app, KeyCode::Char('v'));
     app.swarm.selected = 99;
     for (w, h) in [(72, 18), (100, 28), (145, 42), (208, 80)] {
         assert!(draw(&app, w, h).contains("W100"));
@@ -488,4 +499,31 @@ fn voxel_idle_freeze_reduced_motion_and_monochrome() {
         key(&mut app, KeyCode::Tab);
         assert!(draw(&app, 168, 48).contains(mode));
     }
+}
+
+#[test]
+fn dots_and_ascii_share_live_selection_and_freeze() {
+    let (_dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    app.swarm.reduced = false;
+    key(&mut app, KeyCode::Char('d'));
+    let dots = draw(&app, 180, 60);
+    assert!(dots.contains("HALFTONE") && dots.contains('⣿') && !dots.contains('▀'));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char('d'));
+    let ascii = draw(&app, 180, 60);
+    assert!(ascii.contains("ASCII") && ascii.contains('@') && !ascii.contains('⣿'));
+    key(&mut app, KeyCode::Char(' '));
+    let frozen = draw(&app, 180, 60);
+    app.swarm.tick(Duration::from_secs(1));
+    assert_eq!(frozen, draw(&app, 180, 60));
+    key(&mut app, KeyCode::Enter);
+    assert!(draw(&app, 180, 60).contains("W02  CLI tests"));
+    key(&mut app, KeyCode::Esc);
+    for mode in ["CONTROL", "ASCII"] {
+        key(&mut app, KeyCode::Char('h'));
+        assert!(draw(&app, 180, 60).contains(mode));
+    }
+    key(&mut app, KeyCode::Tab);
+    assert!(draw(&app, 180, 60).contains("NEURAL"));
 }

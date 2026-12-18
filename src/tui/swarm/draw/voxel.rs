@@ -1,4 +1,5 @@
 //! Isometric Colony map. Text stays on the cell grid above the projected scene.
+mod halftone;
 mod pixels;
 use super::*;
 use pixels::{color, mix, Camera, Canvas as Grid, Point, Rgb, BG, WHITE};
@@ -23,12 +24,21 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(area: Rect, count: usize, t: f64) -> Self {
+    fn new(area: Rect, count: usize, t: f64, dots: bool) -> Self {
         let (width, height) = (area.width as usize, area.height as usize);
         let orbit = count <= 8 && width >= 132 && height >= 36;
-        let max_cols = ((width - 36) / 32).max(1);
+        let col_width = if dots { 14 } else { 16 };
+        let max_cols = ((width - 36) / (2 * col_width)).max(1);
         let small = !orbit && count > max_cols * 2 * (height / 10);
-        let max_rows = (height / if small { 7 } else { 10 }).max(1);
+        let max_rows = (height
+            / if small && dots {
+                5
+            } else if small {
+                7
+            } else {
+                10
+            })
+        .max(1);
         // Aim for a square group on either side before paging. Packing rows
         // first would leave two isolated workers in the last row at fifty.
         let square = (count as f64 / 2.).sqrt().round() as usize;
@@ -80,7 +90,8 @@ impl Layout {
 pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     let t = s.phase;
     let count = s.visible().len();
-    let layout = Layout::new(a, count, t);
+    let dots = s.map.dots();
+    let layout = Layout::new(a, count, t, dots);
     let cap = if layout.orbit {
         8
     } else {
@@ -95,29 +106,28 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
             let signal = recent(s, task);
             Node {
                 id,
-                pos: layout.position(i, ids.len()),
+                pos: {
+                    let (x, y) = layout.position(i, ids.len());
+                    if dots {
+                        // Align the sphere and its caption to the same cell row.
+                        let shift = if layout.orbit {
+                            2.
+                        } else if layout.small {
+                            3.
+                        } else {
+                            5.
+                        };
+                        (x.round(), ((y - shift) / 2.).round() * 2.)
+                    } else {
+                        (x, y)
+                    }
+                },
                 live: task.active() && !s.stale,
                 color: pigment(signal.map_or_else(|| tint(s, task), |(event, _)| event.tint())),
                 signal: signal.filter(|_| !s.reduced),
             }
         })
         .collect();
-    let mut grid = Grid::new(a);
-    let (cx, cy) = layout.origin;
-    if layout.orbit || count == 0 {
-        let (sn, cs) = layout.yaw.sin_cos();
-        let range = (a.width as i32 / 10 + a.height as i32 / 5) + 2;
-        for i in -range..=range {
-            for j in -range..=range {
-                let (x, y) = ((i - j) as f64 * 5., (i + j) as f64 * 5.);
-                grid.dot(
-                    (cx + x * cs - y * sn).round() as i32,
-                    (cy + 0.47 * (x * sn + y * cs)).round() as i32,
-                    0x101c31,
-                );
-            }
-        }
-    }
     // Keep simultaneous dispatches from obscuring the dense map. All workers
     // still show their own event colour, even when their link isn't drawn.
     let mut links: Vec<_> = nodes
@@ -134,27 +144,54 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
         };
         age(a).total_cmp(&age(b))
     });
-    for node in links.into_iter().take(8).rev() {
-        node.link(&mut grid, layout.origin, node.id == s.selected);
-    }
-    platform(
-        &mut grid,
-        &Camera::new(layout.origin, FRAC_PI_4 + layout.yaw, 0.47),
-        21.,
-        CYAN,
-        0.85,
-    );
-    mini(&mut grid, layout.origin, t, layout.yaw);
-    for node in &nodes {
-        node.draw(
+    let links = links.into_iter().take(8).rev();
+    let (cx, cy) = layout.origin;
+    if dots {
+        halftone::render(s, d, f, a, &layout, &nodes, links);
+    } else {
+        let mut grid = Grid::new(a);
+        let (cx, cy) = layout.origin;
+        if layout.orbit || count == 0 {
+            let (sn, cs) = layout.yaw.sin_cos();
+            let range = (a.width as i32 / 10 + a.height as i32 / 5) + 2;
+            for i in -range..=range {
+                for j in -range..=range {
+                    let (x, y) = ((i - j) as f64 * 5., (i + j) as f64 * 5.);
+                    grid.dot(
+                        (cx + x * cs - y * sn).round() as i32,
+                        (cy + 0.47 * (x * sn + y * cs)).round() as i32,
+                        0x101c31,
+                    );
+                }
+            }
+        }
+        for node in links {
+            node.link(&mut grid, layout.origin, node.id == s.selected);
+        }
+        platform(
             &mut grid,
-            layout.small,
-            layout.yaw,
-            t,
-            node.id == s.selected,
+            &Camera::new(layout.origin, FRAC_PI_4 + layout.yaw, 0.47),
+            21.,
+            CYAN,
+            0.85,
         );
+        mini(&mut grid, layout.origin, t, layout.yaw);
+        for node in &nodes {
+            node.draw(
+                &mut grid,
+                layout.small,
+                layout.yaw,
+                t,
+                node.id == s.selected,
+            );
+        }
+        grid.paint(f, a, d);
     }
-    grid.paint(f, a, d);
+    let title_y = if dots {
+        cy + halftone::scale(&layout) * 27.
+    } else {
+        cy + 10.
+    };
     let mut label = |x: f64, y: f64, width: usize, line: Line<'static>| {
         let w = width.min(line.width() + 2).min(layout.width) as u16;
         let left = (x.round() as u16).saturating_sub(w / 2).min(a.width - w);
@@ -176,14 +213,14 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     };
     label(
         cx,
-        cy + 10.,
+        title_y,
         32,
         Line::from(strong(Gold, d, clip(title, 28))),
     );
     if total > cap {
         label(
             cx,
-            cy + 12.,
+            title_y + 2.,
             32,
             Line::from(text(
                 Muted,
@@ -194,15 +231,21 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     } else if s.queue.finished() {
         label(
             cx,
-            cy + 12.,
+            title_y + 2.,
             36,
             Line::from(text(Muted, d, neural::summary(&s.queue))),
         );
     }
     for node in &nodes {
         let (mut x, y) = node.pos;
-        let top = y + if layout.small { 4. } else { 6. };
-        if layout.orbit && y < cy - 0.45 * layout.height as f64 {
+        let top = y + if dots {
+            2. * ((halftone::radius(&layout, node) / 2.).floor() + 1.)
+        } else if layout.small {
+            4.
+        } else {
+            6.
+        };
+        if !dots && layout.orbit && y < cy - 0.45 * layout.height as f64 {
             x += if x >= cx { 9. } else { -9. };
         }
         let width = if layout.orbit {

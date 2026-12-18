@@ -107,6 +107,21 @@ struct Session {
     workers: HashMap<String, Worker>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Map {
+    #[default]
+    Neural,
+    Voxel,
+    Halftone,
+    Ascii,
+}
+
+impl Map {
+    fn dots(self) -> bool {
+        matches!(self, Self::Halftone | Self::Ascii)
+    }
+}
+
 #[derive(Default)]
 pub struct SwarmState {
     run: String,
@@ -117,7 +132,7 @@ pub struct SwarmState {
     selected: usize,
     control: bool,
     // Control doubles as the history overlay. Remember which map H returns to.
-    voxel: bool,
+    map: Map,
     history_pin: bool,
     focus: bool,
     inspect: bool,
@@ -323,21 +338,33 @@ impl SwarmState {
                 self.pinned = Some(self.runs[0].clone());
                 self.history_pin = true;
             }
-            Char('v' | 'V') if depth == ColorDepth::Mono => {}
-            Tab | BackTab | Char('H' | 'h' | 'v' | 'V') => {
+            Char('v' | 'V' | 'd' | 'D') if depth == ColorDepth::Mono => {}
+            Tab | BackTab | Char('H' | 'h' | 'v' | 'V' | 'd' | 'D') => {
                 if self.history_pin {
                     self.history_pin = false;
                     self.pinned = None;
                 }
-                (self.control, self.voxel) = match k {
-                    Tab | BackTab if depth == ColorDepth::Mono => (!self.control, false),
-                    Tab if self.control => (false, true),
-                    Tab => (!self.voxel, false),
-                    BackTab if self.control => (false, false),
-                    BackTab => (self.voxel, true),
-                    Char('v' | 'V') => (false, self.control || !self.voxel),
-                    _ => (!self.control, self.voxel),
+                use Map::*;
+                let target = match k {
+                    Tab | BackTab if depth == ColorDepth::Mono => None,
+                    Tab if self.control => Some(Voxel),
+                    Tab if self.map == Voxel => Some(Halftone),
+                    Tab if self.map.dots() => Some(Neural),
+                    BackTab if self.control => Some(Neural),
+                    BackTab if self.map == Neural => Some(Halftone),
+                    BackTab if self.map.dots() => Some(Voxel),
+                    Char('v' | 'V') if !self.control && self.map == Voxel => Some(Neural),
+                    Char('v' | 'V') => Some(Voxel),
+                    Char('d' | 'D') if !self.control && self.map == Halftone => Some(Ascii),
+                    Char('d' | 'D') => Some(Halftone),
+                    _ => None,
                 };
+                if let Some(map) = target {
+                    self.map = map;
+                    self.control = false;
+                } else {
+                    self.control = !self.control;
+                }
                 self.normalize();
             }
             Char('[' | ']') if !self.inspect && self.frozen.is_none() && !self.runs.is_empty() => {
