@@ -266,9 +266,9 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     const q=queue(s,"inspect");
     if (q.paused || q.pool!=="pool/local-worker-swarm") return;
     const t=q.tasks.find((x:Task)=>x.worker===worker && x.state==="failed");
-    if (!t?.read_only || t.check || t.attempts!==1 || t.guard_stops) return;
+    if (!t?.read_only || (t.check && !t.guard_stops) || t.attempts!==1) return;
     queue(s,"retry",{id:t.id,evidence:"Read-only worker failed. One fresh attempt with narrower reads.",
-      task:t.task+"\nRecovery: narrow searches to the requested evidence. Read short ranges. Return findings promptly or identify the precise blocker."});
+      task:t.task+"\nRecovery: narrow searches to the requested evidence. Read short ranges. If a lookup repeats, change the query or stop. Return supported findings or a precise blocker within eight tool calls."});
   }
 
   function liveRun(run:any) {
@@ -510,7 +510,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         if (unavailable && !q.paused) pauseWithWarning(s,"Worker gateway unavailable.");
         else queue(s,"pause");
       } else {
-        if (confirmed) recoverAudit(s,event.id);
+        if (confirmed || (guard && !q.paused)) recoverAudit(s,event.id);
         await refill(s);
       }
       const after=queue(s,"status");

@@ -247,7 +247,7 @@ function workerHooks(t) {
   const ctx={model:{provider:"gateway",id:"pool/local-worker-swarm"},
     sessionManager:{getSessionFile:()=>join(cwd,"session.jsonl")},
     abort:()=>ctx.stopped=true,stopped:false};
-  return {ctx,turn:(bad,toolName="read")=>hooks.turn_end({
+  return {ctx,hook:hooks.turn_end,turn:(bad,toolName="read")=>hooks.turn_end({
     message:{content:[]},toolResults:[{toolName,isError:bad}]},ctx)};
 }
 test("worker stops alternating failures but respects a successful recovery",t=>{
@@ -547,4 +547,59 @@ test("revived worker activity remains visible without reopening the original fai
   t.mock.timers.tick(3000);
   await Promise.resolve();
   assert.equal(existsSync(file),false);
+});
+
+function replayReads(t,model="pool/local-worker-swarm") {
+  const {ctx,hook}=workerHooks(t);
+  ctx.model.id=model;
+  let seq=0;
+  return (path="file",text="same",name="read")=>{
+    const id=String(++seq);
+    hook({message:{content:[{type:"toolCall",name,id,arguments:{path}}]},
+      toolResults:[{toolName:name,toolCallId:id,isError:false,content:[{type:"text",text}]}]},ctx);
+    return ctx.stopped;
+  };
+}
+test("unchanged successful reads and short alternating cycles stop early",t=>{
+  const read=replayReads(t);
+  for(let i=0;i<3;i++) assert.equal(read(),false);
+  assert.equal(read(),true);
+  const alternating=replayReads(t);
+  for(let i=0;i<7;i++)assert.equal(alternating(i%2?"a":"b"),false);
+  assert.equal(alternating("a"),true);
+});
+test("different evidence, writes and other profiles do not trigger a read loop",t=>{
+  const read=replayReads(t);
+  for(let i=0;i<10;i++) assert.equal(read("a",String(i)),false);
+  for(let i=0;i<3;i++)read();
+  read("a","ok","edit");
+  assert.equal(read(),false);
+  for(const profile of ["intelligence","speed"]){
+    const other=replayReads(t,"pool/local-worker-"+profile);
+    for(let i=0;i<100;i++)assert.equal(other(),false);
+  }
+});
+test("Swarm bounds even unique exploration and preserves context for reporting",t=>{
+  const read=replayReads(t);
+  for(let i=0;i<63;i++)assert.equal(read(String(i)),false);
+  assert.equal(read("last"),true);
+  const {turn,ctx}=workerHooks(t);
+  ctx.getContextUsage=()=>({tokens:60000,contextWindow:65536});
+  turn(false);
+  assert.equal(ctx.stopped,true);
+});
+test("a guarded read-only task gets one narrow retry then requires review",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  for(const id of ["1","2"]){
+    const path=join(f.ctx.cwd,id+".jsonl");
+    writeFileSync(path+".cuttle-stop","tool_loop");
+    f.bus.emit("subagent:async-complete",{id,success:false,aborted:true,results:[{sessionPath:path}]});
+    const q=await f.call("status");
+    assert.equal(q.paused,false);
+    assert.equal(q.tasks[0].state,id==="1"?"running":"failed");
+    assert.equal(f.jobs.length,2);
+    assert.match(f.jobs[1].task,/narrow/i);
+  }
+  assert.equal(f.mock.messages.at(-1).customType,"cuttle-failed");
 });
