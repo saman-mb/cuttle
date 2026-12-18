@@ -527,3 +527,23 @@ fn dots_and_ascii_share_live_selection_and_freeze() {
     key(&mut app, KeyCode::Tab);
     assert!(draw(&app, 180, 60).contains("NEURAL"));
 }
+
+#[test]
+fn halftone_signal_has_one_directional_tip_and_no_idle_tip() {
+    let (_dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    app.swarm.reduced = false;
+    app.swarm.now = 4000;
+    key(&mut app, KeyCode::Char('d'));
+    let tips = |app: &CuttleApp| {
+        draw(app, 180, 60).chars().filter(|c| "▸◂▴▾".contains(*c)).collect::<String>()
+    };
+    assert_eq!(tips(&app), "");
+    app.swarm.queue.tasks[0].started_ms = Some(2200);
+    assert_eq!(tips(&app), "▸");
+    app.swarm.queue.tasks[0].state = "review".into();
+    app.swarm.queue.tasks[0].ended_ms = Some(2200);
+    assert_eq!(tips(&app), "◂");
+    app.swarm.tick(Duration::from_secs(4));
+    assert_eq!(tips(&app), "");
+}

@@ -122,6 +122,53 @@ impl Map {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum Mantle {
+    #[default]
+    Idle,
+    Active,
+    Busy,
+    Waiting,
+    Attention,
+    Complete,
+}
+
+impl Mantle {
+    fn for_queue(q: &Queue, stale: bool) -> Self {
+        if q.tasks.is_empty() {
+            return Self::Idle;
+        }
+        if q.tasks.iter().all(|t| t.state == "verified") {
+            return Self::Complete;
+        }
+        if !q.finished() && (stale || q.paused) {
+            return Self::Waiting;
+        }
+        if q.tasks.iter().any(|t| matches!(t.state.as_str(), "failed" | "blocked")) {
+            return Self::Attention;
+        }
+        let running = q.tasks.iter().filter(|t| t.active()).count();
+        if running == 0 {
+            Self::Waiting
+        } else if q.slots > 0 && running >= q.slots {
+            Self::Busy
+        } else {
+            Self::Active
+        }
+    }
+
+    fn speed(self) -> f64 {
+        match self {
+            Self::Idle => 0.52,
+            Self::Active => 1.,
+            Self::Busy => 1.32,
+            Self::Waiting => 0.25,
+            Self::Attention => 0.65,
+            Self::Complete => 0.38,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SwarmState {
     run: String,
@@ -145,6 +192,8 @@ pub struct SwarmState {
     now: u64,
     phase: f64,
     refresh_phase: f64,
+    mantle_phase: f64,
+    mantle: Mantle,
     reduced: bool,
 }
 
@@ -179,6 +228,7 @@ impl SwarmState {
     pub fn tick(&mut self, dt: Duration) {
         if !self.reduced && self.frozen.is_none() {
             self.phase += dt.as_secs_f64();
+            self.mantle_phase += dt.as_secs_f64() * self.mantle.speed();
         }
     }
     pub fn refresh(&mut self, dir: &Path, now: u64) {
@@ -264,6 +314,7 @@ impl SwarmState {
         self.stale = now.saturating_sub(live.as_ref().map_or(stamp, |s| s.updated_ms)) > 60_000;
         self.live = live.filter(|_| !self.stale).unwrap_or_default();
         self.run = id;
+        self.mantle = Mantle::for_queue(&queue, self.stale);
         self.queue = queue;
         self.normalize();
     }

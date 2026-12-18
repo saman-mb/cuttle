@@ -5,6 +5,41 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 const DOTS: [char; 10] = ['·', '·', '∶', '⠢', '⠕', '⡪', '⢕', '⣗', '⣷', '⣿'];
 const ASCII: [char; 10] = ['.', ',', ':', ';', '=', '+', '*', '#', '%', '@'];
 
+// Blend two neighbouring hues through the breathing cycle. Only a real
+// message can add a transient highlight to the mantle.
+fn palette(s: &SwarmState) -> (Rgb, Rgb) {
+    let (base, edge) = match s.mantle {
+        Mantle::Idle => (0x569aff, CYAN),
+        Mantle::Active => (CYAN, MINT),
+        Mantle::Busy => (0x00edee, 0x787bff),
+        Mantle::Waiting => (0xeb9952, 0xffda80),
+        Mantle::Attention => (0xff6975, 0xffad72),
+        Mantle::Complete => (0x30d895, 0x9cffe0),
+    };
+    if s.reduced {
+        return (base, edge);
+    }
+    let cycle = 0.5 + 0.5 * (s.mantle_phase * 1.3).sin();
+    let mut body = mix(base, edge, cycle * 0.48);
+    if matches!(s.mantle, Mantle::Active | Mantle::Busy | Mantle::Complete) {
+        let pulse = s
+            .queue
+            .tasks
+            .iter()
+            .filter_map(|task| {
+                let (event, age) = recent(s, task)?;
+                let peak = if event.incoming() { 2.7 } else { 0.8 };
+                let strength = 1. - ((age - peak) / 1.2).abs();
+                (strength > 0.).then_some((strength, event))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((strength, event)) = pulse {
+            body = mix(body, pigment(event.tint()), strength * 0.72);
+        }
+    }
+    (body, mix(edge, base, cycle * 0.25))
+}
+
 pub(super) fn scale(layout: &Layout) -> f64 {
     ((layout.height as f64 - 6.) / 28.).min(if layout.orbit { 1. } else { 0.88 })
 }
@@ -79,43 +114,87 @@ impl Scene<'_> {
 
     fn stream(&mut self, origin: Point, node: &Node, t: f64) {
         let (dx, dy) = (node.pos.0 - origin.0, node.pos.1 - origin.1);
-        let steps = (dx.abs().max(dy.abs()) * 2.).ceil() as usize;
+        // Measure in cells, so the fading tail stays short on long links.
+        let steps = dx.abs().max(dy.abs() * 0.5).ceil().max(1.) as i32;
+        let base = if self.ascii { '.' } else { '·' };
+        let signal = node.signal.map(|(event, age)| {
+            let sign = if event.incoming() { -1 } else { 1 };
+            let travel = (age / 3.5 * f64::from(steps)).round() as i32;
+            let tip = if event.incoming() {
+                steps - travel
+            } else {
+                travel
+            };
+            let arrow = match (dx.abs() >= dy.abs(), self.ascii) {
+                (true, true) => {
+                    if dx * f64::from(sign) > 0. {
+                        '>'
+                    } else {
+                        '<'
+                    }
+                }
+                (false, true) => {
+                    if dy * f64::from(sign) > 0. {
+                        'v'
+                    } else {
+                        '^'
+                    }
+                }
+                (true, false) => {
+                    if dx * f64::from(sign) > 0. {
+                        '▸'
+                    } else {
+                        '◂'
+                    }
+                }
+                (false, false) => {
+                    if dy * f64::from(sign) > 0. {
+                        '▾'
+                    } else {
+                        '▴'
+                    }
+                }
+            };
+            (tip, sign, arrow, pigment(event.tint()))
+        });
         for i in 0..steps {
-            let u = i as f64 / steps as f64;
+            let u = f64::from(i) / f64::from(steps);
             let offset = (u * PI).sin()
                 * (3. * (t * 0.65 + node.id as f64).sin() + 3. * (u * 6. + node.id as f64).sin());
             let pos = (
                 origin.0 + dx * u + 0.38 * offset,
                 origin.1 + dy * u + offset,
             );
-            let (hue, wave) = node.signal.map_or((MINT, 0.), |(event, age)| {
-                let f = if event.incoming() { 1. - u } else { u };
-                (
-                    pigment(event.tint()),
-                    (-((f - age / 3.5) / 0.155).powi(2)).exp(),
-                )
-            });
-            let light = if node.live || node.signal.is_some() {
-                0.23 + 0.75 * wave
-            } else {
-                0.13
-            };
-            let ch = if wave < 0.12 {
-                '.'
-            } else if self.ascii {
-                '*'
-            } else {
-                '•'
-            };
-            self.point(pos, -100. + wave, light, hue, Some(ch));
+            let mut light = if node.live { 0.28 } else { 0.13 };
+            let mut glyph = base;
+            let mut hue = MINT;
+            if let Some((tip, sign, arrow, tint)) = signal {
+                let behind = (tip - i) * sign;
+                if (0..=7).contains(&behind) {
+                    hue = tint;
+                    light = 0.96 - 0.085 * f64::from(behind);
+                    glyph = match behind {
+                        0 => arrow,
+                        1..=3 if self.ascii => '*',
+                        1..=3 => '•',
+                        _ => base,
+                    };
+                }
+            }
+            // Keep the brightest sample at crossings, beneath the 3D objects.
+            self.point(pos, -100. + light, light, hue, Some(glyph));
         }
     }
 
-    fn brain(&mut self, layout: &Layout, t: f64) {
-        let (sn, cs) = (0.45 * (t * 0.69).sin()).sin_cos();
+    fn brain(&mut self, layout: &Layout, s: &SwarmState) {
+        let t = s.mantle_phase;
+        let (body, edge) = palette(s);
+        let settled = matches!(s.mantle, Mantle::Complete | Mantle::Waiting);
+        let sway = if settled { 0.45 } else { 1. };
+        let (sn, cs) = (0.45 * sway * (t * 0.69).sin()).sin_cos();
         let size = scale(layout);
         let (cx, cy) = layout.origin;
-        let lift = -3. + 1.15 * (t * 2.1).sin();
+        let lift = -3. + 1.15 * sway * (t * 2.1).sin();
         let eye = if self.ascii {
             'o'
         } else if t % 5. < 4.82 {
@@ -134,14 +213,15 @@ impl Scene<'_> {
             let a = TAU * f64::from(i) / 10.;
             for j in 0..62 {
                 let u = f64::from(j) / 61.;
-                let x = a.cos() * (9. + u * 5.) + u * 4. * (t * 2.1 - 6. * u + a * 0.8).sin();
+                let x =
+                    a.cos() * (9. + u * 5.) + u * 4. * sway * (t * 2.1 - 6. * u + a * 0.8).sin();
                 let y = 6.
                     + u * (15. + 7. * (3. * a).sin() + 1.6 * (t * 2.1).cos())
                     + u * 2. * (a + u * 5. + t).cos();
                 let z = 6. * (a + u * 0.85).sin() + u * 3. * (5. * u - t).cos();
                 let lum =
                     (0.57 + 0.16 * a.sin() + 0.18 * (u * 10. - t * 2.).cos()) * (1. - 0.42 * u);
-                project(x, y, z, lum, if i % 2 == 0 { CYAN } else { MINT }, None);
+                project(x, y, z, lum, if i % 2 == 0 { body } else { edge }, None);
             }
         }
         for side in [-1., 1.] {
@@ -151,13 +231,13 @@ impl Scene<'_> {
                 let curve = (PI * u).sin().powf(0.58);
                 for j in 0..18 {
                     let f = f64::from(j) / 17.;
-                    let x = side * (6. + curve * (7. + f * (5. + 1.5 * fin)));
+                    let x = side * (6. + curve * (7. + f * (5. + 1.5 * sway * fin)));
                     project(
                         x,
                         -14. + 22. * u,
                         f * 3. * wave,
                         0.15 + 0.41 * f + 0.19 * f * fin,
-                        CYAN,
+                        mix(body, edge, f),
                         None,
                     );
                 }
@@ -183,7 +263,7 @@ impl Scene<'_> {
                     y,
                     w * 11.,
                     if j == 58 { 0.97 } else { lum },
-                    if j < 51 { CYAN } else { MINT },
+                    if j < 51 { body } else { edge },
                     None,
                 );
             }
@@ -233,5 +313,45 @@ pub(super) fn render<'a>(
     for node in nodes {
         scene.sphere(node, radius(layout, node), t);
     }
-    scene.brain(layout, t);
+    scene.brain(layout, s);
+}
+
+#[test]
+fn mantle_tracks_state_and_respects_reduced_motion() {
+    let mut s = SwarmState::default();
+    let idle = palette(&s);
+    s.mantle = Mantle::Active;
+    let active = palette(&s);
+    assert_ne!(idle, active);
+    s.tick(Duration::from_secs(1));
+    assert_ne!(active, palette(&s));
+    let phase = s.mantle_phase;
+    s.mantle = Mantle::Busy;
+    s.tick(Duration::from_secs(1));
+    assert!(s.mantle_phase - phase > 1.);
+    s.reduced = true;
+    let fixed = palette(&s);
+    s.tick(Duration::from_secs(2));
+    assert_eq!(fixed, palette(&s));
+    s.mantle = Mantle::Attention;
+    assert_ne!(fixed, palette(&s));
+}
+
+#[test]
+fn mantle_uses_slots_and_terminal_states() {
+    let mut q = Queue::default();
+    assert_eq!(Mantle::for_queue(&q, true), Mantle::Idle);
+    q.slots = 1;
+    q.tasks.push(Task {
+        state: "running".into(),
+        ..Task::default()
+    });
+    assert_eq!(Mantle::for_queue(&q, false), Mantle::Busy);
+    assert_eq!(Mantle::for_queue(&q, true), Mantle::Waiting);
+    q.slots = 2;
+    assert_eq!(Mantle::for_queue(&q, false), Mantle::Active);
+    q.tasks[0].state = "failed".into();
+    assert_eq!(Mantle::for_queue(&q, false), Mantle::Attention);
+    q.tasks[0].state = "verified".into();
+    assert_eq!(Mantle::for_queue(&q, false), Mantle::Complete);
 }
