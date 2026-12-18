@@ -224,6 +224,11 @@ by URL today; the agent data-plane proxy is on the roadmap.
 
 ## TUI Guide (`cuttle top`)
 
+**Colony** opens with `cuttle top --swarm` or `s` in the console. Use `Tab` to switch between the Neural map and Mission Control. Compact terminals use the table. Select an assignment with the arrows, press `Enter` to inspect it, then use `←` or `→` to compare workers and `↑` or `↓` to scroll. `Esc` closes the inspector first. `Space` freezes only the display, and `H` includes verified assignments.
+
+Colony follows recent local swarm queues. Use `[` or `]` to pin a run and `A` to follow automatically. The Brain and its context come from the reporting session. The cluster strip includes all traffic, even when a request cannot be attributed to a worker. With no recent queue, Colony shows the cluster. Set `CUTTLE_NO_MOTION=1` to disable animation.
+
+
 `cuttle top` is a full cluster editor and live cockpit. Every config edit happens in an in-memory draft and stays reversible until you preview and apply it:
 
 - **Safe Draft Workflow:** Press `a` (Author modal on **Tiers**) or `D` (Author modal on **Discovered**). Stage edits across all 8 panes (`Tab` / `Shift+Tab`: **Discovered → Tiers → Policy → Ghosts → Pools → Decisioning → Hosts → PolicyEditor**; `[` / `]` cycles the active model). Press `p` for a YAML diff preview, then `Enter` or `y` to Save & Apply (`r` resets the draft; `Esc` backs out or closes).

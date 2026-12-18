@@ -1,754 +1,328 @@
-//! Colony — the radial swarm view (`s` in `cuttle top`, or `cuttle top --swarm`).
-//!
-//! A full-bleed chromatophore field on a braille canvas, the same renderer
-//! family as the `m` cockpit tachometer. The planner is an equaliser burst at
-//! the core, its height the aggregate throughput. Each agent owns a concentric
-//! ring: hot lanes near the core with a bright crest orbiting at a speed set
-//! by its tok/s, its colour cycling the chromatophore spectrum. A quiet agent
-//! inks out — a Magma ring swells past its lane — then freezes and
-//! desaturates toward bone, drifting outward. Settled lanes remain as dim
-//! hairlines at the rim: the session's history accretes as tree rings, always
-//! concentric, never scattered.
+//! Colony follows a session queue. Streams are cluster traffic, never worker IDs.
+use super::{
+    app::CuttleApp,
+    state::ViewState,
+    theme::{color_or_reset, ColorDepth, Token},
+};
+use crossterm::event::KeyCode;
+use ratatui::{
+    layout::{Alignment, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    Frame,
+};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
-use std::f32::consts::TAU;
-use std::time::Duration;
+mod draw;
+#[cfg(test)]
+mod tests;
 
-use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols::Marker;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Line as CLine, Points};
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
-
-use crate::tui::app::CuttleApp;
-use crate::tui::state::RecentRequestRow;
-use crate::tui::theme::{color_or_reset, rgb, ColorDepth, Token};
-
-/// An agent whose lane has been quiet this long has finished and inks out.
-pub const IDLE_DEATH_MS: u64 = 60_000;
-/// How long the Magma bloom ring travels outward before the ghost settles.
-pub const BLOOM_MS: u64 = 2_000;
-/// Spoke slots around the crown.
-const SLOTS: usize = 16;
-/// Finished agents kept in the annulus ring.
-const SEDIMENT_CAP: usize = 64;
-/// Ghost fade floor; workhorses (many tokens) fade slower, capped at 3 min.
-const FADE_MIN_MS: u64 = 45_000;
-const FADE_MAX_MS: u64 = 180_000;
-
-// World geometry (braille dots are 2x4, so x span is scaled to keep them square).
-const R_RIM: f64 = 92.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    Active,
-    Bloom,
-    Ghost,
-    Sediment,
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Task {
+    id: String,
+    title: Option<String>,
+    objective: Option<String>,
+    task: String,
+    state: String,
+    worker: Option<String>,
+    attempts: u32,
+    started_ms: Option<u64>,
+    ended_ms: Option<u64>,
+    evidence: Option<String>,
+    after: Vec<String>,
 }
-
-#[derive(Debug, Clone)]
-pub struct Agent {
-    pub id: u64,
-    pub slot: usize,
-    /// `model@node` lane this agent runs on.
-    pub lane: String,
-    pub family: Token,
-    pub first_ms: u64,
-    pub last_ms: u64,
-    pub tokens: u64,
-    pub requests: u64,
-    /// EMA of tok/s from recent completions.
-    pub live_tps: f64,
-    pub phase: Phase,
-    pub phase_since_ms: u64,
-    /// Ghost fade budget, earned by tokens.
-    pub fade_ms: u64,
-    /// Ring radius, normalized 0 (core) .. 1 (rim), eased toward its target
-    /// every tick so lanes glide when the colony reshuffles.
-    pub cur_r: f32,
-}
-
-impl Agent {
-    fn lane_of(row: &RecentRequestRow) -> String {
-        format!("{}@{}", row.model, row.node)
+impl Task {
+    fn label(&self) -> String {
+        let label = self
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.task.lines().find(|s| !s.trim().is_empty()))
+            .unwrap_or(&self.id);
+        clean(label)
     }
-
-    fn fade_budget(tokens: u64) -> u64 {
-        let weight = ((tokens.max(2) as f64).log2() / 4.0).clamp(0.0, 3.0);
-        (FADE_MIN_MS as f64 * (1.0 + weight)).min(FADE_MAX_MS as f64) as u64
+    fn active(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "launching")
+    }
+    fn tint(&self) -> Token {
+        match self.state.as_str() {
+            "verified" => Token::Chroma,
+            "review" => Token::Irid,
+            "running" => Token::Biolume,
+            "launching" => Token::Violet,
+            "failed" => Token::Magma,
+            "blocked" => Token::Gold,
+            _ => Token::Muted,
+        }
     }
 }
+#[derive(Default, Deserialize)]
+struct Queue {
+    pool: String,
+    slots: usize,
+    tasks: Vec<Task>,
+    #[serde(default)]
+    paused: bool,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Worker {
+    activity: Option<String>,
+    updated_ms: Option<u64>,
+    model: Option<String>,
+    node: Option<String>,
+    context_used: Option<u64>,
+    context_limit: Option<u64>,
+    history: Vec<String>,
+    started_ms: Option<u64>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Session {
+    run: String,
+    brain: String,
+    updated_ms: u64,
+    context_used: Option<u64>,
+    context_limit: Option<u64>,
+    workers: HashMap<String, Worker>,
+}
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct SwarmState {
-    pub agents: Vec<Agent>,
-    pub next_id: u64,
-    /// Highest recent-request id already ingested (ids reset with the stack).
-    watermark: u64,
-    pub now_ms: u64,
-    pub fin_phase: f32,
-    pub crown_pulse: f32,
-    /// Smoothed inter-frame milliseconds; the colony shows it as fps.
-    pub frame_ms_ema: f64,
-    pub planner_label: String,
-    pub reduced_motion: bool,
-    pub total_tokens: u64,
+    run: String,
+    runs: Vec<String>,
+    queue: Queue,
+    live: Session,
+    stale: bool,
+    selected: usize,
+    control: bool,
+    inspect: bool,
+    history: bool,
+    scroll: u16,
+    scroll_limit: std::cell::Cell<u16>,
+    pinned: Option<String>,
+    frozen: Option<Box<ViewState>>,
+    now: u64,
+    phase: f64,
+    reduced: bool,
 }
 
+fn clean(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(char::is_control, "")
+}
+fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
+    let meta = p.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(p).ok()?).ok()
+}
+fn modified(p: &Path) -> u64 {
+    p.symlink_metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
 impl SwarmState {
-    pub fn new(reduced_motion: bool) -> Self {
+    pub fn new(reduced: bool) -> Self {
         Self {
-            reduced_motion,
+            reduced,
             ..Self::default()
         }
     }
-
     pub fn tick(&mut self, dt: Duration) {
-        let ms = dt.as_millis().min(60_000) as u64;
-        self.now_ms += ms;
-        // Ring order: hot lanes near the core, ghosts beyond them, settled
-        // lanes at the rim. Targets are normalized 0..1; each lane eases
-        // toward its target so reshuffles glide instead of jumping.
-        let mut order: Vec<usize> = (0..self.agents.len()).collect();
-        order.sort_by(|&x, &y| {
-            let rank = |a: &Agent| match a.phase {
-                Phase::Active | Phase::Bloom => 0u8,
-                Phase::Ghost => 1,
-                Phase::Sediment => 2,
-            };
-            let ax = &self.agents[x];
-            let ay = &self.agents[y];
-            rank(ax)
-                .cmp(&rank(ay))
-                // within a band: most recently active closest to the core
-                .then(ay.last_ms.cmp(&ax.last_ms))
-        });
-        let n = order.len();
-        let ease = ((ms as f32 / 1000.0) * 3.0).min(1.0);
-        for (rank, idx) in order.iter().enumerate() {
-            let target = if n <= 1 {
-                0.55
-            } else {
-                rank as f32 / (n - 1) as f32
-            };
-            let a = &mut self.agents[*idx];
-            a.cur_r += (target - a.cur_r) * ease;
-        }
-        if !self.reduced_motion {
-            let agg = self
-                .agents
-                .iter()
-                .filter(|a| a.phase == Phase::Active)
-                .map(|a| a.live_tps)
-                .sum::<f64>();
-            self.fin_phase = (self.fin_phase + ms as f32 * (0.05 + agg as f32 / 4000.0)) % 360.0;
-            self.crown_pulse = (self.crown_pulse + ms as f32 * 0.004) % TAU;
+        if !self.reduced && self.frozen.is_none() {
+            self.phase += dt.as_secs_f64();
         }
     }
-
-    /// Feed the latest recent-request window. New rows extend the matching
-    /// lane's agent, or spawn one when the lane was quiet past the death line.
-    pub fn ingest(&mut self, rows: &[RecentRequestRow]) {
-        let now = self.now_ms;
-        for row in rows.iter().filter(|r| r.status < 400) {
-            if row.id <= self.watermark && self.watermark > 0 {
-                continue;
-            }
-            self.watermark = self.watermark.max(row.id);
-            self.total_tokens = self.total_tokens.saturating_add(row.completion_tokens);
-            let lane = Agent::lane_of(row);
-            let tps = row.tps.unwrap_or(0.0);
-            if let Some(a) = self
-                .agents
-                .iter_mut()
-                .find(|a| a.lane == lane && matches!(a.phase, Phase::Active | Phase::Bloom))
-            {
-                a.tokens = a.tokens.saturating_add(row.completion_tokens);
-                a.requests += 1;
-                a.last_ms = now;
-                a.live_tps = if a.live_tps <= 0.0 {
-                    tps
-                } else {
-                    a.live_tps * 0.6 + tps * 0.4
+    pub fn refresh(&mut self, dir: &Path, now: u64) {
+        if self.frozen.is_some() {
+            return;
+        }
+        self.now = now;
+        let mut files = vec![];
+        if !dir.is_symlink() {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = entry.path();
+                let Some(name) = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".json"))
+                else {
+                    continue;
                 };
-                // A late completion revives a bloom mid-funeral.
-                if a.phase == Phase::Bloom {
-                    a.phase = Phase::Active;
-                    a.phase_since_ms = now;
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    continue;
                 }
-            } else {
-                let slot = (0..SLOTS)
-                    .find(|s| {
-                        !self
-                            .agents
-                            .iter()
-                            .any(|a| matches!(a.phase, Phase::Active | Phase::Bloom) && a.slot == *s)
-                    })
-                    .unwrap_or(0);
-                self.agents.push(Agent {
-                    id: self.next_id,
-                    slot,
-                    lane: lane.clone(),
-                    family: family_token(&row.model),
-                    first_ms: now,
-                    last_ms: now,
-                    tokens: row.completion_tokens,
-                    requests: 1,
-                    live_tps: tps,
-                    phase: Phase::Active,
-                    phase_since_ms: now,
-                    fade_ms: Agent::fade_budget(row.completion_tokens),
-                    cur_r: 0.0,
-                });
-                self.next_id += 1;
+                let ts = modified(&p);
+                if ts > 0 {
+                    files.push((
+                        ts.max(modified(&dir.join(format!("{name}.live.json")))),
+                        name.to_string(),
+                    ));
+                }
             }
         }
-        self.age_lifecycle(now);
-    }
-
-    fn age_lifecycle(&mut self, now: u64) {
-
-        for a in self.agents.iter_mut() {
-            match a.phase {
-                Phase::Active => {
-                    if now.saturating_sub(a.last_ms) > IDLE_DEATH_MS {
-                        a.phase = Phase::Bloom;
-                        a.phase_since_ms = now;
-                    }
-                }
-                Phase::Bloom => {
-                    if now.saturating_sub(a.phase_since_ms) > BLOOM_MS {
-                        a.fade_ms = Agent::fade_budget(a.tokens);
-                        a.phase = Phase::Ghost;
-                        a.phase_since_ms = now;
-                    }
-                }
-                Phase::Ghost => {
-                    if now.saturating_sub(a.phase_since_ms) > a.fade_ms {
-                        a.phase = Phase::Sediment;
-                        a.phase_since_ms = now;
-                    }
-                }
-                Phase::Sediment => {}
-            }
+        files.sort_unstable_by(|a, b| b.cmp(a));
+        self.runs = files.iter().map(|(_, s)| s.clone()).collect();
+        // Simultaneous sessions update their live files independently. Stay on
+        // the current live run even if a different heartbeat is newer.
+        let following = self.queue.tasks.iter().any(Task::active)
+            && self.live.run == self.run
+            && !self.run.is_empty()
+            && now.saturating_sub(self.live.updated_ms) <= 60_000;
+        if self
+            .pinned
+            .as_ref()
+            .is_some_and(|id| !self.runs.contains(id))
+        {
+            self.pinned = None;
         }
-        // Keep the ring a ring: drop the oldest sediment arcs past the cap.
-        let sediment = self
-            .agents
+        let lock = self
+            .pinned
+            .as_deref()
+            .or_else(|| (self.inspect || following).then_some(self.run.as_str()));
+        let choice = files
             .iter()
-            .filter(|a| a.phase == Phase::Sediment)
-            .count();
-        if sediment > SEDIMENT_CAP {
-            let drop = sediment - SEDIMENT_CAP;
-            let mut dropped = 0;
-            self.agents.retain(|a| {
-                if a.phase == Phase::Sediment && dropped < drop {
-                    dropped += 1;
-                    false
-                } else {
-                    true
-                }
+            .filter(|(ts, id)| match lock {
+                Some(sel) => sel == id,
+                None => now.saturating_sub(*ts) < 900_000 || id == &self.run,
+            })
+            .find_map(|(ts, id)| {
+                let q = read::<Queue>(&dir.join(format!("{id}.json")))?;
+                (!q.tasks.is_empty()).then_some((*ts, id.clone(), q))
             });
+        let (stamp, id, queue) = choice.unwrap_or_default();
+        if id != self.run {
+            self.selected = queue.tasks.iter().position(Task::active).unwrap_or(0);
+            self.inspect = false;
+            self.scroll = 0;
         }
+        let live = read::<Session>(&dir.join(format!("{id}.live.json")))
+            .filter(|s| !id.is_empty() && s.run == id);
+        self.stale = now.saturating_sub(live.as_ref().map_or(stamp, |s| s.updated_ms)) > 60_000;
+        self.live = live.filter(|_| !self.stale).unwrap_or_default();
+        self.run = id;
+        self.queue = queue;
+        self.normalize();
     }
-
-    pub fn counts(&self) -> (usize, usize, usize) {
-        let mut active = 0;
-        let mut fading = 0;
-        let mut ring = 0;
-        for a in &self.agents {
-            match a.phase {
-                Phase::Active | Phase::Bloom => active += 1,
-                Phase::Ghost => fading += 1,
-                Phase::Sediment => ring += 1,
-            }
-        }
-        (active, fading, ring)
-    }
-
-    pub fn aggregate_tps(&self) -> f64 {
-        self.agents
+    fn visible(&self) -> Vec<usize> {
+        let show_all = self.history || self.queue.tasks.iter().all(|t| t.state == "verified");
+        self.queue
+            .tasks
             .iter()
-            .filter(|a| a.phase == Phase::Active)
-            .map(|a| a.live_tps)
-            .sum()
+            .enumerate()
+            .filter(|(i, t)| {
+                show_all || t.state != "verified" || (self.inspect && *i == self.selected)
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
-}
-
-/// Model family → spoke hue. Distinct families get distinct chromatophores.
-fn family_token(model: &str) -> Token {
-    let m = model.to_ascii_lowercase();
-    if m.starts_with("glm") {
-        Token::Violet
-    } else if m.starts_with("muse") {
-        Token::Gold
-    } else if m.starts_with("inkling") || m.starts_with("nemotron") {
-        Token::Biolume
-    } else if m.starts_with("bonsai") {
-        Token::Leuco
-    } else {
-        Token::Chroma
-    }
-}
-
-/// Blend two theme tokens (TrueColor only; other depths snap to `t1`).
-fn blend(a: Token, b: Token, f: f64, depth: ColorDepth) -> Color {
-    let f = f.clamp(0.0, 1.0);
-    match depth {
-        ColorDepth::TrueColor => {
-            let (r1, g1, b1) = rgb(a);
-            let (r2, g2, b2) = rgb(b);
-            Color::Rgb(
-                (r1 as f64 + (r2 as f64 - r1 as f64) * f).round() as u8,
-                (g1 as f64 + (g2 as f64 - g1 as f64) * f).round() as u8,
-                (b1 as f64 + (b2 as f64 - b1 as f64) * f).round() as u8,
-            )
-        }
-        ColorDepth::Ansi256 => color_or_reset(if f < 0.5 { a } else { b }, depth),
-        ColorDepth::Mono => Color::Reset,
-    }
-}
-
-/// Polar point: `deg` 0 is up, growing clockwise.
-fn pol(deg: f64, r: f64) -> (f64, f64) {
-    let rad = deg.to_radians();
-    (r * rad.sin(), r * rad.cos())
-}
-
-fn seg(ctx: &mut ratatui::widgets::canvas::Context, deg0: f64, deg1: f64, r: f64, color: Color) {
-    let (x1, y1) = pol(deg0, r);
-    let (x2, y2) = pol(deg1, r);
-    ctx.draw(&CLine { x1, y1, x2, y2, color });
-}
-
-/// The chromatophore wave: colours a real cuttlefish cycles through in a
-/// passing-wave display. Bands travel head-to-tail; speed follows tok/s.
-const SKIN_WAVE: [Token; 5] = [
-    Token::Chroma,
-    Token::Irid,
-    Token::Biolume,
-    Token::Gold,
-    Token::Violet,
-];
-
-/// Crest colour at a point in the passing wave: the chromatophore spectrum,
-/// tinted toward the family hue so each species stays recognisable.
-fn crest_col(a: &Agent, wave: f64, depth: ColorDepth) -> Color {
-    let idx = wave.rem_euclid(SKIN_WAVE.len() as f64) as usize;
-    blend(SKIN_WAVE[idx], a.family, 0.45, depth)
-}
-
-/// Wash a live colour toward a Token's rgb (TrueColor only).
-fn wash(col: Color, toward: Token, f: f64) -> Color {
-    let f = f.clamp(0.0, 1.0);
-    match col {
-        Color::Rgb(r, g, b) => {
-            let (r2, g2, b2) = rgb(toward);
-            Color::Rgb(
-                (r as f64 + (r2 as f64 - r as f64) * f).round() as u8,
-                (g as f64 + (g2 as f64 - g as f64) * f).round() as u8,
-                (b as f64 + (b2 as f64 - b as f64) * f).round() as u8,
-            )
-        }
-        other => other,
-    }
-}
-
-/// Brightness of a ring's base stroke, from how hot the lane is.
-fn ring_base_col(a: &Agent, depth: ColorDepth) -> Color {
-    let heat = (a.live_tps / 120.0).clamp(0.0, 1.0);
-    blend(Token::Sear, a.family, 0.25 + 0.5 * heat, depth)
-}
-
-/// Full-circle stroke.
-fn circle(ctx: &mut ratatui::widgets::canvas::Context, r: f64, color: Color) {
-    let steps = 72;
-    for i in 0..steps {
-        let d0 = i as f64 * 360.0 / steps as f64;
-        let (x1, y1) = pol(d0, r);
-        let (x2, y2) = pol(d0 + 360.0 / steps as f64, r);
-        ctx.draw(&CLine { x1, y1, x2, y2, color });
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn draw_test_frame(
-    frame: &mut Frame,
-    area: Rect,
-    state: &SwarmState,
-    depth: ColorDepth,
-) {
-    draw_colony(frame, area, state, depth, &[]);
-}
-
-fn draw_colony(
-    frame: &mut Frame,
-    area: Rect,
-    state: &SwarmState,
-    depth: ColorDepth,
-    hosts: &[(String, Option<f64>, Option<f64>)],
-) {
-    let d = depth;
-    let (active, fading, ring) = state.counts();
-    let agg = state.aggregate_tps();
-
-    // Status line.
-    let status = Line::from(vec![
-        Span::styled(" COLONY ", Style::default().fg(color_or_reset(Token::Gold, d)).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!(
-                "· {} · planner {} · {} tok/s · {} tok · {:.0} fps",
-                if active == 0 && fading == 0 {
-                    "idle".to_string()
-                } else {
-                    format!("{active} active · {fading} fading · {ring} in the ring")
-                },
-                state.planner_label,
-                fmt_num(agg),
-                fmt_num(state.total_tokens as f64),
-                1000.0 / state.frame_ms_ema.max(1.0)
-            ),
-            Style::default().fg(color_or_reset(Token::Muted, d)),
-        ),
-    ]);
-    let head = Rect { height: 1, ..area };
-    frame.render_widget(Paragraph::new(status), head);
-
-    // Host footer: memory per node, from live vitals.
-    let foot_rows = 2.min(area.height.saturating_sub(3));
-    let footer = Rect {
-        y: area.y + area.height.saturating_sub(foot_rows),
-        height: foot_rows,
-        ..area
-    };
-    let mut spans: Vec<Span> = Vec::new();
-    for (name, used, total) in hosts {
-        spans.push(Span::styled(
-            format!(" {name} "),
-            Style::default().fg(color_or_reset(Token::Text, d)).add_modifier(Modifier::BOLD),
-        ));
-        if let (Some(u), Some(t)) = (used, total) {
-            let filled = ((u / t.max(1.0)) * 10.0).round().clamp(0.0, 10.0) as usize;
-            spans.push(Span::styled(
-                format!("{}/{} GB ", u, t),
-                Style::default().fg(color_or_reset(Token::Muted, d)),
-            ));
-            spans.push(Span::styled(
-                "▓".repeat(filled),
-                Style::default().fg(color_or_reset(Token::Sear, d)),
-            ));
-            spans.push(Span::styled(
-                "░".repeat(10 - filled),
-                Style::default().fg(color_or_reset(Token::BorderDim, d)),
-            ));
+    fn normalize(&mut self) {
+        let v = self.visible();
+        if !v.contains(&self.selected) {
+            self.selected = v.first().copied().unwrap_or_default();
         }
     }
-    if !spans.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
-            footer,
-    );
+    fn shift(&mut self, delta: isize) {
+        let v = self.visible();
+        if !v.is_empty() {
+            let pos = v.iter().position(|&i| i == self.selected).unwrap_or(0);
+            self.selected = v[(pos as isize + delta).rem_euclid(v.len() as isize) as usize];
+            self.scroll = 0;
+        }
     }
-
-    let canvas_area = Rect {
-        y: area.y + 1,
-        height: area.height.saturating_sub(1 + foot_rows),
-        ..area
-    };
-    if canvas_area.width < 10 || canvas_area.height < 6 {
-        return;
-    }
-
-    // World coords scaled so a braille dot is square (2 dots wide, 4 tall).
-    let y_span = 2.0 * R_RIM + 10.0;
-    let x_span = y_span * (canvas_area.width as f64 * 2.0) / (canvas_area.height as f64 * 4.0);
-    let half_x = x_span / 2.0;
-    let r_rim = R_RIM.min(half_x - 4.0);
-    let r_in = 20.0;
-    let planner = state.planner_label.clone();
-    let pulse = state.crown_pulse as f64;
-    let now = state.now_ms;
-    let reduced = state.reduced_motion;
-    let show_labels = canvas_area.width >= 96 && canvas_area.height >= 24;
-
-    let canvas = Canvas::default()
-        .marker(Marker::Braille)
-        .x_bounds([-half_x, half_x])
-        .y_bounds([-y_span / 2.0, y_span / 2.0])
-        .background_color(color_or_reset(Token::Ink, d))
-        .paint(move |ctx| {
-            // Vignette hairlines between lanes: quiet concentric depth.
-            for frac in [0.3, 0.55, 0.8] {
-                circle(ctx, r_in + frac * (r_rim - r_in), color_or_reset(Token::Sear, d));
+    pub fn handle(&mut self, k: KeyCode, view: &ViewState) -> bool {
+        use KeyCode::*;
+        match k {
+            Esc if self.inspect => {
+                self.inspect = false;
+                self.normalize();
             }
-
-            // One ring per agent. Active lanes run bright crests whose speed
-            // follows tok/s; ghosts freeze and desaturate; settled lanes stay
-            // as dim hairlines — the session's history, always concentric.
-            for a in state.agents.iter() {
-                let r = r_in + a.cur_r as f64 * (r_rim - r_in);
-                let heat = (a.live_tps / 120.0).clamp(0.0, 1.0);
-                match a.phase {
-                    Phase::Active => {
-                        circle(ctx, r, ring_base_col(a, d));
-                        circle(ctx, r + 1.0, blend(Token::Sear, a.family, 0.25, d));
-                        // The passing wave: a bright crest orbiting the ring.
-                        let t = now as f64;
-                        let wave = t * 0.001 * (0.3 + a.live_tps / 90.0) + a.id as f64 * 2.4;
-                        let ang = wave * 57.0;
-                        let span = if reduced {
-                            (14.0 + a.live_tps / 6.0).min(46.0)
-                        } else {
-                            (14.0 + a.live_tps / 6.0).min(46.0)
-                                * (0.82 + 0.18 * (t * 0.004 + a.id as f64).sin())
-                        };
-                        let col = crest_col(a, wave, d);
-                        seg(ctx, ang - span, ang + span, r + 0.5, col);
-                        seg(ctx, ang - span * 0.6, ang + span * 0.6, r + 1.5, col);
-                        // Trailing chromatophore wash behind the crest.
-                        let trail = wash(col, Token::Sear, 0.55);
-                        seg(ctx, ang - span * 2.4, ang - span * 1.2, r + 0.5, trail);
-                        if heat > 0.15 {
-                            let tips: Vec<(f64, f64)> =
-                                vec![pol(ang + span, r + 3.0), pol(ang - span, r + 3.0)];
-                            ctx.draw(&Points {
-                                coords: &tips,
-                                color: blend(Token::Irid, a.family, 0.3, d),
-                            });
-                        }
-                        if show_labels {
-                            let txt = format!("W{} {} {:.0}t/s", a.id + 1, a.lane, a.live_tps);
-                            let off =
-                                txt.chars().count() as f64 * x_span / (canvas_area.width as f64) / 2.0;
-                            let (lx, ly) = pol(a.id as f64 * 47.0 % 360.0, r + 6.0);
-                            ctx.print(
-                                lx - off,
-                                ly,
-                                Span::styled(
-                                    txt,
-                                    Style::default().fg(color_or_reset(Token::Muted, d)),
-                                ),
-                            );
-                        }
-                    }
-                    Phase::Bloom => {
-                        // Ink bloom: a Magma ring swelling past the lane.
-                        let t = (now.saturating_sub(a.phase_since_ms) as f64
-                            / BLOOM_MS as f64)
-                            .clamp(0.0, 1.0);
-                        circle(ctx, r + t * 9.0, blend(Token::Magma, Token::Ink, t, d));
-                        circle(ctx, r, ring_base_col(a, d));
-                    }
-                    Phase::Ghost => {
-                        let f = (now.saturating_sub(a.phase_since_ms) as f64
-                            / a.fade_ms as f64)
-                            .clamp(0.0, 1.0);
-                        circle(ctx, r, blend(a.family, Token::Leuco, f, d));
-                        // Frozen crest, shrinking as the ghost fades.
-                        let ang = (a.phase_since_ms as f64 * 0.057 + a.id as f64 * 2.4) * 57.0;
-                        let span = (14.0 + a.live_tps / 6.0).min(46.0) * (1.0 - f);
-                        if span > 1.0 {
-                            let col = wash(crest_col(a, a.id as f64, d), Token::Leuco, f);
-                            seg(ctx, ang - span, ang + span, r + 0.5, col);
-                        }
-                    }
-                    Phase::Sediment => {
-                        circle(ctx, r, color_or_reset(Token::Leuco, d));
-                    }
+            Esc | Char('m' | 's') => {
+                self.inspect = false;
+                self.frozen = None;
+                return true;
+            }
+            Char(' ') => {
+                if self.frozen.take().is_none() {
+                    self.frozen = Some(Box::new(view.clone()));
                 }
             }
-
-            // The crown: an equaliser burst at the core, height = aggregate
-            // throughput. One focal element, gold-capped, planner-named.
-            let agg_norm = (agg / 600.0).clamp(0.0, 1.0);
-            let burst = 3.0 + agg_norm * 11.0;
-            let spokes = 56;
-            for i in 0..spokes {
-                let deg = i as f64 * 360.0 / spokes as f64;
-                let wob = if reduced {
-                    1.0
-                } else {
-                    0.7 + 0.3 * (pulse * 3.0 + i as f64 * 0.7).sin()
-                };
-                let h = burst * wob;
-                let col = if i % 7 == 0 {
-                    color_or_reset(Token::Gold, d)
-                } else {
-                    color_or_reset(Token::Biolume, d)
-                };
-                let (x1, y1) = pol(deg, 3.0);
-                let (x2, y2) = pol(deg, 3.0 + h);
-                ctx.draw(&CLine { x1, y1, x2, y2, color: col });
+            Up | Char('k') if self.inspect => self.scroll = self.scroll.saturating_sub(1),
+            Down | Char('j') if self.inspect => {
+                self.scroll = self.scroll.saturating_add(1).min(self.scroll_limit.get())
             }
-            if show_labels {
-                let label = format!("◉ {planner}");
-                let off = label.chars().count() as f64 * x_span / (canvas_area.width as f64) / 2.0;
-                ctx.print(
-                    -off,
-                    -(6.0 + burst),
-                    Span::styled(label, Style::default().fg(color_or_reset(Token::Gold, d))),
-                );
+            Up | Char('k') | Left => self.shift(-1),
+            Down | Char('j') | Right => self.shift(1),
+            Enter if !self.queue.tasks.is_empty() => {
+                self.inspect = true;
+                self.scroll = 0;
             }
-        });
-    frame.render_widget(canvas, canvas_area);
-}
-
-/// Full-screen entry used by the app.
-pub fn render_colony(app: &CuttleApp, frame: &mut Frame, area: Rect) {
-    let bg = color_or_reset(Token::Ink, app.depth);
-    frame.render_widget(
-        Paragraph::new("").style(Style::default().bg(bg)),
-        area,
-    );
-    let hosts: Vec<(String, Option<f64>, Option<f64>)> = app
-        .view
-        .nodes
-        .iter()
-        .map(|n| (n.host.clone(), n.mem_used_gb, n.mem_total_gb))
-        .collect();
-    draw_colony(frame, area, &app.swarm, app.depth, &hosts);
-}
-
-fn fmt_num(v: f64) -> String {
-    if v >= 1_000_000.0 {
-        format!("{:.1}M", v / 1_000_000.0)
-    } else if v >= 1_000.0 {
-        format!("{:.1}k", v / 1_000.0)
-    } else {
-        format!("{v:.0}")
+            Tab | BackTab => self.control = !self.control,
+            Char('H' | 'h') => {
+                self.history = !self.history;
+                self.normalize();
+            }
+            Char('[' | ']') if !self.inspect && self.frozen.is_none() && !self.runs.is_empty() => {
+                let current = self.pinned.as_ref().unwrap_or(&self.run);
+                let i = self
+                    .runs
+                    .iter()
+                    .position(|s| s == current)
+                    .unwrap_or(if k == Char(']') {
+                        self.runs.len() - 1
+                    } else {
+                        0
+                    });
+                let next = if k == Char(']') {
+                    (i + 1) % self.runs.len()
+                } else {
+                    i.checked_sub(1).unwrap_or(self.runs.len() - 1)
+                };
+                self.pinned = Some(self.runs[next].clone());
+            }
+            Char('a') => self.pinned = None,
+            _ => {}
+        }
+        false
     }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(id: u64, model: &str, node: &str, tokens: u64, tps: f64) -> RecentRequestRow {
-        RecentRequestRow {
-            id,
-            time_str: String::new(),
-            model: model.to_string(),
-            node: node.to_string(),
-            tier: None,
-            ttft_ms: None,
-            duration_ms: 1.0,
-            tps: Some(tps),
-            completion_tokens: tokens,
-            cache_hit_pct: None,
-            status: 200,
+    fn report(&self, t: &Task) -> Option<&Worker> {
+        self.live.workers.get(t.worker.as_ref()?)
+    }
+    fn brain(&self) -> String {
+        if self.live.brain.is_empty()
+            && !self.queue.tasks.is_empty()
+            && self.queue.tasks.iter().all(|t| t.state == "verified")
+        {
+            "Session complete".into()
+        } else if self.live.brain.is_empty() {
+            "Awaiting coordinator".into()
+        } else {
+            clean(&self.live.brain)
         }
     }
+}
 
-    fn state() -> SwarmState {
-        SwarmState::new(false)
-    }
-
-    #[test]
-    fn spawns_accumulates_and_earns_fade() {
-        let mut s = state();
-        s.ingest(&[row(1, "qwen-demo", "node-a", 100, 70.0)]);
-        assert_eq!(s.agents.len(), 1);
-        s.ingest(&[row(2, "qwen-demo", "node-a", 900, 65.0)]);
-        let a = &s.agents[0];
-        assert_eq!(a.tokens, 1000);
-        assert_eq!(a.requests, 2);
-        // EMA moves toward the newer tps but stays between.
-        assert!(a.live_tps > 60.0 && a.live_tps < 70.0);
-        assert!(a.fade_ms > FADE_MIN_MS);
-    }
-
-    #[test]
-    fn watermark_skips_replayed_rows() {
-        let mut s = state();
-        s.ingest(&[row(7, "qwen-demo", "node-a", 10, 1.0)]);
-        s.ingest(&[row(7, "qwen-demo", "node-a", 10, 1.0)]);
-        assert_eq!(s.agents[0].tokens, 10);
-    }
-
-    #[test]
-    fn quiet_lane_dies_blooms_fades_settles() {
-        let mut s = state();
-        s.ingest(&[row(1, "qwen-demo", "node-a", 1000, 70.0)]);
-        // Quiet past the death line → bloom.
-        s.now_ms += IDLE_DEATH_MS + 1;
-        s.ingest(&[]);
-        assert_eq!(s.agents[0].phase, Phase::Bloom);
-        // A late completion revives it.
-        s.ingest(&[row(2, "qwen-demo", "node-a", 50, 70.0)]);
-        assert_eq!(s.agents[0].phase, Phase::Active);
-        // Let it die again and walk through the funeral.
-        s.now_ms += IDLE_DEATH_MS + 1;
-        s.ingest(&[]);
-        s.now_ms += BLOOM_MS + 1;
-        s.ingest(&[]);
-        assert_eq!(s.agents[0].phase, Phase::Ghost);
-        s.now_ms += s.agents[0].fade_ms + 1;
-        s.ingest(&[]);
-        assert_eq!(s.agents[0].phase, Phase::Sediment);
-        let (active, fading, ring) = s.counts();
-        assert_eq!((active, fading, ring), (0, 0, 1));
-    }
-
-    #[test]
-    fn lanes_are_separate_agents_and_slots_are_reused() {
-        let mut s = state();
-        s.ingest(&[row(1, "qwen-demo", "node-a", 10, 1.0), row(2, "qwen-demo", "node-b", 10, 1.0)]);
-        assert_eq!(s.agents.len(), 2);
-        assert_ne!(s.agents[0].slot, s.agents[1].slot);
-        assert_ne!(s.agents[0].lane, s.agents[1].lane);
-        // First agent settles; its slot frees for a new lane burst.
-        s.now_ms += IDLE_DEATH_MS + BLOOM_MS + FADE_MAX_MS + 10;
-        s.ingest(&[]);
-        s.ingest(&[row(3, "glm-4.7-flash", "node-a", 10, 1.0)]);
-        assert!(s
-            .agents
-            .iter()
-            .any(|a| a.phase == Phase::Active && a.family == Token::Violet));
-    }
-
-    #[test]
-    fn sediment_ring_is_capped() {
-        let mut s = state();
-        for i in 0..(SEDIMENT_CAP as u64 + 10) {
-            s.ingest(&[row(i + 1, "qwen-demo", "node-a", 10, 1.0)]);
-            s.now_ms += IDLE_DEATH_MS + BLOOM_MS + FADE_MAX_MS + 10;
-            s.ingest(&[]);
-        }
-        let sediment = s.agents.iter().filter(|a| a.phase == Phase::Sediment).count();
-        assert!(sediment <= SEDIMENT_CAP);
-    }
-
-    #[test]
-    fn frame_renders_without_panicking() {
-        use ratatui::backend::TestBackend;
-        let mut s = state();
-        s.planner_label = "grok-4.7".into();
-        for (i, lane) in ["qwen-demo", "glm-4.7-flash", "inkling-2-mini"].iter().enumerate() {
-            s.ingest(&[row(i as u64 + 1, lane, "node-a", 500 * (i + 1) as u64, 60.0 - 10.0 * i as f64)]);
-        }
-        s.now_ms += IDLE_DEATH_MS + 1;
-        s.ingest(&[]);
-        s.now_ms += BLOOM_MS + 1;
-        s.ingest(&[]);
-        let backend = TestBackend::new(120, 40);
-        let mut term = ratatui::Terminal::new(backend).unwrap();
-        term.draw(|f| {
-            let area = f.area();
-            draw_test_frame(f, area, &s, ColorDepth::TrueColor);
-        })
-        .unwrap();
-        let buffer = term.backend().buffer().clone();
-        let drawn = buffer
-            .content()
-            .iter()
-            .filter(|c| c.symbol() != " ")
-            .count();
-        assert!(drawn > 200, "colony should paint a real frame, drew {drawn} cells");
-    }
+pub fn render_colony(app: &CuttleApp, f: &mut Frame, area: Rect) {
+    let state = &app.swarm;
+    let view = state.frozen.as_deref().unwrap_or(&app.view);
+    draw::render(state, view, app.depth, f, area);
 }

@@ -126,7 +126,7 @@ From the original project use `cuttle swarm status --run SESSION_ID` or `inspect
 
 Use `cuttle top --swarm` to follow the queue. Keep the optional `title` and `objective` short and safe to display. The full worker instructions belong in `task`.
 
-On start or resume, Pi reports the selected coordinator provider and model, follows model changes and includes context usage when available. The adapter refreshes the private `~/.cuttle/swarm/SESSION_ID.live.json` file on native job changes and every 20 seconds while the queue is incomplete. Pi session shutdown removes the file. A crash can leave an old report, which the live view treats as stale after a minute.
+On start or resume, Pi reports the selected coordinator provider and model, follows model changes and includes context usage when available. The adapter refreshes the private `~/.cuttle/swarm/SESSION_ID.live.json` file on native job changes and every 2.5 seconds while the queue is incomplete. Pi session shutdown removes the file. A crash can leave an old report, which the live view treats as stale after a minute.
 
 Worker activity comes from native status snapshots for jobs in this queue. The file can include the step model, known tool names, turn and tool counts, timestamps and recent activity. It excludes prompts, tool arguments, free-form progress and output. Native snapshots do not identify the serving node or context usage by worker ID.
 

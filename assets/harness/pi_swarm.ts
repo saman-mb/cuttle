@@ -254,7 +254,7 @@ export default function install(pi: any) {
           active=s;
           select(ctx);
           clearInterval(heartbeat);
-          heartbeat=setInterval(()=>{publish();void refresh()},20000);
+          heartbeat=setInterval(()=>{publish();void refresh()},2500);
           heartbeat.unref?.();
           track(result,snapshot);
           watch(s);

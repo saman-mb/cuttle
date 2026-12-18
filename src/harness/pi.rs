@@ -905,7 +905,7 @@ mod local_workers_tests {
     }
 }
 
-pub(super) const WORKER_GUIDANCE: &str = "For an authorized swarm use cuttle_swarm when registered. Inspect before resuming. Start with data={pool,slots,tasks:[{id,cwd,task,after,read_only}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
+pub(super) const WORKER_GUIDANCE: &str = "For an authorized swarm use cuttle_swarm when registered. Inspect before resuming. Start with data={pool,slots,tasks:[{id,title,objective,cwd,task,after,read_only}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
 
 pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
     let agent = std::env::var_os("PI_CODING_AGENT_DIR")

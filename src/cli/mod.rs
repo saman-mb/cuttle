@@ -352,7 +352,7 @@ pub enum Commands {
         /// Start in the fullscreen live metrics cockpit (toggle with m)
         #[arg(short = 'm', long)]
         metrics: bool,
-        /// Start in the radial swarm colony view (toggle with s)
+        /// Start in the interactive swarm monitor view (toggle with s)
         #[arg(short = 's', long)]
         swarm: bool,
         /// Coordinator URL to query when running the console from a worker

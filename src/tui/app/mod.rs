@@ -42,7 +42,7 @@ use crate::tui::metrics;
 use crate::tui::swarm;
 use crate::tui::palette;
 use crate::tui::state::{
-    apply_telemetry, summarize, BackendRow, ModelRow, RecentRequestRow, ViewState,
+    apply_telemetry, summarize, BackendRow, ModelRow, ViewState,
 };
 use crate::tui::vitals::{HostState, MissTracker};
 use crate::tui::theme::{
@@ -518,12 +518,6 @@ impl CuttleApp {
     pub fn tick(&mut self, dt: Duration) {
         self.ribbon.tick(dt.as_secs_f32());
         self.swarm.tick(dt);
-        let ms = dt.as_secs_f64() * 1000.0;
-        self.swarm.frame_ms_ema = if self.swarm.frame_ms_ema <= 0.0 {
-            ms
-        } else {
-            self.swarm.frame_ms_ema * 0.9 + ms * 0.1
-        };
         if !self.reduced_motion {
             self.pulse_phase =
                 (self.pulse_phase + dt.as_secs_f32() * 3.0) % std::f32::consts::TAU;
@@ -619,11 +613,9 @@ impl CuttleApp {
             ));
         }
 
-        let swarm_rows: Vec<RecentRequestRow> = new_view.telemetry.recent_requests.clone();
         self.refresh_mode();
         self.view = new_view;
         self.restore_selections();
-        self.swarm.ingest(&swarm_rows);
         self.record_vitals_samples();
     }
 
@@ -1092,22 +1084,19 @@ impl CuttleApp {
                 _ => return None,
             }
         }
+        if self.swarm_mode {
+            if self.swarm.handle(key.code, &self.view) {
+                self.swarm_mode = false;
+                self.metrics_mode = key.code == KeyCode::Char('m');
+            }
+            return None;
+        }
         if key.code == KeyCode::Char('m') {
             self.toggle_metrics();
-            if self.metrics_mode {
-                self.swarm_mode = false;
-            }
             return None;
         }
-        if key.code == KeyCode::Char('s') && !self.modal.is_some() {
+        if key.code == KeyCode::Char('s') && self.modal.is_none() {
             self.toggle_swarm();
-            return None;
-        }
-        if self.swarm_mode {
-            if key.code == KeyCode::Esc {
-                self.swarm_mode = false;
-                return None;
-            }
             return None;
         }
         if self.metrics_mode {
@@ -2515,7 +2504,7 @@ fn ratio_bar(val: f64, max: f64, width: usize) -> String {
         .collect()
 }
 
-fn sparkline_str(vals: &[u64], width: usize) -> String {
+pub(super) fn sparkline_str(vals: &[u64], width: usize) -> String {
     const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     if vals.is_empty() || width == 0 {
         return String::new();
@@ -2617,16 +2606,6 @@ pub async fn run_top_with_options(
     let mut app = CuttleApp::new(target.cluster_name.clone(), reduced);
     app.metrics_mode = start_metrics && !start_swarm;
     app.swarm_mode = start_swarm;
-    // Crown label: the bound planner from ~/.cuttle/swarm-roles.json, if set.
-    if let Ok(txt) = std::fs::read_to_string(
-        crate::proc::home_dir().join(".cuttle").join("swarm-roles.json"),
-    ) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-            if let Some(p) = v.get("planner").and_then(|p| p.as_str()) {
-                app.swarm.planner_label = p.to_string();
-            }
-        }
-    }
     app.set_cluster_context(
         target.cluster_path.clone(),
         target.controller_port,
@@ -2698,6 +2677,8 @@ pub async fn run_top_with_options(
     let mut events = EventStream::new();
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
     let poll_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let mut colony_tick = tokio::time::interval(Duration::from_millis(600));
+    colony_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(250));
     let telemetry_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     // The colony animates at ~60fps; every other screen at ~30. Ratatui's
@@ -2744,6 +2725,9 @@ pub async fn run_top_with_options(
                         let _ = tx_p.send(AppEvent::PollResult { ctl, health, decisions }).await;
                     });
                 }
+            }
+            _ = colony_tick.tick(), if app.swarm_mode => {
+                app.swarm.refresh(&crate::proc::home_dir().join(".cuttle/swarm"), chrono::Utc::now().timestamp_millis() as u64);
             }
             _ = telemetry_tick.tick() => {
                 if !worker {
