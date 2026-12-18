@@ -85,6 +85,7 @@ impl Queue {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Worker {
+    replaces: Option<String>,
     steer_requested_ms: Option<u64>,
     steer_delivered_ms: Option<u64>,
     activity: Option<String>,
@@ -203,6 +204,34 @@ fn clean(s: &str) -> String {
         .join(" ")
         .replace(char::is_control, "")
 }
+// Project only a fresh, unambiguous replacement onto the in-memory view.
+// The saved task state and the attempt budget belong to the queue.
+fn project_replacements(q: &mut Queue, live: &mut Option<Session>, report: Session) {
+    let mut by_original = HashMap::new();
+    for (id, worker) in report.workers {
+        let Some(original) = worker.replaces.clone() else { continue };
+        if original.is_empty() || id.is_empty() || original == id {
+            continue;
+        }
+        by_original.entry(original).and_modify(|v| *v = None).or_insert(Some((id, worker)));
+    }
+    for task in &mut q.tasks {
+        if task.state != "failed" {
+            continue;
+        }
+        let Some((id, worker)) = task.worker.as_ref().and_then(|old| by_original.remove(old)).flatten() else {
+            continue;
+        };
+        let session = live.get_or_insert_with(Session::default);
+        session.updated_ms = session.updated_ms.max(report.updated_ms);
+        task.worker = Some(id.clone());
+        task.started_ms = worker.started_ms;
+        task.ended_ms = None;
+        task.state = "running".into();
+        session.workers.insert(id, worker);
+    }
+}
+
 fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
     let meta = p.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
@@ -259,7 +288,8 @@ impl SwarmState {
                 if ts > 0 {
                     // A fresh session report takes precedence over a queue alone,
                     // including on filesystems with coarse modification times.
-                    let beat = modified(&dir.join(format!("{name}.live.json")));
+                    let beat = modified(&dir.join(format!("{name}.live.json")))
+                        .max(modified(&dir.join(format!("{name}.replacements.json"))));
                     let reporting = beat > 0 && now.saturating_sub(beat) <= 60_000;
                     files.push((reporting, ts.max(beat), name.to_string()));
                 }
@@ -291,9 +321,14 @@ impl SwarmState {
                 None => now.saturating_sub(*ts) < 900_000 || id == &self.run,
             })
             .find_map(|(_, ts, id)| {
-                let q = read::<Queue>(&dir.join(format!("{id}.json")))?;
-                let live = read::<Session>(&dir.join(format!("{id}.live.json")))
+                let mut q = read::<Queue>(&dir.join(format!("{id}.json")))?;
+                let mut live = read::<Session>(&dir.join(format!("{id}.live.json")))
                     .filter(|s| s.run == *id);
+                if let Some(report) = read::<Session>(&dir.join(format!("{id}.replacements.json")))
+                    .filter(|r| r.run == *id && r.updated_ms <= now && now - r.updated_ms <= 15_000)
+                {
+                    project_replacements(&mut q, &mut live, report);
+                }
                 // A coordinator can report its model before assigning the first task.
                 let reporting = live.as_ref().is_some_and(|s| {
                     !s.brain.is_empty() && now.saturating_sub(s.updated_ms) <= 60_000

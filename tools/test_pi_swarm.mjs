@@ -524,3 +524,27 @@ test("direct legacy swarm children stay protected without claiming unrelated age
   assert.equal((await stop("run-cuttle-audit")).block,true);
   assert.equal(await stop("run-other"),undefined);
 });
+
+test("revived worker activity remains visible without reopening the original failed task",async t=>{
+  t.mock.timers.enable({apis:["setInterval","Date"],now:100000});
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",false,"Stopped by user");
+  await f.call("status");
+  f.ctx.sessionManager.getBranch=()=>[
+    {message:{role:"assistant",content:[{type:"toolCall",id:"c",name:"subagent",arguments:{action:"resume",id:"1"}}]}},
+    {message:{role:"toolResult",toolName:"subagent",toolCallId:"c",details:{asyncId:"revived"}}}
+  ];
+  f.mock.runs=[{id:"revived",state:"running",progressText:"private"},{id:"elsewhere",state:"running"}];
+  const q=await f.call("resume");
+  assert.equal(q.tasks[0].state,"failed");
+  const file=f.live.replace(".live.",".replacements.");
+  const data=JSON.parse(readFileSync(file,"utf8"));
+  assert.deepEqual(Object.keys(data.workers),["revived"]);
+  assert.equal(data.workers.revived.replaces,"1");
+  assert.doesNotMatch(JSON.stringify(data),/private/);
+  f.mock.runs[0].state="complete";
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  assert.equal(existsSync(file),false);
+});

@@ -46,10 +46,10 @@ function workerActivity(run:any, history:string[]) {
   };
 }
 
-function writeLive(id:string, report?:object) {
+function writeLive(id:string, report?:object, suffix:"live"|"replacements"="live") {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return;
   const base=join(homedir(),".cuttle"), dir=join(base,"swarm");
-  const path=join(dir,id+".live.json");
+  const path=join(dir,id+"."+suffix+".json");
   // The CLI owns directory creation. Never follow a link, even on shutdown.
   if (!lstatSync(base).isDirectory() || !lstatSync(dir).isDirectory()) return;
   const old=lstatSync(path,{throwIfNoEntry:false});
@@ -113,7 +113,26 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       } : undefined);
     } catch {} // Reporting must never affect dispatch or recovery.
   }
+  // A revived job has its own ID. Keep its activity separate from the
+  // coordinator heartbeat so stale or missing snapshots cannot renew it.
+  const replacements=new Map<string,string>();
+  function reportReplacements(snapshot:any) {
+    if (!active || !replacements.size) return;
+    const entries=[];
+    for (const run of snapshot?.runs ?? []) {
+      const replaces=replacements.get(run.id);
+      if (replaces && run.state==="running") {
+        entries.push([run.id,{...workerActivity(run,[]),replaces}]);
+      }
+    }
+    try {
+      writeLive(active.id,entries.length ? {
+        run:active.id,updated_ms:Date.now(),workers:Object.fromEntries(entries)
+      } : undefined,"replacements");
+    } catch { /* A projection must never change dispatch. */ }
+  }
   function observe(snapshot:any) {
+    reportReplacements(snapshot);
     // A missing run loses its live activity only. The queue still owns the slot.
     const next=new Map<string,ReturnType<typeof workerActivity>>();
     for (const run of Array.isArray(snapshot?.runs) ? snapshot.runs : []) {
@@ -140,7 +159,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   }
   async function refresh() {
     const s=active;
-    if (!s || !running.size || refreshing || Date.now()-lastPoll<1000) return;
+    if (!s || (!running.size && !replacements.size) || refreshing || Date.now()-lastPoll<1000) return;
     refreshing=true;
     lastPoll=Date.now();
     try {
@@ -258,7 +277,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
 
   async function reconcile(s: Session, observe=false) {
     const current = queue(s,"status");
-    if (!current.tasks.some((t:Task)=>t.state==="running")) return;
+    if (!current.tasks.some((t:Task)=>t.state==="running") && !replacements.size) return;
     const snapshot = (await rpc("status",{})).asyncSnapshot;
     if (!Array.isArray(snapshot?.runs)) {
       uncertain(s);
@@ -432,6 +451,15 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
             }
           }
         }
+        if (action==="resume") {
+          const saved=queue(s,"status");
+          const {revived}=lineage(saved,ctx);
+          replacements.clear();
+          for (const [id,task] of revived) {
+            const original=saved.tasks.find((t:Task)=>t.id===task && t.state==="failed")?.worker;
+            if (original) replacements.set(id,original);
+          }
+        }
         const snapshot=action==="resume" ? await reconcile(s) : undefined;
         let result = queue(s,action,data);
         if (action==="start" || action==="resume") {
@@ -521,6 +549,8 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     running.clear();
     lastPoll=0;
     monitor=undefined;
+    reportReplacements(undefined);
+    replacements.clear();
     assigned.clear();
     reportedFailures.clear();
     ownershipWarning=false;

@@ -597,3 +597,28 @@ fn dense_orbits_move_without_losing_worker_labels() {
         key(&mut app, KeyCode::Char(' '));
     }
 }
+
+#[test]
+fn fresh_replacement_keeps_terminal_run_visible_without_editing_history() {
+    let (dir, mut app) = fixture();
+    let queue = dir.path().join("demo.json");
+    let saved = r#"{"pool":"demo","slots":2,"tasks":[{"id":"api","task":"Check API","state":"failed","worker":"old"},{"id":"ui","task":"UI","state":"verified","worker":"done"}]}"#;
+    fs::write(&queue, saved).unwrap();
+    let now = modified(&queue) + 20_000;
+    let file = dir.path().join("demo.replacements.json");
+    let report = serde_json::json!({"run":"demo","updated_ms":now,"workers":{
+        "new":{"replaces":"old","activity":"Reading","started_ms":now-500},
+        "other":{"replaces":"done"},"foreign":{"replaces":"unrelated"}
+    }});
+    fs::write(&file, report.to_string()).unwrap();
+    app.swarm.refresh(dir.path(), now);
+    assert_eq!(app.swarm.run, "demo");
+    assert_eq!(app.swarm.queue.tasks[0].worker.as_deref(), Some("new"));
+    assert_eq!(app.swarm.queue.tasks[1].state, "verified");
+    assert_eq!(app.swarm.queue.tasks.iter().filter(|t| t.active()).count(), 1);
+    assert_eq!(app.swarm.report(&app.swarm.queue.tasks[0]).unwrap().activity.as_deref(), Some("Reading"));
+    assert_eq!(fs::read_to_string(&queue).unwrap(), saved);
+    assert!(draw(&app, 160, 50).contains("W01"));
+    app.swarm.refresh(dir.path(), now+65_000);
+    assert!(app.swarm.queue.tasks.is_empty());
+}

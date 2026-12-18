@@ -211,7 +211,11 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     let (flag, col) = if s.frozen.is_some() {
         ("FROZEN", Gold)
     } else if idle {
-        ("STANDBY", Muted)
+        if tel.active_streams.is_empty() {
+            ("STANDBY", Muted)
+        } else {
+            ("UNTRACKED", Gold)
+        }
     } else if done == q.tasks.len() {
         ("COMPLETE", Chroma)
     } else if q.finished() {
@@ -291,7 +295,9 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     if !idle {
         sub.push(text(Muted, d, format!("    {}", q.pool)))
     }
-    if idle {
+    if idle && !tel.active_streams.is_empty() {
+        sub.push(text(Gold, d, "    Cluster traffic has no linked swarm"));
+    } else if idle {
         sub.push(text(Muted, d, "    Start a swarm to follow its workers"))
     }
     f.render_widget(Paragraph::new(Line::from(sub)), row(a, 1));
