@@ -113,8 +113,8 @@ After authorization, call the tool with action `start` and data such as the foll
 
 ```json
 {"pool":"pool/local-worker-speed","slots":1,"tasks":[
-  {"id":"edit","cwd":"./work","task":"Implement the assigned change and run the scoped test"},
-  {"id":"review","cwd":"./work","task":"Check the result against the acceptance criteria","after":["edit"],"read_only":true}
+  {"id":"edit","title":"Parser fix","objective":"Handle empty input","cwd":"./work","task":"Implement the assigned change and run the scoped test"},
+  {"id":"review","title":"Review parser","objective":"Verify empty input handling","cwd":"./work","task":"Check the result against the acceptance criteria","after":["edit"],"read_only":true}
 ]}
 ```
 
@@ -122,6 +122,14 @@ Each task has an exclusive working directory unless all overlapping jobs are rea
 
 From the original project use `cuttle swarm status --run SESSION_ID` or `inspect` to review the private ledger under `~/.cuttle/swarm`. On reload inspect live jobs before explicitly calling the tool's `resume`. A missing worker in a snapshot cannot prove termination. If a launch acknowledgement was lost, use CLI action `started` with JSON input containing id and worker to attach the confirmed native ID. Only after confirming no launch, use `unclaimed` with id and evidence. For a missed terminal event, `ended` takes worker and boolean success. CLI mutations update the ledger only. Never manually relaunch an ambiguous writer.
 
-While workers run, the adapter checks native status every two minutes. It prompts for inspection after two unchanged intervals and reconciles missed terminal events. A quiet worker retains its slot and ownership. The monitor never kills or replaces a job based on elapsed time.
+### Following a live swarm
+
+Use `cuttle top --swarm` to follow the queue. Keep the optional `title` and `objective` short and safe to display. The full worker instructions belong in `task`.
+
+On start or resume, Pi reports the selected coordinator provider and model, follows model changes and includes context usage when available. The adapter refreshes the private `~/.cuttle/swarm/SESSION_ID.live.json` file on native job changes and every 20 seconds while the queue is incomplete. Pi session shutdown removes the file. A crash can leave an old report, which the live view treats as stale after a minute.
+
+Worker activity comes from native status snapshots for jobs in this queue. The file can include the step model, known tool names, turn and tool counts, timestamps and recent activity. It excludes prompts, tool arguments, free-form progress and output. Native snapshots do not identify the serving node or context usage by worker ID.
+
+Separately, the adapter checks for missed terminal events every two minutes. It prompts for inspection after two unchanged intervals. A quiet worker retains its slot and ownership. The monitor never kills or replaces a job based on elapsed time.
 
 To exercise recovery without a cluster, build the debug CLI and run `node --experimental-strip-types --test tools/test_pi_swarm.mjs` with a recent Node.js version supporting mock timers.

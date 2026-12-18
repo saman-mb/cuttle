@@ -1,7 +1,7 @@
 // Run after cargo build --bin cuttle. Use a disposable HOME and the real queue.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EventEmitter } from "node:events";
@@ -9,10 +9,18 @@ import install from "../assets/harness/pi_swarm.ts";
 
 process.env.PATH = resolve(process.env.CARGO_TARGET_DIR || "target", "debug") + ":" + process.env.PATH;
 function fixture(t) {
+  const home=process.env.HOME;
   const cwd = process.env.HOME = mkdtempSync(join(tmpdir(), "swarm-"));
-  t.after(() => rmSync(cwd, {recursive:true,force:true}));
-  const ctx = {cwd, sessionManager:{getSessionId:()=>"example"}};
+  const live=join(cwd,".cuttle","swarm","example.live.json");
+  const ctx = {cwd, sessionManager:{getSessionId:()=>"example"},model:{provider:"cloud",id:"primary"},
+    getContextUsage:()=>({tokens:400,contextWindow:8192})};
   const bus = new EventEmitter(), hooks = {}, jobs = [];
+  t.after(()=>{
+    hooks.session_shutdown();
+    rmSync(cwd, {recursive:true,force:true});
+    if (home===undefined) delete process.env.HOME;
+    else process.env.HOME=home;
+  });
   let tool;
   const mock = {runs:[], down:false, messages:[]};
   install({sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
@@ -26,8 +34,85 @@ function fixture(t) {
   const start=()=>call("start",{pool:"pool/local-worker-speed",slots:1,tasks:["a","b","c"].map(id=>{
     mkdirSync(join(cwd,id));return {id,cwd:join(cwd,id),task:"edit "+id};
   })});
-  return {jobs,hooks,ctx,call,start,mock,done:(id,success,summary)=>bus.emit("subagent:async-complete",{id,success,summary})};
+  return {jobs,hooks,ctx,call,start,mock,bus,live,readLive:()=>JSON.parse(readFileSync(live,"utf8")),
+    done:(id,success,summary)=>bus.emit("subagent:async-complete",{id,success,summary})};
 }
+test("private live snapshot follows the coordinator across model changes, reload and resume",async t=>{
+  const {hooks,ctx,start,call,live,readLive}=fixture(t);
+  const q=await start();
+  assert.ok(existsSync(live));
+  assert.equal(statSync(live).mode & 0o777,0o600);
+  assert.equal(readLive().run,"example");
+  assert.equal(readLive().brain,"cloud/primary");
+  assert.equal(readLive().context_used,400);
+  assert.equal(readLive().context_limit,8192);
+  ctx.getContextUsage=()=>({tokens:null,contextWindow:4096});
+  hooks.model_select({model:{provider:"local",id:"other",apiKey:"secret"}},ctx);
+  assert.equal(readLive().brain,"local/other");
+  assert.equal(readLive().context_used,undefined);
+  assert.equal(readLive().context_limit,4096);
+  assert.equal((await call("status")).revision,q.revision);
+  hooks.session_shutdown();
+  assert.ok(!existsSync(live));
+  ctx.model={provider:"local",id:"new"};
+  await call("resume");
+  assert.equal(readLive().brain,"local/new");
+});
+test("native activity is bounded to owned workers and safe fields, with an independent heartbeat",async t=>{
+  t.mock.timers.enable({apis:["setInterval","Date"],now:100000});
+  const {start,call,mock,bus,readLive,done}=fixture(t);
+  const q=await start();
+  const step={kind:"step",state:"running",model:"gateway/pool/example",progressText:"secret",
+    activity:{currentTool:"read",currentToolArgs:"secret",lastActivityAt:99000,toolCount:2}};
+  mock.runs=[{id:"1",state:"running",startedAt:97000,children:[step]}, {id:"other",state:"running"}];
+  bus.emit("subagent:jobs-changed",{version:1});
+  await Promise.resolve();
+  const live=readLive();
+  assert.deepEqual(Object.keys(live.workers),["1"]);
+  assert.match(live.workers["1"].activity,/read/);
+  assert.equal(live.workers["1"].model,"gateway/pool/example");
+  assert.equal(live.workers["1"].updated_ms,99000);
+  assert.equal(live.workers["1"].started_ms,97000);
+  assert.doesNotMatch(JSON.stringify(live),/secret|edit a/);
+  step.activity.currentTool="bash";
+  t.mock.timers.tick(20000);
+  await Promise.resolve();
+  assert.equal(readLive().updated_ms,120000);
+  assert.match(readLive().workers["1"].activity,/bash/);
+  assert.match(readLive().workers["1"].history.join(" "),/read/);
+  mock.runs=[];
+  t.mock.timers.tick(20000);
+  await Promise.resolve();
+  assert.equal(readLive().workers["1"],undefined);
+  assert.equal((await call("status")).revision,q.revision);
+  done("1",true);
+  await call("status");
+  assert.equal(readLive().workers["1"],undefined);
+});
+test("an unsafe sidecar never blocks dispatch or replaces its target",async t=>{
+  const {ctx,live,start,jobs}=fixture(t);
+  mkdirSync(join(ctx.cwd,".cuttle","swarm"),{recursive:true});
+  const target=join(ctx.cwd,"outside");
+  symlinkSync(target,live);
+  await start();
+  assert.equal(jobs.length,1);
+  assert.ok(!existsSync(target));
+  assert.ok(!existsSync(live));
+});
+test("short labels stay with the ledger and a verified queue stops the heartbeat",async t=>{
+  t.mock.timers.enable({apis:["setInterval","Date"],now:200000});
+  const {ctx,call,done,readLive}=fixture(t);
+  const task={id:"a",cwd:ctx.cwd,task:"Sensitive work order",title:"Parser",objective:"Fix empty input"};
+  await call("start",{pool:"pool/local-worker",slots:1,tasks:[task]});
+  const [spec]=(await call("inspect")).tasks;
+  assert.equal(spec.title,"Parser");
+  assert.equal(spec.objective,"Fix empty input");
+  assert.doesNotMatch(JSON.stringify(readLive()),/Sensitive|Parser|empty input/);
+  done("1",true);
+  assert.equal((await call("verify",{id:"a",evidence:"test passed"})).complete,true);
+  t.mock.timers.tick(20000);
+  assert.equal(readLive().updated_ms,200000);
+});
 test("timeout refills, plan-only needs review, settle is bounded, abort stops dispatch",async t=>{
   const {jobs,hooks,ctx,call,start,done}=fixture(t);
   await start();

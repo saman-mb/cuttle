@@ -1,17 +1,68 @@
 // The existing pi-subagents runtime owns execution. Only the coordinator owns the queue.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { lstatSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 type Session = { id: string, cwd: string };
 type Task = { id: string, state: string, task: string, cwd: string, worker?: string, read_only?: boolean };
 const actions = ["start","status","inspect","pause","resume","verify","retry","block"];
 const session = (ctx: any): Session => ({id:ctx.sessionManager.getSessionId(), cwd:ctx.cwd});
 
-function queue(s: Session, action: string, data?: unknown) {
+function command(s: Session, action: string, data?: unknown) {
   return JSON.parse(execFileSync("cuttle", ["swarm",action,"--run",s.id], {
     cwd:s.cwd, input:JSON.stringify(data ?? {}), encoding:"utf8", timeout:10000,
     maxBuffer:8*1024*1024, stdio:["pipe","pipe","pipe"]
   }));
+}
+
+const count = (n:any): number | undefined => Number.isSafeInteger(n) && n>=0 ? n : undefined;
+const identifier = (v:any): string | undefined =>
+  typeof v==="string" && /^[A-Za-z0-9_./:@+-]{1,256}$/.test(v) ? v : undefined;
+
+// Native progress text, tool arguments and labels can include prompts or credentials.
+// Only use structured counters, known tools and states from the single child step.
+function workerActivity(run:any, history:string[]) {
+  const step=Array.isArray(run.children) ? run.children.find((c:any)=>c?.kind==="step") : undefined;
+  const a=step?.activity ?? run.activity ?? {};
+  const tool=a.currentTool;
+  const tools=count(a.toolCount);
+  const turns=count(a.turnCount);
+  const state=a.state==="needs_attention" ? "Needs attention" :
+    tool ? (["read","write","bash","edit","grep","find","ls"].includes(tool) ? tool : "Using tool") :
+    run.state==="queued" ? "Queued" : "Running";
+  const activity=[state,turns===undefined ? "" : "turn "+turns,tools===undefined ? "" : "tools "+tools]
+    .filter(Boolean).join(" · ");
+  return {
+    activity, model:identifier(step?.model ?? run.model),
+    started_ms:count(run.startedAt ?? step?.startedAt),
+    updated_ms:Math.max(count(a.lastActivityAt) ?? 0,count(step?.progressUpdatedAt) ?? 0,
+      count(run.progressUpdatedAt) ?? 0,count(step?.updatedAt) ?? 0) || count(run.updatedAt),
+    history:history.at(-1)===activity ? history : [...history,activity].slice(-6)
+  };
+}
+
+function writeLive(id:string, report?:object) {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return;
+  const base=join(homedir(),".cuttle"), dir=join(base,"swarm");
+  const path=join(dir,id+".live.json");
+  // The CLI owns directory creation. Never follow a link, even on shutdown.
+  if (!lstatSync(base).isDirectory() || !lstatSync(dir).isDirectory()) return;
+  const old=lstatSync(path,{throwIfNoEntry:false});
+  if (old && !old.isFile()) return;
+  if (!report) {
+    if (old) unlinkSync(path);
+    return;
+  }
+  const temp=path+"."+randomUUID();
+  try {
+    writeFileSync(temp,JSON.stringify(report),{mode:0o600,flag:"wx"});
+    renameSync(temp,path);
+  } catch (error) {
+    try { unlinkSync(temp); } catch {}
+    throw error;
+  }
 }
 
 export default function install(pi: any) {
@@ -19,6 +70,74 @@ export default function install(pi: any) {
   let active: Session | undefined;
   let reminded = "";
   let monitor: ReturnType<typeof setInterval> | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let coordinator:any;
+  let brain:string | undefined;
+  let running=new Set<string>();
+  let workers=new Map<string,ReturnType<typeof workerActivity>>();
+  let refreshing=false, lastPoll=0;
+
+  function select(ctx:any,model=ctx.model) {
+    coordinator=ctx;
+    brain=identifier(model?.provider) && identifier(model?.id) ? model.provider+"/"+model.id : undefined;
+  }
+  function publish() {
+    if (!active) return;
+    let usage;
+    try { usage=coordinator?.getContextUsage?.(); } catch {}
+    try {
+      writeLive(active.id,brain ? {
+        run:active.id, brain, updated_ms:Date.now(), workers:Object.fromEntries(workers),
+        context_used:count(usage?.tokens), context_limit:count(usage?.contextWindow)
+      } : undefined);
+    } catch {} // Reporting must never affect dispatch or recovery.
+  }
+  function observe(snapshot:any) {
+    // A missing run loses its live activity only. The queue still owns the slot.
+    const next=new Map<string,ReturnType<typeof workerActivity>>();
+    for (const run of Array.isArray(snapshot?.runs) ? snapshot.runs : []) {
+      if (!running.has(run?.id) || !["running","queued"].includes(run.state)) continue;
+      next.set(run.id,workerActivity(run,workers.get(run.id)?.history ?? []));
+    }
+    workers=next;
+  }
+  function track(q:any,snapshot?:any) {
+    running=new Set(q.tasks.filter((t:Task)=>t.state==="running").map((t:Task)=>t.worker));
+    for (const id of workers.keys()) if (!running.has(id)) workers.delete(id);
+    if (snapshot) observe(snapshot);
+    if (q.complete) clearInterval(heartbeat);
+    publish();
+  }
+  function queue(s:Session, action:string, data?:unknown) {
+    const q=command(s,action,data);
+    if (active?.id===s.id && !["start","resume","status","inspect"].includes(action)) track(q);
+    return q;
+  }
+  async function refresh() {
+    const s=active;
+    if (!s || !running.size || refreshing || Date.now()-lastPoll<1000) return;
+    refreshing=true;
+    lastPoll=Date.now();
+    try {
+      const snapshot=(await rpc("status",{})).asyncSnapshot;
+      if (active!==s) return;
+      observe(snapshot);
+      publish();
+    } catch {
+      if (active===s) {
+        workers.clear();
+        publish();
+      }
+    }
+    finally { refreshing=false; }
+  }
+  pi.events.on("subagent:jobs-changed",()=>void refresh());
+  pi.on("model_select",(event:any,ctx:any)=>{
+    if (active && session(ctx).id===active.id) {
+      select(ctx,event.model);
+      publish();
+    }
+  });
   const progress = new Map<string, {mark:string, quiet:number}>();
   let pending = Promise.resolve();
   function serialize<T>(fn: () => Promise<T>) {
@@ -89,6 +208,7 @@ export default function install(pi: any) {
       }
     }
     // Missing or truncated snapshots are not evidence that a writer stopped.
+    return snapshot;
   }
 
   async function refill(s: Session) {
@@ -118,20 +238,25 @@ export default function install(pi: any) {
 
   pi.registerTool({
     name:"cuttle_swarm", label:"Cuttle swarm",
-    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch.",
+    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch.",
     parameters:{type:"object",required:["action"],additionalProperties:false,properties:{
       action:{type:"string",enum:actions},
-      data:{type:"object",description:"start: {pool,slots,tasks:[{id,cwd,task,after?:string[],read_only?:boolean}]}, dependencies first. verify/retry/block: {id,evidence,task?:updated retry brief}."}
+      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,after?:string[],read_only?:boolean}]}, dependencies first. verify/retry/block: {id,evidence,task?:updated retry brief}."}
     }},
     async execute(_id:string,params:any,signal:any,_update:any,ctx:any) {
       const s = session(ctx);
       return serialize(async()=>{
         const {action,data}=params;
         if (!actions.includes(action) || signal?.aborted) throw new Error("Invalid or cancelled queue action");
-        if (action==="resume") await reconcile(s);
+        const snapshot=action==="resume" ? await reconcile(s) : undefined;
         let result = queue(s,action,data);
         if (action==="start" || action==="resume") {
           active=s;
+          select(ctx);
+          clearInterval(heartbeat);
+          heartbeat=setInterval(()=>{publish();void refresh()},20000);
+          heartbeat.unref?.();
+          track(result,snapshot);
           watch(s);
         }
         if (active?.id===s.id && !["pause","status","inspect"].includes(action)) {
@@ -174,6 +299,12 @@ export default function install(pi: any) {
   });
   pi.on("session_shutdown",()=>{
     clearInterval(monitor);
+    clearInterval(heartbeat);
+    if (active) try { writeLive(active.id); } catch {}
+    coordinator=undefined;
+    workers.clear();
+    running.clear();
+    lastPoll=0;
     monitor=undefined;
     active=undefined;
     reminded="";
