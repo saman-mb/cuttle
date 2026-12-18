@@ -211,6 +211,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       }
       if (["failed","partial","complete","stopped","rejected"].includes(run.state)) {
         queue(s,"ended",{worker:run.id,success:run.state==="complete",reconciled:true});
+        if (run.state==="stopped" || run.state==="rejected") queue(s,"pause");
       }
     }
     // Missing or truncated snapshots are not evidence that a writer stopped.
@@ -298,11 +299,14 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       if (s!==active) return;
       const q=queue(s,"status");
       if (!q.tasks.some((t:Task)=>t.state==="running" && t.worker===event.id)) return;
+      const stopped=event.cancelled===true || event.aborted===true ||
+        ["rejected","stopped","cancelled","canceled","aborted"].includes(event.state) ||
+        (!event.success && /stopped by user|cancel[le]*d|aborted|rejected/i.test(event.summary || ""));
       const unavailable=!event.success && /gateway unavailable|no healthy (backend|worker)|unauthorized|connection refused|ECONNREFUSED/i.test(event.summary || "");
       const output=event.results?.length===1 ? event.results[0]?.output : undefined;
-      queue(s,"ended",{worker:event.id,success:event.success===true,runtime_failure:unavailable,
+      queue(s,"ended",{worker:event.id,success:!stopped && event.success===true,runtime_failure:unavailable || stopped,
         output:typeof output==="string" && output.length<=65536 ? output : undefined});
-      if (unavailable) {
+      if (unavailable || stopped) {
         queue(s,"pause");
       } else await refill(s);
     }).catch(error=>console.error("Cuttle queue reconciliation failed",error));

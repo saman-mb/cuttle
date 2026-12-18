@@ -367,9 +367,13 @@ pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
 
 /// Refresh managed workers only after an explicit local-worker installation.
 pub fn sync_pi(site: &Site, agent: &Path, dry_run: bool) -> Result<PiInstallResult> {
-    let managed = receipt::load_receipt(&agent.join("settings.json"))
-        .is_some_and(|r| r.projection.contains_key("subagents"));
-    if managed {
+    let settings = agent.join("settings.json");
+    let receipt = receipt::load_receipt(&settings).unwrap_or_default();
+    if let Some(expected) = receipt.projection.get("subagents") {
+        let current: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+        if current.get("subagents") != Some(expected) {
+            return Err(anyhow!("local worker settings changed, preserving them. Use an explicit local-worker install to opt in again"));
+        }
         install_local_workers(site, Some(agent), dry_run)
     } else {
         install_pi(site, Some(agent), false, dry_run)
@@ -998,6 +1002,12 @@ mod local_workers_tests {
         fs::remove_file(agent.join("agents/cuttle-edit.md")).unwrap();
         sync_pi(&site,agent,false).unwrap();
         assert!(agent.join("agents/cuttle-edit.md").exists());
+        let local = fs::read(&path).unwrap();
+        let changed = br#"{"defaultModel":"parent","subagents":{"defaultModel":"custom"}}"#;
+        fs::write(&path, changed).unwrap();
+        assert!(sync_pi(&site, agent, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(),changed);
+        fs::write(&path, local).unwrap();
         let custom=agent.join("agents/cuttle-audit.md");
         fs::write(&custom,"custom").unwrap();
         assert_eq!(local_worker_status(&site, agent),"repair: local worker definitions");

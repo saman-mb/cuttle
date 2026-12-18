@@ -224,3 +224,15 @@ test("graceful shutdown cannot turn a completed session into a paused run",async
   hooks.agent_settled({aborted:true},ctx);
   assert.equal((await call("status")).paused,false);
 });
+
+test("operator stop pauses checked work without redispatch", async t=>{
+  const {call,jobs,done,mock}=fixture(t);
+  mock.capacity={"pool/local-worker-swarm":1};
+  await call("start",{pool:"pool/local-worker-swarm",slots:1,
+    tasks:[{id:"a",cwd:".",kind:"extract",read_only:true,task:"check",check:{equals:"7"}}]});
+  done("1",false,"Stopped by user");
+  const q=await call("status");
+  assert.equal(q.paused,true);
+  assert.equal(jobs.length,1);
+  assert.equal(q.tasks[0].state,"failed");
+});
