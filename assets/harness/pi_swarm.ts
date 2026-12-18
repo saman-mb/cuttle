@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, lstatSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 type Session = { id: string, cwd: string };
 type Task = { target?: string, id: string, state: string, task: string, cwd: string, worker?: string, read_only?: boolean, pool?: string, kind?: string, check?: unknown, escalate_to?: string };
@@ -376,6 +376,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     const calls=new Map<string,string>();
     const direct=new Set<string>();
     const revived=new Map<string,string>();
+    const dirs=new Map<string,string>();
     for (const entry of ctx.sessionManager.getBranch?.() ?? []) {
       const m=entry.message;
       if (m?.role==="assistant" && Array.isArray(m.content)) {
@@ -400,11 +401,46 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         if (task!==undefined) {
           owners.set(id,task);
           revived.set(id,task);
+          if (typeof m.details?.asyncDir==="string") dirs.set(id,m.details.asyncDir);
           revived.delete(parent);
         }
       }
     }
-    return {owners,revived};
+    return {owners,revived,dirs};
+  }
+
+  // A reload may evict stopped descendants from the in-memory snapshot.
+  // Only accept a terminal receipt bound to this worker and this exact session.
+  function closedReceipt(ctx:any,id:string,dir?:string) {
+    const file=ctx.sessionManager.getSessionFile?.();
+    if (!file || !dir || basename(dir)!==id) return false;
+    try {
+      const path=join(dir,"status.json");
+      const stat=lstatSync(path);
+      if (!stat.isFile() || stat.size>4*1024*1024) return false;
+      const record=JSON.parse(readFileSync(path,"utf8"));
+      const terminal=record.processTerminal;
+      return record.runId===id && record.sessionId===file && record.endedAt>0 &&
+        ["paused","failed","stopped","complete","rejected","partial"].includes(record.state) &&
+        terminal?.state==="observed" && terminal.runId===id &&
+        terminal.instances?.some((i:any)=>i.kind==="runner" && i.closeObservedAt>0 &&
+          i.processInstanceId===terminal.runnerProcessInstanceId);
+    } catch { return false; }
+  }
+
+  async function checkOwnership(q:any,ctx:any,taskId?:string) {
+    const {revived,dirs}=lineage(q,ctx);
+    const ids=[...revived].filter(([,task])=>taskId ? task===taskId :
+      q.tasks.some((t:Task)=>t.id===task && t.state!=="verified"));
+    if (!ids.length) return;
+    const snapshot=(await rpc("status",{})).asyncSnapshot;
+    for (const [id] of ids) {
+      const matches=snapshot?.runs?.filter((r:any)=>r.id===id);
+      if (matches?.length===1 &&
+          ["failed","partial","stopped","rejected","complete","paused"].includes(matches[0].state)) continue;
+      if (matches?.length===0 && closedReceipt(ctx,id,dirs.get(id))) continue;
+      throw new Error("Resolve native replacement ownership before changing profiles or retrying.");
+    }
   }
 
   // A queue pause stops dispatch. It never hands control to model-issued
@@ -419,7 +455,6 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     const s=session(ctx);
     if (active?.id!==s.id && !existsSync(join(homedir(),".cuttle","swarm",s.id+".json"))) return;
     const q=queue(s,"status");
-    if (q.pool!=="pool/local-worker-swarm") return;
     if (!spawning && !lineage(q,ctx).owners.has(input.id ?? input.asyncId)) return;
     if (spawning && q.complete && !lifecycle) return;
     return {block:true,reason:"Cuttle owns this swarm even while paused. Inspect cuttle_swarm and use queue actions only. Leave running workers alone. Do not pause or bypass the queue to replace a worker."};
@@ -427,32 +462,27 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
 
   pi.registerTool({
     name:"cuttle_swarm", label:"Cuttle swarm",
-    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Swarm edits and tests require one target file. Mark rescued:true when the Brain supplies the solution. Status is read-only. Inspect before resume. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch. Always use the queue for recovery, including while paused. Never interrupt a quiet worker based on elapsed time.",
+    description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Swarm edits and tests require one target file. Mark rescued:true when the Brain supplies the solution. Status is read-only. Inspect before resume. When the user explicitly requests Speed or Intelligence on resume, pass the resolved pool in data.pool. Without it resume retains the saved profile. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch. Always use the queue for recovery, including while paused. Never interrupt a quiet worker based on elapsed time.",
     parameters:{type:"object",required:["action"],additionalProperties:false,properties:{
       action:{type:"string",enum:actions},
-      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. verify/retry/block: {id,evidence,rescued?:boolean,task?:updated retry brief}."}
+      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. resume: {pool?} to change the profile of an idle run. verify/retry/block: {id,evidence,rescued?:boolean,task?:updated retry brief}."}
     }},
     async execute(_id:string,params:any,signal:any,_update:any,ctx:any) {
       const s = session(ctx);
       return serialize(async()=>{
         const {action,data}=params;
         if (!actions.includes(action) || signal?.aborted) throw new Error("Invalid or cancelled queue action");
-        if (action==="retry") {
-          const q=queue(s,"status");
-          if (q.pool==="pool/local-worker-swarm") {
-            const replacements=[...lineage(q,ctx).revived].filter(([,task])=>task===data?.id);
-            if (replacements.length) {
-              const snapshot=(await rpc("status",{})).asyncSnapshot;
-              for (const [id] of replacements) {
-                const matches=snapshot?.runs?.filter((r:any)=>r.id===id);
-                if (matches?.length!==1 || !["failed","partial","stopped","rejected","complete"].includes(matches[0].state))
-                  throw new Error("Resolve native replacement ownership before retrying this task.");
-              }
-            }
-          }
-        }
+        if (action==="retry") await checkOwnership(queue(s,"status"),ctx,data?.id);
         if (action==="resume") {
           const saved=queue(s,"status");
+          if (data?.pool!==undefined && data.pool!==saved.pool) {
+            const slots=readCapacity(s)[data.pool];
+            if (!Number.isSafeInteger(slots) || slots<1) throw new Error("No live capacity for "+data.pool);
+            if (saved.tasks.some((t:Task)=>["running","launching"].includes(t.state)))
+              throw new Error("Cannot change profiles with active workers. Inspect their status first.");
+            await checkOwnership(saved,ctx);
+            queue(s,"reprofile",{pool:data.pool,slots});
+          }
           const {revived}=lineage(saved,ctx);
           replacements.clear();
           for (const [id,task] of revived) {

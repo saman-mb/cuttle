@@ -6,7 +6,7 @@ use std::{collections::HashSet, fs, path::PathBuf};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
-    #[arg(value_parser=["start","claim","started","unclaimed","ended","retry","verify","block","pause","resume","inspect","status"])]
+    #[arg(value_parser=["start","reprofile","claim","started","unclaimed","ended","retry","verify","block","pause","resume","inspect","status"])]
     action: String,
     /// Stable session identifier. Supply action data as JSON on stdin.
     #[arg(long)]
@@ -148,6 +148,8 @@ struct Task {
     spec: Spec,
     state: String,
     attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_pool: Option<String>,
     worker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     started_ms: Option<u64>,
@@ -268,6 +270,7 @@ impl Queue {
                 spec,
                 state: "queued".into(),
                 attempts: 0,
+                previous_pool: None,
                 worker: None,
                 started_ms: None,
                 ended_ms: None,
@@ -315,6 +318,29 @@ impl Queue {
         match action {
             "pause" => self.paused = true,
             "resume" => self.paused = false,
+            "reprofile" => {
+                let pool = field(data, "pool")?;
+                ensure!(
+                    matches!(pool, "pool/local-worker-speed" | "pool/local-worker-intelligence"),
+                    "expected Speed or Intelligence worker pool"
+                );
+                let slots = data["slots"].as_u64().context("missing capacity")?;
+                ensure!(slots > 0, "no live capacity");
+                ensure!(
+                    self.tasks.iter().all(|t| !matches!(t.state.as_str(), "running" | "launching")),
+                    "cannot change profiles with active workers"
+                );
+                for task in &mut self.tasks {
+                    if task.state != "verified" {
+                        task.spec.validate(pool)?;
+                    }
+                    if task.attempts > 0 && task.previous_pool.is_none() {
+                        task.previous_pool = Some(task.pool(&self.pool).to_owned());
+                    }
+                }
+                self.pool = pool.to_owned();
+                self.slots = usize::try_from(slots)?;
+            }
             "ended" => {
                 let worker = field(data, "worker")?;
                 let Some(task) = self
@@ -350,6 +376,7 @@ impl Queue {
                 match action {
                     "claim" => {
                         t.state = "launching".into();
+                        t.previous_pool = None;
                         t.attempts += 1;
                     }
                     "started" if t.state == "launching" => {
@@ -481,7 +508,10 @@ impl Args {
                 .iter_mut()
                 .zip(&q.tasks)
             {
-                item["pool"] = json!(t.pool(&q.pool));
+                item["pool"] = json!(match t.state.as_str() {
+                    "queued" | "launching" => t.pool(&q.pool),
+                    _ => t.previous_pool.as_deref().unwrap_or_else(|| t.pool(&q.pool)),
+                });
             }
         }
         Ok(output)

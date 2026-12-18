@@ -259,3 +259,31 @@ fn bounded_edits_cannot_silently_invent_missing_sources() {
     std::fs::write(tmp.path().join("src/code.py"), "pass").unwrap();
     start("src/code.py").unwrap();
 }
+
+#[test]
+fn reprofile_preserves_results_and_attempts_and_rejects_live_workers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |action, data| step(tmp.path(), action, data);
+    let change = json!({"pool":"pool/local-worker-speed","slots":3});
+    run("start",json!({"pool":"pool/local-worker-swarm","slots":25,"tasks":[
+        {"id":"a","kind":"audit","read_only":true,"cwd":".","task":"check A"},
+        {"id":"b","kind":"audit","read_only":true,"cwd":".","task":"check B"}
+    ]})).unwrap();
+    for id in ["a", "b"] {
+        run("claim",json!({"id":id})).unwrap();
+        run("started",json!({"id":id,"worker":id})).unwrap();
+        assert!(run("reprofile",change.clone()).is_err());
+        run("ended",json!({"worker":id,"success":id=="a"})).unwrap();
+    }
+    run("verify",json!({"id":"a","evidence":"checked"})).unwrap();
+    run("pause",json!({})).unwrap();
+    let q=run("reprofile",change).unwrap();
+    assert_eq!(q["slots"],3);
+    assert_eq!(q["paused"],true);
+    assert_eq!(q["tasks"][0]["state"],"verified");
+    assert_eq!(q["tasks"][1]["attempts"],1);
+    assert_eq!(q["tasks"][1]["state"],"failed");
+    assert!(run("reprofile",json!({"pool":"invalid","slots":4})).is_err());
+    run("retry",json!({"id":"b","evidence":"confirmed stopped"})).unwrap();
+    assert_eq!(run("inspect",json!({})).unwrap()["tasks"][1]["pool"],"pool/local-worker-speed");
+}

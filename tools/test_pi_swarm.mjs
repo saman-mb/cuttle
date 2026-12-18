@@ -603,3 +603,66 @@ test("a guarded read-only task gets one narrow retry then requires review",async
   }
   assert.equal(f.mock.messages.at(-1).customType,"cuttle-failed");
 });
+
+test("explicit Speed resume keeps completed work and accepts stopped paused descendants",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",false,"Stopped by user");
+  await f.call("status");
+  f.ctx.sessionManager.getBranch=()=>[
+    {message:{role:"assistant",content:[{type:"toolCall",id:"c",name:"subagent",arguments:{action:"resume",id:"1"}}]}},
+    {message:{role:"toolResult",toolName:"subagent",toolCallId:"c",details:{asyncId:"revived"}}}
+  ];
+  const pool="pool/local-worker-speed";
+  f.mock.capacity[pool]=7;
+  f.mock.runs=[{id:"revived",state:"running"}];
+  await assert.rejects(f.call("resume",{pool}),/ownership|replacement/);
+  f.mock.runs[0].state="paused";
+  const q=await f.call("resume",{pool});
+  assert.equal(q.pool,pool);
+  assert.equal(q.slots,7);
+  assert.equal(f.jobs.length,1);
+  await f.call("retry",{id:"edges",evidence:"old worker stopped"});
+  assert.equal(f.jobs[1].model,"gateway/"+pool);
+});
+
+test("profile changes fail closed for live assignments and missing capacity",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  const pool="pool/local-worker-speed";
+  await assert.rejects(f.call("resume",{pool}),/capacity/);
+  f.mock.capacity[pool]=7;
+  await assert.rejects(f.call("resume",{pool}),/active|running|live/);
+  assert.equal((await f.call("status")).pool,"pool/local-worker-swarm");
+});
+
+test("reload requires matching terminal proof for a missing native replacement",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",false,"Stopped by user");
+  await f.call("status");
+  const dir=join(f.ctx.cwd,"revived");
+  mkdirSync(dir);
+  const session=join(f.ctx.cwd,"example.jsonl");
+  f.ctx.sessionManager.getSessionFile=()=>session;
+  f.ctx.sessionManager.getBranch=()=>[
+    {message:{role:"assistant",content:[{type:"toolCall",id:"c",name:"subagent",arguments:{action:"resume",id:"1"}}]}},
+    {message:{role:"toolResult",toolName:"subagent",toolCallId:"c",details:{asyncId:"revived",asyncDir:dir}}}
+  ];
+  const pool="pool/local-worker-speed";
+  f.mock.capacity[pool]=7;
+  const resume=()=>f.call("resume",{pool});
+  await assert.rejects(resume,/ownership/);
+  const record={sessionId:"other",state:"paused",endedAt:1,runId:"revived",
+    processTerminal:{state:"observed",runId:"revived",runnerProcessInstanceId:"instance",
+      instances:[{kind:"runner",processInstanceId:"instance",closeObservedAt:1}]}};
+  const save=()=>writeFileSync(join(dir,"status.json"),JSON.stringify(record));
+  save();
+  await assert.rejects(resume,/ownership/);
+  record.sessionId=session;
+  save();
+  f.mock.runs=[{id:"revived",state:"running"}];
+  await assert.rejects(resume,/ownership/);
+  f.mock.runs=[];
+  assert.equal((await resume()).pool,pool);
+});
