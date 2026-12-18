@@ -16,6 +16,12 @@ Use the [readiness checklist](references/readiness.md) fast path before dispatch
 Prefer direct native subagent calls. Reuse the current session's successful capability lookup. Discover missing capabilities once through the registered schema. Never guess scripting aliases, parameters or output formats. If validation rejects a call, correct it from the schema before retrying. Check whether a worker already started before repeating a launch.
  Use the client's subagent tool with a fresh context, a concise brief and the provider-qualified worker pool resolved for this swarm. Verify both provider and pool for each worker. If the client cannot enforce both, use a verified asynchronous client adapter or stop and report the limitation. Never inherit the coordinator model or fall back to a remote worker. Give each editing worker its own worktree and only the permissions needed. Keep read-only work read-only and avoid recursive swarms.
 
+## Keep each worker's input small
+
+For high-concurrency Swarm work, locate the relevant paths and symbols once before dispatch. Give each worker a specific target, a check and a stopping condition. For broad audits, divide coverage by path or symbol and assign distinct evidence questions. Start with a small representative batch when scope is unclear. Expand once workers return useful evidence without repeated large reads. Treat slots as a ceiling.
+
+Ask workers to search first and read just the matching lines with nearby context. If an excerpt is incomplete, narrow the search or request the missing range. Never infer a file ends at a cutoff. When workers repeatedly fetch large files, narrow pending assignments and split the remaining coverage. Keep successful results and independent work moving.
+
 ## Keep a recoverable queue
 
 When the client provides a session queue, use it as the sole dispatcher for an authorized swarm. Follow the readiness guidance for its schema. Register tasks in dependency order with the resolved local pool, current free slots, exclusive working directories and acceptance checks. The queue issues separate native calls as slots open. Never launch a second copy manually. Otherwise use individual native calls and maintain the same ledger.

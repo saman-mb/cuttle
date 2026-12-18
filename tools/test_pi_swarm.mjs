@@ -299,3 +299,36 @@ test("steering reports timestamps for owned runs without message previews",async
   assert.equal(readLive().workers["1"].steer_delivered_ms,101000);
   assert.doesNotMatch(JSON.stringify(readLive()),/private nudge|messagePreview/);
 });
+
+test("swarm workers receive bounded snippets with accurate continuation hints",()=>{
+  const hooks={};
+  guardWorker({on:(k,f)=>hooks[k]=f});
+  const ctx={model:{provider:"gateway",id:"pool/local-worker-swarm"}};
+  const ev={toolName:"read",input:{offset:11},content:[{type:"text",text:("a".repeat(99)+"\n").repeat(500)}]};
+  const result=hooks.tool_result(ev,ctx).content[0].text;
+  assert.ok(result.length<8500);
+  assert.match(result,/offset=92\b/);
+  assert.equal(hooks.tool_result({...ev,isError:true},ctx),undefined);
+  assert.equal(hooks.tool_result({...ev,toolName:"edit"},ctx),undefined);
+  assert.equal(hooks.tool_result(ev,{model:{provider:"gateway",id:"pool/local-worker-speed"}}),undefined);
+  assert.equal(hooks.tool_result({...ev,content:[{type:"text",text:"short"}]},ctx),undefined);
+  assert.match(hooks.tool_result({...ev,toolName:"grep"},ctx).content[0].text,/narrow/i);
+  const huge={...ev,content:[{type:"text",text:"x".repeat(30000)}]};
+  assert.match(hooks.tool_result(huge,ctx).content[0].text,/long line/i);
+});
+
+test("failed queue tasks take priority over silence without duplicate alerts",async t=>{
+  t.mock.timers.enable({apis:["setInterval"]});
+  const {mock,start,done,call,hooks}=fixture(t);
+  await start();
+  done("1",false);
+  const q=await call("status");
+  mock.runs=[{id:"2",state:"running",activity:{state:"needs_attention"}}];
+  for(let n=0;n<4;n++){
+    t.mock.timers.tick(120000);
+    await call("status");
+  }
+  assert.deepEqual(mock.messages.map(m=>m.customType),["cuttle-failed"]);
+  assert.ok(mock.messages[0].content.includes(q.tasks[0].id));
+  hooks.session_shutdown();
+});

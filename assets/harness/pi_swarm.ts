@@ -158,6 +158,19 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       publish();
     }
   });
+  const reportedFailures=new Set<string>();
+  function reportFailures(s:Session,q:any) {
+    if (active!==s || q.paused) return false;
+    const failed=q.tasks.filter((t:Task)=>t.state==="failed");
+    const key=(t:Task)=>JSON.stringify([s.id,t.id,t.worker]);
+    const fresh=failed.filter((t:Task)=>!reportedFailures.has(key(t)));
+    if (fresh.length) {
+      const ids=fresh.map((t:Task)=>t.id).join(", ");
+      pi.sendMessage({customType:"cuttle-failed",content:"Failed tasks: "+ids+". Inspect the queue and worker evidence. Check for live replacements before retrying through the queue. Leave productive workers running.",display:true},{triggerTurn:true,deliverAs:"followUp"});
+      for (const t of fresh) reportedFailures.add(key(t));
+    }
+    return failed.length>0;
+  }
   const progress = new Map<string, {mark:string, quiet:number}>();
   let pending = Promise.resolve();
   function serialize<T>(fn: () => Promise<T>) {
@@ -197,9 +210,10 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         await reconcile(s,true);
         if (active!==s) return;
         const after = queue(s,"status");
+        const failures=reportFailures(s,after);
         if (after.paused || before.revision===after.revision) return;
         await refill(s);
-        if (active===s && !queue(s,"status").paused) {
+        if (!failures && active===s && !queue(s,"status").paused) {
           pi.sendMessage({customType:"cuttle-reconcile",content:"Recovered a missed worker result. Inspect the queue and verify its output.",display:true},{triggerTurn:true,deliverAs:"followUp"});
         }
       }).catch(error=>console.error("Cuttle status unavailable, retaining ownership",error));
@@ -211,6 +225,9 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     const current = queue(s,"status");
     if (!current.tasks.some((t:Task)=>t.state==="running")) return;
     const snapshot = (await rpc("status",{})).asyncSnapshot;
+    const hasFailure=current.tasks.some((t:Task)=>t.state==="failed") ||
+      (snapshot?.runs ?? []).some((r:any)=>["failed","partial"].includes(r.state) &&
+        current.tasks.some((t:Task)=>t.state==="running" && t.worker===r.id));
     for (const run of snapshot?.runs ?? []) {
       if (!current.tasks.some((t:Task)=>t.state==="running" && t.worker===run.id)) continue;
       if (observe && run.state==="running") {
@@ -219,7 +236,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         const old=progress.get(run.id);
         const quiet=old?.mark===mark ? old.quiet+1 : 0;
         progress.set(run.id,{mark,quiet});
-        if ((quiet===2 || (run.activity?.state==="needs_attention" && quiet===0)) && active===s && !queue(s,"status").paused) {
+        if (!hasFailure && (quiet===2 || (run.activity?.state==="needs_attention" && quiet===0)) && active===s && !queue(s,"status").paused) {
           pi.sendMessage({customType:"cuttle-quiet",content:"No new progress reported for worker "+run.id+". Check native tools, generation and worktree activity before steering. Leave productive work running.",display:true},{triggerTurn:true,deliverAs:"followUp"});
         }
       }
@@ -328,6 +345,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       if (unavailable || stopped) {
         queue(s,"pause");
       } else await refill(s);
+      if (!event.success || guard) reportFailures(s,queue(s,"status"));
     }).catch(error=>console.error("Cuttle queue reconciliation failed",error));
   });
   pi.on("agent_before_settle",async(event:any,ctx:any)=>{
