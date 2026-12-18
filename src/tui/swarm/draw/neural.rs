@@ -60,62 +60,65 @@ fn dots(ctx: &mut Context, d: ColorDepth, tint: Token, coords: &[Point]) {
 
 pub(super) struct Flow {
     pub phase: f64,
-    pub seed: usize,
     pub live: bool,
     pub selected: bool,
+    pub signal: Option<(Signal, f64)>,
 }
 
-// Draw the strands in brightness order. Braille shares one foreground colour
-// across all eight dots, so the central wave lights up the surrounding strands.
-pub(super) fn stream(ctx: &mut Context, d: ColorDepth, from: Point, to: Point, flow: Flow) {
-    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-    let len = dx.hypot(dy).max(1.);
-    let n = (len * 1.4).ceil() as usize;
-    let seed = flow.seed as f64 * 2.4;
-    let reach = len.min(110.);
-    let mut bands: [Vec<Point>; 3] = Default::default();
-    for k in 0..=n {
-        if !flow.live && k % 6 > 1 {
-            continue;
-        }
-        let u = k as f64 / n as f64;
-        let envelope = (PI * u).sin();
-        let bend = envelope * reach * 0.065 * (dy.atan2(dx) * 2. + 3. * u).sin();
-        let point = |offset: f64| {
-            (
-                from.0 + dx * u - dy * (bend + offset) / len,
-                from.1 + dy * u + dx * (bend + offset) / len,
-            )
-        };
-        if !flow.live {
-            bands[0].push(point(0.));
-            continue;
-        }
-        let wave = 8. * u - flow.phase * 2.8 + seed;
-        let width = envelope * reach * if flow.selected { 0.067 } else { 0.047 };
-        for strand in [-1., 1.] {
-            bands[0].push(point(strand * width * wave.sin()));
-        }
-        bands[1].push(point(width * 0.48 * (wave + 1.8).sin()));
-        let intensity = (wave * 0.8).cos();
-        let ridge = width * 0.20 * wave.sin();
-        bands[if intensity > 0.25 || flow.selected {
-            2
-        } else {
-            1
-        }]
-        .push(point(ridge));
-        if intensity > 0.6 && flow.selected {
-            bands[2].push(point(ridge + envelope));
-        }
-    }
-    let base = if flow.live || flow.selected {
-        Sear
+pub(super) fn stream(ctx: &mut Context, d: ColorDepth, core: Point, to: Point, flow: Flow) {
+    let (dx, dy) = (to.0 - core.0, to.1 - core.1);
+    let side = dx.signum();
+    // Spread the upper links over the dome and the lower ones over
+    // the shoulders, keeping them clear of the eyes and arms.
+    let angle = ((dy.atan2(dx.abs()) + 0.36) / (PI / 2. + 0.36)).max(0.);
+    let from = mantle(core, side, 1. - angle, flow.phase);
+    let (x, y) = (to.0 - from.0, to.1 - from.1);
+    // Ease the line into the worker. Route steep downward links around the
+    // coordinator caption, which occupies the middle twenty cells.
+    // At the top of the caption the line is nine dots below the
+    // lower shoulder. Only add the clearance that its slope lacks.
+    let bend = if y < -16. {
+        (16. - side * x * 9. / -y).max(0.)
     } else {
-        BorderDim
+        0.
     };
-    for (band, tint) in bands.iter().zip([base, Chroma, Irid]) {
-        dots(ctx, d, tint, band);
+    let n = (x.hypot(y) * 1.2 + bend * 2.).ceil().max(1.) as usize;
+    for i in 0..=n {
+        let u = i as f64 / n as f64;
+        let smooth = u * (0.4 + 0.6 * u * (3. - 2. * u));
+        let (px, py) = if bend > 0. {
+            let depth = -y * u;
+            let out = (depth / 10.).min(1.);
+            let back = ((depth - 15.) / (-y - 15.)).clamp(0., 1.);
+            (
+                x * u + side * bend * out * (2. - out) * (1. - back * back * (3. - 2. * back)),
+                y * u,
+            )
+        } else if x.abs() > y.abs() {
+            (x * u, y * smooth)
+        } else {
+            (x * smooth, y * u)
+        };
+        let highlight = flow.signal.and_then(|(signal, progress)| {
+            let position = if signal.incoming() { 1. - u } else { u };
+            let distance = (position - progress).abs();
+            (distance < 0.24).then_some(if distance < 0.07 { Text } else { signal.tint() })
+        });
+        if !flow.live && highlight.is_none() && i % 5 > 1 && i != n {
+            continue;
+        }
+        let base = match (flow.live, flow.selected) {
+            (true, true) => Irid,
+            (true, false) => Chroma,
+            (false, true) => Sear,
+            (false, false) => BorderDim,
+        };
+        dots(
+            ctx,
+            d,
+            highlight.unwrap_or(base),
+            &[(from.0 + px, from.1 + py)],
+        );
     }
 }
 
@@ -176,135 +179,57 @@ pub(super) fn summary(q: &Queue) -> String {
     text
 }
 
-// Fit the animal and caption into the central opening of the worker orbits.
-// Keep point coordinates symmetric, including on terminals with an even width.
-pub(super) fn brain(
-    s: &SwarmState,
-    d: ColorDepth,
-    f: &mut Frame,
-    a: Rect,
-    nodes: &[Rect],
-    returning: bool,
-) -> Rect {
-    let (cx, cy) = (a.x + a.width / 2, a.y + a.height / 2);
-    let room = |h: u16| {
-        let rect = Rect::new(cx - h, cy - h / 2 - 1, h * 2 + 1, h + 2);
-        !nodes.iter().any(|n| n.intersects(rect))
-    };
-    let h = (4..=17.min(a.height - 3).min(a.width / 2 - 1))
-        .rev()
-        .find(|&h| room(h))
-        .unwrap_or(4);
-    let body = Rect::new(cx - h, cy - h / 2 - 1, h * 2 + 1, h);
-    let caption = Rect::new(cx - 10, body.bottom(), 20, 1);
-    // Cut a round opening in the streams, preserving the corners.
-    for y in 0..h {
-        let v = (2. * f64::from(y) + 1.) / f64::from(h) - 1.;
-        let r = (f64::from(h) * (1. - v * v).sqrt()).ceil() as u16;
-        erase(f, Rect::new(cx - r, body.y + y, 2 * r + 1, 1), d);
+// One 9×5 character mascot. Use the same dot coordinates for the silhouette
+// and link origins so that neither compositing nor breathing opens a gap.
+pub(super) fn core(a: Rect) -> Point {
+    (
+        f64::from(a.width / 2) * 2. + 0.5,
+        f64::from(a.height - a.height / 2) * 4. + 2.,
+    )
+}
+
+pub(super) fn caption(a: Rect) -> Rect {
+    Rect::new(a.x + a.width / 2 - 10, a.y + a.height / 2 + 2, 20, 1)
+}
+
+fn mantle((cx, cy): Point, side: f64, u: f64, phase: f64) -> Point {
+    let (sn, cs) = (u * PI / 2.).sin_cos();
+    let breath = (phase * PI / 2.).sin();
+    (cx + side * 8.3 * sn, cy - 1.5 + (8. + 0.65 * breath) * cs)
+}
+
+pub(super) fn brain(ctx: &mut Context, d: ColorDepth, core: Point, phase: f64, returning: bool) {
+    let (cx, cy) = core;
+    let outline = if returning { Chroma } else { Irid };
+    let mut body = Vec::with_capacity(170);
+    let mut eyes = Vec::new();
+    for side in [-1., 1.] {
+        for k in 0..=32 {
+            let u = k as f64 / 32.;
+            body.push(mantle(core, side, u, phase));
+            let (sn, cs) = (u * PI / 2.).sin_cos();
+            body.push((cx + side * 8.3 * cs, cy - 1.5 - 2.4 * sn));
+            let sway = (u * TAU + (phase * PI / 2.).sin()).sin();
+            body.push((
+                cx + side * (3. + u * (3. + sway)),
+                cy - 3.6 - 3.7 * u - 1.5 * (PI * u).sin(),
+            ));
+            if side > 0. {
+                body.push((
+                    cx + 1.3 * u * (phase * PI / 2. + u * PI).sin(),
+                    cy - 3.9 - 5.4 * u,
+                ));
+            }
+        }
+        let eyes_open = phase % 7. < 6.8;
+        for dx in [3.5, 4.5] {
+            for dy in -1..=1 {
+                if eyes_open || dy == 0 {
+                    eyes.push((cx + side * dx, cy + f64::from(dy)));
+                }
+            }
+        }
     }
-    let active = !s.stale && s.queue.tasks.iter().any(Task::active);
-    let phase = s.phase;
-    let context = s
-        .live
-        .context_used
-        .zip(s.live.context_limit)
-        .filter(|&(_, limit)| limit > 0)
-        .map(|(used, limit)| used as f64 / limit as f64);
-    let fish = Canvas::default()
-        .marker(Marker::Braille)
-        .background_color(color_or_reset(Ink, d))
-        .x_bounds([-24., 24.])
-        .y_bounds([-24., 24.])
-        .paint(|ctx| {
-            let breath = (phase * if active { 2.4 } else { 1.3 }).sin();
-            let fin = phase * if active { 3.6 } else { 1.65 };
-            let small = h < 10;
-            let shell = if returning { Irid } else { Gold };
-            let mut curve = |color, path: &dyn Fn(f64) -> Point| {
-                let mut coords = [(0., 0.); 97];
-                for (i, p) in coords.iter_mut().enumerate() {
-                    let (x, y) = path(i as f64 / 96.);
-                    *p = (x, -y);
-                }
-                dots(ctx, d, color, &coords);
-            };
-            if let Some(progress) = context.filter(|_| !small) {
-                let arc = |u: f64| {
-                    let t = PI * (u - 0.5);
-                    (22.5 * t.sin(), -22.5 * t.cos())
-                };
-                curve(Sear, &arc);
-                curve(Irid, &|u| arc(u * progress.min(1.)));
-            }
-            for side in [-1., 1.] {
-                // Undulating skirt around a domed, striped mantle.
-                let mantle = |u: f64| {
-                    let t = u * 1.85;
-                    (side * 13. * t.sin(), -1.5 - (16. + breath) * t.cos())
-                };
-                if !small {
-                    for offset in [0.6, 1.] {
-                        curve(if offset < 1. { Sear } else { Biolume }, &|u| {
-                            let (x, y) = mantle(u);
-                            let frill = (PI * u).sin() * (5. + 2. * (16. * u - fin).sin()) * offset;
-                            (x + side * frill, y)
-                        });
-                    }
-                    for i in 0..3 {
-                        let y = -10. + i as f64 * 4.;
-                        curve(if active && i == 1 { Irid } else { Chroma }, &|u| {
-                            (side * u * (7. + i as f64), y - 2.5 * u * u + breath * 0.6)
-                        });
-                    }
-                }
-                curve(shell, &mantle);
-                // Outer arms curl outwards, shorter inner arms trail below the eyes.
-                curve(Irid, &|u| {
-                    let t = PI * 1.65 * u;
-                    (
-                        side * (10. + 7. * u - 4. * t.sin() + 1.3 * u * (fin + t).sin()),
-                        8. + 6. * t.sin() + 6. * u,
-                    )
-                });
-                for i in 0..if small { 1 } else { 2 } {
-                    curve(if i == 0 { shell } else { Biolume }, &|u| {
-                        (
-                            side * (2.5
-                                + i as f64 * 4.3
-                                + u * (2.2 * (fin + u * 5. + i as f64).sin() + 2.)),
-                            7. + u * (15. - i as f64 * 3. + breath),
-                        )
-                    });
-                }
-                curve(shell, &|u| (side * u * 6., 8. + (u * PI).sin()));
-                // Slit pupils stay dark, even with a monochrome palette.
-                let blink = if !s.reduced && phase % 6.8 > 6.55 {
-                    0.14
-                } else {
-                    1.
-                };
-                let eye = |u: f64| {
-                    (
-                        side * (9. + 5. * (u * TAU).cos()),
-                        4. + blink * 4.6 * (u * TAU).sin(),
-                    )
-                };
-                curve(Text, &eye);
-                if !small && blink > 0.5 {
-                    curve(Irid, &|u| {
-                        (
-                            side * (9. + 3.9 * (u * TAU).cos()),
-                            4. + 3.6 * (u * TAU).sin(),
-                        )
-                    });
-                    curve(shell, &|u| {
-                        (side * (6. + 6. * u), 3. + 2. * (u * PI * 2.).sin().abs())
-                    });
-                }
-            }
-        });
-    f.render_widget(fish, body);
-    erase(f, caption, d);
-    caption
+    dots(ctx, d, outline, &body);
+    dots(ctx, d, Gold, &eyes);
 }

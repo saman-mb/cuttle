@@ -63,6 +63,96 @@ fn center(f: &mut Frame, a: Rect, line: Vec<Span<'static>>) {
         a,
     );
 }
+#[derive(Clone, Copy)]
+enum Signal {
+    Dispatch,
+    SteerRequested,
+    SteerDelivered,
+    Result,
+    Failed,
+}
+
+impl Signal {
+    fn incoming(self) -> bool {
+        matches!(self, Self::Result | Self::Failed)
+    }
+    fn tint(self) -> Token {
+        match self {
+            Self::Dispatch => Gold,
+            Self::SteerRequested | Self::SteerDelivered => Violet,
+            Self::Result => Irid,
+            Self::Failed => Magma,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dispatch => "Task sent",
+            Self::SteerRequested => "Steer requested",
+            Self::SteerDelivered => "Steer delivered",
+            Self::Result => "Result received",
+            Self::Failed => "Worker failed",
+        }
+    }
+    fn badge(self, dx: f64, dy: f64) -> String {
+        let action = match self {
+            Self::Dispatch => "sent",
+            Self::SteerRequested => "request",
+            Self::SteerDelivered => "steered",
+            Self::Result => "result",
+            Self::Failed => "failed",
+        };
+        let dir = if self.incoming() { -1. } else { 1. };
+        let arrow = if dx.abs() >= dy.abs() {
+            if dx * dir >= 0. {
+                "→"
+            } else {
+                "←"
+            }
+        } else if dy * dir >= 0. {
+            "↑"
+        } else {
+            "↓"
+        };
+        format!("{arrow} {action}")
+    }
+}
+
+fn last_signal(s: &SwarmState, t: &Task) -> Option<(Signal, u64)> {
+    match t.state.as_str() {
+        "review" | "verified" => Some((Signal::Result, t.ended_ms?)),
+        "failed" => Some((Signal::Failed, t.ended_ms?)),
+        "running" => {
+            let report = s.report(t);
+            [
+                (Signal::Dispatch, t.started_ms),
+                (
+                    Signal::SteerRequested,
+                    report.and_then(|w| w.steer_requested_ms),
+                ),
+                (
+                    Signal::SteerDelivered,
+                    report.and_then(|w| w.steer_delivered_ms),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(event, at)| Some((event, at?)))
+            .max_by_key(|&(_, at)| at)
+        }
+        _ => None,
+    }
+}
+
+// One sweep per real event. Neither activity polls nor token streams are
+// evidence of messages between a worker and the coordinator.
+fn recent(s: &SwarmState, t: &Task) -> Option<(Signal, f64)> {
+    if s.stale {
+        return None;
+    }
+    let (signal, at) = last_signal(s, t)?;
+    let age = s.now.checked_sub(at)? as f64 / 1000. + (s.phase - s.refresh_phase);
+    (age < 5.).then_some((signal, age))
+}
+
 fn status(s: &SwarmState, t: &Task) -> String {
     if t.active() && s.stale {
         return "last seen".into();
@@ -196,10 +286,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     } else {
         0
     };
-    let focus = s.focus && !control;
-    let footer = if focus {
-        1
-    } else if a.height >= 16 {
+    let footer = if a.height >= 16 && (!s.focus || control) {
         5 + lanes
     } else {
         2
@@ -213,6 +300,29 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         workers(s, d, f, body)
     }
     let base = a.height - footer;
+    if let Some((id, event, _)) = q
+        .tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(id, t)| {
+            let (event, age) = recent(s, t)?;
+            Some((id, event, age))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+    {
+        let route = if event.incoming() {
+            format!("W{:02} → Brain", id + 1)
+        } else {
+            format!("Brain → W{:02}", id + 1)
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                strong(event.tint(), d, format!("  {route}   {}", event.label())),
+                text(Muted, d, format!("   {}", q.tasks[id].label())),
+            ])),
+            row(a, a.height - 2),
+        );
+    }
     if footer >= 5 {
         let mut hosts = vec![text(Muted, d, "  NODES    ")];
         for n in &v.nodes {
@@ -339,7 +449,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         add("Tab", if control { "Neural" } else { "Control" });
     }
     if !control {
-        add("F", if focus { "Restore" } else { "Focus" });
+        add("F", if s.focus { "Restore" } else { "Focus" });
     }
     if !idle && !control {
         add("H", "History");
@@ -656,7 +766,7 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     motion.place(s, a, &ids, &mut nodes);
     let w = f64::from(a.width) * 2. - 1.;
     let h = f64::from(a.height) * 4. - 1.;
-    let core = (w / 2., h / 2.);
+    let core = neural::core(a);
     let radius = |node: Rect| match node.height {
         8 => 3,
         6 | 7 => 2,
@@ -668,6 +778,10 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
             h - f64::from(node.y - a.y + radius(node)) * 4. - 1.5,
         )
     };
+    let returning = motion
+        .flashes
+        .iter()
+        .any(|&(_, _, at)| (0.5..1.).contains(&(s.phase - at)));
     let map = Canvas::default()
         .marker(Marker::Braille)
         .x_bounds([0., w])
@@ -685,21 +799,20 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
                     (x, y),
                     neural::Flow {
                         phase: s.phase,
-                        seed: id,
+                        signal: recent(s, t)
+                            .filter(|_| !s.reduced)
+                            .map(|(event, age)| (event, age / 3.5)),
                         selected: id == s.selected,
                         live,
                     },
                 );
             }
             neural::return_wave(ctx, d, a, core, &motion.flashes, s.phase, total == 0);
+            neural::brain(ctx, d, core, s.phase, returning);
         });
     f.render_widget(map, a);
-    let returning = motion
-        .flashes
-        .iter()
-        .any(|&(_, _, at)| (0.5..1.).contains(&(s.phase - at)));
-    let hub = neural::brain(s, d, f, a, &nodes, returning);
-
+    let hub = neural::caption(a);
+    neural::erase(f, hub, d);
     let label = if total == 0 {
         "Run complete".into()
     } else if total > cap {
@@ -718,6 +831,12 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     for (&id, &node) in ids.iter().zip(&nodes) {
         let t = &s.queue.tasks[id];
         let sel = id == s.selected;
+        let badge = recent(s, t)
+            .map(|(event, _)| {
+                let (x, y) = location(node);
+                (event.tint(), event.badge(x - core.0, y - core.1))
+            })
+            .unwrap_or_else(|| (tint(s, t), status(s, t)));
         let color = tint(s, t);
         let rad = if matches!(t.state.as_str(), "queued" | "review") {
             1
@@ -791,14 +910,18 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
             );
             if node.height > line + 1 {
                 neural::erase(f, row(node, line + 1), d);
-                center(f, row(node, line + 1), vec![text(color, d, status(s, t))]);
+                center(
+                    f,
+                    row(node, line + 1),
+                    vec![text(badge.0, d, badge.1.clone())],
+                );
             }
         }
         if rad >= 3 {
             center(
                 f,
                 row(node, radius(node) - 1),
-                vec![text(color, d, clip(&status(s, t), 9))],
+                vec![text(badge.0, d, clip(&badge.1, 9))],
             );
             center(
                 f,
@@ -814,7 +937,6 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
     let total = v.nodes.len();
     let ids = 0..total.min(cap);
     let side = (a.width / 4).clamp(17, 42);
-    let cy = a.height / 2;
     let mut links = vec![];
     for (i, id) in ids.clone().enumerate() {
         let left = i % 2 == 0;
@@ -897,36 +1019,38 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
                 }],
             );
         }
-        links.push((left, y, c, moving));
+        links.push((left, y, moving));
     }
     let field = Rect::new(a.x + side + 1, a.y, a.width - 2 * side - 2, a.height);
     let w = field.width as f64 * 2. - 1.;
     let h = a.height as f64 * 4. - 1.;
-    let mid = h - (cy as f64 * 4. + 1.);
+    let core = neural::core(field);
     let canvas = Canvas::default()
         .marker(Marker::Braille)
         .x_bounds([0., w])
         .y_bounds([0., h])
         .background_color(color_or_reset(Ink, d))
         .paint(|ctx| {
-            for (i, &(left, y, _, moving)) in links.iter().enumerate() {
+            for &(left, y, moving) in &links {
                 let end = (if left { 0. } else { w }, h - (y as f64 * 4. + 1.));
                 neural::stream(
                     ctx,
                     d,
-                    (w / 2., mid),
+                    core,
                     end,
                     neural::Flow {
                         phase: s.phase,
-                        seed: i,
+                        signal: None,
                         selected: false,
                         live: moving,
                     },
                 );
             }
+            neural::brain(ctx, d, core, s.phase, false);
         });
     f.render_widget(canvas, field);
-    let label_rect = neural::brain(s, d, f, field, &[], false);
+    let label_rect = neural::caption(field);
+    neural::erase(f, label_rect, d);
     let label = "CLUSTER";
 
     center(
@@ -983,6 +1107,16 @@ fn inspector(s: &SwarmState, t: &Task, d: ColorDepth, f: &mut Frame, a: Rect) {
         "ASSIGNMENT",
         t.objective.clone().unwrap_or_else(|| t.task.clone()),
     );
+    if let Some((event, at)) = last_signal(s, t) {
+        section(
+            "LAST MESSAGE",
+            format!(
+                "{} · {} ago",
+                event.label(),
+                duration(s.now.saturating_sub(at))
+            ),
+        );
+    }
     if let Some(e) = &t.evidence {
         section("EVIDENCE", e.clone());
     }

@@ -75,6 +75,8 @@ struct Queue {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Worker {
+    steer_requested_ms: Option<u64>,
+    steer_delivered_ms: Option<u64>,
     activity: Option<String>,
     updated_ms: Option<u64>,
     model: Option<String>,
@@ -114,6 +116,7 @@ pub struct SwarmState {
     frozen: Option<Box<ViewState>>,
     now: u64,
     phase: f64,
+    refresh_phase: f64,
     reduced: bool,
 }
 
@@ -155,6 +158,7 @@ impl SwarmState {
             return;
         }
         self.now = now;
+        self.refresh_phase = self.phase;
         let mut files = vec![];
         if !dir.is_symlink() {
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

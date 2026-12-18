@@ -35,6 +35,9 @@ function workerActivity(run:any, history:string[]) {
   const activity=[state,turns===undefined ? "" : "turn "+turns,tools===undefined ? "" : "tools "+tools]
     .filter(Boolean).join(" · ");
   return {
+    // Steering previews and targets may contain private instructions.
+    steer_requested_ms:count(run.steering?.lastRequestedAt) ?? count(step?.steering?.lastRequestedAt),
+    steer_delivered_ms:count(run.steering?.lastDeliveredAt) ?? count(step?.steering?.lastDeliveredAt),
     activity, model:identifier(step?.model ?? run.model),
     started_ms:count(run.startedAt ?? step?.startedAt),
     updated_ms:Math.max(count(a.lastActivityAt) ?? 0,count(step?.progressUpdatedAt) ?? 0,

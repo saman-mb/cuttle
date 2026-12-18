@@ -296,3 +296,84 @@ fn idle_brain_moves_without_reporting_worker_activity() {
     assert!(after.contains("STANDBY") && !after.contains("running"));
     assert!(!after.contains("W01"));
 }
+
+#[test]
+fn mini_stays_within_nine_columns_and_five_rows_on_large_and_small_terminals() {
+    let mut app = CuttleApp::new("demo", false);
+    for (w, h) in [(72, 18), (144, 34), (207, 81)] {
+        for _ in 0..8 {
+            let dots: Vec<_> = draw(&app, w, h)
+                .chars()
+                .enumerate()
+                .filter(|(_, ch)| ('⠁'..='⣿').contains(ch))
+                .map(|(i, _)| (i % w as usize, i / w as usize))
+                .collect();
+            let span = |values: Vec<usize>| {
+                values.iter().max().unwrap() - values.iter().min().unwrap() + 1
+            };
+            assert_eq!(span(dots.iter().map(|p| p.0).collect()), 9);
+            assert_eq!(span(dots.iter().map(|p| p.1).collect()), 5);
+            app.swarm.tick(Duration::from_millis(520));
+        }
+    }
+}
+
+#[test]
+fn live_links_touch_mini_and_selection_does_not_thicken_them() {
+    let (_dir, mut app) = fixture();
+    let w = 180;
+    let links = |app: &CuttleApp| {
+        let frame: Vec<_> = draw(app, w, 44).chars().collect();
+        let mut columns = Vec::new();
+        for dx in 5..45 {
+            for x in [w / 2 - dx, w / 2 + dx] {
+                let dots: u32 = frame
+                    .iter()
+                    .skip(x as usize)
+                    .step_by(w as usize)
+                    .filter(|&ch| ('⠁'..='⣿').contains(ch))
+                    .map(|&ch| (ch as u8).count_ones())
+                    .sum();
+                assert!((1..=3).contains(&dots), "column {x}: {dots} dots");
+                columns.push(dots);
+            }
+        }
+        columns
+    };
+    let before = links(&app);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(before, links(&app));
+}
+
+#[test]
+fn communication_uses_queue_and_steering_events_never_tool_activity() {
+    let (dir, mut app) = fixture();
+    let path = dir.path().join("demo.live.json");
+    let mut worker = serde_json::json!({"activity":"read","updated_ms":9000});
+    let observe = |app: &mut CuttleApp, worker: &serde_json::Value, now| {
+        fs::write(
+            &path,
+            serde_json::json!({"run":"demo","updated_ms":now,
+            "workers":{"x":worker}})
+            .to_string(),
+        )
+        .unwrap();
+        app.swarm.refresh(dir.path(), now);
+        draw(app, 160, 40)
+    };
+    let frame = observe(&mut app, &worker, 9000);
+    assert!(!frame.contains("Steer") && !frame.contains("Task sent"));
+    app.swarm.queue.tasks[0].started_ms = Some(8500);
+    assert!(draw(&app, 160, 40).contains("Task sent"));
+    worker["steer_requested_ms"] = 10000.into();
+    assert!(observe(&mut app, &worker, 10500).contains("Steer requested"));
+    key(&mut app, KeyCode::Char('f'));
+    worker["steer_delivered_ms"] = 11000.into();
+    assert!(observe(&mut app, &worker, 11500).contains("Steer delivered"));
+    assert!(!observe(&mut app, &worker, 30000).contains("Steer delivered"));
+    app.swarm.queue.tasks[0].state = "review".into();
+    app.swarm.queue.tasks[0].ended_ms = Some(30000);
+    assert!(draw(&app, 160, 40).contains("Result received"));
+    app.swarm.stale = true;
+    assert!(!draw(&app, 160, 40).contains("Result received"));
+}

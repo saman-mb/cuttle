@@ -236,3 +236,20 @@ test("operator stop pauses checked work without redispatch", async t=>{
   assert.equal(jobs.length,1);
   assert.equal(q.tasks[0].state,"failed");
 });
+
+test("steering reports timestamps for owned runs without message previews",async t=>{
+  t.mock.timers.enable({apis:["setInterval","Date"],now:100000});
+  const {start,mock,bus,readLive}=fixture(t);
+  await start();
+  const steering={lastRequestedAt:99000,pending:1,recent:[{messagePreview:"private nudge"}]};
+  mock.runs=[{id:"1",state:"running",steering}];
+  bus.emit("subagent:jobs-changed",{version:1});
+  await Promise.resolve();
+  assert.equal(readLive().workers["1"].steer_requested_ms,99000);
+  assert.equal(readLive().workers["1"].steer_delivered_ms,undefined);
+  mock.runs=[{id:"1",state:"running",children:[{kind:"step",steering:{...steering,lastDeliveredAt:101000}}]}];
+  t.mock.timers.tick(2500);
+  await Promise.resolve();
+  assert.equal(readLive().workers["1"].steer_delivered_ms,101000);
+  assert.doesNotMatch(JSON.stringify(readLive()),/private nudge|messagePreview/);
+});
