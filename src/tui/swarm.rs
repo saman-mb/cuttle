@@ -173,15 +173,16 @@ impl SwarmState {
                 }
                 let ts = modified(&p);
                 if ts > 0 {
-                    files.push((
-                        ts.max(modified(&dir.join(format!("{name}.live.json")))),
-                        name.to_string(),
-                    ));
+                    // A fresh session report takes precedence over a queue alone,
+                    // including on filesystems with coarse modification times.
+                    let beat = modified(&dir.join(format!("{name}.live.json")));
+                    let reporting = beat > 0 && now.saturating_sub(beat) <= 60_000;
+                    files.push((reporting, ts.max(beat), name.to_string()));
                 }
             }
         }
         files.sort_unstable_by(|a, b| b.cmp(a));
-        self.runs = files.iter().map(|(_, s)| s.clone()).collect();
+        self.runs = files.iter().map(|(_, _, s)| s.clone()).collect();
         // Simultaneous sessions update their live files independently. Stay on
         // the current live run even if a different heartbeat is newer.
         let following = self.queue.tasks.iter().any(Task::active)
@@ -201,11 +202,11 @@ impl SwarmState {
             .or_else(|| (self.inspect || following).then_some(self.run.as_str()));
         let choice = files
             .iter()
-            .filter(|(ts, id)| match lock {
+            .filter(|(_, ts, id)| match lock {
                 Some(sel) => sel == id,
                 None => now.saturating_sub(*ts) < 900_000 || id == &self.run,
             })
-            .find_map(|(ts, id)| {
+            .find_map(|(_, ts, id)| {
                 let q = read::<Queue>(&dir.join(format!("{id}.json")))?;
                 (!q.tasks.is_empty()).then_some((*ts, id.clone(), q))
             });

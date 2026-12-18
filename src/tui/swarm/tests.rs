@@ -83,12 +83,28 @@ fn concurrent_heartbeats_do_not_switch_workers_or_override_a_pin() {
     let (dir, mut app) = fixture();
     let second = dir.path().join("new.json");
     fs::copy(dir.path().join("demo.json"), &second).unwrap();
+    // Some filesystems timestamp the queue and both heartbeats in the same tick.
+    let tick = UNIX_EPOCH + Duration::from_secs(1);
+    for path in [&second, &dir.path().join("demo.json")] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
+    }
     for id in ["demo", "new"] {
         fs::write(
             dir.path().join(format!("{id}.live.json")),
             format!(r#"{{"run":"{id}","brain":"{id}","updated_ms":1000}}"#),
         )
         .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join(format!("{id}.live.json")))
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
         app.swarm.refresh(dir.path(), 1200);
     }
     assert_eq!(app.swarm.run, "demo");
