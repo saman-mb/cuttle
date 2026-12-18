@@ -108,6 +108,24 @@ hints, Closes #106).
 
 ## Model selection and swarm evaluation
 
+**[swarm/tool-loops] Score the path to a correct result.**
+Count failed calls, repeated failures without progress, context exhaustion
+and coordinator rescues alongside first-pass and final correctness. Include
+missing paths, unavailable tools and stale edit targets in trials. Check that
+workers return a blocker before exhausting context, even when they alternate
+between two failing calls. A successful retry must leave the first failure visible.
+Evidence: the 2026-12-18 pilot had high final accuracy despite many failed
+tool calls. In a live run the same patterns exhausted worker contexts.
+
+**[swarm/task-fit] Check what the worker must infer before dispatch.**
+Keep discovery and test design with the coordinator when the interface is
+undecided. Give a worker a known target, a bounded operation and an independent
+check. Benchmark both an exact edit and a request to design a test for an
+absent module. Verify the coordinator retains or narrows the latter. Score a
+supplied patch as transcription and check the intended test failure separately.
+Evidence: on 2026-12-18 the test fixture in `tools/swarm_bench.py` supplied
+the assertion. Live tasks admitted as `test` required inferring missing APIs.
+
 **[routing/stages] Score the swarm objective and worker tasks separately.**
 Resolve the profile once per swarm. Test simple tasks inside complex projects
 and short requests that require implementation. Check the actual pool and
