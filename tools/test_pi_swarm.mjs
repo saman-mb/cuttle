@@ -332,3 +332,148 @@ test("failed queue tasks take priority over silence without duplicate alerts",as
   assert.ok(mock.messages[0].content.includes(q.tasks[0].id));
   hooks.session_shutdown();
 });
+
+async function startAudit(f) {
+  f.mock.capacity={"pool/local-worker-swarm":1};
+  return f.call("start",{pool:"pool/local-worker-swarm",slots:1,
+    tasks:[{id:"edges",kind:"audit",read_only:true,cwd:".",task:"Inspect parser.rs for edge cases"}]});
+}
+
+test("Swarm recovers a confirmed read-only failure once and wakes the coordinator on exhaustion",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",false,"inference error");
+  f.done("1",false,"duplicate event");
+  const q=await f.call("status");
+  assert.equal(q.tasks[0].attempts,2);
+  assert.equal(q.tasks[0].worker,"2");
+  assert.match(f.jobs[1].task,/parser.rs/);
+  assert.match(f.jobs[1].task,/narrow/i);
+  assert.equal(f.mock.messages.length,0);
+  f.done("2",false,"inference error");
+  assert.equal((await f.call("status")).tasks[0].state,"failed");
+  assert.equal(f.jobs.length,2);
+  assert.equal(f.mock.messages[0].customType,"cuttle-failed");
+  assert.match(f.mock.messages[0].content,/edges/);
+  assert.match(f.mock.messages[0].content,/exhausted/i);
+});
+
+test("active queue owns interrupts, resumes and direct replacement spawns",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  const call=input=>f.hooks.tool_call({toolName:"subagent",input},f.ctx);
+  for (const action of ["interrupt","resume"])
+    assert.equal((await call({action,id:"1"})).block,true);
+  assert.equal((await call({action:"cuttle-audit",task:"duplicate"})).block,true);
+  assert.equal(await call({action:"status",id:"1"}),undefined);
+  assert.equal(await call({action:"interrupt",id:"unrelated"}),undefined);
+  await f.call("pause");
+  assert.equal(await call({action:"interrupt",id:"1"}),undefined);
+  f.done("1",false,"Stopped by user");
+  assert.equal((await f.call("status")).paused,true);
+  assert.equal(f.jobs.length,1);
+});
+
+test("monitor recovers a missed failed audit but never replaces a live child",async t=>{
+  t.mock.timers.enable({apis:["setInterval"]});
+  const f=fixture(t);
+  await startAudit(f);
+  f.mock.runs=[{id:"1",state:"running",children:[{kind:"step",progressUpdatedAt:1}]}];
+  for(let i=2;i<6;i++){
+    f.mock.runs[0].children[0].progressUpdatedAt=i;
+    t.mock.timers.tick(120000);
+    await f.call("status");
+  }
+  assert.equal(f.mock.messages.length,0);
+  f.mock.runs[0].state="failed";
+  t.mock.timers.tick(120000);
+  assert.equal((await f.call("status")).tasks[0].worker,"2");
+  assert.equal(f.jobs.length,2);
+});
+
+test("a live replacement prevents a retry and a queue cancellation remains paused",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.mock.runs=[{id:"1",state:"running"}];
+  f.done("1",false,"inference error");
+  assert.equal((await f.call("status")).tasks[0].state,"running");
+  assert.equal(f.jobs.length,1);
+  f.mock.runs=[];
+  f.done("1",false,"Stopped by user");
+  assert.equal((await f.call("status")).paused,true);
+  assert.equal(f.jobs.length,1);
+});
+
+test("a lost launch acknowledgement wakes the coordinator and preserves ownership",async t=>{
+  const f=fixture(t);
+  f.mock.down=true;
+  const q=await startAudit(f);
+  assert.equal(q.paused,true);
+  assert.equal(q.tasks[0].state,"launching");
+  assert.equal(f.mock.messages[0].customType,"cuttle-paused");
+  assert.match(f.mock.messages[0].content,/ownership/i);
+});
+
+test("gateway outage reports the pause without retrying",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",false,"gateway unavailable");
+  assert.equal((await f.call("status")).paused,true);
+  assert.equal(f.mock.messages[0].customType,"cuttle-paused");
+  assert.equal(f.jobs.length,1);
+});
+
+test("newly reviewable audit results wake the coordinator even after it settles",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",true,"done","unverified");
+  assert.equal((await f.call("status")).tasks[0].state,"review");
+  assert.equal(f.mock.messages[0].customType,"cuttle-review");
+  assert.equal(f.jobs.length,1);
+});
+
+test("unknown native status never releases the worker and alerts once",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.mock.down=true;
+  f.done("1",false,"inference error");
+  f.done("1",false,"inference error");
+  assert.equal((await f.call("status")).tasks[0].state,"running");
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.mock.messages.length,1);
+  assert.equal(f.mock.messages[0].customType,"cuttle-ownership");
+});
+
+test("missing workers prompt one ownership check without redispatch",async t=>{
+  t.mock.timers.enable({apis:["setInterval"]});
+  const f=fixture(t);
+  await startAudit(f);
+  for(let i=0;i<3;i++){
+    t.mock.timers.tick(120000);
+    assert.equal((await f.call("status")).tasks[0].state,"running");
+  }
+  assert.deepEqual(f.mock.messages.map(m=>m.customType),["cuttle-ownership"]);
+  assert.equal(f.jobs.length,1);
+});
+
+test("conflicting terminal and active snapshots preserve a live worker",async t=>{
+  t.mock.timers.enable({apis:["setInterval"]});
+  const f=fixture(t);
+  await startAudit(f);
+  f.mock.runs=[{id:"1",state:"failed"},{id:"1",state:"running"}];
+  t.mock.timers.tick(120000);
+  assert.equal((await f.call("status")).tasks[0].state,"running");
+  assert.equal(f.jobs.length,1);
+});
+
+test("a cancelled native job is paused even if completion was missed",async t=>{
+  t.mock.timers.enable({apis:["setInterval"]});
+  const f=fixture(t);
+  await startAudit(f);
+  f.mock.runs=[{id:"1",state:"cancelled"}];
+  t.mock.timers.tick(120000);
+  const q=await f.call("status");
+  assert.equal(q.paused,true);
+  assert.equal(q.tasks[0].state,"failed");
+  assert.equal(f.jobs.length,1);
+});
