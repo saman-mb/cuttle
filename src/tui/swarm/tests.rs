@@ -377,3 +377,41 @@ fn communication_uses_queue_and_steering_events_never_tool_activity() {
     app.swarm.stale = true;
     assert!(!draw(&app, 160, 40).contains("Result received"));
 }
+
+#[test]
+fn terminal_runs_expire_into_standby_and_history_can_reopen_them() {
+    for state in ["failed", "verified", "blocked"] {
+        let (dir, mut app) = fixture();
+        let path = dir.path().join("demo.json");
+        fs::write(&path,format!(r#"{{"pool":"demo","slots":2,"tasks":[{{"id":"a","state":"verified"}},{{"id":"b","title":"Export","state":"{state}"}}]}}"#)).unwrap();
+        let now = modified(&path);
+        app.swarm.refresh(dir.path(), now);
+        let summary = draw(&app, 145, 36);
+        assert!(!summary.contains("W02"));
+        assert!(summary.contains(&format!("1 {state}")) || state == "verified");
+        app.swarm.refresh(dir.path(), now + 9000);
+        assert!(draw(&app, 145, 36).contains("STANDBY"));
+        key(&mut app, KeyCode::Char('h'));
+        app.swarm.refresh(dir.path(), now + 20000);
+        assert!(draw(&app, 145, 36).contains("Export"));
+        key(&mut app, KeyCode::Char('h'));
+        app.swarm.refresh(dir.path(), now + 21000);
+        assert!(draw(&app, 145, 36).contains("STANDBY"));
+    }
+}
+
+#[test]
+fn paused_and_pending_runs_do_not_expire() {
+    let (dir, mut app) = fixture();
+    let path = dir.path().join("demo.json");
+    for (paused, state) in [
+        (true, "failed"),
+        (false, "running"),
+        (false, "review"),
+        (false, "queued"),
+    ] {
+        fs::write(&path,serde_json::json!({"pool":"demo","slots":1,"paused":paused,"tasks":[{"id":"a","state":state}]}).to_string()).unwrap();
+        app.swarm.refresh(dir.path(), modified(&path) + 30000);
+        assert!(draw(&app, 145, 36).contains("W01"));
+    }
+}

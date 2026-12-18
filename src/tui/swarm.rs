@@ -72,6 +72,16 @@ struct Queue {
     #[serde(default)]
     paused: bool,
 }
+impl Queue {
+    fn finished(&self) -> bool {
+        !self.paused
+            && !self.tasks.is_empty()
+            && self
+                .tasks
+                .iter()
+                .all(|t| matches!(t.state.as_str(), "verified" | "failed" | "blocked"))
+    }
+}
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Worker {
@@ -106,6 +116,7 @@ pub struct SwarmState {
     stale: bool,
     selected: usize,
     control: bool,
+    history_pin: bool,
     focus: bool,
     inspect: bool,
     compact: std::cell::Cell<bool>,
@@ -216,6 +227,14 @@ impl SwarmState {
                 let q = read::<Queue>(&dir.join(format!("{id}.json")))?;
                 (!q.tasks.is_empty()).then_some((*ts, id.clone(), q))
             });
+        // Expire by the ledger write, even when a coordinator keeps heartbeating.
+        let choice = choice.filter(|(_, id, q)| {
+            self.pinned.is_some()
+                || self.inspect
+                || self.control
+                || !q.finished()
+                || now.saturating_sub(modified(&dir.join(format!("{id}.json")))) < 8000
+        });
         let (stamp, id, queue) = choice.unwrap_or_default();
         if id != self.run {
             self.positions.get_mut().reset();
@@ -241,6 +260,9 @@ impl SwarmState {
                 _ => 1,
             });
             return ids;
+        }
+        if self.queue.finished() {
+            return Vec::new();
         }
         self.queue
             .tasks
@@ -294,7 +316,16 @@ impl SwarmState {
                 self.inspect = true;
                 self.scroll = 0;
             }
+            Char('H' | 'h') if self.run.is_empty() && !self.runs.is_empty() => {
+                self.control = true;
+                self.pinned = Some(self.runs[0].clone());
+                self.history_pin = true;
+            }
             Tab | BackTab | Char('H' | 'h') => {
+                if self.history_pin {
+                    self.history_pin = false;
+                    self.pinned = None;
+                }
                 self.control = !self.control;
                 self.normalize();
             }
@@ -314,6 +345,7 @@ impl SwarmState {
                 } else {
                     i.checked_sub(1).unwrap_or(self.runs.len() - 1)
                 };
+                self.history_pin = false;
                 self.pinned = Some(self.runs[next].clone());
             }
             Char('a') => self.pinned = None,
@@ -325,7 +357,9 @@ impl SwarmState {
         self.live.workers.get(t.worker.as_ref()?)
     }
     fn brain(&self) -> String {
-        if self.live.brain.is_empty()
+        if self.queue.finished() && self.queue.tasks.iter().any(|t| t.state != "verified") {
+            "Run ended".into()
+        } else if self.live.brain.is_empty()
             && !self.queue.tasks.is_empty()
             && self.queue.tasks.iter().all(|t| t.state == "verified")
         {

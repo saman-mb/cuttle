@@ -212,6 +212,8 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         ("STANDBY", Muted)
     } else if done == q.tasks.len() {
         ("COMPLETE", Chroma)
+    } else if q.finished() {
+        ("ENDED", Magma)
     } else if s.stale {
         ("LAST KNOWN", Gold)
     } else if q.paused {
@@ -419,7 +421,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         if let Some(t) = q
             .tasks
             .get(s.selected)
-            .filter(|t| control || t.state != "verified")
+            .filter(|t| control || (!q.finished() && t.state != "verified"))
         {
             focus.push(strong(
                 tint(s, t),
@@ -451,7 +453,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     if !control {
         add("F", if s.focus { "Restore" } else { "Focus" });
     }
-    if !idle && !control {
+    if (!idle || !s.runs.is_empty()) && !control {
         add("H", "History");
     }
     if !s.visible().is_empty() {
@@ -814,7 +816,11 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     let hub = neural::caption(a);
     neural::erase(f, hub, d);
     let label = if total == 0 {
-        "Run complete".into()
+        if s.queue.tasks.iter().all(|t| t.state == "verified") {
+            "Run complete".into()
+        } else {
+            "Run ended".into()
+        }
     } else if total > cap {
         format!("{}–{} of {total}", start + 1, start + ids.len())
     } else if s.live.brain.is_empty() {
@@ -823,7 +829,7 @@ fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
         clip(s.live.brain.rsplit('/').next().unwrap_or_default(), 20)
     };
     if total == 0 {
-        let summary = Rect::new(hub.x - 4, hub.y + 1, 28, 1);
+        let summary = Rect::new(hub.x - 20, hub.y + 1, 60, 1);
         neural::erase(f, summary, d);
         center(f, summary, vec![text(Irid, d, neural::summary(&s.queue))]);
     }

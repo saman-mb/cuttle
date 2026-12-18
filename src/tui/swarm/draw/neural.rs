@@ -166,7 +166,14 @@ pub(super) fn return_wave(
 }
 
 pub(super) fn summary(q: &Queue) -> String {
-    let mut text = format!("{} verified", q.tasks.len());
+    let mut text = ["verified", "failed", "blocked"]
+        .into_iter()
+        .filter_map(|state| {
+            let count = q.tasks.iter().filter(|t| t.state == state).count();
+            (count > 0).then(|| format!("{count} {state}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
     let bounds = q
         .tasks
         .iter()
