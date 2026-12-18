@@ -55,7 +55,7 @@ impl Task {
     fn tint(&self) -> Token {
         match self.state.as_str() {
             "verified" => Token::Chroma,
-            "review" => Token::Irid,
+            "review" => Token::Gold,
             "running" => Token::Biolume,
             "launching" => Token::Violet,
             "failed" => Token::Magma,
@@ -105,7 +105,8 @@ pub struct SwarmState {
     selected: usize,
     control: bool,
     inspect: bool,
-    history: bool,
+    compact: std::cell::Cell<bool>,
+    positions: std::cell::RefCell<draw::Motion>,
     scroll: u16,
     scroll_limit: std::cell::Cell<u16>,
     pinned: Option<String>,
@@ -212,6 +213,7 @@ impl SwarmState {
             });
         let (stamp, id, queue) = choice.unwrap_or_default();
         if id != self.run {
+            self.positions.get_mut().reset();
             self.selected = queue.tasks.iter().position(Task::active).unwrap_or(0);
             self.inspect = false;
             self.scroll = 0;
@@ -225,20 +227,27 @@ impl SwarmState {
         self.normalize();
     }
     fn visible(&self) -> Vec<usize> {
-        let show_all = self.history || self.queue.tasks.iter().all(|t| t.state == "verified");
+        if self.control || self.compact.get() {
+            let mut ids: Vec<_> = (0..self.queue.tasks.len()).collect();
+            ids.sort_by_key(|&i| match self.queue.tasks[i].state.as_str() {
+                "running" | "launching" => 0,
+                "queued" => 2,
+                "verified" => 3,
+                _ => 1,
+            });
+            return ids;
+        }
         self.queue
             .tasks
             .iter()
             .enumerate()
-            .filter(|(i, t)| {
-                show_all || t.state != "verified" || (self.inspect && *i == self.selected)
-            })
-            .map(|(i, _)| i)
+            .filter(|(_, t)| t.state != "verified")
+            .map(|(id, _)| id)
             .collect()
     }
     fn normalize(&mut self) {
         let v = self.visible();
-        if !v.contains(&self.selected) {
+        if !self.inspect && !v.contains(&self.selected) {
             self.selected = v.first().copied().unwrap_or_default();
         }
     }
@@ -273,13 +282,12 @@ impl SwarmState {
             }
             Up | Char('k') | Left => self.shift(-1),
             Down | Char('j') | Right => self.shift(1),
-            Enter if !self.queue.tasks.is_empty() => {
+            Enter if !self.visible().is_empty() => {
                 self.inspect = true;
                 self.scroll = 0;
             }
-            Tab | BackTab => self.control = !self.control,
-            Char('H' | 'h') => {
-                self.history = !self.history;
+            Tab | BackTab | Char('H' | 'h') => {
+                self.control = !self.control;
                 self.normalize();
             }
             Char('[' | ']') if !self.inspect && self.frozen.is_none() && !self.runs.is_empty() => {

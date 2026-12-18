@@ -58,8 +58,9 @@ fn selection_survives_switch_and_inspector_cycles() {
     assert!(draw(&app, 124, 32).contains("W01  API routing"));
     key(&mut app, KeyCode::Esc);
     assert!(app.swarm_mode);
-    key(&mut app, KeyCode::Char('h'));
     assert!(draw(&app, 124, 32).contains("Docs"));
+    key(&mut app, KeyCode::Char('h'));
+    assert!(!draw(&app, 124, 32).contains("Docs"));
     key(&mut app, KeyCode::Esc);
     assert!(!app.swarm_mode);
 }
@@ -135,4 +136,84 @@ fn first_run_from_standby_is_the_newest() {
     assert_eq!(app.swarm.pinned.as_deref(), Some("recent"));
     key(&mut app, KeyCode::Char(']'));
     assert_eq!(app.swarm.pinned.as_deref(), Some("older"));
+}
+
+#[test]
+fn colony_clears_finished_workers_until_history_is_requested() {
+    let (_dir, mut app) = fixture();
+    app.swarm.queue.tasks[0].state = "verified".into();
+    app.swarm.normalize();
+    assert!(!draw(&app, 140, 36).contains("W01"));
+    app.swarm.queue.tasks[1].state = "verified".into();
+    app.swarm.normalize();
+    let idle = draw(&app, 140, 36);
+    assert!(idle.contains("3/3 verified"));
+    assert!(!idle.contains("W01") && !idle.contains("API routing"));
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.swarm.inspect);
+    key(&mut app, KeyCode::Char('h'));
+    assert!(draw(&app, 140, 36).contains("W03"));
+    key(&mut app, KeyCode::Char('h'));
+    assert!(app.swarm.visible().is_empty());
+}
+
+#[test]
+fn dense_colony_shows_fifty_workers_and_keeps_selection_on_resize() {
+    let (_dir, mut app) = fixture();
+    app.swarm.queue.tasks = (0..50)
+        .map(|_| serde_json::from_str(r#"{"id":"job","state":"running"}"#).unwrap())
+        .collect();
+    let frame = draw(&app, 200, 68);
+    for id in 1..=50 {
+        assert!(frame.contains(&format!("W{id:02}")), "missing worker {id}");
+    }
+    app.swarm.selected = 49;
+    for (w, h) in [(72, 18), (86, 25), (140, 32), (200, 68)] {
+        assert!(draw(&app, w, h).contains("W50"));
+    }
+}
+
+#[test]
+fn list_keeps_history_with_running_workers_first() {
+    let (_dir, mut app) = fixture();
+    app.swarm.queue.tasks[0].state = "verified".into();
+    app.swarm.normalize();
+    key(&mut app, KeyCode::Tab);
+    let list = draw(&app, 140, 36);
+    assert!(list.find("CLI tests").unwrap() < list.find("API routing").unwrap());
+    assert!(list.contains("running") && list.contains("verified"));
+    key(&mut app, KeyCode::Down);
+    assert_eq!(app.swarm.selected, 0);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.swarm.selected, 1);
+    assert!(!draw(&app, 140, 36).contains("W01"));
+}
+
+#[test]
+fn review_failure_and_queue_are_distinct_from_retired_workers() {
+    let (_, mut app) = fixture();
+    for state in ["review", "failed", "queued", "blocked"] {
+        app.swarm.queue.tasks[0].state = state.into();
+        assert!(draw(&app, 130, 32).contains(state));
+    }
+    app.swarm.queue.tasks[0].state = "verified".into();
+    app.swarm.normalize();
+    assert!(!draw(&app, 130, 32).contains("API routing"));
+}
+
+#[test]
+fn inspected_worker_can_finish_and_leave_the_map() {
+    let (_dir, mut app) = fixture();
+    app.swarm.reduced = false;
+    draw(&app, 144, 34);
+    key(&mut app, KeyCode::Enter);
+    app.swarm.queue.tasks[0].state = "verified".into();
+    app.swarm.normalize();
+    assert!(draw(&app, 144, 34).contains("W01  API routing"));
+    key(&mut app, KeyCode::Esc);
+    app.swarm.tick(Duration::from_secs(1));
+    let frame = draw(&app, 144, 34);
+    assert!(!frame.contains("W01"));
+    assert!(frame.contains("W02"));
+    assert_eq!(app.swarm.selected, 1);
 }

@@ -110,7 +110,8 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     let tel = &v.telemetry;
     let w = a.width as usize;
     let idle = q.tasks.is_empty();
-    let control = s.control || w < 72 || a.height < 18;
+    s.compact.set(a.width < 72 || a.height < 18);
+    let control = s.control || s.compact.get();
     let running = q.tasks.iter().filter(|t| t.active()).count();
     let done = q.tasks.iter().filter(|t| t.state == "verified").count();
     let queued = q.tasks.iter().filter(|t| t.state == "queued").count();
@@ -198,8 +199,10 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     let body = Rect::new(a.x, a.y + 2, a.width, a.height - 2 - footer);
     if control {
         table(s, v, d, f, body)
-    } else {
+    } else if idle {
         network(s, v, d, f, body)
+    } else {
+        workers(s, d, f, body)
     }
     let base = a.height - footer;
     if footer >= 5 {
@@ -295,12 +298,17 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
             f.render_widget(Paragraph::new(line), row(a, base + 2 + idx as u16));
         }
         let mut focus = vec![];
-        if let Some(t) = q.tasks.get(s.selected) {
+        if let Some(t) = q
+            .tasks
+            .get(s.selected)
+            .filter(|t| control || t.state != "verified")
+        {
             focus.push(strong(
                 tint(s, t),
                 d,
                 format!("  W{:02}      {}   ", s.selected + 1, t.label()),
             ));
+            focus.push(text(tint(s, t), d, format!("{}  ", status(s, t))));
             focus.push(text(Text, d, activity(s, t)));
         } else if let Some(r) = tel.recent_requests.first() {
             focus.push(text(
@@ -323,16 +331,11 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         add("Tab", if control { "Neural" } else { "Control" });
     }
     if !idle {
+        add("H", "History");
+    }
+    if !s.visible().is_empty() {
         add("↑↓", "Select");
         add("Enter", "Inspect");
-        add(
-            "H",
-            if s.history {
-                "Hide verified"
-            } else {
-                "History"
-            },
-        );
     }
     add(
         "Space",
@@ -484,26 +487,381 @@ fn table(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect) {
     }
 }
 
-fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect) {
-    let idle = s.queue.tasks.is_empty();
-    let cap = (a.height as usize / 6).max(1) * 2;
-    let (mut ids, start, mut total) = window(s, cap);
-    if idle {
-        ids = (0..v.nodes.len().min(cap)).collect();
-        total = v.nodes.len()
+// Work in terminal cells, reserving each node's entire label and outline.
+// A radial separation of 1.5 boxes keeps diagonal neighbours disjoint too.
+fn orbits(a: Rect, count: usize, digits: u16) -> (Vec<Rect>, usize) {
+    use std::f64::consts::TAU;
+    if count == 0 {
+        return (vec![], 1);
     }
+    // Prefer full labels on a single ellipse. Test the actual footprints:
+    // short, wide terminals have much more horizontal room than vertical.
+    if count <= 10 {
+        for (width, height) in [(25u16, 8u16), (19, 7), (15, 6)] {
+            if height > a.height {
+                continue;
+            }
+            let center = Rect::new(a.x + a.width / 2 - 10, a.y + a.height / 2 - 2, 20, 5);
+            for offset in [0.5, 0.0] {
+                let mut nodes = vec![];
+                for i in 0..count {
+                    let angle = if count < 3 {
+                        TAU * i as f64 / count as f64
+                    } else {
+                        TAU * (i as f64 + offset) / count as f64
+                    };
+                    let (sin, cos) = angle.sin_cos();
+                    let rx = f64::from(a.width - width) * if count < 3 { 0.41 } else { 0.49 };
+                    let x = (f64::from(a.width - width) / 2. + rx * cos).round() as u16;
+                    let y = (f64::from(a.height - height) * (1. + sin) / 2.).round() as u16;
+                    let rect = Rect::new(a.x + x, a.y + y, width, height);
+                    if rect.intersects(center) || nodes.iter().any(|old| rect.intersects(*old)) {
+                        break;
+                    }
+                    nodes.push(rect);
+                }
+                if nodes.len() == count {
+                    return (nodes, count);
+                }
+            }
+        }
+    }
+    for (width, height) in [(21, 7), (11, 5), (7, 3)] {
+        let width = width.max(digits + 3);
+        let rx = (a.width - width) as f64 / 2.;
+        let ry = (a.height - height) as f64 / 2.;
+        let outer = (rx / f64::from(width)).min(ry / f64::from(height));
+        let mut rings = Vec::new();
+        let mut capacity = 0;
+        let mut r = outer;
+        while r >= 1.5 && capacity < count {
+            let n = (TAU * r / 1.55).floor() as usize;
+            rings.push(n);
+            capacity += n;
+            r -= 1.5;
+        }
+        if capacity < count && height > 3 {
+            continue;
+        }
+        // A short terminal still has horizontal room on either side of the hub.
+        if rings.is_empty() {
+            return (
+                vec![
+                    Rect::new(a.x, a.y + a.height / 2 - 1, width, 3),
+                    Rect::new(a.right() - width, a.y + a.height / 2 - 1, width, 3),
+                ],
+                2,
+            );
+        }
+        let cap = capacity;
+        let mut remaining = count.min(cap);
+        let mut nodes = Vec::with_capacity(remaining);
+        for (i, slots) in rings.into_iter().enumerate() {
+            let n = (remaining * slots).div_ceil(capacity);
+            let scale = 1. - i as f64 * 1.5 / outer;
+            let offset = if i % 2 == 0 { 0. } else { 0.5 };
+            for j in 0..n {
+                let angle = TAU * (j as f64 + offset) / n as f64;
+                let (sin, cos) = angle.sin_cos();
+                let x = (rx * (1. + cos * scale)).round() as u16;
+                let y = (ry * (1. + sin * scale)).round() as u16;
+                nodes.push(Rect::new(a.x + x, a.y + y, width, height));
+            }
+            remaining -= n;
+            capacity -= slots;
+        }
+        return (nodes, cap.max(1));
+    }
+    unreachable!()
+}
+
+#[derive(Default)]
+pub(super) struct Motion {
+    area: Rect,
+    last: f64,
+    current: HashMap<usize, (f64, f64)>,
+    flashes: Vec<(f64, f64, f64)>,
+}
+impl Motion {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn place(&mut self, s: &SwarmState, a: Rect, ids: &[usize], nodes: &mut [Rect]) {
+        let snap = s.reduced || self.area != a;
+        let dt = (s.phase - self.last).max(0.);
+        self.last = s.phase;
+        self.area = a;
+        if snap {
+            self.reset();
+            self.area = a;
+            self.last = s.phase;
+        }
+        let mut old = std::mem::take(&mut self.current);
+        for (&id, node) in ids.iter().zip(nodes) {
+            let target = (
+                f64::from(node.x) + f64::from(node.width) / 2.,
+                f64::from(node.y) + f64::from(node.height) / 2.,
+            );
+            let prev = old.remove(&id).unwrap_or_else(|| {
+                if snap {
+                    target
+                } else {
+                    (f64::from(a.x + a.width / 2), f64::from(a.y + a.height / 2))
+                }
+            });
+            let follow = 1. - (-dt * 10.).exp();
+            let pos = (
+                prev.0 + (target.0 - prev.0) * follow,
+                prev.1 + (target.1 - prev.1) * follow,
+            );
+            self.current.insert(id, pos);
+            node.x = ((pos.0 - f64::from(node.width) / 2.).round() as u16)
+                .clamp(a.x, a.right() - node.width);
+            node.y = ((pos.1 - f64::from(node.height) / 2.).round() as u16)
+                .clamp(a.y, a.bottom() - node.height);
+        }
+        for (id, (x, y)) in old {
+            if !snap && s.queue.tasks.get(id).is_some_and(|t| t.state == "verified") {
+                self.flashes.push((x, y, s.phase));
+            }
+        }
+        self.flashes.retain(|(_, _, start)| s.phase - start < 0.48);
+    }
+}
+
+fn workers(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
+    use std::f64::consts::TAU;
+    let count = s
+        .queue
+        .tasks
+        .iter()
+        .filter(|t| t.state != "verified")
+        .count();
+    let digits = s.queue.tasks.len().to_string().len().max(2) as u16;
+    let (mut nodes, cap) = orbits(a, count, digits);
+    let (ids, start, total) = window(s, cap);
+    nodes.truncate(ids.len());
+    let mut motion = s.positions.borrow_mut();
+    motion.place(s, a, &ids, &mut nodes);
+    let cx = a.x + a.width / 2;
+    let cy = a.y + a.height / 2;
+    let w = f64::from(a.width) * 2. - 1.;
+    let h = f64::from(a.height) * 4. - 1.;
+    let core = (w / 2., h / 2.);
+    let radius = |node: Rect| match node.height {
+        8 => 3,
+        6 | 7 => 2,
+        _ => 1,
+    };
+    let location = |node: Rect| {
+        (
+            f64::from(node.x - a.x + node.width / 2) * 2. + 0.5,
+            h - f64::from(node.y - a.y + radius(node)) * 4. - 1.5,
+        )
+    };
+    let map = Canvas::default()
+        .marker(Marker::Braille)
+        .x_bounds([0., w])
+        .y_bounds([0., h])
+        .background_color(color_or_reset(Ink, d))
+        .paint(|ctx| {
+            for (&id, &node) in ids.iter().zip(&nodes) {
+                let t = &s.queue.tasks[id];
+                let (x, y) = location(node);
+                let dx = x - core.0;
+                let dy = y - core.1;
+                let len = dx.hypot(dy).max(1.);
+                let path = |u: f64| {
+                    let bend = (u * std::f64::consts::PI).sin() * len.min(90.) * 0.10;
+                    (
+                        core.0 + dx * u - bend * dy / len,
+                        core.1 + dy * u + bend * dx / len,
+                    )
+                };
+                let chosen = s.selected == id;
+                let step = if chosen {
+                    1
+                } else if t.active() {
+                    2
+                } else {
+                    4
+                };
+                let pts: Vec<_> = (6..len as usize)
+                    .step_by(step)
+                    .map(|j| path(j as f64 / len))
+                    .collect();
+                ctx.draw(&Points {
+                    coords: &pts,
+                    color: color_or_reset(
+                        if chosen {
+                            tint(s, t)
+                        } else if t.active() {
+                            Sear
+                        } else {
+                            BorderDim
+                        },
+                        d,
+                    ),
+                });
+                if t.active() && !s.stale && !s.reduced {
+                    for j in 0..2 {
+                        let p = (s.phase * 0.48 + id as f64 * 0.19 + 0.5 * j as f64).fract();
+                        let (x, y) = path(p);
+                        ctx.draw(&Points {
+                            coords: &[(x, y), (x + 1., y), (x, y + 1.)],
+                            color: color_or_reset(if chosen { Text } else { Irid }, d),
+                        });
+                    }
+                }
+            }
+            ctx.layer();
+            for &(x, y, at) in &motion.flashes {
+                let r = 9. * (1. - (s.phase - at) / 0.48);
+                let dots: Vec<_> = (0..50)
+                    .map(|k| {
+                        let theta = TAU * k as f64 / 50.;
+                        (
+                            (x - f64::from(a.x)) * 2. + r * theta.cos(),
+                            h - (y - f64::from(a.y)) * 4. + r * theta.sin(),
+                        )
+                    })
+                    .collect();
+                ctx.draw(&Points {
+                    coords: &dots,
+                    color: color_or_reset(Chroma, d),
+                });
+            }
+            for (i, c) in [Gold, Gold, Irid, Biolume].into_iter().enumerate() {
+                let r = 1.5 + i as f64 * 1.6;
+                let dots: Vec<_> = (0..64)
+                    .map(|k| {
+                        let b = TAU * k as f64 / 64.;
+                        (core.0 + r * b.cos(), core.1 + r * b.sin())
+                    })
+                    .collect();
+                ctx.draw(&Points {
+                    coords: &dots,
+                    color: color_or_reset(c, d),
+                });
+            }
+        });
+    f.render_widget(map, a);
+    let hub = Rect::new(cx - 10, cy + 2, 20, 1);
+    let label = if total == 0 {
+        "Run complete".into()
+    } else if total > cap {
+        format!("{}–{} of {total}", start + 1, start + ids.len())
+    } else if s.live.brain.is_empty() {
+        "Coordinator".into()
+    } else {
+        clip(s.live.brain.rsplit('/').next().unwrap_or_default(), 20)
+    };
+    f.render_widget(Clear, hub);
+    center(f, hub, vec![strong(Gold, d, label)]);
+    for (&id, &node) in ids.iter().zip(&nodes) {
+        let t = &s.queue.tasks[id];
+        let sel = id == s.selected;
+        let color = tint(s, t);
+        let rad = if matches!(t.state.as_str(), "queued" | "review") {
+            1
+        } else {
+            radius(node)
+        };
+        let diameter = rad * 2 + 1;
+        let mid = node.x + node.width / 2;
+        let top = node.y + radius(node) - rad;
+        let circle = Rect::new(mid - 2 * rad - 1, top, rad * 4 + 3, diameter);
+        let r = f64::from(rad) * 4. + 1.;
+        let usage = s
+            .report(t)
+            .and_then(|w| w.context_used.zip(w.context_limit))
+            .filter(|(_, l)| *l > 0);
+        let ring = Canvas::default()
+            .marker(Marker::Braille)
+            .background_color(color_or_reset(Ink, d))
+            .x_bounds([-r - 1., r + 1.])
+            .y_bounds([-r, r])
+            .paint(|ctx| {
+                for k in 0..128 {
+                    if t.state == "queued" && k % 8 >= 4 {
+                        continue;
+                    }
+                    let theta = TAU * k as f64 / 128.;
+                    let (sn, cs) = theta.sin_cos();
+                    let filled = usage.is_some_and(|(u, l)| k as f64 / 128. < u as f64 / l as f64);
+                    let tint = if filled {
+                        Irid
+                    } else if sel || t.state == "review" {
+                        Gold
+                    } else {
+                        color
+                    };
+                    let dots = [(sn * r, cs * r), (sn * (r - 1.5), cs * (r - 1.5))];
+                    ctx.draw(&Points {
+                        coords: &dots[..if sel { 2 } else { 1 }],
+                        color: color_or_reset(tint, d),
+                    });
+                }
+            });
+        f.render_widget(Clear, circle);
+        f.render_widget(ring, circle);
+        center(
+            f,
+            row(node, radius(node)),
+            vec![strong(
+                if sel { Gold } else { Text },
+                d,
+                format!("W{:02}", id + 1),
+            )],
+        );
+        if node.height >= 5 {
+            let line = radius(node) + rad + 1;
+            f.render_widget(Clear, row(node, line));
+            center(
+                f,
+                row(node, line),
+                vec![strong(
+                    if sel { Gold } else { Text },
+                    d,
+                    clip(&t.label(), node.width as usize - 1),
+                )],
+            );
+            if node.height > line + 1 {
+                f.render_widget(Clear, row(node, line + 1));
+                center(f, row(node, line + 1), vec![text(color, d, status(s, t))]);
+            }
+        }
+        if rad >= 3 {
+            center(
+                f,
+                row(node, radius(node) - 1),
+                vec![text(color, d, clip(&status(s, t), 9))],
+            );
+            center(
+                f,
+                row(node, radius(node) + 1),
+                vec![text(color, d, clip(&runtime(s, t), 6))],
+            );
+        }
+    }
+}
+
+fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect) {
+    let cap = (a.height as usize / 6).max(1) * 2;
+    let total = v.nodes.len();
+    let ids = 0..total.min(cap);
     let side = (a.width / 4).clamp(17, 42);
     let cx = a.width / 2;
     let cy = a.height / 2;
     let mut links = vec![];
-    for (i, &id) in ids.iter().enumerate() {
+    for (i, id) in ids.clone().enumerate() {
         let left = i % 2 == 0;
         let rows = (ids.len() + usize::from(left)) / 2;
         let y = ((2 * (i / 2) + 1) * a.height as usize / (2 * rows)) as u16;
         let x = if left { 0 } else { a.width - side };
         let rect = Rect::new(a.x + x + 1, a.y + y - 1, side - 2, 3);
-        let sel = !idle && s.selected == id;
-        let (title, job, detail, c, moving) = if idle {
+
+        let (title, job, detail, c, moving) = {
             let n = &v.nodes[id];
             let streams: Vec<_> = v
                 .telemetry
@@ -551,38 +909,15 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
                 },
                 !streams.is_empty(),
             )
-        } else {
-            let t = &s.queue.tasks[id];
-            (
-                format!(
-                    "{} W{:02}  {}",
-                    if sel { "▸" } else { "●" },
-                    id + 1,
-                    status(s, t)
-                ),
-                t.label(),
-                if t.active()
-                    && s.report(t)
-                        .and_then(|r| r.activity.as_deref())
-                        .is_none_or(|s| s == "Running")
-                    || activity(s, t).is_empty()
-                {
-                    runtime(s, t)
-                } else {
-                    activity(s, t)
-                },
-                tint(s, t),
-                t.active() && !s.stale,
-            )
         };
         let card = Rect::new(rect.x - 1, rect.y - 1, side, 5);
-        let bg = if sel { RowHighlightBg } else { Abyss };
+
         f.render_widget(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(ratatui::widgets::BorderType::Rounded)
-                .border_style(style(if sel { c } else { BorderDim }, d))
-                .style(Style::default().bg(color_or_reset(bg, d))),
+                .border_style(style(BorderDim, d))
+                .style(Style::default().bg(color_or_reset(Abyss, d))),
             card,
         );
         let len = rect.width as usize - 2;
@@ -593,14 +928,14 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
             center(
                 f,
                 row(rect, j as u16),
-                vec![if j == 0 || j == 1 && sel {
+                vec![if j == 0 {
                     strong(color, d, clip(&msg, len))
                 } else {
                     text(color, d, clip(&msg, len))
                 }],
             );
         }
-        links.push((left, y, c, moving, sel));
+        links.push((left, y, c, moving));
     }
     let field = Rect::new(a.x + side + 1, a.y, a.width - 2 * side - 2, a.height);
     let w = field.width as f64 * 2. - 1.;
@@ -612,7 +947,7 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
         .y_bounds([0., h])
         .background_color(color_or_reset(Ink, d))
         .paint(|ctx| {
-            for (i, &(left, y, c, moving, sel)) in links.iter().enumerate() {
+            for (i, &(left, y, c, moving)) in links.iter().enumerate() {
                 let end = h - (y as f64 * 4. + 1.);
                 let dir = if left { -1. } else { 1. };
                 // Spread sparse connections into a bundle. Keep each strand
@@ -651,21 +986,12 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
                     ctx.layer();
                 }
                 let points: Vec<_> = (0..w as usize)
-                    .filter(|k| moving || sel || k % 7 < 3)
+                    .filter(|k| moving || k % 7 < 3)
                     .map(|k| path(k as f64 / w, 0.))
                     .collect();
                 ctx.draw(&Points {
                     coords: &points,
-                    color: color_or_reset(
-                        if sel {
-                            c
-                        } else if moving || idle {
-                            Sear
-                        } else {
-                            BorderDim
-                        },
-                        d,
-                    ),
+                    color: color_or_reset(if moving { Sear } else { BorderDim }, d),
                 });
                 if moving && !s.reduced {
                     ctx.layer();
@@ -675,20 +1001,14 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
                         let p = path(t, strand);
                         ctx.draw(&Points {
                             coords: &[p, path((t + 0.015).min(1.), strand), (p.0, p.1 + 1.)],
-                            color: color_or_reset(if sel { Text } else { c }, d),
+                            color: color_or_reset(c, d),
                         });
                     }
                 }
             }
             ctx.layer();
             for ring in 0..3 {
-                let r = 3.
-                    + ring as f64 * 2.
-                    + if s.reduced || idle {
-                        0.
-                    } else {
-                        0.7 * (s.phase * 2.4 - ring as f64).sin()
-                    };
+                let r = 3. + ring as f64 * 2.;
                 let dots: Vec<_> = (0..64)
                     .map(|j| {
                         let b = (j as f64) * std::f64::consts::TAU / 64.;
@@ -702,23 +1022,17 @@ fn network(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect)
             }
         });
     f.render_widget(canvas, field);
-    let label = if idle {
-        "CLUSTER".to_string()
-    } else {
-        s.brain()
-    };
+    let label = "CLUSTER";
     let label_rect = Rect::new(a.x + side + 2, a.y + cy + 2, a.width - 2 * side - 4, 1);
     center(
         f,
         label_rect,
-        vec![strong(Gold, d, clip(&label, label_rect.width as usize))],
+        vec![strong(Gold, d, clip(label, label_rect.width as usize))],
     );
     let sub = if total > cap {
-        format!("{}–{} of {total}", start + 1, start + ids.len())
-    } else if idle {
-        format!("{} online", v.nodes.iter().filter(|n| n.online).count())
+        format!("1–{} of {total}", ids.len())
     } else {
-        format!("{} tasks", s.queue.tasks.len())
+        format!("{} online", v.nodes.iter().filter(|n| n.online).count())
     };
     center(
         f,
@@ -836,4 +1150,25 @@ fn inspector(s: &SwarmState, t: &Task, d: ColorDepth, f: &mut Frame, a: Rect) {
         "← → Worker   Esc Close"
     };
     center(f, row(rect, h - 2), vec![text(Muted, d, hint)]);
+}
+
+#[cfg(test)]
+#[test]
+fn orbit_footprints_fit_the_viewport_without_overlap() {
+    for width in [72, 79, 92, 120, 160, 188, 200, 220] {
+        for height in [11, 15, 21, 29, 37, 48, 60, 65] {
+            let area = Rect::new(4, 7, width, height);
+            for jobs in [1, 2, 3, 8, 14, 24, 32, 50, 100] {
+                let (nodes, cap) = orbits(area, jobs, 3);
+                assert!(cap > 0 && nodes.len() >= cap.min(jobs));
+                for (i, node) in nodes.iter().enumerate() {
+                    assert_eq!(node.intersection(area), *node);
+                    assert!(
+                        nodes[..i].iter().all(|other| !node.intersects(*other)),
+                        "{area:?} {jobs} {node:?}"
+                    );
+                }
+            }
+        }
+    }
 }

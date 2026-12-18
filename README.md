@@ -224,7 +224,7 @@ by URL today; the agent data-plane proxy is on the roadmap.
 
 ## TUI Guide (`cuttle top`)
 
-**Colony** opens with `cuttle top --swarm` or `s` in the console. Use `Tab` to switch between the Neural map and Mission Control. Compact terminals use the table. Select an assignment with the arrows, press `Enter` to inspect it, then use `←` or `→` to compare workers and `↑` or `↓` to scroll. `Esc` closes the inspector first. `Space` freezes only the display, and `H` includes verified assignments.
+**Colony** opens with `cuttle top --swarm` or `s` in the console. The Neural map arranges workers around the coordinator. Queued tasks have dotted outlines, results awaiting review turn amber, and verified tasks leave the map. Use `Tab` or `H` to switch to the full run list, with running workers first and verified history last. Compact terminals use the list. Select an assignment with the arrows, press `Enter` to inspect it, then use `←` or `→` to compare workers and `↑` or `↓` to scroll. `Esc` closes the inspector first. `Space` freezes only the display.
 
 Colony follows recent local swarm queues. Use `[` or `]` to pin a run and `A` to follow automatically. The Brain and its context come from the reporting session. The cluster strip includes all traffic, even when a request cannot be attributed to a worker. With no recent queue, Colony shows the cluster. Set `CUTTLE_NO_MOTION=1` to disable animation.
 
