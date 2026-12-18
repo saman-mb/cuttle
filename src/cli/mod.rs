@@ -75,7 +75,7 @@ pub enum Commands {
     Swarm(crate::swarm_queue::Args),
     /// Start with this machine and gradually add more computers
     Setup(setup::SetupArgs),
-    /// Inspect or switch local worker profiles.
+    /// Inspect or switch local worker profiles. Use mode resolve swarm for one run.
     Mode {
         #[arg(value_parser = ["list","status","set","resolve","capacity"])]
         action: String,

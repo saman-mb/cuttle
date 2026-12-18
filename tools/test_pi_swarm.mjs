@@ -213,3 +213,14 @@ test("missing Swarm capacity cannot fall back to the parent model",async t=>{
   assert.equal(q.paused,true);
   assert.equal(jobs.length,0);
 });
+
+test("graceful shutdown cannot turn a completed session into a paused run",async t=>{
+  const {call,hooks,ctx,done,mock}=fixture(t);
+  mock.capacity={"pool/local-worker-swarm":1};
+  await call("start",{pool:"pool/local-worker-swarm",slots:1,
+    tasks:[{id:"check",kind:"extract",read_only:true,cwd:".",task:"Read count",check:{equals:"7"}}]});
+  done("1",true,"done","7");
+  assert.equal((await call("status")).complete,true);
+  hooks.agent_settled({aborted:true},ctx);
+  assert.equal((await call("status")).paused,false);
+});

@@ -133,3 +133,9 @@ Worker activity comes from native status snapshots for jobs in this queue. The f
 Separately, the adapter checks for missed terminal events every two minutes. It prompts for inspection after two unchanged intervals. A quiet worker retains its slot and ownership. The monitor never kills or replaces a job based on elapsed time.
 
 To exercise recovery without a cluster, build the debug CLI and run `node --experimental-strip-types --test tools/test_pi_swarm.mjs` with a recent Node.js version supporting mock timers.
+
+## Bounded local workers
+
+Use `cuttle harness install pi --local-workers` with the existing pi-subagents runtime. Reload the client after installation or changes. The adapter uses native child sessions and configures local worker pools. It installs six named agent definitions in the agent directory. Re-running the installer checks the managed files. Sync refreshes previously opted-in workers and refuses to overwrite a customized definition. Project-local overrides can still affect tool availability.
+
+For the optional [Swarm profile](../swarm-profile.md), pass the approved task plan to `cuttle_swarm` with action `start`. Use `kind` to select a scoped worker. Extraction workers only need read access. Editors get read and edit. Test authors can also write files. Implementation and review are available on general profiles. No model identifiers belong in the task text. The parent checks exact contracts independently and can escalate terminal mismatches. Leave open-ended results in review until their changes pass the project checks. An extension that adds tools or supervisor instructions can change model behavior, so repeat the readiness checks after modifying client settings.

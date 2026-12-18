@@ -283,40 +283,51 @@ fn pi_gateway_url(site: &Site) -> String {
     format!("http://localhost:{port}/v1")
 }
 
-/// Static user configuration only. Project overrides and runtime reachability
-/// require an actual child request from the target project.
 fn worker_assets() -> impl Iterator<Item = (String, Vec<u8>)> {
     HarnessAssets::iter()
         .filter(|name| name.starts_with("agents/cuttle-") && name.ends_with(".md"))
         .map(|name| {
-            let bytes = HarnessAssets::get(&name).expect("embedded agent").data.into_owned();
-            (name.into_owned(),bytes)
+            let bytes = HarnessAssets::get(&name)
+                .expect("embedded agent")
+                .data
+                .into_owned();
+            (name.into_owned(), bytes)
         })
 }
 
 fn digest(bytes: &[u8]) -> String {
-    use sha2::{Digest,Sha256};
+    use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
 }
 
-fn worker_changes(agent:&Path) -> Result<Vec<(PathBuf,Vec<u8>)>> {
-    let mut changes=vec![];
-    let receipt=receipt::load_receipt(&agent.join("settings.json")).unwrap_or_default();
-    for (name,bytes) in worker_assets() {
-        let path=agent.join(&name);
-        if path.is_symlink() {return Err(anyhow!("refusing symlink {}",path.display()));}
+fn worker_changes(agent: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    if agent.join("agents").is_symlink() {
+        return Err(anyhow!("refusing symlinked agent directory"));
+    }
+    let mut changes = vec![];
+    let receipt = receipt::load_receipt(&agent.join("settings.json")).unwrap_or_default();
+    for (name, bytes) in worker_assets() {
+        let path = agent.join(&name);
+        if path.is_symlink() {
+            return Err(anyhow!("refusing symlink {}", path.display()));
+        }
         if path.try_exists()? {
-            let old=fs::read(&path)?;
-            if old==bytes {continue}
-            if receipt.projection.get(&name).and_then(Value::as_str)!=Some(digest(&old).as_str()) {
-                return Err(anyhow!("preserving customized worker {}",path.display()));
+            let old = fs::read(&path)?;
+            if old == bytes {
+                continue;
+            }
+            if receipt.projection.get(&name).and_then(Value::as_str) != Some(digest(&old).as_str())
+            {
+                return Err(anyhow!("preserving customized worker {}", path.display()));
             }
         }
-        changes.push((path,bytes));
+        changes.push((path, bytes));
     }
     Ok(changes)
 }
 
+/// Static user configuration only. Project overrides and runtime reachability
+/// require an actual child request from the target project.
 pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
     let read = |name: &str| -> Option<Value> {
         serde_json::from_str(&fs::read_to_string(agent.join(name)).ok()?).ok()
@@ -354,12 +365,24 @@ pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
     "local pools configured"
 }
 
+/// Refresh managed workers only after an explicit local-worker installation.
+pub fn sync_pi(site: &Site, agent: &Path, dry_run: bool) -> Result<PiInstallResult> {
+    let managed = receipt::load_receipt(&agent.join("settings.json"))
+        .is_some_and(|r| r.projection.contains_key("subagents"));
+    if managed {
+        install_local_workers(site, Some(agent), dry_run)
+    } else {
+        install_pi(site, Some(agent), false, dry_run)
+    }
+}
+
 pub fn install_local_workers(
     site: &Site,
     pi_agent_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<PiInstallResult> {
-    let agent = pi_agent_dir.map(Path::to_path_buf)
+    let agent = pi_agent_dir
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| proc::home_dir().join(".pi/agent"));
     let path = agent.join("settings.json");
     let pools = local_worker_pools(site);
@@ -367,21 +390,25 @@ pub fn install_local_workers(
     if models.exists() {
         let root: Map<String, Value> = serde_json::from_str(&fs::read_to_string(models)?)?;
         if let Some(providers) = root.get("providers") {
-            if !providers.is_object() || providers.get("gateway").is_some_and(|g| {
-                !g.is_object() || g.get("api").is_some_and(|api| api != "openai-completions")
-            }) {
-                return Err(anyhow!("check the gateway provider in Pi models.json before installing local workers"));
+            if !providers.is_object()
+                || providers.get("gateway").is_some_and(|g| {
+                    !g.is_object() || g.get("api").is_some_and(|api| api != "openai-completions")
+                })
+            {
+                return Err(anyhow!(
+                    "check the gateway provider in Pi models.json before installing local workers"
+                ));
             }
         }
     }
-    let changes=worker_changes(&agent)?;
+    let changes = worker_changes(&agent)?;
     let settings = local_worker_settings(&path, &pools)?;
     let mut result = install_pi(site, Some(&agent), false, dry_run)?;
-    for (file,bytes) in changes {
-        result.actions.push(format!("write {}",file.display()));
+    for (file, bytes) in changes {
+        result.actions.push(format!("write {}", file.display()));
         if !dry_run {
             fs::create_dir_all(agent.join("agents"))?;
-            crate::harness::write_atomic_text(&file,std::str::from_utf8(&bytes)?)?;
+            crate::harness::write_atomic_text(&file, std::str::from_utf8(&bytes)?)?;
         }
     }
     let bridge = agent.join("extensions/cuttle-swarm.ts");
@@ -413,17 +440,22 @@ pub fn install_local_workers(
             let mut projection = Map::new();
             projection.insert("subagents".into(), settings["subagents"].clone());
             receipt::record_replaced(&mut r, &old, &projection);
-            fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&settings)?))?;
+            fs::write(
+                &path,
+                format!("{}\n", serde_json::to_string_pretty(&settings)?),
+            )?;
             receipt::save_receipt(&path, &r)?;
         }
     }
     if !dry_run {
-        let mut r=receipt::load_receipt(&path).unwrap_or_default();
-        let before=r.projection.clone();
-        for (name,bytes) in worker_assets(){
-            r.projection.insert(name,json!(digest(&bytes)));
+        let mut r = receipt::load_receipt(&path).unwrap_or_default();
+        let before = r.projection.clone();
+        for (name, bytes) in worker_assets() {
+            r.projection.insert(name, json!(digest(&bytes)));
         }
-        if before!=r.projection {receipt::save_receipt(&path,&r)?;}
+        if before != r.projection {
+            receipt::save_receipt(&path, &r)?;
+        }
     }
     Ok(result)
 }
@@ -596,6 +628,7 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
     let mut actions = Vec::new();
     let worker_receipt=receipt::load_receipt(&agent_dir.join("settings.json")).unwrap_or_default();
     for (name,_) in worker_assets(){
+        if agent_dir.join("agents").is_symlink() {break;}
         let path=agent_dir.join(&name);
         if let Ok(bytes)=fs::read(&path) {
             if worker_receipt.projection.get(&name).and_then(Value::as_str)==Some(digest(&bytes).as_str()) {
@@ -962,6 +995,9 @@ mod local_workers_tests {
         fs::write(&models, "{}").unwrap();
         assert_eq!(local_worker_status(&site, agent), "check gateway and worker pools");
         fs::write(&models, original).unwrap();
+        fs::remove_file(agent.join("agents/cuttle-edit.md")).unwrap();
+        sync_pi(&site,agent,false).unwrap();
+        assert!(agent.join("agents/cuttle-edit.md").exists());
         let custom=agent.join("agents/cuttle-audit.md");
         fs::write(&custom,"custom").unwrap();
         assert_eq!(local_worker_status(&site, agent),"repair: local worker definitions");
@@ -975,7 +1011,7 @@ mod local_workers_tests {
     }
 }
 
-pub(super) const WORKER_GUIDANCE: &str = "For an authorized swarm use cuttle_swarm when registered. Inspect before resuming. Start with data={pool,slots,tasks:[{id,title,objective,cwd,task,after,read_only}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
+pub(super) const WORKER_GUIDANCE: &str = "For an authorized swarm use cuttle_swarm when registered. Inspect before resuming. Start with data={pool,slots,tasks:[{id,title,objective,cwd,task,after,read_only,kind,check,escalate_to}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
 
 pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
     let agent = std::env::var_os("PI_CODING_AGENT_DIR")
@@ -990,6 +1026,7 @@ pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
         "cuttle-router.json",
     ].map(|p| agent.join(p)).to_vec();
     for root in [agent, cwd.join(".pi")] {
+        files.extend(worker_assets().map(|(name,_)|root.join(name)));
         for name in ["settings.json", "models.json", "agents/worker.md", "agents/reviewer.md"] {
             files.push(root.join(name));
         }

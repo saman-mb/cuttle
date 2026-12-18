@@ -32,7 +32,7 @@ fn recovery_never_duplicates_running_work_or_retries_twice() {
 #[test]
 fn adapters_preserve_both_pool_ids_and_never_set_a_parent_model() {
     for client in ["pi", "opencode", "copilot", "droid"] {
-        for pool in ["pool/local-worker-speed", "pool/local-worker-intelligence"] {
+        for pool in ["pool/local-worker-speed", "pool/local-worker-intelligence", "pool/local-worker-swarm"] {
             let plan = run(&["worker-plan", client, "--pool", pool]);
             assert_eq!(plan["pool"], pool);
             assert!(plan.get("defaultModel").is_none());

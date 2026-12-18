@@ -322,7 +322,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       content:"The Cuttle queue still has actionable work. Inspect cuttle_swarm, report failed slices, check diffs and tests, verify or retry eligible terminal work once. Block exhausted work. Respect stops and runtime failures. Never claim completion while incomplete."}],continue:true};
   });
   pi.on("agent_settled",(event:any)=>{
-    if (active && event.aborted) queue(active,"pause");
+    if (active && event.aborted && !queue(active,"status").complete) queue(active,"pause");
   });
   pi.on("session_shutdown",()=>{
     clearInterval(monitor);

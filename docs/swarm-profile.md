@@ -1,0 +1,74 @@
+# Swarm profile pilot
+
+Use Swarm for short independent tasks with a cheap, independent way to check the result. Keep design, integration and difficult reviews on an ordinary profile. Auto continues to choose Speed or Intelligence. Swarm requires an explicit selection for each run.
+
+## Configure the pool
+
+Add a sibling of the existing profiles in the cluster file. The names below are synthetic. Replace them with configured local model aliases and hosts. Start with conservative measured limits. A host limit can only lower its placement capacity.
+
+```yaml
+routing:
+  active_mode: auto
+  modes:
+    swarm:
+      models: [compact-a, compact-b]
+      hosts:
+        compact-a: [node-a]
+        compact-b: [node-b]
+      limits:
+        node-a: 4
+        node-b: 2
+```
+
+Only `models` is required. Without a host filter, all local placements of the named models are eligible. Validate the cluster, apply it when idle and sync installed clients. Verify that the serving engines support concurrent generation and that the backend proxy accepts as many requests as advertised. The profile requests zero thinking tokens. Test the actual model and chat template for compliance.
+
+```sh
+cuttle validate
+cuttle apply
+cuttle harness sync
+cuttle mode resolve swarm
+cuttle mode capacity
+```
+
+Resolve checks configuration. Capacity reports the live ceiling of each worker pool. Neither reserves a slot. Check current load before dispatch. A missing or zero-capacity pool is unavailable. Do not add capacities of pools sharing the same hardware. Use `cuttle bench --mode swarm --workers 2` when idle for a small routing smoke test. Use independently verified tasks before increasing concurrency.
+
+## Work contracts
+
+Send an approved queue plan to the client adapter. Each job needs an id, an existing isolated working directory, a narrow brief and a kind. Use `extract` or `audit` with `read_only: true` for inspections. Use `edit` and `test` for scoped writes. The general pools additionally allow `implement` and `review`. Use `after` to require verification of earlier jobs before a dependent job can start.
+
+The following synthetic task checks a known fixture. Its expected value stays in the coordinator queue. Never send the answer in the worker brief.
+
+```json
+{
+  "pool": "pool/local-worker-swarm",
+  "slots": 1,
+  "tasks": [{
+    "id": "count",
+    "cwd": "fixture",
+    "task": "Read the fixture and return the integer record count.",
+    "kind": "extract",
+    "read_only": true,
+    "check": {"equals": "17"},
+    "escalate_to": "pool/local-worker-intelligence"
+  }]
+}
+```
+
+- An exact answer check compares trimmed output with a nonempty independently known value. A write check takes a relative `file` and a 64-character hexadecimal `sha256` of the expected file contents. The coordinator hashes the file. There is no worker-provided verification command.
+- Omit the check for open-ended work. The result waits for independent review. A file digest verifies one file only. Inspect all changes and run the relevant tests before integrating any work. Tool lists do not sandbox the filesystem.
+- A terminal check failure gets at most one retry. Supply an available explicit escalation pool for a stronger retry, otherwise the same pool is used. A second failure is retained for review. Lost acknowledgements retain ownership. Pause and reconcile transport failures before resuming. A missed completion recovered from status alone requires manual verification.
+- Use `cuttle swarm status --run RUN` for counts and `cuttle swarm inspect --run RUN` for detail. The queue belongs to the originating working directory. Do not expose inspection output publicly.
+
+## Reproduce the accuracy gate
+
+```sh
+python3 tools/swarm_bench.py ./trial --count 250 --seed 401 --slots 4
+```
+
+Use a new directory outside the source checkout. Start the parent in that directory and pass the contents of `start.json` to its queue. Keep the seed and oracle out of worker context. Emit one JSON line per attempt with `id`, boolean `success` and the exact `output`. Keep failed attempts for first-pass reporting. The scorer uses the last receipt per task and independently checks the file list and bytes without executing generated files.
+
+```sh
+python3 tools/swarm_bench.py ./trial --receipts ./receipts.jsonl --seconds 120
+```
+
+Supply actual measured wall time. Compare matched seeds and concurrency in alternating order. Keep first attempts and retries separate. These fixtures vary data across five templates. Include unfamiliar repository tasks and judge the full diff before trusting the result on a real project. The pilot targets 98% first-pass validity, 99% after recovery, no stranded jobs or gateway capacity failures and a 25% increase in verified jobs per minute over the established baseline. There is no automatic promotion.

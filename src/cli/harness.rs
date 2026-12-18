@@ -30,7 +30,7 @@ pub(crate) fn harness_sync(site: &crate::schema::Site, dry_run: bool) -> i32 {
         }
         let before = std::fs::read(path).ok();
         let res = match *name {
-            "pi" => harness::install_pi(site, None, false, dry_run).map(|r| (r.actions, r.backups.iter().map(std::path::PathBuf::from).collect())),
+            "pi" => harness::pi::sync_pi(site, &home.join(".pi/agent"), dry_run).map(|r| (r.actions, r.backups.iter().map(std::path::PathBuf::from).collect())),
             "opencode" => harness::opencode::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
             "claude" => harness::claude::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
             _ => harness::codex::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
@@ -38,7 +38,9 @@ pub(crate) fn harness_sync(site: &crate::schema::Site, dry_run: bool) -> i32 {
         match res {
             Ok((actions, _backups)) => {
                 let after = std::fs::read(path).ok();
-                let drifted = if dry_run {
+                let drifted = if *name=="pi" && actions.iter().any(|a| a.starts_with("write ")) {
+                    true
+                } else if dry_run {
                     actions.iter().any(|a| a.starts_with("wrote") || a.starts_with("replace"))
                 } else {
                     before != after

@@ -35,57 +35,92 @@ struct Spec {
     after: Vec<String>,
     #[serde(default)]
     read_only: bool,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     check: Option<Check>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     escalate_to: Option<String>,
 }
-#[derive(Serialize,Deserialize)]
-#[serde(untagged,deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
 enum Check {
-    Answer { equals:String },
-    File { file:PathBuf, sha256:String },
+    Answer { equals: String },
+    File { file: PathBuf, sha256: String },
 }
 impl Spec {
-    fn validate(&self,pool:&str)->Result<()> {
-        let micro=pool==crate::modes::SWARM_POOL;
-        match self.kind.as_deref(){
-            Some("extract"|"audit"|"review")=>ensure!(self.read_only,"inspection tasks must be read_only"),
-            Some("edit"|"test"|"implement")=>ensure!(!self.read_only,"write task cannot be read_only"),
-            None if !micro=>(),
-            _=>bail!("expected a supported task kind"),
+    fn validate(&self, pool: &str) -> Result<()> {
+        let micro = pool == crate::modes::SWARM_POOL;
+        match self.kind.as_deref() {
+            Some("extract" | "audit" | "review") => {
+                ensure!(self.read_only, "inspection tasks must be read_only")
+            }
+            Some("edit" | "test" | "implement") => {
+                ensure!(!self.read_only, "write task cannot be read_only")
+            }
+            None if !micro => (),
+            _ => bail!("expected a supported task kind"),
         }
         if micro {
-            ensure!(matches!(self.kind.as_deref(),Some("extract"|"audit"|"edit"|"test")),"use a general pool for open-ended work");
+            ensure!(
+                matches!(
+                    self.kind.as_deref(),
+                    Some("extract" | "audit" | "edit" | "test")
+                ),
+                "use a general pool for open-ended work"
+            );
         }
-        if let Some(next)=&self.escalate_to {
-            ensure!(self.check.is_some() && matches!(next.as_str(),"pool/local-worker-intelligence"|"pool/local-worker-speed")
-                && (micro || (pool=="pool/local-worker-speed" && next.ends_with("-intelligence"))),"invalid escalation pool");
+        if let Some(next) = &self.escalate_to {
+            ensure!(
+                self.check.is_some()
+                    && matches!(
+                        next.as_str(),
+                        "pool/local-worker-intelligence" | "pool/local-worker-speed"
+                    )
+                    && (micro
+                        || (pool == "pool/local-worker-speed" && next.ends_with("-intelligence"))),
+                "invalid escalation pool"
+            );
         }
         match &self.check {
-            Some(Check::Answer{equals})=>ensure!(self.read_only && !equals.trim().is_empty(),"exact answers require a read-only task"),
-            Some(Check::File{file,sha256})=>ensure!(!self.read_only && !file.as_os_str().is_empty()
-                && file.components().all(|c|matches!(c,std::path::Component::Normal(_)))
-                && sha256.len()==64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),"invalid file check"),
-            None=>(),
+            Some(Check::Answer { equals }) => ensure!(
+                self.read_only && !equals.trim().is_empty(),
+                "exact answers require a read-only task"
+            ),
+            Some(Check::File { file, sha256 }) => ensure!(
+                !self.read_only
+                    && !file.as_os_str().is_empty()
+                    && file
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && sha256.len() == 64
+                    && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid file check"
+            ),
+            None => (),
         }
         Ok(())
     }
 }
 impl Check {
-    fn passed(&self,cwd:&std::path::Path,output:Option<&str>)->bool{
-        match self{
-            Self::Answer{equals}=>output.is_some_and(|s|s.trim()==equals.trim()),
-            Self::File{file,sha256}=>{
-                use sha2::{Sha256,Digest};
+    fn passed(&self, cwd: &std::path::Path, output: Option<&str>) -> bool {
+        match self {
+            Self::Answer { equals } => output.is_some_and(|s| s.trim() == equals.trim()),
+            Self::File { file, sha256 } => {
+                use sha2::{Digest, Sha256};
                 // Never follow a worker-controlled symlink out of its assigned directory.
-                let Ok(path)=cwd.join(file).canonicalize() else{return false};
-                if !path.starts_with(cwd) || !path.is_file(){return false}
-                let Ok(mut f)=fs::File::open(path) else{return false};
-                let mut hash=Sha256::new();
-                std::io::copy(&mut f,&mut hash).is_ok() && hex::encode(hash.finalize()).eq_ignore_ascii_case(sha256)
+                let Ok(path) = cwd.join(file).canonicalize() else {
+                    return false;
+                };
+                if !path.starts_with(cwd) || !path.is_file() {
+                    return false;
+                }
+                let Ok(mut f) = fs::File::open(path) else {
+                    return false;
+                };
+                let mut hash = Sha256::new();
+                std::io::copy(&mut f, &mut hash).is_ok()
+                    && hex::encode(hash.finalize()).eq_ignore_ascii_case(sha256)
             }
         }
     }
@@ -109,30 +144,42 @@ fn now_ms() -> Option<u64> {
         .ok()
         .map(|d| d.as_millis() as u64)
 }
-}
 
 impl Task {
-    fn pool<'a>(&'a self,default:&'a str)->&'a str {
-        if self.attempts>=2 || (self.attempts==1 && self.state=="queued"){
+    fn pool<'a>(&'a self, default: &'a str) -> &'a str {
+        if self.attempts >= 2 || (self.attempts == 1 && self.state == "queued") {
             self.spec.escalate_to.as_deref().unwrap_or(default)
-        }else{ default }
+        } else {
+            default
+        }
     }
 
-    fn finish(&mut self,data:&Value){
-        let success=data["success"]==true;
-        self.state=if success {"review"}else{"failed"}.into();
-        let Some(check)=&self.spec.check else{return};
-        if data["runtime_failure"]==true || data["reconciled"]==true { return; }
-        if success && check.passed(&self.spec.cwd,data["output"].as_str()){
-            self.state="verified".into();
-            self.evidence="independent check passed".into();
-        }else{
-            self.evidence=if success{"independent check failed"}else{"worker failed"}.into();
-            if self.attempts<2 {
-                self.worker=None;
-                self.state="queued".into();
-            }else{
-                self.state="failed".into();
+    fn finish(&mut self, data: &Value) {
+        let success = data["success"] == true;
+        self.state = if success { "review" } else { "failed" }.into();
+        let Some(check) = &self.spec.check else {
+            return;
+        };
+        if data["runtime_failure"] == true || data["reconciled"] == true {
+            return;
+        }
+        if success && check.passed(&self.spec.cwd, data["output"].as_str()) {
+            self.state = "verified".into();
+            self.evidence = "independent check passed".into();
+        } else {
+            self.evidence = if success {
+                "independent check failed"
+            } else {
+                "worker failed"
+            }
+            .into();
+            if self.attempts < 2 {
+                self.worker = None;
+                self.started_ms = None;
+                self.ended_ms = None;
+                self.state = "queued".into();
+            } else {
+                self.state = "failed".into();
             }
         }
     }
@@ -283,7 +330,15 @@ impl Queue {
                     {
                         t.evidence = field(data, "evidence")?.into();
                         if action == "verify" {
-                            ensure!(t.spec.check.is_none() || t.spec.check.as_ref().is_some_and(|check|check.passed(&t.spec.cwd,data["output"].as_str())), "independent check failed");
+                            ensure!(
+                                t.spec.check.is_none()
+                                    || t.spec
+                                        .check
+                                        .as_ref()
+                                        .is_some_and(|check| check
+                                            .passed(&t.spec.cwd, data["output"].as_str())),
+                                "independent check failed"
+                            );
                             t.state = "verified".into();
                         } else {
                             ensure!(t.attempts < 2, "retry budget exhausted");
@@ -357,7 +412,7 @@ impl Args {
             .iter()
             .map(|t| {
                 json!({
-                    "id": t.spec.id, "state": t.state, "attempts": t.attempts, "worker": t.worker, "pool":t.pool(&q.pool)
+                    "id": t.spec.id, "state": t.state, "attempts": t.attempts, "worker": t.worker
                 })
             })
             .collect::<Vec<_>>();
@@ -373,8 +428,13 @@ impl Args {
         });
         if action == "inspect" {
             output["tasks"] = serde_json::to_value(&q.tasks)?;
-            for (item,t) in output["tasks"].as_array_mut().unwrap().iter_mut().zip(&q.tasks){
-                item["pool"]=json!(t.pool(&q.pool));
+            for (item, t) in output["tasks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&q.tasks)
+            {
+                item["pool"] = json!(t.pool(&q.pool));
             }
         }
         Ok(output)

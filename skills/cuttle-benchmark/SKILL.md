@@ -26,6 +26,10 @@ Record baseline state and a restoration plan privately. Check active jobs, memor
 - Separate cold load time from warm performance. Warm every candidate, alternate order, rotate equivalent fresh inputs and run at least three measured rounds per finalist when feasible. Report shorter tests as exploratory. Count correct completions per minute as 60 times correct answers divided by batch wall seconds. Report median across rounds, p95 request latency, errors, memory, swap and aggregate tokens per second. Include retries in elapsed time.
 - Select the smallest concurrency near peak useful throughput that satisfies quality, latency and memory constraints. Speed prioritizes completed work. Intelligence prioritizes validated quality, then throughput. Check whether a slower host delays the entire batch. Keep the simpler baseline when differences fall within run variation.
 
+## Evaluate bounded work
+
+Compare the same unseen jobs against an established baseline, varying the order across trials. Include exact read answers, file edits, and independent negative checks. Record first-pass validity, retries, final validity, stale writes, admission errors and verified completions per minute. Distinguish child processes, active gateway requests, simultaneous token generation and waiting work. Check every serving layer for a lower concurrency limit. A model can ignore a request to disable thinking, so inspect the response. Keep experimental profiles manual until representative evidence supports promotion.
+
 ## Hand back a reproducible result
 
 Save a private run manifest with versions, settings, seeds, case labels, placement, per-request timings, errors and scoring rules. Report sample sizes, limits, proposed model and worker counts per host, confidence and rollback. Mark untested configurations explicitly. Restore temporary state, verify cluster health and distinguish proposals from applied changes. After an authorized rollout, verify both profiles, automatic selection and fallback with a real request.
