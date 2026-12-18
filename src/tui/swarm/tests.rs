@@ -418,11 +418,57 @@ fn terminal_runs_expire_into_standby_and_history_can_reopen_them() {
 }
 
 #[test]
-fn paused_and_pending_runs_do_not_expire() {
+fn paused_queue_with_no_workers_yields_to_standby_even_with_a_heartbeat() {
+    let (dir, mut app) = fixture();
+    let path = dir.path().join("demo.json");
+    let paused = serde_json::json!({
+        "pool": "demo", "slots": 14, "paused": true,
+        "tasks": [{"id":"a","state":"verified"},{"id":"b","state":"queued","title":"Audit"}]
+    });
+    fs::write(&path, paused.to_string()).unwrap();
+    let now = modified(&path);
+    fs::write(dir.path().join("demo.live.json"), serde_json::json!({
+        "run":"demo","brain":"example/coordinator","updated_ms":now
+    }).to_string()).unwrap();
+    app.swarm.refresh(dir.path(), now);
+    let frame = draw(&app, 145, 36);
+    assert!(frame.contains("STANDBY") && !frame.contains("W02"));
+    key(&mut app, KeyCode::Char('h'));
+    app.swarm.refresh(dir.path(), now + 1000);
+    assert!(draw(&app, 145, 36).contains("Audit"));
+    key(&mut app, KeyCode::Char('h'));
+    app.swarm.refresh(dir.path(), now + 2000);
+    assert!(draw(&app, 145, 36).contains("STANDBY"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), paused.to_string());
+
+    let mut resumed = paused;
+    resumed["paused"] = false.into();
+    resumed["tasks"][1]["state"] = "running".into();
+    fs::write(path, resumed.to_string()).unwrap();
+    app.swarm.refresh(dir.path(), now + 3000);
+    assert!(draw(&app, 145, 36).contains("W02"));
+}
+
+#[test]
+fn paused_queue_does_not_mask_another_active_swarm() {
+    let (dir, mut app) = fixture();
+    let path = dir.path().join("idle.json");
+    fs::write(&path, r#"{"pool":"demo","slots":1,"paused":true,"tasks":[{"id":"a","state":"queued"}]}"#).unwrap();
+    let now = modified(&path);
+    fs::write(dir.path().join("idle.live.json"), serde_json::json!({
+        "run":"idle","brain":"example/coordinator","updated_ms":now
+    }).to_string()).unwrap();
+    app.swarm.refresh(dir.path(), now);
+    assert_eq!(app.swarm.run, "demo");
+}
+
+#[test]
+fn paused_runs_with_workers_and_pending_runs_do_not_expire() {
     let (dir, mut app) = fixture();
     let path = dir.path().join("demo.json");
     for (paused, state) in [
-        (true, "failed"),
+        (true, "running"),
+        (true, "launching"),
         (false, "running"),
         (false, "review"),
         (false, "queued"),

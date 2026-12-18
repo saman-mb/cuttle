@@ -330,6 +330,16 @@ impl SwarmState {
                 {
                     project_replacements(&mut q, &mut live, report);
                 }
+                // A paused session may keep heartbeating after all workers drain.
+                // Keep its ledger in history without masking another live run.
+                if q.paused
+                    && !q.tasks.iter().any(Task::active)
+                    && self.pinned.is_none()
+                    && !self.inspect
+                    && !self.control
+                {
+                    return None;
+                }
                 // A coordinator can report its model before assigning the first task.
                 let reporting = live.as_ref().is_some_and(|s| {
                     !s.brain.is_empty() && now.saturating_sub(s.updated_ms) <= 60_000
