@@ -104,6 +104,7 @@ pub struct SwarmState {
     stale: bool,
     selected: usize,
     control: bool,
+    focus: bool,
     inspect: bool,
     compact: std::cell::Cell<bool>,
     positions: std::cell::RefCell<draw::Motion>,
@@ -270,6 +271,9 @@ impl SwarmState {
                 self.inspect = false;
                 self.frozen = None;
                 return true;
+            }
+            Char('f' | 'F') if !self.inspect && !self.control && !self.compact.get() => {
+                self.focus = !self.focus
             }
             Char(' ') => {
                 if self.frozen.take().is_none() {

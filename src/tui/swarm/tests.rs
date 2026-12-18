@@ -217,3 +217,82 @@ fn inspected_worker_can_finish_and_leave_the_map() {
     assert!(frame.contains("W02"));
     assert_eq!(app.swarm.selected, 1);
 }
+
+#[test]
+fn focus_preserves_worker_and_restores_telemetry() {
+    let (_dir, mut app) = fixture();
+    key(&mut app, KeyCode::Down);
+    assert!(draw(&app, 144, 34).contains("NODES"));
+    key(&mut app, KeyCode::Char('f'));
+    let focused = draw(&app, 144, 34);
+    assert!(!focused.contains("NODES"));
+    assert!(focused.contains("W02") && focused.contains("Restore"));
+    key(&mut app, KeyCode::Enter);
+    assert!(draw(&app, 144, 34).contains("W02  CLI tests"));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('F'));
+    assert!(draw(&app, 144, 34).contains("NODES"));
+    assert_eq!(app.swarm.selected, 1);
+}
+
+#[test]
+fn neural_motion_freezes_and_reduced_motion_stays_still() {
+    let (_dir, mut app) = fixture();
+    let still = draw(&app, 170, 50);
+    app.swarm.tick(Duration::from_millis(800));
+    assert_eq!(still, draw(&app, 170, 50));
+    app.swarm.reduced = false;
+    app.swarm.tick(Duration::from_millis(800));
+    assert!(still != draw(&app, 170, 50));
+    key(&mut app, KeyCode::Char(' '));
+    let frozen = draw(&app, 170, 50);
+    app.swarm.tick(Duration::from_secs(2));
+    assert_eq!(frozen, draw(&app, 170, 50));
+}
+
+#[test]
+fn complete_shows_queue_elapsed_only_with_known_times() {
+    let (_dir, mut app) = fixture();
+    for task in &mut app.swarm.queue.tasks {
+        task.state = "verified".into();
+        task.started_ms = Some(5000);
+        task.ended_ms = Some(77000);
+    }
+    app.swarm.normalize();
+    assert!(draw(&app, 144, 34).contains("3 verified · 01:12"));
+    app.swarm.queue.tasks[0].started_ms = None;
+    assert!(!draw(&app, 144, 34).contains("01:12"));
+}
+
+#[test]
+fn map_uses_short_job_labels_even_on_dense_pages() {
+    let (_dir, mut app) = fixture();
+    app.swarm.queue.tasks = (0..50)
+        .map(|_| {
+            serde_json::from_str(
+                r##"{"id":"x","title":"#13 Phone pairing and setup","state":"running"}"##,
+            )
+            .unwrap()
+        })
+        .collect();
+    for (w, h) in [(200, 68), (144, 34), (72, 18)] {
+        let frame = draw(&app, w, h);
+        assert!(frame.matches("Phone pairing").count() >= 2);
+    }
+    app.swarm.queue.tasks.truncate(1);
+    app.swarm.queue.tasks[0].title = None;
+    app.swarm.queue.tasks[0].task = "Please review the captions for the demo".into();
+    assert!(draw(&app, 120, 36).contains("review captions"));
+}
+
+#[test]
+fn idle_brain_moves_without_reporting_worker_activity() {
+    let mut app = CuttleApp::new("demo", false);
+    app.swarm_mode = true;
+    let before = draw(&app, 120, 32);
+    app.swarm.tick(Duration::from_secs(1));
+    let after = draw(&app, 120, 32);
+    assert!(before != after);
+    assert!(after.contains("STANDBY") && !after.contains("running"));
+    assert!(!after.contains("W01"));
+}
