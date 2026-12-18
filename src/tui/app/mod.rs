@@ -1085,7 +1085,7 @@ impl CuttleApp {
             }
         }
         if self.swarm_mode {
-            if self.swarm.handle(key.code, &self.view) {
+            if self.swarm.handle(key.code, &self.view, self.depth) {
                 self.swarm_mode = false;
                 self.metrics_mode = key.code == KeyCode::Char('m');
             }

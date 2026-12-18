@@ -415,3 +415,77 @@ fn paused_and_pending_runs_do_not_expire() {
         assert!(draw(&app, 145, 36).contains("W01"));
     }
 }
+
+#[test]
+fn voxel_switches_and_tracks_the_same_workers() {
+    let (_dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::BackTab);
+    let frame = draw(&app, 168, 48);
+    assert!(frame.contains("VOXEL") && frame.contains('▀'));
+    assert!(frame.contains("API routing") && frame.contains("CLI tests"));
+    key(&mut app, KeyCode::Enter);
+    assert!(draw(&app, 168, 48).contains("W02  CLI tests"));
+    key(&mut app, KeyCode::Esc);
+    for mode in ["NEURAL", "CONTROL", "VOXEL"] {
+        key(&mut app, KeyCode::Tab);
+        assert!(draw(&app, 168, 48).contains(mode));
+        assert_eq!(app.swarm.selected, 1);
+    }
+    app.swarm.queue.tasks[1].state = "verified".into();
+    app.swarm.normalize();
+    assert!(!draw(&app, 168, 48).contains("W02"));
+    key(&mut app, KeyCode::Char('h'));
+    assert!(draw(&app, 168, 48).contains("W02"));
+    key(&mut app, KeyCode::Char('h'));
+    assert!(draw(&app, 168, 48).contains("VOXEL"));
+}
+
+#[test]
+fn voxel_keeps_one_hundred_labels_and_pages_on_resize() {
+    let (_, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    key(&mut app, KeyCode::Char('v'));
+    for n in [50, 100] {
+        app.swarm.queue.tasks = (0..n)
+            .map(|_| serde_json::from_str(r#"{"id":"job","state":"running","title":"Caption review"}"#).unwrap())
+            .collect();
+        let frame = draw(&app, 208, 80);
+        assert!(frame.contains("VOXEL"));
+        for id in 1..=n {
+            assert!(frame.contains(&format!("W{id:02} Caption")), "missing {id}");
+        }
+    }
+    app.swarm.selected = 99;
+    for (w, h) in [(72, 18), (100, 28), (145, 42), (208, 80)] {
+        assert!(draw(&app, w, h).contains("W100"));
+    }
+}
+
+#[test]
+fn voxel_idle_freeze_reduced_motion_and_monochrome() {
+    let mut app = CuttleApp::new("test", false);
+    app.swarm_mode = true;
+    app.depth = ColorDepth::Ansi256;
+    key(&mut app, KeyCode::Char('v'));
+    let idle = draw(&app, 168, 48);
+    assert!(idle.contains("STANDBY") && !idle.contains("W01"));
+    app.swarm.tick(Duration::from_secs(1));
+    let next = draw(&app, 168, 48);
+    assert_ne!(idle, next);
+    key(&mut app, KeyCode::Char(' '));
+    let frozen = draw(&app, 168, 48);
+    app.swarm.tick(Duration::from_secs(1));
+    assert_eq!(frozen, draw(&app, 168, 48));
+    key(&mut app, KeyCode::Char(' '));
+    app.swarm.reduced = true;
+    app.swarm.tick(Duration::from_secs(1));
+    assert_eq!(next, draw(&app, 168, 48));
+    key(&mut app, KeyCode::Char('v'));
+    app.depth = ColorDepth::Mono;
+    for mode in ["CONTROL", "NEURAL"] {
+        key(&mut app, KeyCode::Tab);
+        assert!(draw(&app, 168, 48).contains(mode));
+    }
+}

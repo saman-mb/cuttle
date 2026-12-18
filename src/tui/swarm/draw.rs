@@ -1,4 +1,5 @@
 mod neural;
+mod voxel;
 use super::*;
 use crate::tui::app::sparkline_str;
 use ratatui::{
@@ -201,8 +202,9 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     let tel = &v.telemetry;
     let w = a.width as usize;
     let idle = q.tasks.is_empty();
-    s.compact.set(a.width < 72 || a.height < 18);
+    s.compact.set(a.width < 72 || a.height < 18 || (s.voxel && !s.control && a.height < 26));
     let control = s.control || s.compact.get();
+    let voxel = s.voxel && !control && d != ColorDepth::Mono;
     let running = q.tasks.iter().filter(|t| t.active()).count();
     let done = q.tasks.iter().filter(|t| t.state == "verified").count();
     let queued = q.tasks.iter().filter(|t| t.state == "queued").count();
@@ -229,7 +231,13 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     };
     let mut head = vec![
         strong(Gold, d, "  COLONY   "),
-        strong(Text, d, if control { "CONTROL" } else { "NEURAL" }),
+        strong(Text, d, if control {
+            "CONTROL"
+        } else if voxel {
+            "VOXEL"
+        } else {
+            "NEURAL"
+        }),
         strong(col, d, format!("   ● {flag}   ")),
     ];
     if !idle {
@@ -283,7 +291,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         sub.push(text(Muted, d, "    Start a swarm to follow its workers"))
     }
     f.render_widget(Paragraph::new(Line::from(sub)), row(a, 1));
-    let lanes = if a.height >= 24 {
+    let lanes = if a.height >= 24 && !voxel {
         (tel.active_streams.len() as u16).min(a.height / 5)
     } else {
         0
@@ -296,6 +304,8 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     let body = Rect::new(a.x, a.y + 2, a.width, a.height - 2 - footer);
     if control {
         table(s, v, d, f, body)
+    } else if voxel {
+        voxel::render(s, d, f, body)
     } else if idle {
         network(s, v, d, f, body)
     } else {
@@ -448,7 +458,17 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         keys.push(text(Text, d, name));
     };
     if w >= 72 && a.height >= 18 {
-        add("Tab", if control { "Neural" } else { "Control" });
+        let next = if s.control && d != ColorDepth::Mono {
+            "Voxel"
+        } else if control || voxel {
+            "Neural"
+        } else {
+            "Control"
+        };
+        add("Tab", next);
+        if !control && !voxel && d != ColorDepth::Mono {
+            add("V", "Voxel");
+        }
     }
     if !control {
         add("F", if s.focus { "Restore" } else { "Focus" });
