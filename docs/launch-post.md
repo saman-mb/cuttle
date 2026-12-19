@@ -22,7 +22,7 @@ Local models are messy. Every engine has its own format, its own way of loading 
 Cuttle is the coordination layer: it loads a model when it's needed, frees it when it's idle, and keeps one address that never changes. The goal isn't another engine — it's the layer that makes the engines you already have feel like one machine. You shouldn't need a Kubernetes cluster in your closet to run a few models.
 
 How it works
-One Rust binary that runs as a normal background service on macOS or Linux. No Docker, no root. It works with engines that are already running, starts and stops the ones that can't manage themselves, and adds routing, model lifecycle, live metrics, and a full-screen TUI.
+One Rust binary that runs as a normal background service on macOS or Linux. No root. It works with engines that are already running, starts and stops the ones that can't manage themselves, and adds routing, model lifecycle, live metrics, and a full-screen TUI.
 
 It also ships instructions that teach coding agents to install, run, and fix the cluster. Setup is a single install and one command; after that, everything is managed from the terminal or the TUI.
 

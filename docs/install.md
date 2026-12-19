@@ -1,7 +1,7 @@
 # Installation
 
 From a clean machine to a running cluster. The whole control plane runs
-natively under the `cuttled` daemon — no Docker required, no root.
+natively under the `cuttled` daemon — no root.
 
 ## Paths
 
@@ -338,7 +338,6 @@ them.
 | Engine started on a worker after join is missing | Run `cuttle node probe` or `cuttle model list` — enrolled nodes are re-probed automatically (including odd ports). |
 | Decisioning shows `down (heuristic fallback)` | The configured decisioning model is unreachable; routing still works via the heuristic. |
 
-Docker packaging is **experimental and not covered by CI** — native
-`cuttled` is the supported runtime. If you want to try it anyway:
-`cuttle render cluster.yaml --out rendered` first (compose mounts
+Compose packaging is `docker/compose.yml` (not covered by CI). Render config
+first with `cuttle render cluster.yaml --out rendered` (compose mounts
 `rendered/litellm.yaml`), then `docker compose -f docker/compose.yml up`.

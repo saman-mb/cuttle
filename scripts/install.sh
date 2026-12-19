@@ -1,6 +1,6 @@
 #!/bin/sh
 # cuttle bootstrap — install the binary, then join a cluster (worker) or
-# prepare a coordinator. No root, no Docker.
+# prepare a coordinator. No root.
 #
 #   curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh \
 #     | sh -s -- --code XXXX-XXXX

@@ -57,7 +57,7 @@ client one URL that doesn't change.
 **Full guide with diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).**
 
 ```
-cuttled (native user service — launchd / systemd; no Docker required)
+cuttled (native user service — launchd / systemd)
  ├─ router        :4000   OpenAI-compatible · model:"auto" · streaming
  ├─ controller    :8099   lifecycle: ensure / unload / idle sweep / guards
  ├─ litellm       :4001   upstream gateway (supervised subprocess)
@@ -67,9 +67,7 @@ cuttled (native user service — launchd / systemd; no Docker required)
 clients: cuttle top (TUI) · cuttle gateway (browser) · cuttle route --json (CLI) · cuttle dashboard (web)
 ```
 
-One self-contained Rust binary, one daemon, no root, no containers. Docker
-remains available as experimental packaging (`docker/compose.yml`) for
-container-first users; it is not the runtime.
+One self-contained Rust binary, one daemon, no root.
 
 ## Start with one computer
 

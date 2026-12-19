@@ -1,7 +1,6 @@
 name: cuttle
 
-# EXPERIMENTAL packaging. Native `cuttled` is the supported runtime; this
-# compose file is a starting point, not covered by CI. Render the litellm
+# Compose packaging for cuttle. Not covered by CI. Render the litellm
 # config first:
 #   cuttle render cluster.yaml --out rendered
 # then: docker compose -f docker/compose.yml up
