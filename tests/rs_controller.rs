@@ -37,6 +37,10 @@ struct MockEngine {
     routes: HashMap<(String, String), (StatusCode, Value)>,
     unloads: Vec<String>,
     loads: Vec<String>,
+    /// Issue #133: the eviction path now re-reads the model list after
+    /// unload, so the mock must apply unloads to its served state instead
+    /// of answering from a stale canned list.
+    unloaded: Vec<String>,
 }
 
 async fn start_mock(state: Arc<Mutex<MockEngine>>) -> String {
@@ -49,11 +53,13 @@ async fn start_mock(state: Arc<Mutex<MockEngine>>) -> String {
         let mut g = st.lock().unwrap();
         if method == Method::POST {
             if let Some(id) = path.strip_prefix("/api/models/unload/") {
+                g.unloaded.push(id.to_string());
                 g.unloads.push(id.to_string());
                 return (StatusCode::OK, "ok").into_response();
             }
             if let Some(rest) = path.strip_prefix("/admin/api/models/") {
                 if let Some(id) = rest.strip_suffix("/unload") {
+                    g.unloaded.push(id.to_string());
                     g.unloads.push(id.to_string());
                     return (StatusCode::OK, Json(json!({"ok": true}))).into_response();
                 }
@@ -75,7 +81,26 @@ async fn start_mock(state: Arc<Mutex<MockEngine>>) -> String {
             )
                 .into_response();
         }
+        let is_models_list = path.ends_with("/admin/api/models");
         if let Some((code, body)) = g.routes.get(&(method.to_string(), path)) {
+            if is_models_list
+                && !g.unloaded.is_empty()
+                && body.get("models").is_some()
+            {
+                let models: Vec<Value> = body["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| {
+                        let id = m["id"].as_str().unwrap_or_default().to_string();
+                        !g.unloaded.contains(&id)
+                    })
+                    .cloned()
+                    .collect();
+                let mut filtered = body.clone();
+                filtered["models"] = Value::Array(models);
+                return (*code, Json(filtered)).into_response();
+            }
             (*code, Json(body.clone())).into_response()
         } else {
             (StatusCode::NOT_FOUND, Json(json!({}))).into_response()
@@ -407,6 +432,9 @@ async fn omlx_unload_all_and_fail_closed_busy_and_sweep() {
 
     // When zero active requests, sweep evicts B (idle > 15m)
     st.lock().unwrap().unloads.clear();
+    // Restore B to the served list: the mock now applies unloads truthfully
+    // (issue #133), and this sweep phase starts from B still loaded.
+    st.lock().unwrap().unloaded.clear();
     st.lock().unwrap().routes.insert(
         ("GET".into(), "/admin/api/activity".into()),
         (
