@@ -189,10 +189,38 @@ pub struct HostHealth {
     pub down_since: Option<f64>,
 }
 
-/// Host is up while a probe succeeded within this window, degraded until the
-/// newest probe is older than this, down beyond it.
+/// Host is up while a probe succeeded within this window; degraded until
+/// `HEALTH_DOWN_AFTER_S` of wall clock has passed since the last *successful*
+/// probe (issue #142 — stamp age alone would let failing-but-stamping probes
+/// hold a host degraded forever); down beyond that, or beyond the stamp age
+/// when no success was ever observed.
 pub(crate) const HEALTH_UP_WINDOW_S: f64 = 30.0;
 const HEALTH_DOWN_AFTER_S: f64 = 300.0;
+
+/// Issue #142: exponential backoff for a failing backend probe. The router
+/// refresh loop pulls `/state` every ~2s, so without backoff a dead endpoint
+/// is re-probed at that cadence forever. The base delay doubles per
+/// consecutive failure, capped so a recovered backend is picked up promptly.
+const PROBE_BACKOFF_BASE_S: f64 = 4.0;
+const PROBE_BACKOFF_MAX_S: f64 = 60.0;
+
+/// Backoff delay for the given number of consecutive failed probes:
+/// `BASE * 2^(fails - 1)`, capped at `PROBE_BACKOFF_MAX_S`.
+fn probe_backoff_delay_s(fails: u32) -> f64 {
+    let shift = fails.saturating_sub(1).min(10);
+    (PROBE_BACKOFF_BASE_S * 2f64.powi(shift as i32)).min(PROBE_BACKOFF_MAX_S)
+}
+
+/// Issue #142: per-backend probe backoff memory. While `now < next_probe_ts`
+/// the backend is not re-probed and its last-failed entry is re-served from
+/// `cached` (with a fresh `probed_at` stamp). A successful probe removes the
+/// entry entirely.
+#[derive(Debug, Clone, Default)]
+struct ProbeBackoff {
+    fails: u32,
+    next_probe_ts: f64,
+    cached: Option<Map<String, Value>>,
+}
 
 /// Issue #17: pressure-aware preemption ratio. oMLX starts evicting models
 /// — possibly the hot, actively-streaming one — the moment used memory
@@ -206,7 +234,10 @@ const PRESSURE_PREEMPT_SOFT_RATIO: f64 = 0.85;
 /// stamps + `error` markers) and persist down-transition memory in `health`.
 /// Hosts with no backend probe entries get no health — absence of signal is
 /// not a verdict. Mutates `health` in place (last_ok on up, down_since on the
-/// first down) and returns one entry per probed host.
+/// first down) and returns one entry per probed host. Issue #142: the
+/// degraded→down transition is capped by wall clock since the last
+/// *successful* probe, so failing probes that keep stamping `probed_at` can
+/// never hold a host degraded indefinitely.
 pub fn derive_host_health(
     backends: &Map<String, Value>,
     health: &mut HashMap<String, HostHealthState>,
@@ -238,19 +269,29 @@ pub fn derive_host_health(
                 state: "up".to_string(),
                 down_since: None,
             }
-        } else if age <= HEALTH_DOWN_AFTER_S {
-            HostHealth {
-                state: "degraded".to_string(),
-                down_since: None,
-            }
         } else {
-            // Up→down transition: down_since is the last known-good instant.
-            if st.down_since_ts.is_none() {
-                st.down_since_ts = st.last_ok_ts;
-            }
-            HostHealth {
-                state: "down".to_string(),
-                down_since: st.down_since_ts,
+            // #142: bound degraded by wall clock since the last successful
+            // ok, not by probe-stamp freshness — failing probes keep stamping
+            // `probed_at` and would otherwise hold the host degraded forever.
+            // With no success ever observed, stamp age is the only signal.
+            let down = match st.last_ok_ts {
+                Some(last_ok) => now - last_ok > HEALTH_DOWN_AFTER_S,
+                None => age > HEALTH_DOWN_AFTER_S,
+            };
+            if down {
+                // Up→down transition: down_since is the last known-good instant.
+                if st.down_since_ts.is_none() {
+                    st.down_since_ts = st.last_ok_ts;
+                }
+                HostHealth {
+                    state: "down".to_string(),
+                    down_since: st.down_since_ts,
+                }
+            } else {
+                HostHealth {
+                    state: "degraded".to_string(),
+                    down_since: None,
+                }
             }
         };
         out.insert(host.to_string(), hh);
@@ -627,6 +668,7 @@ pub struct Controller {
     host_load_locks: Mutex<HashMap<(String, String), SharedLock>>,
     vitals_cache: Mutex<Option<(Instant, HashMap<String, NodeVitals>)>>,
     host_health: Mutex<HashMap<String, HostHealthState>>,
+    probe_backoff: Mutex<HashMap<String, ProbeBackoff>>,
     last_touched: Mutex<HashMap<(String, String, String), Instant>>,
     wedged_recovery_state: Mutex<WedgedRecoveryState>,
 }
@@ -650,6 +692,7 @@ impl Controller {
             host_load_locks: Mutex::new(HashMap::new()),
             vitals_cache: Mutex::new(None),
             host_health: Mutex::new(HashMap::new()),
+            probe_backoff: Mutex::new(HashMap::new()),
             last_touched: Mutex::new(HashMap::new()),
             wedged_recovery_state: Mutex::new(WedgedRecoveryState::default()),
         }
@@ -818,7 +861,29 @@ impl Controller {
             }
         }
 
-        let futs = unique_backends.into_iter().map(|(key, p)| {
+        // #142: per-backend exponential backoff — a backend whose last probe
+        // failed is not re-probed until its backoff window elapses. Inside the
+        // window the cached failure entry is re-served with a fresh `probed_at`
+        // stamp instead of hitting the dead endpoint on every ~2s refresh.
+        let mut skipped: Map<String, Value> = Map::new();
+        {
+            let bo = self.probe_backoff.lock().await;
+            let now = now_ts();
+            for (key, _) in &unique_backends {
+                let Some(b) = bo.get(key) else { continue };
+                if now < b.next_probe_ts {
+                    if let Some(mut cached) = b.cached.clone() {
+                        cached.insert("probed_at".into(), json!(now));
+                        skipped.insert(key.clone(), Value::Object(cached));
+                    }
+                }
+            }
+        }
+
+        let futs = unique_backends
+            .into_iter()
+            .filter(|(key, _)| !skipped.contains_key(key))
+            .map(|(key, p)| {
             let client = self.client.clone();
             let adapter = self.adapter_for(&p);
             let sup = is_supervised(&p);
@@ -1022,7 +1087,26 @@ impl Controller {
         });
 
         let results = join_all(futs).await;
+        // #142: refresh the per-backend backoff — a successful probe clears it,
+        // a failed one extends the window exponentially.
+        {
+            let mut bo = self.probe_backoff.lock().await;
+            for (k, v) in &results {
+                let ok = v.get("error").map(|e| e.is_null()).unwrap_or(false);
+                if ok {
+                    bo.remove(k);
+                } else {
+                    let b = bo.entry(k.clone()).or_default();
+                    b.fails = b.fails.saturating_add(1);
+                    b.next_probe_ts = now_ts() + probe_backoff_delay_s(b.fails);
+                    b.cached = v.as_object().cloned();
+                }
+            }
+        }
         let mut backends_map = Map::new();
+        for (k, v) in skipped {
+            backends_map.insert(k, v);
+        }
         for (k, v) in results {
             backends_map.insert(k, v);
         }

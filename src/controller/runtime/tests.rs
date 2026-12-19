@@ -603,3 +603,206 @@ fn strip_disproven_lan_privacy_hints_removes_hint_when_same_ip_is_reachable() {
         "hint must remain when no backend on 10.0.0.50 succeeded"
     );
 }
+
+// ---- issue #142: probe backoff + time-bounded degraded→down ----
+
+#[test]
+fn failing_but_stamping_probes_go_down_from_last_success_not_stamp_age() {
+    let now = 1_000_000.0;
+    // A dead host whose probe keeps failing but keeps stamping `probed_at`
+    // fresh: stamp age must never hold it degraded past the down window.
+    let mut backends = Map::new();
+    backends.insert(
+        "h/omlx".into(),
+        json!({"host": "h", "error": "connection refused", "probed_at": now}),
+    );
+
+    // 200s since the last successful ok → degraded (within the cap).
+    let mut health = HashMap::from([(
+        "h".to_string(),
+        HostHealthState {
+            last_ok_ts: Some(now - 200.0),
+            down_since_ts: None,
+        },
+    )]);
+    let hh = derive_host_health(&backends, &mut health, now);
+    assert_eq!(hh["h"].state, "degraded");
+    assert_eq!(hh["h"].down_since, None);
+
+    // > HEALTH_DOWN_AFTER_S since the last successful ok → down, even though
+    // the newest probe stamp is fresh (failing-but-stamping probes).
+    let mut health = HashMap::from([(
+        "h".to_string(),
+        HostHealthState {
+            last_ok_ts: Some(now - HEALTH_DOWN_AFTER_S - 1.0),
+            down_since_ts: None,
+        },
+    )]);
+    let hh = derive_host_health(&backends, &mut health, now);
+    assert_eq!(hh["h"].state, "down");
+    assert_eq!(
+        hh["h"].down_since,
+        Some(now - HEALTH_DOWN_AFTER_S - 1.0),
+        "down_since must be the last known-good instant"
+    );
+
+    // Up-window semantics unchanged: a fresh successful probe is up; an ok
+    // probe older than the up window degrades (while inside the down cap).
+    let mut ok_backends = Map::new();
+    ok_backends.insert(
+        "h/omlx".into(),
+        json!({"host": "h", "error": null, "probed_at": now}),
+    );
+    let mut health = HashMap::new();
+    let hh = derive_host_health(&ok_backends, &mut health, now);
+    assert_eq!(hh["h"].state, "up");
+
+    let mut stale_ok = Map::new();
+    stale_ok.insert(
+        "h/omlx".into(),
+        json!({
+            "host": "h",
+            "error": null,
+            "probed_at": now - HEALTH_UP_WINDOW_S - 1.0,
+        }),
+    );
+    let mut health = HashMap::new();
+    let hh = derive_host_health(&stale_ok, &mut health, now);
+    assert_eq!(hh["h"].state, "degraded");
+
+    // Never-ok host: stamp age remains the only signal (unchanged fallback).
+    let mut health = HashMap::new();
+    let later = now + 29.0; // stale_ok stamp is 60s old here: > up window, < down cap
+    let hh = derive_host_health(&stale_ok, &mut health, later);
+    assert_eq!(hh["h"].state, "degraded");
+    let hh = derive_host_health(&stale_ok, &mut health, now + 331.0 + 30.0);
+    assert_eq!(hh["h"].state, "down", "never-ok host goes down on stamp age");
+}
+
+#[test]
+fn probe_backoff_delay_is_exponential_and_capped() {
+    assert_eq!(probe_backoff_delay_s(1), 4.0);
+    assert_eq!(probe_backoff_delay_s(2), 8.0);
+    assert_eq!(probe_backoff_delay_s(3), 16.0);
+    assert_eq!(probe_backoff_delay_s(4), 32.0);
+    assert_eq!(probe_backoff_delay_s(5), 60.0, "must cap at PROBE_BACKOFF_MAX_S");
+    assert_eq!(probe_backoff_delay_s(50), 60.0);
+}
+
+#[tokio::test]
+async fn dead_backend_probe_frequency_backs_off() {
+    // Claim a free port and release it: probes hit connection-refused fast.
+    let port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let url = format!("http://127.0.0.1:{port}");
+    let ctl = Controller::new(json!({"models":{"m":{"placements":[
+        {"host":"dead","backend":"omlx","model_id":"m","control_url":url}
+    ]}}}));
+
+    // First pass: the probe fails and records a backoff deadline in the future.
+    let s1 = ctl.state().await;
+    let err1 = s1["backends"]["dead/omlx"]["error"]
+        .as_str()
+        .expect("dead endpoint must fail the probe")
+        .to_string();
+    let first_deadline;
+    {
+        let bo = ctl.probe_backoff.lock().await;
+        let b = bo.get("dead/omlx").expect("failure must be recorded");
+        assert_eq!(b.fails, 1);
+        assert!(b.next_probe_ts > now_ts(), "backoff window must be in the future");
+        first_deadline = b.next_probe_ts;
+    }
+
+    // Immediate second pass: inside the backoff window the cached failure is
+    // re-served WITHOUT re-probing (fails stays 1, deadline unchanged).
+    let s2 = ctl.state().await;
+    assert_eq!(
+        s2["backends"]["dead/omlx"]["error"].as_str(),
+        Some(err1.as_str()),
+        "cached failure entry must be re-served during backoff"
+    );
+    assert!(s2["backends"]["dead/omlx"]["probed_at"]
+        .as_f64()
+        .is_some_and(|t| t >= now_ts() - 1.0));
+    {
+        let bo = ctl.probe_backoff.lock().await;
+        let b = bo.get("dead/omlx").unwrap();
+        assert_eq!(b.fails, 1, "skipped probe must not count as a probe");
+        assert_eq!(b.next_probe_ts, first_deadline);
+    }
+
+    // After the window elapses the backend is probed again; a second failure
+    // doubles the delay (backoff actually backs off).
+    ctl.probe_backoff.lock().await
+        .get_mut("dead/omlx")
+        .unwrap()
+        .next_probe_ts = 0.0;
+    let _s3 = ctl.state().await;
+    let bo = ctl.probe_backoff.lock().await;
+    let b = bo.get("dead/omlx").unwrap();
+    assert_eq!(b.fails, 2, "expired window must re-probe");
+    let delay = b.next_probe_ts - now_ts();
+    assert!(
+        delay > probe_backoff_delay_s(1),
+        "second failure must extend the window: delay={delay}"
+    );
+}
+
+#[tokio::test]
+async fn recovered_backend_clears_backoff_and_probes_every_pass() {
+    let online = Arc::new(AtomicBool::new(false));
+    let online_probe = online.clone();
+    let engine = Router::new()
+        .route(
+            "/admin/api/models",
+            any(move || {
+                let up = online_probe.load(Ordering::SeqCst);
+                async move {
+                    if !up {
+                        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(axum::Json(json!({"models":[]}) ))
+                }
+            }),
+        )
+        .route(
+            "/admin/api/activity",
+            any(|| async {
+                axum::Json(json!({"active_models": {
+                    "model_memory_used": gib(1),
+                    "model_memory_max": gib(32),
+                    "total_active_requests": 0,
+                    "models": []
+                }}))
+            }),
+        );
+    let url = start_mock(engine).await;
+    let ctl = Controller::new(json!({"models":{"m":{"placements":[
+        {"host":"h","backend":"omlx","model_id":"m","control_url":url,"max_parallel":1}
+    ]}}}));
+
+    // Failure records backoff.
+    let _ = ctl.state().await;
+    assert!(ctl.probe_backoff.lock().await.contains_key("h/omlx"));
+
+    // Recovery: expire the window, probe succeeds, backoff entry is cleared.
+    online.store(true, Ordering::SeqCst);
+    ctl.probe_backoff.lock().await
+        .get_mut("h/omlx")
+        .unwrap()
+        .next_probe_ts = 0.0;
+    let s = ctl.state().await;
+    assert!(s["backends"]["h/omlx"]["error"].is_null());
+    assert!(
+        !ctl.probe_backoff.lock().await.contains_key("h/omlx"),
+        "a successful probe must clear the backoff"
+    );
+
+    // Host reads up on the health payload.
+    let s = ctl.state().await;
+    let health = s["nodes"]["h"]["health"].as_str().unwrap_or("");
+    assert_eq!(health, "up");
+}
