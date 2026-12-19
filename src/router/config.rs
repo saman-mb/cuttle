@@ -509,6 +509,9 @@ fn base_config(site: &Site) -> Value {
         "migration_horizon_turns": migration_horizon_turns,
         "wait_ms": Value::Object(wait_map),
         "controller_url": controller_url,
+        // Issue #127: master API key gating router endpoints, from
+        // `routing.api_key` in cluster.yaml. Empty means no key configured.
+        "router_api_key": opt_str(routing, "api_key"),
         "decisioning_url": decisioning_url,
         "decisioning_model": decisioning_model,
         "decision_method": opt_str(decisioning, "method"),
@@ -552,6 +555,37 @@ routing:
 "#;
         let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
         Site::from_value("test-cluster.yaml", raw).unwrap()
+    }
+
+    #[test]
+    fn routing_api_key_is_forwarded_as_router_api_key() {
+        // Issue #127: `routing.api_key` in cluster.yaml becomes
+        // `router_api_key` in the router config; omitted means empty.
+        let yaml = r#"
+name: test-cluster
+models:
+  m1:
+    memory_gb: 8
+routing:
+  api_key: sk-router-1
+  tiers:
+    trivial: [m1]
+"#;
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+        let site = Site::from_value("test-cluster.yaml", raw).unwrap();
+        let errs = validate_site(&site);
+        assert!(
+            !errs.iter().any(|e| e.contains("api_key")),
+            "routing.api_key must not produce schema errors: {errs:?}"
+        );
+        let cfg = routing_config(&site);
+        assert_eq!(cfg["router_api_key"], serde_json::json!("sk-router-1"));
+
+        let yaml = yaml.replace("  api_key: sk-router-1\n", "");
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+        let site = Site::from_value("test-cluster.yaml", raw).unwrap();
+        let cfg = routing_config(&site);
+        assert_eq!(cfg["router_api_key"], serde_json::json!(""));
     }
 
     #[test]

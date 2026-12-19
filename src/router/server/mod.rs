@@ -5,6 +5,11 @@
 mod classify;
 mod forward;
 mod guards;
+// `handlers::run_router` is superseded by this module's `run_router`
+// (issue #127): the app must be served with `ConnectInfo` so the API-key
+// gate can identify the peer address. Keep the module lint-quiet about the
+// superseded entry point.
+#[allow(dead_code)]
 mod handlers;
 #[cfg(test)]
 mod recovery_tests;
@@ -15,7 +20,7 @@ pub use classify::{
     conversation_need_tokens, estimate_tokens, extract_last_user, is_stub_message, model_fits,
     tier_candidates,
 };
-pub use handlers::{create_app, extract_responses_prompt, run_router};
+pub use handlers::extract_responses_prompt;
 pub use sticky::{resolve_sticky_path, session_prompt_key, sticky_key, ClassifyHit, StickyTiers};
 
 use axum::http::StatusCode;
@@ -74,6 +79,10 @@ pub struct RouterConfig {
     pub decisioning_model: String,
     pub decisioning_api_key: String,
     pub decisioning_api_key_env: String,
+    /// Issue #127: master API key gating every router endpoint via the
+    /// `x-api-key` header. Empty means no key is configured: loopback
+    /// clients keep working, remote clients are refused (fail closed).
+    pub router_api_key: String,
     pub tier_order: Vec<String>,
     pub tiers: HashMap<String, Vec<String>>,
     pub criteria: HashMap<String, String>,
@@ -249,6 +258,7 @@ impl RouterConfig {
             decision_method: val_str("decision_method"),
             decisioning_api_key: val_str("decisioning_api_key"),
             decisioning_api_key_env: val_str("decisioning_api_key_env"),
+            router_api_key: val_str("router_api_key"),
             routing_hash: routing_fingerprint(&tier_order, &tiers, &criteria),
             tier_order,
             tiers,
@@ -331,6 +341,110 @@ struct DecisioningHealth {
     state: Option<String>,
     down_since: Option<Instant>,
     last_probe: Option<Instant>,
+}
+
+/// Issue #127: fixed-work comparison that does not short-circuit, so key
+/// checks do not leak how much of the presented key was correct.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: usize = a.len() ^ b.len();
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Issue #127: whether a request may proceed past the API-key gate.
+///
+/// - Key configured: the exact `x-api-key` value is required, loopback
+///   peers included.
+/// - No key configured: loopback peers keep today's behavior; remote peers
+///   are refused (fail closed).
+fn auth_decision(configured_key: &str, presented: Option<&str>, peer_is_loopback: bool) -> bool {
+    if configured_key.is_empty() {
+        return peer_is_loopback;
+    }
+    presented.is_some_and(|p| constant_time_eq(p.as_bytes(), configured_key.as_bytes()))
+}
+
+/// Issue #127: gate every router endpoint on the master API key.
+///
+/// `/healthz` stays open for liveness probes. The key is read from the live
+/// config on every request so a `/reload` can rotate it; the key value is
+/// never logged.
+async fn api_key_auth(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+    router: Arc<RouterService>,
+) -> Response {
+    if req.uri().path() == "/healthz" {
+        return next.run(req).await;
+    }
+    let peer_is_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        // No peer address recorded (app served without ConnectInfo): fail closed.
+        .unwrap_or(false);
+    let presented = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
+    let configured = router.config.read().await.router_api_key.clone();
+    if auth_decision(&configured, presented, peer_is_loopback) {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+/// Build the router app with the issue #127 API-key gate applied to every
+/// route (all endpoints except `/healthz`).
+pub fn create_app(
+    config: Value,
+    litellm_url: impl Into<String>,
+    port: u16,
+    site_path: Option<PathBuf>,
+) -> (axum::Router, Arc<RouterService>) {
+    let (app, router) = handlers::create_app(config, litellm_url, port, site_path);
+    let gate_router = Arc::clone(&router);
+    let app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let gate_router = Arc::clone(&gate_router);
+        async move { api_key_auth(req, next, gate_router).await }
+    }));
+    (app, router)
+}
+
+/// Serve the router. Supersedes `handlers::run_router` (issue #127): the app
+/// is served with `ConnectInfo` so the API-key gate can identify the peer
+/// address and fail closed on unauthenticated remote clients.
+pub async fn run_router(
+    config: Value,
+    litellm_url: &str,
+    host: &str,
+    port: u16,
+    site_path: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let (app, router) = create_app(config, litellm_url, port, site_path);
+    let sched_router = Arc::clone(&router);
+    tokio::spawn(async move {
+        loop {
+            let ctrl_url = sched_router.config.read().await.controller_url.clone();
+            sched_router
+                .scheduler
+                .refresh_from_controller(&sched_router.api_client, &ctrl_url)
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
+    println!("cuttle router on {host}:{port} → {litellm_url}");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(crate::daemon::shutdown_signal())
+    .await?;
+    Ok(())
 }
 
 fn extract_json_object(raw: &str) -> Option<Value> {
@@ -2416,7 +2530,13 @@ mod issue75_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            // Serve with ConnectInfo like `run_router` does, so the issue #127
+            // API-key gate sees a loopback peer.
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
         format!("http://127.0.0.1:{port}")
     }
@@ -3013,5 +3133,166 @@ mod issue23_reason_tests {
         let mut hosts = vec![h1, h2];
         hosts.sort();
         assert_eq!(hosts, vec!["framework".to_string(), "studio".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod issue127_tests {
+    //! Issue #127: API-key authentication on every router endpoint. The gate
+    //! reads `router_api_key` from the router config and compares the
+    //! `x-api-key` header in constant time. `/healthz` stays open; with no
+    //! key configured only loopback peers are served (remote clients fail
+    //! closed with 401).
+    use super::*;
+
+    fn cfg_with_key(key: &str) -> Value {
+        json!({
+            "controller_url": "http://127.0.0.1:1",
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+            "router_api_key": key,
+        })
+    }
+
+    /// Serve the real `create_app` on loopback with `ConnectInfo`, exactly
+    /// the way `run_router` does, so the gate sees a real peer address.
+    async fn served(key: &str) -> String {
+        let (app, _) = create_app(cfg_with_key(key), "http://127.0.0.1:1", 0, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn configured_key_missing_header_is_401_with_json_error() {
+        let base = served("sk-test-127").await;
+        let resp = client().get(format!("{base}/telemetry")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: Value = resp.json().await.unwrap();
+        assert!(
+            body.get("error").is_some(),
+            "401 must carry a JSON error body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_key_wrong_header_is_401() {
+        let base = served("sk-test-127").await;
+        let resp = client()
+            .get(format!("{base}/telemetry"))
+            .header("x-api-key", "sk-wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn configured_key_right_header_passes() {
+        let base = served("sk-test-127").await;
+        let resp = client()
+            .get(format!("{base}/telemetry"))
+            .header("x-api-key", "sk-test-127")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn healthz_stays_open_with_key_configured() {
+        let base = served("sk-test-127").await;
+        let resp = client().get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn no_key_loopback_behavior_unchanged() {
+        let base = served("").await;
+        let resp = client().get(format!("{base}/telemetry")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let resp = client().get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn protected_endpoints_all_gated_when_key_configured() {
+        // Spot-check a spread of endpoints: every non-/healthz route answers
+        // 401 without the key, including the catch-all passthrough prefix.
+        let base = served("sk-test-127").await;
+        for path in [
+            "/route",
+            "/telemetry",
+            "/schedule",
+            "/capacity",
+            "/reload",
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/responses",
+            "/proxy/litellm/v1/models",
+            "/anything/else",
+        ] {
+            let resp = client()
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "GET {path} must be gated by the API key"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_decision_matrix() {
+        // Configured key: exact header required, loopback included.
+        assert!(!auth_decision("sk-real", None, true));
+        assert!(!auth_decision("sk-real", None, false));
+        assert!(!auth_decision("sk-real", Some("sk-wrong"), true));
+        assert!(!auth_decision("sk-real", Some("sk-re"), true));
+        assert!(auth_decision("sk-real", Some("sk-real"), true));
+        assert!(auth_decision("sk-real", Some("sk-real"), false));
+        // No key configured: loopback works, remote fails closed.
+        // (Live serving cannot force a non-loopback peer on arbitrary
+        // machines, so the fail-closed rule is pinned here on the exact
+        // decision function the middleware uses.)
+        assert!(auth_decision("", None, true));
+        assert!(auth_decision("", Some("whatever"), true));
+        assert!(!auth_decision("", None, false));
+        assert!(!auth_decision("", Some("whatever"), false));
+    }
+
+    #[test]
+    fn constant_time_eq_only_matches_equal_inputs() {
+        assert!(constant_time_eq(b"sk-123", b"sk-123"));
+        assert!(!constant_time_eq(b"sk-123", b"sk-124"));
+        assert!(!constant_time_eq(b"sk-123", b"sk-1234"));
+        assert!(!constant_time_eq(b"sk-1234", b"sk-123"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn router_config_reads_router_api_key() {
+        let cfg = RouterConfig::from_value(&cfg_with_key("sk-from-config"));
+        assert_eq!(cfg.router_api_key, "sk-from-config");
+        let cfg = RouterConfig::from_value(&cfg_with_key(""));
+        assert_eq!(cfg.router_api_key, "");
     }
 }
