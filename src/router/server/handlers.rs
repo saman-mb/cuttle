@@ -270,6 +270,42 @@ pub(crate) async fn handle_model_request(
             pool_name = Some(crate::modes::worker_pool(&mode, tier).to_string());
         }
     }
+    // Check explicit models before scheduling so a long prompt isn't retried as an outage.
+    if pool_name.is_none() && model != "auto" {
+        let cfg = st.router.config.read().await;
+        if let Some(context) = cfg.contexts.get(&model) {
+            if need_tokens > *context {
+                let fits = st.router.models_that_fit(&cfg, need_tokens);
+                let advice = if fits.is_empty() {
+                    "no configured model can hold this prompt; raise a model's context or shorten it"
+                        .to_string()
+                } else {
+                    format!("use {}", fits.join(", "))
+                };
+                // Issue #39: pre-forward guard refusal — record before answering.
+                st.router.log_forward_failure(
+                    &model,
+                    "guard_refusal",
+                    &format!("prompt is ~{need_tokens} tokens but {model} has a {context}-token context window"),
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "message": format!(
+                                "prompt is ~{need_tokens} tokens but {model} has a {context}-token context window; {advice}"
+                            ),
+                            "type": "context_length_error",
+                            "model": model,
+                            "needed_tokens": need_tokens,
+                            "context_window": context,
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let is_explicit_local_scheduled = pool_name.is_none()
         && model != "auto"
         && st.router.scheduler.has_placements_for(&model);
@@ -490,38 +526,6 @@ pub(crate) async fn handle_model_request(
         {
             let cfg = st.router.config.read().await;
             if !cfg.model_nodes.contains_key(&model) && !(cfg.model_nodes.is_empty() && cfg.tiers.values().flatten().any(|id| id==&model)) && !model.rsplit_once('@').is_some_and(|(id,host)| cfg.model_hosts.get(id).is_some_and(|hosts|hosts.iter().any(|h|h==host))) {return (StatusCode::NOT_FOUND,Json(json!({"error":"unknown local model"}))).into_response();}
-            if let Some(context) = cfg.contexts.get(&model) {
-                if need_tokens > *context {
-                    let fits = st.router.models_that_fit(&cfg, need_tokens);
-                    let advice = if fits.is_empty() {
-                        "no configured model can hold this prompt; raise a model's context or shorten it"
-                            .to_string()
-                    } else {
-                        format!("use {}", fits.join(", "))
-                    };
-                    // Issue #39: pre-forward guard refusal — record before answering.
-                    st.router.log_forward_failure(
-                        &model,
-                        "guard_refusal",
-                        &format!("prompt is ~{need_tokens} tokens but {model} has a {context}-token context window"),
-                    );
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({
-                            "error": {
-                                "message": format!(
-                                    "prompt is ~{need_tokens} tokens but {model} has a {context}-token context window; {advice}"
-                                ),
-                                "type": "context_length_error",
-                                "model": model,
-                                "needed_tokens": need_tokens,
-                                "context_window": context,
-                            }
-                        })),
-                    )
-                        .into_response();
-                }
-            }
         }
         let aff_key = affinity_session_key(&headers, body_msgs);
         let pref_host = aff_key

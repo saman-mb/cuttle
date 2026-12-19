@@ -38,6 +38,22 @@ fn config(controller: &str, gateway: &str) -> Value {
     })
 }
 
+#[tokio::test]
+async fn oversized_explicit_scheduled_model_returns_context_error_instead_of_retryable_503() {
+    let mut cfg = config("http://127.0.0.1:1", "http://127.0.0.1:1");
+    cfg["contexts"] = json!({"mid": 10});
+    for placement in cfg["placements"].as_array_mut().unwrap() {
+        placement["context"] = json!(10);
+    }
+    let router = Arc::new(RouterService::new(cfg, "http://127.0.0.1:1", 0));
+    let response = chat(&router, "mid").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["type"], "context_length_error");
+    assert_eq!(body["error"]["context_window"], 10);
+}
+
 async fn chat(router: &Arc<RouterService>, model: &str) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert("x-cuttle-tier", HeaderValue::from_static("normal"));
