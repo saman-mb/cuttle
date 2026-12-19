@@ -521,6 +521,70 @@ async fn activate(
     Ok(())
 }
 
+/// Issue #130: hard per-batch deadline for the capacity sweep. A wedged
+/// generation must not inflate the measured concurrency.
+const SWEEP_DEADLINE_SECS: u64 = 300;
+
+/// Synthetic realistic-context prompt: ~10K tokens (≈40KB) of neutral
+/// reference text plus a verifiable question. Deterministic and
+/// cluster-agnostic on purpose, so the sweep probes realistic sessions
+/// instead of toy prompts (issue #130).
+fn sweep_prompt(i: usize) -> String {
+    let filler = [
+        "Release notes summarize the change surface, migration steps and known regressions for this revision.",
+        "Configuration reference entries describe each field, its default value and the effect of overriding it.",
+        "Runbook sections capture the alert conditions, the first diagnostics and the escalation path for operators.",
+        "Design records document the context, the decision and the tradeoffs the team accepted at the time.",
+    ];
+    let mut prompt = String::with_capacity(48_000);
+    for (group, line) in filler.iter().enumerate() {
+        for round in 1..=90 {
+            prompt.push_str(line);
+            prompt.push_str(&format!(" Item {}.{}.", group + 1, round));
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str(&format!(
+        "\nUsing only the numbering above, answer so responses stay verifiable: return a JSON array of 32 consecutive integers starting at {}.",
+        i + 17
+    ));
+    prompt
+}
+
+/// Issue #130: pure capacity decision. `measured` is the largest concurrency
+/// whose realistic-session batch completed fully inside the deadline;
+/// `advertised` is the router's `hardware_slots` figure. Returns the verdict
+/// text and whether the cluster holds its advertised limit — honest capacity
+/// exits 0, oversubscription exits non-zero. No I/O, no clock.
+pub(crate) fn capacity_verdict(measured: usize, advertised: usize) -> (String, bool) {
+    if measured >= advertised {
+        (
+            format!(
+                "measured sustainable concurrency {measured} holds the advertised {advertised} slots for realistic sessions"
+            ),
+            true,
+        )
+    } else {
+        (
+            format!(
+                "WARNING: measured sustainable concurrency {measured} is below the advertised {advertised} slots for realistic sessions; treat {measured} as the honest limit"
+            ),
+            false,
+        )
+    }
+}
+
+/// Issue #130: pure sweep measurement — the largest probed concurrency whose
+/// batch fully completed (every request correct inside the deadline).
+pub(crate) fn sustainable_concurrency(probes: &[(usize, bool)]) -> usize {
+    probes
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(n, _)| *n)
+        .max()
+        .unwrap_or(0)
+}
+
 pub async fn bench(
     path: &Path,
     model: Option<String>,
@@ -590,51 +654,72 @@ pub async fn bench(
     let mut best = 0.;
     let mut batches = Vec::new();
     let mut target = 0;
+    let mut probes = Vec::new();
     for n in (1..=max).filter(|i| *i == 1 || i % 2 == 0 || *i == max) {
-        let mut jobs = tokio::task::JoinSet::new();
         let start = std::time::Instant::now();
-        for i in 0..n {
-            let prompt = format!(
-                "Return only a JSON array of 32 consecutive integers starting at {}.",
-                i + 17
-            );
-            let req=client.post(format!("{url}/v1/chat/completions")).bearer_auth(&key).json(&json!({"model":name,"temperature":0,"max_tokens":512,"messages":[{"role":"user","content":prompt}]}));
-            jobs.spawn(async move {
-                let v = req
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<Value>()
-                    .await?;
-                let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
-                let text = content.trim();
-                let text = text
-                    .strip_prefix("```json")
-                    .or_else(|| text.strip_prefix("```"))
-                    .and_then(|s| s.strip_suffix("```"))
-                    .unwrap_or(text)
-                    .trim();
-                let ok = serde_json::from_str::<Vec<usize>>(text).ok()
-                    == Some((i + 17..i + 49).collect());
-                Ok::<_, anyhow::Error>((ok, v["usage"]["completion_tokens"].as_u64().unwrap_or(0)))
-            });
-        }
-        let (mut correct, mut tokens) = (0, 0);
-        while let Some(job) = jobs.join_next().await {
-            let (ok, count) = job??;
-            correct += usize::from(ok);
-            tokens += count;
-        }
+        // Issue #130: realistic ~10K-token session, bounded by a hard deadline
+        // so a wedged generation cannot inflate the measurement.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(SWEEP_DEADLINE_SECS),
+            async {
+                let mut jobs = tokio::task::JoinSet::new();
+                for i in 0..n {
+                    let req=client.post(format!("{url}/v1/chat/completions")).bearer_auth(&key).json(&json!({"model":name,"temperature":0,"max_tokens":512,"messages":[{"role":"user","content":sweep_prompt(i)}]}));
+                    jobs.spawn(async move {
+                        let v = req
+                            .send()
+                            .await?
+                            .error_for_status()?
+                            .json::<Value>()
+                            .await?;
+                        let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+                        let text = content.trim();
+                        let text = text
+                            .strip_prefix("```json")
+                            .or_else(|| text.strip_prefix("```"))
+                            .and_then(|s| s.strip_suffix("```"))
+                            .unwrap_or(text)
+                            .trim();
+                        let ok = serde_json::from_str::<Vec<usize>>(text).ok()
+                            == Some((i + 17..i + 49).collect());
+                        Ok::<_, anyhow::Error>((ok, v["usage"]["completion_tokens"].as_u64().unwrap_or(0)))
+                    });
+                }
+                let mut correct = 0;
+                let mut tokens = 0;
+                while let Some(job) = jobs.join_next().await {
+                    let (ok, count) = job??;
+                    correct += usize::from(ok);
+                    tokens += count;
+                }
+                Ok::<_, anyhow::Error>((correct, tokens))
+            },
+        )
+        .await;
         let elapsed = start.elapsed().as_secs_f64();
+        let (correct, tokens, sustained) = match outcome {
+            Ok(Ok((correct, tokens))) => (correct, tokens, correct == n),
+            Ok(Err(err)) => {
+                eprintln!("{n} concurrent batch failed: {err}");
+                (0, 0, false)
+            }
+            Err(_) => {
+                eprintln!("{n} concurrent batch exceeded the {SWEEP_DEADLINE_SECS}s deadline");
+                (0, 0, false)
+            }
+        };
+        probes.push((n, sustained));
         let score = correct as f64 / elapsed;
         println!("{n} concurrent: {correct}/{n} correct, {:.1} tokens/s, {:.1} correct/min, {elapsed:.2}s",tokens as f64/elapsed,score*60.);
         batches
-            .push(json!({"workers":n,"correct":correct,"seconds":elapsed,"output_tokens":tokens}));
-        if correct < n || score <= best * 1.05 {
-            break;
+            .push(json!({"workers":n,"correct":correct,"seconds":elapsed,"output_tokens":tokens,"sustainable":sustained}));
+        // Issue #130: probe the full range — the honest verdict needs every
+        // step measured, not just the first regression. Throughput picks the
+        // suggested worker count; sustained batches pick the measured limit.
+        if sustained && score > best * 1.05 {
+            best = score;
+            target = n;
         }
-        best = score;
-        target = n;
     }
     let dir = path
         .parent()
@@ -644,13 +729,20 @@ pub async fn bench(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let result = json!({"mode":mode.as_deref().unwrap_or(&active),"target":name,"suggested_workers":target,"batches":batches,"placements":capacity["pools"][pool]["placements"]});
+    let measured = sustainable_concurrency(&probes);
+    let result = json!({"mode":mode.as_deref().unwrap_or(&active),"target":name,"suggested_workers":target,"sustainable_concurrency":measured,"advertised_slots":slots,"batches":batches,"placements":capacity["pools"][pool]["placements"]});
     std::fs::write(
         dir.join(format!("{stamp}.json")),
         serde_json::to_vec_pretty(&result)?,
     )?;
     ensure!(target > 0, "no successful batch");
     println!("Suggested concurrency for this workload: {target}");
+    // Issue #130: report measured sustainable concurrency against the
+    // advertised slots; oversubscription warns and exits non-zero (the CLI
+    // maps any error to exit 1).
+    let (verdict, honest) = capacity_verdict(measured, slots as usize);
+    println!("{verdict}");
+    ensure!(honest, "{verdict}");
     Ok(())
 }
 #[cfg(test)]
@@ -718,6 +810,43 @@ mod tests {
         let orig = cfg.clone();
         compile(&json!({}), &mut cfg).unwrap();
         assert_eq!(orig, cfg);
+    }
+
+    // Issue #130: the capacity decision is pure — fake measured/advertised
+    // values only. The live sweep stays opt-in behind `cuttle bench` and is
+    // never exercised from unit tests.
+    #[test]
+    fn capacity_verdict_reports_honest_and_oversubscribed_limits() {
+        let (text, ok) = capacity_verdict(8, 8);
+        assert!(ok, "{text}");
+        assert!(text.contains('8') && !text.contains("WARNING"), "{text}");
+        let (text, ok) = capacity_verdict(3, 8);
+        assert!(!ok, "{text}");
+        assert!(text.contains("WARNING") && text.contains('3') && text.contains('8'), "{text}");
+        let (text, ok) = capacity_verdict(12, 8);
+        assert!(ok && text.contains("12"), "{text}");
+        let (text, ok) = capacity_verdict(0, 1);
+        assert!(!ok && text.contains("WARNING"), "{text}");
+    }
+
+    #[test]
+    fn sustainable_concurrency_takes_the_largest_clean_batch() {
+        assert_eq!(
+            sustainable_concurrency(&[(1, true), (2, true), (4, false), (6, true)]),
+            6
+        );
+        assert_eq!(sustainable_concurrency(&[(2, false), (4, false)]), 0);
+        assert_eq!(sustainable_concurrency(&[]), 0);
+    }
+
+    #[test]
+    fn sweep_prompt_carries_realistic_context_and_a_verifiable_question() {
+        let prompt = sweep_prompt(0);
+        // ~10K tokens ≈ 40KB of padding: realistic sessions must fit.
+        assert!(prompt.len() >= 40_000, "{}", prompt.len());
+        assert!(prompt.contains("starting at 17"), "missing verifiable question");
+        assert_eq!(prompt, sweep_prompt(0));
+        assert!(sweep_prompt(3).contains("starting at 20"));
     }
 }
 
