@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::controller::runtime::{
-    now_ts, parse_ttl_seconds, DEFAULT_LEASE_TTL_S, DEFAULT_SESSION_TTL_S, HEALTH_UP_WINDOW_S,
-    LEASE_TTL_FLOOR_S, SESSION_TTL_FLOOR_S,
+    now_ts, DEFAULT_SESSION_TTL_S, HEALTH_UP_WINDOW_S, LEASE_TTL_FLOOR_S, SESSION_TTL_FLOOR_S,
 };
 
 const DEFAULT_EXPECTED_OUT_TOKENS: f64 = 1200.0;
@@ -195,6 +194,7 @@ struct ActiveLease {
 /// Issue #126: default lease TTL when the config neither sets `lease_ttl_ms`
 /// nor a derivable request budget. Comfortably above the 300s default
 /// request timeout so healthy long generations are never reaped.
+#[cfg(test)]
 const LEASE_TTL_DEFAULT: Duration = Duration::from_secs(900);
 
 #[derive(Debug, Clone)]
@@ -250,7 +250,7 @@ impl Default for SchedulerState {
             migration_hysteresis: 0.0,
             migration_cooldown_s: 0,
             migration_horizon_turns: 0,
-            lease_ttl: LEASE_TTL_DEFAULT,
+            lease_ttl: Duration::from_secs_f64(crate::controller::runtime::DEFAULT_LEASE_TTL_S),
             session_ttl: Duration::from_secs_f64(crate::controller::runtime::DEFAULT_SESSION_TTL_S),
             last_sweep: None,
             leases_acquired: 0,
@@ -398,7 +398,7 @@ impl ClusterScheduler {
             cfg_json
                 .get("session_ttl_ms")
                 .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| (DEFAULT_SESSION_TTL_S * 1000.0) as u64),
+                .unwrap_or((DEFAULT_SESSION_TTL_S * 1000.0) as u64),
         )
         .max(Duration::from_secs_f64(SESSION_TTL_FLOOR_S));
     }
@@ -1374,7 +1374,6 @@ impl ClusterScheduler {
 }
 
 #[cfg(test)]
-
 mod tests {
     use super::*;
 
@@ -2400,7 +2399,9 @@ fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
             .acquire_lease(&solo_request("s-young"), &HashMap::new(), &HashSet::new())
             .unwrap();
         // Both entries sit just inside the default TTLs.
-        let near = Instant::now() - Duration::from_secs(DEFAULT_LEASE_TTL_S as u64) + Duration::from_secs(10);
+        let near = Instant::now()
+            - Duration::from_secs(crate::controller::runtime::DEFAULT_LEASE_TTL_S as u64)
+            + Duration::from_secs(10);
         {
             let mut st = sched.inner.lock().unwrap();
             st.active_leases

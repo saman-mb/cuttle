@@ -235,6 +235,9 @@ pub(crate) const SESSION_TTL_FLOOR_S: f64 = 300.0;
 
 /// Parse a TTL field from config (seconds). Non-numeric or missing values
 /// fall back to the default; anything below the floor is clamped up to it.
+/// Production lease/session TTLs are milliseconds in the scheduler; this
+/// seconds parser is the shared helper those tests pin.
+#[cfg(test)]
 pub(crate) fn parse_ttl_seconds(v: Option<&Value>, default_s: f64, floor_s: f64) -> Duration {
     let secs = v
         .and_then(Value::as_f64)
@@ -2871,8 +2874,14 @@ mod iss133_tests {
     }
 }
 
+#[cfg(test)]
 mod reap_ttl_tests {
-    use super::*;
+    use crate::controller::runtime::{
+        parse_ttl_seconds, DEFAULT_LEASE_TTL_S, DEFAULT_SESSION_TTL_S, LEASE_TTL_FLOOR_S,
+        SESSION_TTL_FLOOR_S,
+    };
+    use serde_json::{json, Value};
+    use std::time::Duration;
 
     /// Issue #134: TTL config parsing defaults, floors and fallbacks.
     #[test]
