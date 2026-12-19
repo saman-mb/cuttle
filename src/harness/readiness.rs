@@ -56,7 +56,9 @@ struct Receipt {
 impl Receipt {
     fn covers(&self, fingerprint: &str, access: Access, now: i64) -> bool {
         self.fingerprint == fingerprint
-            && (0..86400).contains(&now.saturating_sub(self.verified_at))
+            && now
+                .checked_sub(self.verified_at)
+                .is_some_and(|elapsed| (0..86400).contains(&elapsed))
             && (self.access == Access::Write || access == Access::Read)
     }
 }
