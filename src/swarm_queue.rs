@@ -234,6 +234,37 @@ fn valid(s: &str) -> bool {
             .all(|x| x.is_ascii_alphanumeric() || b"_-".contains(&x))
 }
 impl Queue {
+    // #136: reconcile in-flight tasks only when the caller supplies an
+    // explicit live worker map; a task whose owner (current or previous
+    // worker) is absent from that map fails with reconciliation evidence,
+    // and the bounded `retry` action still requeues within budget. An
+    // absent map is silence, not liveness: plain CLI calls between worker
+    // start and end never touch in-flight tasks; a restarted coordinator
+    // passes its authoritative set — possibly empty — to reap.
+    fn reconcile(&mut self, live: Option<&HashSet<String>>) {
+        let Some(live) = live else { return };
+        let mut changed = false;
+        for t in &mut self.tasks {
+            if !matches!(t.state.as_str(), "running" | "launching") {
+                continue;
+            }
+            let alive = t
+                .worker
+                .iter()
+                .chain(t.previous_worker.iter())
+                .any(|w| live.contains(w));
+            if alive {
+                continue;
+            }
+            t.state = "failed".into();
+            t.evidence = "reconciled: worker not live".into();
+            changed = true;
+        }
+        if changed {
+            self.revision += 1;
+        }
+    }
+
     fn new(data: &Value, project: PathBuf) -> Result<Self> {
         let pool = field(data, "pool")?;
         ensure!(
@@ -430,6 +461,10 @@ impl Queue {
                 }
                 if action == "started" {
                     let worker = field(data, "worker")?;
+                    // #136: identity is preserved informationally across
+                    // requeue (previous_worker), but a stale identity never
+                    // re-authorizes a direct claim — revival flows through
+                    // ended -> retry -> claim like every bounded recovery.
                     ensure!(
                         !self
                             .tasks
@@ -469,6 +504,12 @@ impl Queue {
                     {
                         t.evidence = field(data, "evidence")?.into();
                         if action == "verify" {
+                            // Never mark verified without evidence, whatever
+                            // the transport did to the payload.
+                            ensure!(
+                                !t.evidence.trim().is_empty(),
+                                "verify requires non-empty evidence"
+                            );
                             ensure!(
                                 t.spec.check.is_none()
                                     || t.spec
@@ -544,6 +585,14 @@ impl Args {
         let mut launch = Value::Null;
         let mut notice = Value::Null;
         if !read {
+        // #136: reconcile only when the caller supplies an explicit live
+        // worker map. An absent map means the caller has no live-worker
+        // knowledge (plain CLI calls); a restarted coordinator passes its
+        // authoritative set, possibly empty, to reap not-live tasks.
+            let live_workers: Option<HashSet<String>> = data["live_workers"]
+                .as_array()
+                .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+            q.reconcile(live_workers.as_ref());
             match action {
                 "start" => (),
                 "dispatch" => launch = q.dispatch(&data["capacity"])?,
@@ -606,5 +655,179 @@ impl Args {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task_spec(id: &str, cwd: &std::path::Path) -> Value {
+        json!({"id": id, "task": format!("do {id}"), "cwd": cwd})
+    }
+
+    fn ledger(dir: &std::path::Path, ids: &[&str]) -> Queue {
+        // Distinct directories per task: ready() serializes tasks sharing a
+        // work directory against each other.
+        let tasks: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let sub = dir.join(id);
+                fs::create_dir_all(&sub).unwrap();
+                task_spec(id, &sub)
+            })
+            .collect();
+        Queue::new(
+            &json!({"pool": "pool/local-worker-speed", "slots": 4, "tasks": tasks}),
+            dir.to_path_buf(),
+        )
+        .unwrap()
+    }
+
+    // #136 bullet 1: verify is evidence-gated.
+    #[test]
+    fn swarm_queue_verify_requires_nonempty_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let mut q = ledger(&dir, &["a"]);
+        q.update("claim", &json!({"id": "a"})).unwrap();
+        q.update("started", &json!({"id": "a", "worker": "w1"}))
+            .unwrap();
+        q.update("ended", &json!({"worker": "w1", "success": true}))
+            .unwrap();
+        assert_eq!(q.tasks[0].state, "review");
+        let err = q.update("verify", &json!({"id": "a"})).unwrap_err();
+        assert!(err.to_string().contains("evidence"), "{err:#}");
+        assert_eq!(q.tasks[0].state, "review");
+        let err = q
+            .update("verify", &json!({"id": "a", "evidence": "   "}))
+            .unwrap_err();
+        assert!(err.to_string().contains("evidence"), "{err:#}");
+        assert_eq!(q.tasks[0].state, "review");
+        q.update("verify", &json!({"id": "a", "evidence": "diff inspected"}))
+            .unwrap();
+        assert_eq!(q.tasks[0].state, "verified");
+        assert_eq!(q.tasks[0].evidence, "diff inspected");
+    }
+
+    // #136 bullet 2: a live worker map fails tasks whose owner is gone,
+    // preserving the bounded retry.
+    #[test]
+    fn swarm_queue_reconcile_fails_tasks_whose_worker_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let mut q = ledger(&dir, &["a", "b"]);
+        for (id, worker) in [("a", "w1"), ("b", "w2")] {
+            q.update("claim", &json!({"id": id})).unwrap();
+            q.update("started", &json!({"id": id, "worker": worker}))
+                .unwrap();
+        }
+        let live: HashSet<String> = ["w2".to_string()].into_iter().collect();
+        q.reconcile(Some(&live));
+        assert_eq!(q.tasks[0].state, "failed");
+        assert_eq!(q.tasks[0].evidence, "reconciled: worker not live");
+        assert_eq!(q.tasks[1].state, "running");
+        // The bounded retry path still accepts the reconciled failure.
+        q.update("retry", &json!({"id": "a", "evidence": "narrow scope"}))
+            .unwrap();
+        assert_eq!(q.tasks[0].state, "queued");
+        assert_eq!(q.tasks[0].attempts, 1);
+    }
+
+    // #136 bullet 3: identity is preserved across requeue (previous_worker)
+    // and stays informational — it never re-authorizes a direct claim.
+    #[test]
+    fn swarm_queue_revived_worker_keeps_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let mut q = ledger(&dir, &["a", "b"]);
+        q.update("claim", &json!({"id": "a"})).unwrap();
+        q.update("started", &json!({"id": "a", "worker": "w1"}))
+            .unwrap();
+        q.update("ended", &json!({"worker": "w1", "success": false}))
+            .unwrap();
+        q.update("retry", &json!({"id": "a", "evidence": "retry"}))
+            .unwrap();
+        assert_eq!(q.tasks[0].state, "queued");
+        assert_eq!(q.tasks[0].previous_worker.as_deref(), Some("w1"));
+        // A live-map check still counts the previous owner as known identity.
+        let live: HashSet<String> = ["w1".to_string()].into_iter().collect();
+        q.reconcile(Some(&live));
+        assert_eq!(q.tasks[0].state, "queued");
+        // Revival flows through claim -> started like any bounded recovery:
+        // the preserved previous identity never re-authorizes a direct
+        // re-claim; a fresh worker takes over and the history stays visible.
+        q.update("claim", &json!({"id": "a"})).unwrap();
+        let err = q
+            .update("started", &json!({"id": "a", "worker": "w1"}))
+            .unwrap_err();
+        assert!(err.to_string().contains("worker already assigned"), "{err:#}");
+        assert_eq!(q.tasks[0].state, "launching");
+        assert_eq!(q.tasks[0].previous_worker.as_deref(), Some("w1"));
+        q.update("started", &json!({"id": "a", "worker": "w2"}))
+            .unwrap();
+        assert_eq!(q.tasks[0].state, "running");
+        assert_eq!(q.tasks[0].worker.as_deref(), Some("w2"));
+        // Another task cannot steal that identity.
+        q.update("claim", &json!({"id": "b"})).unwrap();
+        let err = q
+            .update("started", &json!({"id": "b", "worker": "w1"}))
+            .unwrap_err();
+        assert!(err.to_string().contains("worker already assigned"), "{err:#}");
+    }
+
+    // #136 bullet 4: reconciliation waits for an explicit live map. A
+    // plain CLI call (no live_workers payload) never implies liveness; a
+    // restarted coordinator passes its authoritative set — possibly empty —
+    // and only then do not-live tasks fail with reconciliation evidence.
+    #[test]
+    fn swarm_queue_reaper_waits_for_explicit_live_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let project = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let task = |id: &str, attempts: u8, state: &str, worker: &str| json!({
+            "id": id, "task": format!("do {id}"), "cwd": work,
+            "after": [], "read_only": false,
+            "state": state, "attempts": attempts, "worker": worker,
+            "evidence": "", "guard_stops": 0, "rescued": false,
+        });
+        let queue = json!({
+            "project": project, "pool": "pool/local-worker-speed", "slots": 2,
+            "tasks": [task("a", 1, "running", "w1"), task("b", 2, "launching", "w2")],
+            "paused": false, "revision": 3,
+        });
+        let swarm_dir = home.join(".cuttle").join("swarm");
+        fs::create_dir_all(&swarm_dir).unwrap();
+        let path = swarm_dir.join("restart.json");
+        fs::write(&path, serde_json::to_vec(&queue).unwrap()).unwrap();
+        let _home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        // pause is a write action with no stdin payload: no live map, so
+        // in-flight tasks must stay exactly as they are.
+        let args = Args { action: "pause".into(), run: "restart".into() };
+        args.run().unwrap();
+        let reloaded: Queue =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reloaded.tasks[0].state, "running");
+        assert_eq!(reloaded.tasks[0].evidence, "");
+        assert_eq!(reloaded.tasks[1].state, "launching");
+        assert_eq!(reloaded.tasks[1].evidence, "");
+        // A restarted coordinator asserts its live set (here: empty): both
+        // not-live tasks fail with evidence, and the bounded retry path
+        // still requeues within budget while recognizing the prior worker.
+        let mut q = reloaded;
+        q.reconcile(Some(&HashSet::new()));
+        assert_eq!(q.tasks[0].state, "failed");
+        assert_eq!(q.tasks[0].evidence, "reconciled: worker not live");
+        assert_eq!(q.tasks[1].state, "failed");
+        assert_eq!(q.tasks[1].evidence, "reconciled: worker not live");
+        q.update("retry", &json!({ "id": "a", "evidence": "coordinator retry after restart reconcile" }))
+            .unwrap();
+        assert_eq!(q.tasks[0].state, "queued");
+        assert_eq!(q.tasks[0].previous_worker.as_deref(), Some("w1"));
+        assert_eq!(q.tasks[1].state, "failed");
+        std::env::set_var("HOME", _home.unwrap_or_default());
     }
 }
