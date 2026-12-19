@@ -102,12 +102,19 @@ impl Scene<'_> {
                 let light = (-0.58 * u - 0.61 * v + 0.54 * w).max(0.);
                 let band = (9. * v + 2. * (u.atan2(w) * 3. + phase + node.id as f64).sin()).sin();
                 let shade = 0.19 + 0.72 * light + 0.24 * (1. - w).powi(3) + 0.13 * band * light;
+                let pulse = node.glow.light(u, v, w, node.spin);
+                let surface = shade * (0.91 + 0.27 * node.depth);
+                let (light, hue) = if matches!(node.glow, Glow::Streaming(_)) {
+                    // Keep the rolling crest mint-green even on the lit hemisphere.
+                    (0.65 * surface + pulse, mix(0x04b570, 0x38ff83, 2. * pulse))
+                } else {
+                    (surface + pulse, node.color)
+                };
                 self.point(
                     (x + f64::from(i), y + f64::from(2 * j)),
                     60. + node.depth * 35. + w * r,
-                    shade * (0.91 + 0.27 * node.depth) + flash * 0.45
-                        + node.glow.light(u, v, w, node.spin),
-                    node.color,
+                    light + flash * 0.45,
+                    hue,
                     None,
                 );
             }
@@ -204,7 +211,23 @@ impl Scene<'_> {
         };
         let settled = matches!(s.mantle, Mantle::Complete | Mantle::Waiting);
         let sway = if settled { 0.45 } else { 1. };
-        let (sn, cs) = (0.45 * sway * (t * 0.69).sin()).sin_cos();
+        let orbit = s.orbit.borrow();
+        let pose_at = |time| {
+            if bio { orbit.gaze.pose(time) } else { gaze::Pose::default() }
+        };
+        let pose = pose_at(s.phase);
+        let scan = 0.45 * sway * (t * 0.69).sin();
+        let yaw = scan * (1. - pose.attention) + pose.yaw;
+        let (sn, cs) = yaw.sin_cos();
+        let dart = if bio && !s.reduced {
+            (1. - pose.wave) * (1.7 * (t * 0.93 + 0.5).sin() + 0.5 * (t * 2.7).sin())
+        } else {
+            0.
+        };
+        let pitch = 0.14 * pose.eyes.1;
+        let (ps, pc) = pitch.sin_cos();
+        let trailing = pose_at(s.phase - 0.25);
+        let lag = yaw - scan * (1. - trailing.attention) - trailing.yaw;
         let size = scale(layout) * (1. + 0.055 * beat);
         let (cx, cy) = layout.origin;
         let lift = -3. + 1.15 * sway * (t * 2.1).sin();
@@ -216,11 +239,13 @@ impl Scene<'_> {
             '─'
         };
         let mut project = |x: f64, y: f64, z: f64, light, hue, ch| {
+            let depth = z * cs - x * sn;
+            let tilt = if bio { depth * (0.1 + ps) } else { 0.1 * z };
             let xy = (
                 cx + size * (x * cs + z * sn),
-                cy + size * (y + lift + 0.1 * z),
+                cy + size * (y * pc + lift + tilt),
             );
-            self.point(xy, 60. + z * cs - x * sn, light, hue, ch);
+            self.point(xy, 60. + depth * pc - y * ps, light, hue, ch);
         };
         for i in 0..10 {
             let a = TAU * f64::from(i) / 10.;
@@ -234,13 +259,16 @@ impl Scene<'_> {
                 let z = 6. * (a + u * 0.85).sin() + u * 3. * (5. * u - t).cos();
                 let lum =
                     (0.57 + 0.16 * a.sin() + 0.18 * (u * 10. - t * 2.).cos()) * (1. - 0.42 * u);
-                project(x, y, z, lum, if i % 2 == 0 { body } else { edge }, None);
+                // The arm tips follow the turn later than the mantle.
+                let (ls, lc) = (lag * u * u).sin_cos();
+                project(x * lc - z * ls, y, z * lc + x * ls, lum,
+                    if i % 2 == 0 { body } else { edge }, None);
             }
         }
         for side in [-1., 1.] {
             for i in 0..64 {
                 let u = f64::from(i) / 63.;
-                let (wave, fin) = (11. * u - 2.7 * t).sin_cos();
+                let (wave, fin) = (11. * u - 2.7 * t + side * lag).sin_cos();
                 let curve = (PI * u).sin().powf(0.58);
                 for j in 0..18 {
                     let f = f64::from(j) / 17.;
@@ -267,17 +295,24 @@ impl Scene<'_> {
                 let y = 16. * v + 1.5 + (5. * lon + t).sin() * v.max(0.) * 1.8;
                 let rim = (1. - (w * cs - u * sn).abs()).powi(2);
                 let glow = 0.5 + 0.5 * (17. * lat + 2. * (lon * 3.).sin() + t * 2.1).cos();
+                let wave = if pose.wave > 0. {
+                    let phase = 12. * lat - 6. * s.phase + 0.8 * lon.sin();
+                    (0.5 + 0.5 * phase.cos()).powi(2) * pose.wave
+                } else {
+                    0.
+                };
                 let lum = 0.18
                     + 0.62 * rim
                     + 0.32 * (-u * 0.55 - v * 0.65 + w * 0.45).max(0.)
-                    + 0.29 * glow + beat * 0.13;
+                    + 0.29 * glow + beat * 0.13 + wave * 0.13;
                 project(
                     x,
                     y,
                     w * 11.,
                     if j == 58 { 0.97 } else { lum },
                     if bio && j < 51 {
-                        mix(body, edge, glow.powi(3))
+                        let base = mix(body, edge, glow.powi(3));
+                        mix(base, pose.colour.unwrap_or(edge), wave * 0.95)
                     } else if j < 51 {
                         body
                     } else {
@@ -288,7 +323,11 @@ impl Scene<'_> {
             }
         }
         for side in [-1., 1.] {
-            project(side * 6., 3., 11., 0.85, GOLD, Some(eye));
+            let x = side * 6. + dart + 2.6 * pose.eyes.0;
+            let z = if bio { 11.9 * (1. - (x / 13.).powi(2)).sqrt() } else { 11. };
+            if !bio || z * cs - x * sn > 1. {
+                project(x, 3. + 1.8 * pose.eyes.1, z, 0.85, GOLD, Some(eye));
+            }
         }
     }
 }
@@ -390,4 +429,30 @@ fn mantle_uses_slots_and_terminal_states() {
     assert_eq!(Mantle::for_queue(&q, false), Mantle::Attention);
     q.tasks[0].state = "verified".into();
     assert_eq!(Mantle::for_queue(&q, false), Mantle::Complete);
+}
+
+#[test]
+fn worker_animation_changes_only_the_original_sphere_surface() {
+    let area = Rect::new(0, 0, 25, 13);
+    let draw = |glow, spin| {
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        let mut scene = Scene {
+            buffer: &mut buffer, area, depth: vec![f64::NEG_INFINITY; area.area() as usize],
+            colors: ColorDepth::TrueColor, ascii: false, bio: true,
+        };
+        let node = Node {
+            id: 0, slot: 0, pos: (12., 12.), size: 5., depth: 0., live: true,
+            color: MINT, signal: None, glow, spin, expansion: 1.,
+        };
+        scene.sphere(&node, node.size, 0.);
+        let mask: Vec<_> = scene.depth.iter().map(|d| d.is_finite()).collect();
+        (mask, buffer)
+    };
+    let original = draw(Glow::Plain, 0.).0;
+    for glow in [Glow::Prefill, Glow::Streaming(Some(42.)), Glow::Error] {
+        let (mask, start) = draw(glow, 0.18);
+        assert!(mask == original);
+        let (mask, later) = draw(glow, 1.1);
+        assert!(mask == original && start != later);
+    }
 }

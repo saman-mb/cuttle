@@ -834,3 +834,30 @@ fn controller_without_swarm_section_marks_divergence() {
     assert!(frame.contains("LAST KNOWN"));
     assert!(frame.contains("API routing"));
 }
+
+#[test]
+fn bio_focus_keeps_worker_phases_and_cluster_speed() {
+    let (_dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    app.swarm.map = Map::Bioluminescence;
+    app.swarm.focus = true;
+    app.swarm.queue.tasks[2].state = "failed".into();
+    crate::tui::state::apply_telemetry(&mut app.view, &serde_json::json!({
+        "cluster_live_tps": 123.4,
+        "active_streams":[
+            {"id":1,"model":"shared","worker":"x","phase":"prefill"},
+            {"id":2,"model":"shared","worker":"y","phase":"streaming","live_tps":42.5}
+        ]
+    }));
+    for (w, h) in [(160, 48), (96, 30), (72, 26)] {
+        for reduced in [false, true] {
+            app.swarm.reduced = reduced;
+            let view = draw(&app, w, h);
+            assert!(view.contains("123.4 tok/s"));
+            assert!(view.contains("42.5 tok/s"));
+            assert!(view.contains("PREFILL") && view.contains("ERROR"));
+        }
+    }
+    app.swarm.stale = true;
+    assert!(!draw(&app, 160, 48).contains("42.5 tok/s"));
+}

@@ -34,8 +34,8 @@ pub(super) fn place(layout: &Layout, nodes: &mut [Node], count: usize, t: f64, s
                 cx + (cx - 10.) * perspective * (cs * x - sn * y),
                 cy + (cy - 6.) * perspective * (sn * x + cs * y),
             );
-            node.depth = if node.id == selected { 1. } else { z };
-            node.size = base * (1. + 0.28 * node.depth);
+            node.depth = z;
+            node.size = base * (1. + 0.28 * if node.id == selected { 1. } else { z });
         }
         start = end;
     }
@@ -100,18 +100,18 @@ impl Captions {
         }
         Self { occupied, art }
     }
-    pub(super) fn place(&mut self, x: f64, top: f64, width: usize) -> Point {
+    pub(super) fn place(&mut self, x: f64, top: f64, width: usize, rows: usize) -> Point {
         let w = self.occupied[0].len();
         let h = self.occupied.len();
         let x = (x as usize).saturating_sub(width / 2).min(w - width);
-        let y = ((top / 2.) as usize).min(h - 1);
+        let y = ((top / 2.) as usize).min(h - rows);
         let mut best = (usize::MAX, 0, 0);
         for dy in 0..h {
             if 3 * dy >= best.0 {
                 break;
             }
             for row in [y.wrapping_sub(dy), y + dy] {
-                if row >= h {
+                if row + rows > h {
                     continue;
                 }
                 for dx in 0..w {
@@ -119,12 +119,12 @@ impl Captions {
                         break;
                     }
                     for col in [x.wrapping_sub(dx), x + dx] {
-                        if col > w - width || self.occupied[row][col..col + width].contains(&true) {
+                        if col > w - width || self.occupied[row..row + rows].iter().any(|line| line[col..col + width].contains(&true)) {
                             continue;
                         }
                         let cost = 3 * dy
                             + dx
-                            + usize::from(self.art[row][col..col + width].contains(&true)) * 30;
+                            + usize::from(self.art[row..row + rows].iter().any(|line| line[col..col + width].contains(&true))) * 30;
                         if cost < best.0 {
                             best = (cost, row, col);
                         }
@@ -133,7 +133,9 @@ impl Captions {
             }
         }
         let (_, row, col) = best;
-        self.occupied[row][col..col + width].fill(true);
+        for line in &mut self.occupied[row..row + rows] {
+            line[col..col + width].fill(true);
+        }
         ((col + width / 2) as f64, (row * 2) as f64)
     }
 }
@@ -143,7 +145,7 @@ fn workers_cross_the_model_label_without_being_pushed_around_it() {
     let layout = Layout::new(Rect::new(0, 0, 130, 32), 1, 0., true);
     let title = layout.origin.1 + halftone::scale(&layout) * 27.;
     let mut captions = Captions::new(&layout, &[], title);
-    assert_eq!(captions.place(65., title, 12), (65., (title / 2.).floor() * 2.));
+    assert_eq!(captions.place(65., title, 12, 1), (65., (title / 2.).floor() * 2.));
 
     let mut nodes = [Node {
         id: 0, slot: 0, pos: (0., 0.), size: 0., depth: 0., live: true,

@@ -257,6 +257,9 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         }),
         strong(col, d, format!("   ● {flag}   ")),
     ];
+    if projected && s.map == Map::Bioluminescence && (!idle || s.focus) {
+        head.push(strong(Irid, d, format!("CLUSTER {:.1} tok/s   ", tel.cluster_live_tps.abs())));
+    }
     if !idle {
         head.push(text(
             Text,

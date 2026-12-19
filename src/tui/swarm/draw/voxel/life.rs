@@ -5,6 +5,7 @@ use super::*;
 pub(in crate::tui::swarm) struct Orbit {
     area: Rect,
     last: f64,
+    pub(super) gaze: gaze::Gaze,
     previous: HashMap<usize, (Node, Point)>,
     pub(super) returns: Vec<(Node, f64)>,
     pulses: Vec<Pulse>,
@@ -23,13 +24,24 @@ struct Pulse {
 pub(super) enum Glow {
     Plain,
     Prefill,
-    Streaming(f64),
+    Streaming(Option<f64>),
     Working,
     Review,
     Error,
 }
 
 impl Glow {
+    pub(super) fn caption(self) -> Option<String> {
+        Some(match self {
+            Self::Streaming(Some(rate)) => format!("{rate:.1} tok/s"),
+            Self::Streaming(None) => "STREAMING".into(),
+            Self::Prefill => "PREFILL".into(),
+            Self::Error => "ERROR".into(),
+            Self::Review => "REVIEW".into(),
+            _ => return None,
+        })
+    }
+
     fn for_task(task: &Task, view: &ViewState) -> Self {
         match task.state.as_str() {
             "review" => Self::Review,
@@ -44,7 +56,7 @@ impl Glow {
                         continue;
                     }
                     match stream.phase.as_str() {
-                        "streaming" => return Self::Streaming(stream.live_tps.unwrap_or(0.)),
+                        "streaming" => return Self::Streaming(stream.live_tps),
                         "prefill" => glow = Self::Prefill,
                         _ => {}
                     }
@@ -60,18 +72,19 @@ impl Glow {
         match self {
             Self::Streaming(_) => {
                 let angle = u.atan2(w);
-                let crest = (angle * 2. + v * 3.6 - phase).cos();
-                0.38 * (0.5 + 0.5 * crest).powi(4)
+                let tilt = 1.5 * (phase * 0.6).sin();
+                let crest = (angle * 2.6 + v * tilt - phase * 1.8).cos();
+                0.08 + 0.49 * (0.5 + 0.5 * crest).powi(3) + 0.07 * (phase * 2.).sin()
             }
             Self::Prefill => {
                 let y = 1.35 - 2.7 * (phase / 2.2).rem_euclid(1.);
-                0.42 * (1. - (v - y).abs() / 0.46).max(0.)
+                0.72 * (1. - (v - y).abs() / 0.56).max(0.)
             }
             Self::Working => 0.06 * phase.sin(),
             Self::Review => 0.38 * (1. - w) * (0.5 + 0.5 * (v.atan2(u) - phase).cos()),
             Self::Error => {
                 let age = phase.rem_euclid(6.5);
-                0.36 * (1. - (age - 0.18 - 0.48 * (1. - w)).abs() / 0.18).max(0.)
+                0.63 * (1. - (age - 0.18 - 0.48 * (1. - w)).abs() / 0.18).max(0.)
             }
             Self::Plain => 0.,
         }
@@ -179,6 +192,7 @@ impl Orbit {
         let animate = !s.reduced && !s.stale && s.pinned.is_none() && !s.queue.paused;
         let dt = (s.phase - self.last).max(0.);
         if area != self.area || !animate || dt > 1. {
+            self.gaze = gaze::Gaze::default();
             self.previous.clear();
             self.returns.clear();
             self.observed.clear();
@@ -189,7 +203,7 @@ impl Orbit {
         self.last = s.phase;
         self.area = area;
         let mut old = std::mem::take(&mut self.previous);
-        for node in nodes {
+        for node in nodes.iter_mut() {
             let task = &s.queue.tasks[node.id];
             if s.stale || s.pinned.is_some() {
                 continue;
@@ -204,12 +218,14 @@ impl Orbit {
                 Glow::Plain => node.color,
             };
             if !animate {
-                node.glow = Glow::Plain;
                 continue;
             }
+            let steer = node.signal.is_some_and(|(event, _)| matches!(event, Signal::SteerRequested))
+                && last_signal(s, task).is_some_and(|(_, at)| self.observed.get(&node.id) != Some(&(at, false)));
+            self.gaze.notice(node, old.get(&node.id).map(|(n, _)| n.glow), steer);
             self.observe(s, node.id);
             let speed = match node.glow {
-                Glow::Streaming(rate) => 1.8 + (rate.max(0.) / 24.).ln_1p().min(3.5),
+                Glow::Streaming(rate) => 1.8 + (rate.unwrap_or_default().max(0.) / 24.).ln_1p().min(3.5),
                 Glow::Working => 1.6,
                 _ => 1.,
             };
@@ -240,6 +256,9 @@ impl Orbit {
                 }
             }
             self.previous.insert(node.id, (*node, target));
+        }
+        if animate {
+            self.gaze.update(s.phase, origin, nodes);
         }
         for (id, (node, _)) in old {
             if s.queue.tasks.get(id).is_some_and(|t| t.state == "verified") {
@@ -274,7 +293,7 @@ fn phases_match_only_the_exact_worker_even_on_a_shared_model() {
     };
     for (id, expected) in [
         ("a", Glow::Prefill),
-        ("b", Glow::Streaming(42.)),
+        ("b", Glow::Streaming(Some(42.))),
         ("c", Glow::Working),
     ] {
         task.worker = Some(id.into());
@@ -427,4 +446,39 @@ fn steering_and_verification_do_not_interrupt_in_flight_messages() {
     orbit.project(s, &app.view, area, hub, &mut []);
     assert_eq!(orbit.links(s.phase).count(), 0);
     assert_eq!(orbit.returns.len(), 1);
+}
+
+#[test]
+fn eyes_lead_rear_turn_then_settle_without_replaying_errors() {
+    let mut app = CuttleApp::new("demo", false);
+    let s = &mut app.swarm;
+    s.reduced = false;
+    for state in ["review", "failed"] {
+        s.queue.tasks.push(Task { state: state.into(), ..Task::default() });
+    }
+    let mut orbit = Orbit::default();
+    let mut nodes = [0, 1].map(|id| Node {
+        id, slot: id, pos: (110. - 60. * id as f64, 28.), size: 5., depth: -0.6,
+        live: false, color: CYAN, signal: None, glow: Glow::Plain, spin: 0., expansion: 1.,
+    });
+    let mut prev = 0.;
+    for frame in 0..100 {
+        s.phase = frame as f64 / 20.;
+        orbit.project(s, &app.view, Rect::new(0, 0, 160, 48), (80., 48.), &mut nodes);
+        let motion = orbit.gaze.pose(s.phase);
+        assert!((motion.yaw - prev).abs() < 0.3);
+        prev = motion.yaw;
+        if frame == 3 {
+            assert!(motion.eyes.0 < -0.5 && motion.yaw.abs() < 0.1);
+        }
+        if frame == 24 {
+            assert!(motion.yaw < -2. && motion.wave > 0.9);
+        }
+        if frame >= 65 {
+            assert_eq!(motion.yaw, 0.);
+        }
+    }
+    s.reduced = true;
+    orbit.project(s, &app.view, Rect::new(0, 0, 160, 48), (80., 48.), &mut nodes);
+    assert_eq!(orbit.gaze.pose(s.phase).wave, 0.);
 }

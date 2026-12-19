@@ -1,4 +1,5 @@
 //! Isometric Colony map. Text stays on the cell grid above the projected scene.
+mod gaze;
 mod halftone;
 mod life;
 pub(in crate::tui::swarm) use life::Orbit;
@@ -146,6 +147,9 @@ pub(super) fn render(s: &SwarmState, view: &ViewState, d: ColorDepth, f: &mut Fr
     }
     if layout.orbit && dots {
         for node in &mut nodes {
+            if bio {
+                node.depth = (node.pos.1 - layout.origin.1) / (layout.height as f64 - 12.);
+            }
             node.size = 6.8 + 1.45 * (node.pos.1 - layout.origin.1) / (layout.height as f64 - 12.);
         }
     }
@@ -296,15 +300,23 @@ pub(super) fn render(s: &SwarmState, view: &ViewState, d: ColorDepth, f: &mut Fr
                 .fg(color(if selected { GOLD } else { node.color }, d))
                 .add_modifier(Modifier::BOLD),
         );
+        let status = node.glow.caption();
         let (x, top) = if let Some(captions) = &mut captions {
             captions.place(
                 x,
                 top,
-                width.min(id.width() + Line::from(job.as_str()).width() + 2),
+                width.min((id.width() + Line::from(job.as_str()).width())
+                    .max(status.as_ref().map_or(0, String::len)) + 2),
+                1 + usize::from(status.is_some()),
             )
         } else {
-            (x, top)
+            (x, top.min(2. * (layout.height - 2) as f64))
         };
+        if let Some(status) = status {
+            label(x, top + 2., width, Line::from(Span::styled(
+                status, Style::default().fg(color(node.color, d)).add_modifier(Modifier::BOLD),
+            )));
+        }
         label(
             x,
             top,
