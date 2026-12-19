@@ -7,6 +7,16 @@ pub(in crate::tui::swarm) struct Orbit {
     last: f64,
     previous: HashMap<usize, (Node, Point)>,
     pub(super) returns: Vec<(Node, f64)>,
+    pulses: Vec<Pulse>,
+    observed: HashMap<usize, (u64, bool)>,
+    pub(super) last_return: f64,
+}
+
+struct Pulse {
+    id: usize,
+    at: u64,
+    event: Signal,
+    start: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,6 +125,49 @@ impl Orbit {
             .collect()
     }
 
+    // Reserve a path for each admitted event until it arrives. Never swap
+    // an older pulse for a newer one in the middle of a crossing.
+    fn observe(&mut self, s: &SwarmState, id: usize) {
+        let task = &s.queue.tasks[id];
+        let Some((event, at)) = last_signal(s, task) else {
+            return;
+        };
+        let Some((_, age)) = recent(s, task) else {
+            return;
+        };
+        let key = (at, event.incoming());
+        if let Some(previous) = self.observed.insert(id, key) {
+            if previous == key {
+                return;
+            }
+            // A corrected snapshot of the same instant supersedes the old direction.
+            if previous.0 == at {
+                self.pulses.retain(|p| p.id != id || p.at != at);
+            }
+        }
+        if self.pulses.len() < 8 && age < halftone::TRAVEL {
+            self.pulses.push(Pulse {
+                id,
+                at,
+                event,
+                start: s.phase - age,
+            });
+        }
+    }
+
+    pub(super) fn links(&self, phase: f64) -> impl Iterator<Item = Node> + '_ {
+        self.pulses.iter().filter_map(move |p| {
+            let mut node = self.previous.get(&p.id).map(|(n, _)| *n).or_else(|| {
+                self.returns
+                    .iter()
+                    .find(|(n, _)| n.id == p.id)
+                    .map(|(n, _)| *n)
+            })?;
+            node.signal = Some((p.event, phase - p.start));
+            Some(node)
+        })
+    }
+
     pub(super) fn project(
         &mut self,
         s: &SwarmState,
@@ -128,7 +181,11 @@ impl Orbit {
         if area != self.area || !animate || dt > 1. {
             self.previous.clear();
             self.returns.clear();
+            self.observed.clear();
+            self.pulses.clear();
+            self.last_return = 0.;
         }
+        self.pulses.retain(|p| s.phase - p.start < halftone::TRAVEL);
         self.last = s.phase;
         self.area = area;
         let mut old = std::mem::take(&mut self.previous);
@@ -150,6 +207,7 @@ impl Orbit {
                 node.glow = Glow::Plain;
                 continue;
             }
+            self.observe(s, node.id);
             let speed = match node.glow {
                 Glow::Streaming(rate) => 1.8 + (rate.max(0.) / 24.).ln_1p().min(3.5),
                 Glow::Working => 1.6,
@@ -185,7 +243,15 @@ impl Orbit {
         }
         for (id, (node, _)) in old {
             if s.queue.tasks.get(id).is_some_and(|t| t.state == "verified") {
-                self.returns.push((node, s.phase));
+                self.observe(s, id);
+                let depart = self
+                    .pulses
+                    .iter()
+                    .filter(|p| p.id == id)
+                    .map(|p| p.start + halftone::TRAVEL)
+                    .fold(s.phase, f64::max);
+                self.last_return = self.last_return.max(depart + RETURN_TIME);
+                self.returns.push((node, depart));
             }
         }
         self.returns.retain(|(_, at)| s.phase - at < RETURN_TIME);
@@ -297,4 +363,68 @@ fn finishing_workers_leave_the_remaining_orbits_intact() {
         assert!((pos.0 - initial.1 .0).hypot(pos.1 - initial.1 .1) < 6.);
         assert!((size - initial.2).abs() < 0.3);
     }
+}
+
+#[test]
+fn steering_and_verification_do_not_interrupt_in_flight_messages() {
+    let mut app = CuttleApp::new("demo", false);
+    let s = &mut app.swarm;
+    s.reduced = false;
+    s.now = 1000;
+    s.queue.tasks.push(Task {
+        state: "running".into(),
+        worker: Some("x".into()),
+        started_ms: Some(1000),
+        ..Task::default()
+    });
+    let mut orbit = Orbit::default();
+    let area = Rect::new(0, 0, 160, 48);
+    let hub = (80., 48.);
+    let mut nodes = [Node {
+        slot: 0,
+        id: 0,
+        pos: (140., 48.),
+        size: 6.,
+        depth: 0.,
+        live: true,
+        color: CYAN,
+        signal: None,
+        glow: Glow::Plain,
+        spin: 0.,
+        expansion: 1.,
+    }];
+    orbit.project(s, &app.view, area, hub, &mut nodes);
+    s.phase = 0.9;
+    s.now = 1900;
+    s.refresh_phase = s.phase;
+    s.live.workers.insert(
+        "x".into(),
+        Worker {
+            steer_requested_ms: Some(1900),
+            ..Worker::default()
+        },
+    );
+    nodes[0].pos = (140., 48.);
+    orbit.project(s, &app.view, area, hub, &mut nodes);
+    assert_eq!(orbit.links(s.phase).count(), 2);
+    s.phase = 1.8;
+    s.now = 2800;
+    s.refresh_phase = s.phase;
+    s.queue.tasks[0].state = "verified".into();
+    s.queue.tasks[0].ended_ms = Some(2800);
+    orbit.project(s, &app.view, area, hub, &mut []);
+    assert_eq!(orbit.links(s.phase).count(), 3);
+    let departure = orbit.returns[0].1;
+    assert_eq!(departure, s.phase + halftone::TRAVEL);
+    assert_eq!(orbit.last_return, departure + RETURN_TIME);
+    for _ in 0..6 {
+        s.phase += 0.5;
+        orbit.project(s, &app.view, area, hub, &mut []);
+    }
+    assert_eq!(orbit.links(s.phase).count(), 1);
+    assert_eq!(orbit.returns.len(), 1);
+    s.phase += 0.2;
+    orbit.project(s, &app.view, area, hub, &mut []);
+    assert_eq!(orbit.links(s.phase).count(), 0);
+    assert_eq!(orbit.returns.len(), 1);
 }

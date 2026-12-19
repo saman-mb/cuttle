@@ -1,7 +1,7 @@
 //! Event-driven light over a faint, distorted orbital field.
 use super::*;
 
-pub(super) const TRAVEL: f64 = 3.1;
+pub(in super::super) const TRAVEL: f64 = 3.1;
 
 fn tint(event: Signal) -> Rgb {
     pigment(event.map_tint(Map::Bioluminescence))
@@ -36,7 +36,7 @@ pub(super) fn skin(s: &SwarmState) -> (Rgb, Rgb, f64) {
         return (mix(0x6656ed, body, rise), mix(edge, WHITE, beat * 0.8), beat);
     }
     if let Some(at) = s.completion {
-        let beat = envelope(s.phase - at, 1.2);
+        let beat = envelope(s.phase, (at + life::RETURN_TIME).max(s.orbit.borrow().last_return));
         return (mix(body, WHITE, beat * 0.55), edge, beat);
     }
     // Use only the strongest accent so a batch never amplifies the flash.
@@ -71,6 +71,12 @@ impl Scene<'_> {
         let (cx, cy) = layout.origin;
         for &(source, at) in &s.orbit.borrow().returns {
             let age = s.phase - at;
+            if age < 0. {
+                if source.expansion > 0.12 {
+                    self.sphere(&Node { signal: None, ..source }, source.size * source.expansion, s.phase);
+                }
+                continue;
+            }
             let node = source.returning(layout.origin, age);
             // Keep the last rendered sphere and draw its wake behind it.
             for i in (1..=9).rev() {
@@ -82,7 +88,8 @@ impl Scene<'_> {
             }
         }
         let Some(at) = s.completion else { return };
-        let u = (s.phase - at - life::RETURN_TIME) / 2.3;
+        let arrival = (at + life::RETURN_TIME).max(s.orbit.borrow().last_return);
+        let u = (s.phase - arrival) / 2.3;
         if !(0. ..1.).contains(&u) {
             return;
         }
@@ -142,16 +149,15 @@ impl Scene<'_> {
         signal: Option<(i32, i32, char, Signal)>,
     ) {
         let (dx, dy) = (node.pos.0 - origin.0, node.pos.1 - origin.1);
-        let path = (0..=steps).map(|i| {
-            let u = f64::from(i) / f64::from(steps);
+        let point = |u: f64| {
             let bend = 2.2 * (u * PI).sin() * (t * 0.65 + node.id as f64 + 4. * u).sin();
             (origin.0 + dx * u + 0.38 * bend, origin.1 + dy * u + bend)
-        });
-        let mut head = None;
+        };
+        let path = (0..=steps).map(|i| point(f64::from(i) / f64::from(steps)));
         waves::stroke(path, |pos, glyph| {
             let mut light = if node.live { 0.17 } else { 0.09 };
             let mut hue = MINT;
-            if let Some((tip, sign, arrow, event)) = signal {
+            if let Some((tip, sign, _, event)) = signal {
                 let progress = if dx.abs() >= dy.abs() * 0.5 {
                     (pos.0 - origin.0) / dx
                 } else {
@@ -159,9 +165,6 @@ impl Scene<'_> {
                 };
                 let behind = (tip - (progress * f64::from(steps)).round() as i32) * sign;
                 hue = tint(event);
-                if behind == 0 {
-                    head = Some((pos, arrow, hue));
-                }
                 if (0..=10).contains(&behind) {
                     light = 0.23 + 0.70 * (1. - f64::from(behind) / 11.).powi(2);
                     if matches!(event, Signal::SteerDelivered | Signal::SteerRequested)
@@ -173,8 +176,12 @@ impl Scene<'_> {
             }
             self.point(pos, -100. + light, light, hue, Some(glyph));
         });
-        if let Some((pos, arrow, hue)) = head {
-            self.point(pos, -98., 1., hue, Some(arrow));
+        // Sample the curve directly. Rounded braille cells can skip the
+        // exact index of the leading edge, especially on diagonal links.
+        if let (Some((_, _, arrow, event)), Some((_, age))) = (signal, node.signal) {
+            let u = (age / TRAVEL).clamp(0., 1.);
+            let pos = point(if event.incoming() { 1. - u } else { u });
+            self.point(pos, -98., 1., tint(event), Some(arrow));
         }
     }
 

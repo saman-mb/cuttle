@@ -1,5 +1,6 @@
 //! Depth-tested character shading. One character cell spans two vertical units.
 mod bio;
+pub(super) use bio::TRAVEL;
 use super::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -331,8 +332,17 @@ pub(super) fn render<'a>(
         scene.ripples(layout, nodes);
         scene.transitions(layout, s);
     }
-    for node in links {
-        scene.stream(layout.origin, node, t);
+    if scene.bio {
+        for node in links.filter(|n| n.id == s.selected || nodes.len() <= 8) {
+            scene.stream(layout.origin, &Node { signal: None, ..*node }, t);
+        }
+        for node in s.orbit.borrow().links(t) {
+            scene.stream(layout.origin, &node, t);
+        }
+    } else {
+        for node in links {
+            scene.stream(layout.origin, node, t);
+        }
     }
     for node in nodes {
         if node.expansion > 0.12 {
