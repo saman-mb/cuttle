@@ -20,6 +20,40 @@ const SESSION_KV_CAP: usize = 512;
 /// controller-refresh loop, throttled to at most one sweep per interval.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Issue #129: admit-never-serve circuit breaker defaults. When a placement
+/// holds admitted leases with zero served progress for `breaker_idle_timeout`,
+/// the breaker opens, withdraws those leases, and excludes the placement until
+/// `breaker_cooldown` elapses, after which one half-open probe is permitted.
+const DEFAULT_BREAKER_IDLE_MS: u64 = 60_000;
+const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 60_000;
+const HALF_OPEN_PENALTY_MS: f64 = 500.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+impl BreakerState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PlacementBreaker {
+    admitted_without_progress: u64,
+    tokens_served: u64,
+    zero_progress_since: Option<Instant>,
+    opened_at: Option<Instant>,
+    half_open_in_flight: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -231,6 +265,10 @@ struct SchedulerState {
     lease_ttl: Duration,
     session_ttl: Duration,
     last_sweep: Option<Instant>,
+    /// Issue #129: per-placement admit-never-serve circuit breakers.
+    breakers: HashMap<PlacementKey, PlacementBreaker>,
+    breaker_idle_timeout: Duration,
+    breaker_cooldown: Duration,
 }
 
 impl Default for SchedulerState {
@@ -255,6 +293,9 @@ impl Default for SchedulerState {
             last_sweep: None,
             leases_acquired: 0,
             leases_released: 0,
+            breakers: HashMap::new(),
+            breaker_idle_timeout: Duration::from_millis(DEFAULT_BREAKER_IDLE_MS),
+            breaker_cooldown: Duration::from_millis(DEFAULT_BREAKER_COOLDOWN_MS),
         }
     }
 }
@@ -287,6 +328,16 @@ pub struct LeaseGuard {
     session_key: Option<String>,
     placement: PlacementKey,
     kv_tokens: u64,
+}
+
+impl LeaseGuard {
+    pub fn placement_key(&self) -> PlacementKey {
+        self.placement.clone()
+    }
+
+    pub fn scheduler_arc(&self) -> Arc<ClusterScheduler> {
+        Arc::clone(&self.scheduler)
+    }
 }
 
 impl Drop for LeaseGuard {
@@ -401,6 +452,22 @@ impl ClusterScheduler {
                 .unwrap_or((DEFAULT_SESSION_TTL_S * 1000.0) as u64),
         )
         .max(Duration::from_secs_f64(SESSION_TTL_FLOOR_S));
+        // Issue #129: admit-never-serve circuit breaker windows.
+        st.breaker_idle_timeout = Duration::from_millis(
+            cfg_json
+                .get("breaker_idle_timeout_ms")
+                .and_then(Value::as_u64)
+                .or_else(|| cfg_json.get("upstream_idle_timeout_ms").and_then(Value::as_u64))
+                .unwrap_or(DEFAULT_BREAKER_IDLE_MS)
+                .max(1),
+        );
+        st.breaker_cooldown = Duration::from_millis(
+            cfg_json
+                .get("breaker_cooldown_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_BREAKER_COOLDOWN_MS)
+                .max(1),
+        );
     }
 
     pub fn update_cluster_state(&self, state_json: &Value) {
@@ -567,40 +634,172 @@ impl ClusterScheduler {
         placement: &PlacementKey,
         kv_tokens: u64,
     ) {
-        st.active_leases.remove(&lease_id);
-        st.leases_released += 1;
-        if let Some(sk) = session_key {
-            let prev_migrated = st.session_kv.get(sk).and_then(|kv| kv.last_migrated_at);
-            st.session_kv.insert(
-                sk.to_string(),
-                SessionKv {
-                    key: placement.clone(),
-                    kv_tokens,
-                    last_seen: Instant::now(),
-                    last_migrated_at: prev_migrated,
-                },
-            );
-            if st.session_kv.len() > SESSION_KV_CAP {
-                let session_ttl = st.session_ttl;
-                let now = Instant::now();
-                st.session_kv.retain(|_, v| {
-                    now.saturating_duration_since(v.last_seen) <= session_ttl
-                });
+        let removed = st.active_leases.remove(&lease_id).is_some();
+        if removed {
+            st.leases_released += 1;
+            if let Some(sk) = session_key {
+                let prev_migrated = st.session_kv.get(sk).and_then(|kv| kv.last_migrated_at);
+                st.session_kv.insert(
+                    sk.to_string(),
+                    SessionKv {
+                        key: placement.clone(),
+                        kv_tokens,
+                        last_seen: Instant::now(),
+                        last_migrated_at: prev_migrated,
+                    },
+                );
                 if st.session_kv.len() > SESSION_KV_CAP {
-                    if let Some(oldest) = st
-                        .session_kv
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_seen)
-                        .map(|(k, _)| k.clone())
-                    {
-                        st.session_kv.remove(&oldest);
+                    let session_ttl = st.session_ttl;
+                    let now = Instant::now();
+                    st.session_kv.retain(|_, v| {
+                        now.saturating_duration_since(v.last_seen) <= session_ttl
+                    });
+                    if st.session_kv.len() > SESSION_KV_CAP {
+                        if let Some(oldest) = st
+                            .session_kv
+                            .iter()
+                            .min_by_key(|(_, v)| v.last_seen)
+                            .map(|(k, _)| k.clone())
+                        {
+                            st.session_kv.remove(&oldest);
+                        }
                     }
                 }
             }
+            // Wake highest-priority waiter, breaking ties by KV-warm match on the
+            // newly freed placement, then FIFO.
+            Self::wake_next_waiter_locked(st, Some(placement));
         }
-        // Wake highest-priority waiter, breaking ties by KV-warm match on the
-        // newly freed placement, then FIFO.
-        Self::wake_next_waiter_locked(st, Some(placement));
+        let still_active = st.active_leases.values().any(|l| &l.key == placement);
+        if !still_active {
+            if let Some(b) = st.breakers.get_mut(placement) {
+                b.half_open_in_flight = false;
+                if b.opened_at.is_none() {
+                    b.zero_progress_since = None;
+                    b.admitted_without_progress = 0;
+                }
+            }
+        }
+    }
+
+    fn breaker_state(st: &SchedulerState, key: &PlacementKey) -> BreakerState {
+        match st.breakers.get(key).and_then(|b| b.opened_at) {
+            None => BreakerState::Closed,
+            Some(opened) if opened.elapsed() < st.breaker_cooldown => BreakerState::Open,
+            Some(_) => BreakerState::HalfOpen,
+        }
+    }
+
+    fn withdraw_placement_leases_locked(st: &mut SchedulerState, key: &PlacementKey) -> usize {
+        let ids: Vec<u64> = st
+            .active_leases
+            .iter()
+            .filter(|(_, l)| &l.key == key)
+            .map(|(id, _)| *id)
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            if st.active_leases.remove(&id).is_some() {
+                st.leases_released += 1;
+            }
+        }
+        if count > 0 {
+            for w in &st.waiters {
+                w.woken.notify_one();
+            }
+        }
+        count
+    }
+
+    fn evaluate_breakers_locked(st: &mut SchedulerState) -> usize {
+        let active_keys: HashSet<PlacementKey> =
+            st.active_leases.values().map(|l| l.key.clone()).collect();
+        let now = Instant::now();
+        let idle = st.breaker_idle_timeout;
+        let mut tripped = Vec::new();
+        for (key, b) in &mut st.breakers {
+            let stalled = active_keys.contains(key)
+                && b.admitted_without_progress > 0
+                && b.zero_progress_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= idle);
+            if stalled && (b.opened_at.is_none() || b.half_open_in_flight) {
+                b.opened_at = Some(now);
+                b.half_open_in_flight = false;
+                tripped.push(key.clone());
+            }
+        }
+        let mut withdrawn = 0;
+        for key in tripped {
+            withdrawn += Self::withdraw_placement_leases_locked(st, &key);
+        }
+        withdrawn
+    }
+
+    /// Issue #129: record forward progress on a placement, closing its breaker
+    /// if it had tripped and waking waiters.
+    pub fn record_placement_progress(&self, key: &PlacementKey, tokens: u64) {
+        let mut st = self.inner.lock().unwrap();
+        let b = st.breakers.entry(key.clone()).or_default();
+        let was_tripped = b.opened_at.is_some();
+        b.tokens_served = b.tokens_served.saturating_add(tokens.max(1));
+        b.admitted_without_progress = 0;
+        b.zero_progress_since = None;
+        b.opened_at = None;
+        b.half_open_in_flight = false;
+        if was_tripped {
+            for w in &st.waiters {
+                w.woken.notify_one();
+            }
+        }
+    }
+
+    /// Issue #129: immediately open a placement's breaker and withdraw its
+    /// leases when an upstream request stalls without serving progress.
+    pub fn record_placement_stall(&self, key: &PlacementKey) {
+        let mut st = self.inner.lock().unwrap();
+        let b = st.breakers.entry(key.clone()).or_default();
+        b.admitted_without_progress = b.admitted_without_progress.max(1);
+        b.opened_at = Some(Instant::now());
+        b.half_open_in_flight = false;
+        Self::withdraw_placement_leases_locked(&mut st, key);
+        for w in &st.waiters {
+            w.woken.notify_one();
+        }
+    }
+
+    fn breaker_snapshot_locked(st: &SchedulerState) -> Vec<Value> {
+        let mut entries: Vec<(&PlacementKey, &PlacementBreaker, BreakerState)> = st
+            .breakers
+            .iter()
+            .filter_map(|(key, b)| {
+                let state = Self::breaker_state(st, key);
+                (state != BreakerState::Closed).then_some((key, b, state))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        entries
+            .into_iter()
+            .map(|(key, b, state)| {
+                let opened_for_s = b
+                    .opened_at
+                    .map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+                json!({
+                    "model": key.0,
+                    "host": key.1,
+                    "backend": key.2,
+                    "state": state.as_str(),
+                    "admitted_without_progress": b.admitted_without_progress,
+                    "tokens_served": b.tokens_served,
+                    "opened_for_s": opened_for_s,
+                })
+            })
+            .collect()
+    }
+
+    pub fn breaker_snapshot(&self) -> Vec<Value> {
+        let mut st = self.inner.lock().unwrap();
+        Self::evaluate_breakers_locked(&mut st);
+        Self::breaker_snapshot_locked(&st)
     }
 
     /// Wake the highest-priority waiter, breaking ties by KV-warm match on a
@@ -652,6 +851,7 @@ impl ClusterScheduler {
         let before_sessions = st.session_kv.len();
         st.session_kv
             .retain(|_, kv| now.saturating_duration_since(kv.last_seen) <= session_ttl);
+        Self::evaluate_breakers_locked(st);
         (count, before_sessions - st.session_kv.len())
     }
 
@@ -751,6 +951,21 @@ impl ClusterScheduler {
             }
 
             let key = (p.model.clone(), p.host.clone(), p.backend.clone());
+            let bstate = Self::breaker_state(st, &key);
+            if bstate == BreakerState::Open {
+                continue;
+            }
+            if bstate == BreakerState::HalfOpen
+                && (st.breakers.get(&key).is_some_and(|b| b.half_open_in_flight)
+                    || active_counts.get(&key).copied().unwrap_or(0) > 0)
+            {
+                continue;
+            }
+            let t_half_open = if bstate == BreakerState::HalfOpen {
+                HALF_OPEN_PENALTY_MS
+            } else {
+                0.0
+            };
             let k = active_counts.get(&key).copied().unwrap_or(0);
             let m = pool_models.map_or(p.max_parallel.max(1), |pool| pool.limit(p));
 
@@ -844,12 +1059,12 @@ impl ClusterScheduler {
                 let t_turn = ((delta_tokens as f64 / eff_prefill_tps)
                     + (expected_out / eff_decode_tps))
                     * 1000.0;
-                t_load + t_queue + t_stress + h * t_turn
+                t_load + t_queue + t_stress + t_half_open + h * t_turn
             } else {
                 let t_cold_first = (req.need_tokens.max(512) as f64 / eff_prefill_tps) * 1000.0;
                 let t_inc_rest = (((h - 1.0) * 1024.0) / eff_prefill_tps) * 1000.0;
                 let t_dec_all = ((h * expected_out) / eff_decode_tps) * 1000.0;
-                t_load + t_queue + t_stress + t_cold_first + t_inc_rest + t_dec_all
+                t_load + t_queue + t_stress + t_half_open + t_cold_first + t_inc_rest + t_dec_all
             };
 
             let mut placement = p.clone();
@@ -977,6 +1192,15 @@ impl ClusterScheduler {
                 kv_tokens: req.need_tokens,
             },
         );
+        let bstate = Self::breaker_state(st, &key);
+        let b = st.breakers.entry(key.clone()).or_default();
+        b.admitted_without_progress = b.admitted_without_progress.saturating_add(1);
+        if b.zero_progress_since.is_none() {
+            b.zero_progress_since = Some(Instant::now());
+        }
+        if bstate == BreakerState::HalfOpen {
+            b.half_open_in_flight = true;
+        }
         st.leases_acquired += 1;
         let prev_kv = req.session_key.as_deref().and_then(|sk| st.session_kv.get(sk));
         let migrated_from = match prev_kv {
@@ -1247,10 +1471,12 @@ impl ClusterScheduler {
                     continue;
                 }
                 let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
-                let healthy = st.healthy(b_state)
-                    && !snap.wedged.contains(&(p.model.clone(), p.host.clone()));
-                let loaded = healthy && p.loaded_on(b_state);
                 let key = (p.model.clone(), p.host.clone(), p.backend.clone());
+                let bstate = Self::breaker_state(&st, &key);
+                let healthy = st.healthy(b_state)
+                    && !snap.wedged.contains(&(p.model.clone(), p.host.clone()))
+                    && bstate != BreakerState::Open;
+                let loaded = healthy && p.loaded_on(b_state);
                 let active = active_counts.get(&key).copied().unwrap_or(0);
                 pool_active += active;
                 let mp = pool.limit(p);
@@ -1270,6 +1496,7 @@ impl ClusterScheduler {
                     "backend": p.backend,
                     "loaded": loaded,
                     "healthy": healthy,
+                    "circuit_breaker": bstate.as_str(),
                     "active": active,
                     "max_parallel": mp,
                     "exclusive_group": p.exclusive_group,
@@ -1307,6 +1534,7 @@ impl ClusterScheduler {
             "queue_wait_p50_ms": q_p50,
             "queue_wait_p95_ms": q_p95,
             "observed_duty_cycle": (duty * 100.0).round() / 100.0,
+            "circuit_breakers": Self::breaker_snapshot_locked(&st),
             "pools": Value::Object(pools_out),
         })
     }
@@ -1368,6 +1596,7 @@ impl ClusterScheduler {
             "queued_requests": st.waiters.len(),
             "active_by_placement": active_by_placement,
             "session_kv_count": st.session_kv.len(),
+            "circuit_breakers": Self::breaker_snapshot_locked(&st),
             "pools": Value::Object(pools_preview),
         })
     }
@@ -2438,5 +2667,137 @@ fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
             assert_eq!(st.lease_ttl, Duration::from_secs(120));
             assert_eq!(st.session_ttl, Duration::from_secs(600));
         }
+    }
+
+    fn two_host_breaker_scheduler(cfg_extra: Value) -> Arc<ClusterScheduler> {
+        let mut cfg = json!({
+            "placements": [
+                {
+                    "model": "qwen4-35b",
+                    "host": "a",
+                    "backend": "omlx",
+                    "model_id": "qwen4-a",
+                    "max_parallel": 2,
+                    "context": 131072,
+                    "memory_gb": 20.0,
+                    "family": "qwen"
+                },
+                {
+                    "model": "qwen4-35b",
+                    "host": "b",
+                    "backend": "omlx",
+                    "model_id": "qwen4-b",
+                    "max_parallel": 2,
+                    "context": 131072,
+                    "memory_gb": 20.0,
+                    "family": "qwen"
+                }
+            ],
+            "pools": {
+                "local-coder": {
+                    "models": ["qwen4-35b"]
+                }
+            }
+        });
+        if let Some(obj) = cfg_extra.as_object() {
+            for (k, v) in obj {
+                cfg[k] = v.clone();
+            }
+        }
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        sched.update_cluster_state(&json!({
+            "backends": {
+                "a/omlx": {"host": "a", "backend": "omlx", "error": null, "models": [{"id": "qwen4-a"}]},
+                "b/omlx": {"host": "b", "backend": "omlx", "error": null, "models": [{"id": "qwen4-b"}]}
+            }
+        }));
+        sched
+    }
+
+    #[test]
+    fn admit_never_serve_trips_breaker_withdraws_leases_and_routes_to_sibling() {
+        let sched = two_host_breaker_scheduler(json!({
+            "breaker_idle_timeout_ms": 30,
+            "breaker_cooldown_ms": 5000
+        }));
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            need_tokens: 1000,
+            ..Default::default()
+        };
+        let (dec_a, _held_a) = sched
+            .acquire_lease(&req, &HashMap::new(), &HashSet::new())
+            .unwrap();
+        assert_eq!(dec_a.host, "a");
+
+        std::thread::sleep(Duration::from_millis(45));
+        sched.reap_stale();
+
+        let cap = sched.capacity_snapshot(&Default::default());
+        let placements = cap["pools"]["local-coder"]["placements"].as_array().unwrap();
+        let pa = placements.iter().find(|p| p["host"] == "a").unwrap();
+        assert_eq!(pa["active"], 0);
+        assert_eq!(pa["healthy"], false);
+        assert_eq!(pa["circuit_breaker"], "open");
+        let breakers = cap["circuit_breakers"].as_array().unwrap();
+        assert_eq!(breakers.len(), 1);
+        assert_eq!(breakers[0]["host"], "a");
+        assert_eq!(breakers[0]["state"], "open");
+
+        let (dec_b, _held_b) = sched
+            .acquire_lease(&req, &HashMap::new(), &HashSet::new())
+            .unwrap();
+        assert_eq!(dec_b.host, "b");
+    }
+
+    #[test]
+    fn breaker_auto_recovers_after_cooldown_when_placement_serves() {
+        let sched = two_host_breaker_scheduler(json!({
+            "breaker_idle_timeout_ms": 5000,
+            "breaker_cooldown_ms": 30
+        }));
+        let key_a: PlacementKey = ("qwen4-35b".into(), "a".into(), "omlx".into());
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            need_tokens: 1000,
+            ..Default::default()
+        };
+
+        sched.record_placement_stall(&key_a);
+        let (dec_during, _g_during) = sched
+            .acquire_lease(&req, &HashMap::new(), &HashSet::new())
+            .unwrap();
+        assert_eq!(dec_during.host, "b");
+        drop(_g_during);
+
+        std::thread::sleep(Duration::from_millis(45));
+        let cap = sched.capacity_snapshot(&Default::default());
+        let placements = cap["pools"]["local-coder"]["placements"].as_array().unwrap();
+        let pa = placements.iter().find(|p| p["host"] == "a").unwrap();
+        assert_eq!(pa["circuit_breaker"], "half_open");
+
+        // Mark sibling b down so the half-open probe targets a.
+        sched.update_cluster_state(&json!({
+            "backends": {
+                "a/omlx": {"host": "a", "backend": "omlx", "error": null, "models": [{"id": "qwen4-a"}]},
+                "b/omlx": {"host": "b", "backend": "omlx", "error": "down", "models": []}
+            }
+        }));
+        let (probe, _g_probe) = sched
+            .acquire_lease(&req, &HashMap::new(), &HashSet::new())
+            .unwrap();
+        assert_eq!(probe.host, "a");
+        // Only one half-open probe allowed concurrently.
+        assert!(sched
+            .acquire_lease(&req, &HashMap::new(), &HashSet::new())
+            .is_none());
+
+        sched.record_placement_progress(&key_a, 4);
+        let cap = sched.capacity_snapshot(&Default::default());
+        let placements = cap["pools"]["local-coder"]["placements"].as_array().unwrap();
+        let pa = placements.iter().find(|p| p["host"] == "a").unwrap();
+        assert_eq!(pa["circuit_breaker"], "closed");
+        assert_eq!(pa["healthy"], true);
+        assert!(cap["circuit_breakers"].as_array().unwrap().is_empty());
     }
 }

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::io::Write as _;
 
 use super::RouterService;
-use crate::router::scheduler::{LeaseGuard, ScheduleRequest};
+use crate::router::scheduler::{ClusterScheduler, LeaseGuard, PlacementKey, ScheduleRequest};
 use crate::router::telemetry::{StreamTracker, TelemetryStore};
 
 /// Issue #126: per-forward timeout budget. `request` is the overall
@@ -400,6 +400,9 @@ pub(super) async fn forward_direct_local(
         // Issue #126: bound each (re)send by the remaining overall budget.
         let remaining = timeouts.request.saturating_sub(started.elapsed());
         if remaining.is_zero() {
+            if let Some(l) = lease.as_ref() {
+                router.scheduler.record_placement_stall(&l.placement_key());
+            }
             if let Some(t) = tracker.take() {
                 t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
             }
@@ -417,6 +420,9 @@ pub(super) async fn forward_direct_local(
         let mut sent = match tokio::time::timeout(remaining, req.json(&body).send()).await {
             Ok(res) => res,
             Err(_) => {
+                if let Some(l) = lease.as_ref() {
+                    router.scheduler.record_placement_stall(&l.placement_key());
+                }
                 if let Some(t) = tracker.take() {
                     t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
                 }
@@ -577,6 +583,9 @@ pub(crate) async fn forward_upstream(
         // Issue #126: bound each (re)send by the remaining overall budget.
         let remaining = timeouts.request.saturating_sub(started.elapsed());
         if remaining.is_zero() {
+            if let Some(l) = lease.as_ref() {
+                router.scheduler.record_placement_stall(&l.placement_key());
+            }
             if let Some(t) = tracker.take() {
                 t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
             }
@@ -594,6 +603,9 @@ pub(crate) async fn forward_upstream(
         let mut sent = match tokio::time::timeout(remaining, req.json(&body).send()).await {
             Ok(res) => res,
             Err(_) => {
+                if let Some(l) = lease.as_ref() {
+                    router.scheduler.record_placement_stall(&l.placement_key());
+                }
                 if let Some(t) = tracker.take() {
                     t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
                 }
@@ -913,6 +925,8 @@ pub(crate) async fn stream_upstream_response_timed(
     timeouts: ForwardTimeouts,
     started: Instant,
 ) -> Response {
+    let lease_info: Option<(Arc<ClusterScheduler>, PlacementKey)> =
+        lease.as_ref().map(|l| (l.scheduler_arc(), l.placement_key()));
     let mut upstream = match upstream_res {
         Ok(r) => r,
         Err(e) => {
@@ -978,6 +992,9 @@ pub(crate) async fn stream_upstream_response_timed(
             }
         }
         if stalled {
+            if let Some((sched, key)) = &lease_info {
+                sched.record_placement_stall(key);
+            }
             if let Some(t) = tracker.take() {
                 t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
             }
@@ -1037,6 +1054,11 @@ pub(crate) async fn stream_upstream_response_timed(
                 }
             }
             if stalled {
+                if buf.is_empty() {
+                    if let Some((sched, key)) = &lease_info {
+                        sched.record_placement_stall(key);
+                    }
+                }
                 if let Some(t) = tracker.take() {
                     t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
                 }
@@ -1049,6 +1071,11 @@ pub(crate) async fn stream_upstream_response_timed(
                 );
                 // The lease (if any) drops here and the slot is released.
                 return timeout_response(phase, "upstream stalled before completing the response");
+            }
+            if status.is_success() {
+                if let Some((sched, key)) = &lease_info {
+                    sched.record_placement_progress(key, 1);
+                }
             }
             if let Some(t) = tracker.take() {
                 t.finish(status.as_u16());
@@ -1120,6 +1147,8 @@ pub(crate) async fn stream_upstream_response_timed(
             Vec::new(),
             requested_model,
             lease,
+            lease_info,
+            false,
             timeouts,
             started,
             log_path,
@@ -1133,6 +1162,8 @@ pub(crate) async fn stream_upstream_response_timed(
             mut carry,
             model,
             lease,
+            lease_info,
+            mut saw_progress,
             timeouts,
             started,
             log_path,
@@ -1150,6 +1181,11 @@ pub(crate) async fn stream_upstream_response_timed(
             // lease, and emit a terminal error frame.
             let remaining = timeouts.request.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                if !saw_progress {
+                    if let Some((sched, key)) = &lease_info {
+                        sched.record_placement_stall(key);
+                    }
+                }
                 let phase = timeout_phase(timeouts, started);
                 if let Some(t) = trk.take() {
                     t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
@@ -1164,12 +1200,17 @@ pub(crate) async fn stream_upstream_response_timed(
                 }
                 let tail: Result<Bytes, std::io::Error> =
                     Ok(timeout_event(phase, model.as_deref(), is_sse).unwrap_or_default());
-                return Some((tail, (inner, trk, st, carry, model, None, timeouts, started, log_path, is_sse, true)));
+                return Some((tail, (inner, trk, st, carry, model, None, lease_info, saw_progress, timeouts, started, log_path, is_sse, true)));
             }
             let wait = timeouts.idle.min(remaining);
             let next = match tokio::time::timeout(wait, inner.next()).await {
                 Ok(item) => item,
                 Err(_) => {
+                    if !saw_progress {
+                        if let Some((sched, key)) = &lease_info {
+                            sched.record_placement_stall(key);
+                        }
+                    }
                     let phase = timeout_phase(timeouts, started);
                     if let Some(t) = trk.take() {
                         t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
@@ -1185,11 +1226,17 @@ pub(crate) async fn stream_upstream_response_timed(
                     let tail: Result<Bytes, std::io::Error> =
                         Ok(timeout_event(phase, model.as_deref(), is_sse).unwrap_or_default());
                     // lease intentionally dropped here: slot released.
-                    return Some((tail, (inner, trk, st, carry, model, None, timeouts, started, log_path, is_sse, true)));
+                    return Some((tail, (inner, trk, st, carry, model, None, lease_info, saw_progress, timeouts, started, log_path, is_sse, true)));
                 }
             };
             match next {
                 Some(Ok(bytes)) => {
+                    if !bytes.is_empty() && !saw_progress && (200..300).contains(&st) {
+                        saw_progress = true;
+                        if let Some((sched, key)) = &lease_info {
+                            sched.record_placement_progress(key, 1);
+                        }
+                    }
                     if let Some(t) = trk.as_mut() {
                         t.on_chunk(&bytes);
                     }
@@ -1215,13 +1262,13 @@ pub(crate) async fn stream_upstream_response_timed(
                             Bytes::from(out)
                         }
                     };
-                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model, lease, timeouts, started, log_path, is_sse, terminated)))
+                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model, lease, lease_info, saw_progress, timeouts, started, log_path, is_sse, terminated)))
                 }
                 Some(Err(e)) => {
                     if let Some(t) = trk.take() {
                         t.finish(StatusCode::BAD_GATEWAY.as_u16());
                     }
-                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model, lease, timeouts, started, log_path, is_sse, terminated)))
+                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model, lease, lease_info, saw_progress, timeouts, started, log_path, is_sse, terminated)))
                 }
                 None => {
                     if let Some(t) = trk.take() {
@@ -1234,7 +1281,7 @@ pub(crate) async fn stream_upstream_response_timed(
                             Some(m) => rewrite_sse_line(&tail, m),
                             None => tail,
                         };
-                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model, lease, timeouts, started, log_path, is_sse, terminated)));
+                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model, lease, lease_info, saw_progress, timeouts, started, log_path, is_sse, terminated)));
                     }
                     None
                 }

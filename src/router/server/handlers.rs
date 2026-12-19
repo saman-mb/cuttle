@@ -60,7 +60,9 @@ async fn handle_healthz(State(st): State<AppState>) -> impl IntoResponse {
 }
 
 async fn handle_telemetry(State(st): State<AppState>) -> impl IntoResponse {
-    (StatusCode::OK, Json(st.router.telemetry.snapshot()))
+    let mut snap = st.router.telemetry.snapshot();
+    snap["circuit_breakers"] = Value::Array(st.router.scheduler.breaker_snapshot());
+    (StatusCode::OK, Json(snap))
 }
 
 async fn handle_schedule(State(st): State<AppState>) -> impl IntoResponse {

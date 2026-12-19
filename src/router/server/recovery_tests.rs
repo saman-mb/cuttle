@@ -378,3 +378,80 @@ fn router_config_parses_issue_126_timeout_fields() {
     assert_eq!(cfg.upstream_request_timeout_ms, 1500);
     assert_eq!(cfg.upstream_idle_timeout_ms, 300);
 }
+
+#[tokio::test]
+async fn stalled_placement_is_circuit_broken_routes_to_healthy_sibling_and_recovers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stall_a = Arc::new(AtomicBool::new(true));
+    let stall_flag = Arc::clone(&stall_a);
+    let gw_a = serve(AxumRouter::new().route(
+        "/v1/chat/completions",
+        post(move |Json(input): Json<Value>| {
+            let stall = stall_flag.load(Ordering::SeqCst) && input["model"] == "mid";
+            async move {
+                if stall {
+                    let pending =
+                        futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(pending),
+                    )
+                } else {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from(format!("data: {}\n\n", input["model"])),
+                    )
+                }
+            }
+        }),
+    ))
+    .await;
+    let ctl = ensure_controller().await;
+    let mut cfg = config(&ctl, &gw_a);
+    cfg["upstream_idle_timeout_ms"] = json!(150);
+    cfg["breaker_cooldown_ms"] = json!(80);
+    let router = Arc::new(RouterService::new(cfg, &gw_a, 0));
+    healthy_backends(&router);
+
+    // 1. Request 1 routes to a, stalls headers-only, times out, and opens the breaker.
+    let resp1 = chat(&router, "auto").await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(resp1.headers()["x-cuttle-host"], "a");
+    let bytes1 = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(resp1.into_body(), 64 * 1024),
+    )
+    .await
+    .expect("stalled stream must time out")
+    .unwrap();
+    assert!(String::from_utf8_lossy(&bytes1).contains("upstream_timeout"));
+
+    let cap = router.scheduler.capacity_snapshot(&Default::default());
+    let placements = cap["pools"]["home"]["placements"].as_array().unwrap();
+    let pa = placements.iter().find(|p| p["host"] == "a").unwrap();
+    assert_eq!(pa["active"], 0);
+    assert_eq!(pa["healthy"], false);
+    assert_eq!(pa["circuit_breaker"], "open");
+    assert_eq!(router.scheduler.breaker_snapshot().len(), 1);
+
+    // 2. Request 2 automatically routes to healthy sibling b.
+    assert_target(chat(&router, "auto").await, "b", "mid@b").await;
+
+    // 3. Recovery: a serves again after cooldown; mark b errored so probe targets a.
+    stall_a.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    router.scheduler.update_cluster_state(&json!({"backends":{
+        "a/omlx":{"host":"a","backend":"omlx","error":null,"models":[{"id":"mid-a"}]},
+        "b/omlx":{"host":"b","backend":"omlx","error":"down","models":[]}
+    }}));
+    let resp3 = chat(&router, "auto").await;
+    assert_target(resp3, "a", "mid").await;
+
+    let cap = router.scheduler.capacity_snapshot(&Default::default());
+    let placements = cap["pools"]["home"]["placements"].as_array().unwrap();
+    let pa = placements.iter().find(|p| p["host"] == "a").unwrap();
+    assert_eq!(pa["circuit_breaker"], "closed");
+    assert_eq!(pa["healthy"], true);
+    assert!(cap["circuit_breakers"].as_array().unwrap().is_empty());
+}
