@@ -174,6 +174,24 @@ pub fn extract_responses_prompt(body: &Value) -> String {
     }
 }
 
+fn take_worker_tag(body: &mut Value) -> Option<String> {
+    let tag = body.get_mut("metadata")?.as_object_mut()?.remove("cuttle_worker")?;
+    let id = tag.as_str()?;
+    let valid = id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+    });
+    valid.then(|| id.to_owned())
+}
+
+#[test]
+fn worker_tag_is_transient_and_rejects_free_text() {
+    for (tag, valid) in [("not a worker", false), ("d1bea9af-e130-4310-84a3-4bb2cea15360", true)] {
+        let mut body = json!({"metadata":{"cuttle_worker":tag,"keep":true}});
+        assert_eq!(take_worker_tag(&mut body).is_some(), valid);
+        assert_eq!(body, json!({"metadata":{"keep":true}}));
+    }
+}
+
 pub(crate) async fn handle_model_request(
     st: AppState,
     headers: HeaderMap,
@@ -196,6 +214,8 @@ pub(crate) async fn handle_model_request(
     // transcript (capped, would under-count) and not just the last user turn
     // (a 200k-token transcript ending in "ok" is still a 200k-token request).
     let empty_msgs: Vec<Value> = Vec::new();
+    // Volatile display-only correlation. Never forward the worker ID to inference.
+    let worker = take_worker_tag(&mut body);
     let swarm_context = body.as_object_mut().and_then(|o| o.remove("swarm_context"));
     let body_msgs = body
         .get("messages")
@@ -380,10 +400,11 @@ pub(crate) async fn handle_model_request(
             node: decision.host.clone(),
             telemetry: Arc::clone(&st.router.telemetry),
         };
-        let mut tracker_inner = st.router.telemetry.begin_stream(
+        let mut tracker_inner = st.router.telemetry.begin_worker_stream(
             decision.model.clone(),
             decision.host.clone(),
             None,
+            worker,
         );
         tracker_inner.set_session_key(aff_key.clone());
         let tracker = Some(tracker_inner);

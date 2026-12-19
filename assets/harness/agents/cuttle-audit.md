@@ -2,7 +2,7 @@
 name: cuttle-audit
 description: Cuttle local audit worker
 tools: read, grep, find
-subagentOnlyExtensions: ./cuttle-guard.ts
+subagentOnlyExtensions: ./cuttle-guard.ts, ./cuttle-stream.ts
 systemPromptMode: replace
 inheritProjectContext: false
 defaultReads: false

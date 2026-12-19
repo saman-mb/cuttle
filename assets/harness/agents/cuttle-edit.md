@@ -2,7 +2,7 @@
 name: cuttle-edit
 description: Cuttle local edit worker
 tools: read, edit
-subagentOnlyExtensions: ./cuttle-guard.ts
+subagentOnlyExtensions: ./cuttle-guard.ts, ./cuttle-stream.ts
 systemPromptMode: replace
 inheritProjectContext: false
 defaultReads: false

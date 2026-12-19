@@ -30,6 +30,15 @@ pub(super) fn skin(s: &SwarmState) -> (Rgb, Rgb, f64) {
     if s.reduced {
         return (body, edge, 0.);
     }
+    if let Some(age) = s.awakening.map(|at| s.phase - at).filter(|age| *age < 1.8) {
+        let rise = (age / 1.2).clamp(0., 1.);
+        let beat = envelope(age, 0.55).max(0.6 * envelope(age, 1.18));
+        return (mix(0x6656ed, body, rise), mix(edge, WHITE, beat * 0.8), beat);
+    }
+    if let Some(at) = s.completion {
+        let beat = envelope(s.phase - at, 1.2);
+        return (mix(body, WHITE, beat * 0.55), edge, beat);
+    }
     // Use only the strongest accent so a batch never amplifies the flash.
     let accent = s
         .queue
@@ -58,6 +67,40 @@ pub(super) fn skin(s: &SwarmState) -> (Rgb, Rgb, f64) {
 }
 
 impl Scene<'_> {
+    pub(super) fn transitions(&mut self, layout: &Layout, s: &SwarmState) {
+        let (cx, cy) = layout.origin;
+        for &((x, y), at) in &s.orbit.borrow().returns {
+            let age = s.phase - at;
+            // A short mint bloom, then a tapering trail absorbed by the mantle.
+            if age < 0.45 {
+                let r = 1. + 6. * age;
+                for i in 0..24 {
+                    let (sn, cs) = (TAU * f64::from(i) / 24.).sin_cos();
+                    self.point((x + r * cs, y + r * sn), 35., 0.9 - age * 1.7, MINT, None);
+                }
+            }
+            for i in 0..12 {
+                let u = (age - f64::from(i) * 0.018).clamp(0., 1.);
+                let k = u * u;
+                let p = (x + (cx - x) * k, y + (cy - y) * k);
+                self.point(p, 32., (0.95 - 0.07 * f64::from(i)) * (1. - k), MINT, None);
+            }
+        }
+        let Some(at) = s.completion else { return };
+        let u = (s.phase - at - 1.05) / 2.3;
+        if !(0. ..1.).contains(&u) {
+            return;
+        }
+        let r = 0.08 + 1.36 * u;
+        let path = (0..=128).map(|i| {
+            let (sn, cs) = (TAU * f64::from(i) / 128.).sin_cos();
+            (cx + cx * r * cs, cy + cy * r * (sn - 0.17 * cs))
+        });
+        waves::stroke(path, |p, glyph| {
+            self.point(p, -50., 0.78 * (1. - u * u), GOLD, Some(glyph));
+        });
+    }
+
     // Sample the field at a fixed number of vertices per ring. Interpolate
     // between them at braille resolution, independent of the worker count.
     pub(super) fn contours(&mut self, layout: &Layout, nodes: &[Node], t: f64) {
@@ -214,6 +257,9 @@ fn simultaneous_dispatches_share_a_wave_and_returns_interfere() {
             .iter()
             .enumerate()
             .map(|(id, &event)| Node {
+                glow: Glow::Plain,
+                spin: 0.,
+                expansion: 1.,
                 id,
                 pos: (95., 40.),
                 size: 3.,

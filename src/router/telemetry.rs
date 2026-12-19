@@ -49,6 +49,7 @@ impl StreamPhase {
 
 #[derive(Debug, Clone)]
 pub struct ActiveStream {
+    worker: Option<String>,
     pub id: u64,
     pub model: String,
     pub node: String,
@@ -517,6 +518,16 @@ impl TelemetryStore {
         node: impl Into<String>,
         tier: Option<String>,
     ) -> StreamTracker {
+        self.begin_worker_stream(model, node, tier, None)
+    }
+
+    pub(super) fn begin_worker_stream(
+        self: &Arc<Self>,
+        model: impl Into<String>,
+        node: impl Into<String>,
+        tier: Option<String>,
+        worker: Option<String>,
+    ) -> StreamTracker {
         let now = Instant::now();
         let ts = now_ts();
         let model_s = model.into();
@@ -530,6 +541,7 @@ impl TelemetryStore {
         let id = guard.next_id;
         guard.next_id += 1;
         guard.active.push(ActiveStream {
+            worker,
             id,
             model: model_s,
             node: node_s,
@@ -784,6 +796,7 @@ impl TelemetryStore {
             });
 
             active_streams.push(json!({
+                "worker": st.worker,
                 "id": st.id,
                 "model": st.model,
                 "node": st.node,
@@ -1501,6 +1514,21 @@ mod tests {
 
     /// Issue #19: two completed streams on the same (model, node) update one
     /// measured key and both tps samples land in its rolling window.
+    #[test]
+    fn only_active_streams_carry_worker_identity() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        let mut tagged = store.begin_worker_stream("model", "node", None, Some("worker-x".into()));
+        let _plain = store.begin_stream("model", "node", None);
+        let active = &store.snapshot()["active_streams"];
+        assert_eq!(active[0]["worker"], "worker-x");
+        assert_eq!(active[0]["phase"], "prefill");
+        assert!(active[1]["worker"].is_null());
+        tagged.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        assert_eq!(store.snapshot()["active_streams"][0]["phase"], "streaming");
+        tagged.finish(200);
+        assert!(!store.snapshot().to_string().contains("worker-x"));
+    }
+
     #[test]
     fn measured_two_completed_streams_update_same_key() {
         let store = Arc::new(TelemetryStore::with_stats_path(None));

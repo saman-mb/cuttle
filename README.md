@@ -230,6 +230,8 @@ The Halftone, ASCII and Bioluminescence maps show workers orbiting the cuttlefis
 
 Bioluminescence adds faint contours that bend around workers. Cyan pulses carry assignments outwards and amber double pulses show steering. Mint pulses indicate returning results and red pulses indicate failures. Each batch creates a ripple at the hub and returning signals create ripples at their workers. The cuttlefish changes colour and tempo with the swarm state.
 
+In Bioluminescence, a violet band rises during prefill and a green spiral follows the worker’s streaming rate. These effects require a matching worker ID from live telemetry. Unlinked running workers breathe cyan, review shows an amber rim and failures pulse red. Workers enter orbit on launch. When a task is verified, a mint trail returns to the brain. One gold wave marks the transition to a fully verified run. Pauses, failures and browsing history do not trigger it.
+
 Colony follows recent local swarm queues. Use `[` or `]` to pin a run and `A` to follow automatically. The Brain and its context come from the reporting session. The cluster strip includes all traffic, even when a request cannot be attributed to a worker. With no recent queue, Colony shows the cluster. Set `CUTTLE_NO_MOTION=1` to disable animation.
 
 

@@ -286,7 +286,7 @@ fn pi_gateway_url(site: &Site) -> String {
 fn worker_assets() -> impl Iterator<Item = (String, Vec<u8>)> {
     HarnessAssets::iter()
         .filter(|name| (name.starts_with("agents/cuttle-") && name.ends_with(".md"))
-            || name.as_ref() == "agents/cuttle-guard.ts")
+            || matches!(name.as_ref(), "agents/cuttle-guard.ts" | "agents/cuttle-stream.ts"))
         .map(|name| {
             let bytes = HarnessAssets::get(&name)
                 .expect("embedded agent")
@@ -994,6 +994,7 @@ mod local_workers_tests {
             assert!(bridge.is_file());
             assert!(agent.join("agents/cuttle-extract.md").is_file());
         assert!(agent.join("agents/cuttle-guard.ts").is_file());
+        assert!(agent.join("agents/cuttle-stream.ts").is_file());
             assert_eq!(local_worker_status(&site, agent), "local pools configured");
         }
         let models = agent.join("models.json");

@@ -1,4 +1,5 @@
 mod neural;
+pub(super) use voxel::Orbit;
 mod voxel;
 use super::*;
 use crate::tui::app::sparkline_str;
@@ -323,7 +324,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     if control {
         table(s, v, d, f, body)
     } else if projected {
-        voxel::render(s, d, f, body)
+        voxel::render(s, v, d, f, body)
     } else if idle {
         network(s, v, d, f, body)
     } else {

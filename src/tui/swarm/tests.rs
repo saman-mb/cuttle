@@ -716,3 +716,46 @@ fn bioluminescence_keeps_traffic_in_the_footer() {
     assert_eq!(quiet, body(&app));
     assert!(draw(&app, 180, 60).contains("100.0 tok/s"));
 }
+
+#[test]
+fn bio_finale_requires_a_live_transition_to_all_verified() {
+    let (dir, mut app) = fixture();
+    app.depth = ColorDepth::TrueColor;
+    let path = dir.path().join("demo.json");
+    let update = |state: &str| {
+        let q = serde_json::json!({"pool":"demo","slots":1,"tasks":[
+            {"id":"api","task":"API","state":state,"started_ms":1000,"worker":"x"}
+        ]});
+        fs::write(&path, q.to_string()).unwrap();
+    };
+    app.swarm.reduced = false;
+    app.swarm.map = Map::Bioluminescence;
+    update("running");
+    app.swarm.refresh(dir.path(), 1100);
+    assert!(app.swarm.awakening.is_some());
+    app.swarm.tick(Duration::from_secs(2));
+    update("review");
+    app.swarm.refresh(dir.path(), 3100);
+    assert!(app.swarm.completion.is_none());
+    draw(&app, 160, 52);
+    update("verified");
+    app.swarm.refresh(dir.path(), 3200);
+    let start = app.swarm.completion.unwrap();
+    draw(&app, 160, 52);
+    app.swarm.tick(Duration::from_secs(2));
+    app.swarm.refresh(dir.path(), 5200);
+    assert_eq!(app.swarm.completion, Some(start));
+    let wave = draw(&app, 160, 52);
+    app.swarm.completion = None;
+    assert_ne!(wave, draw(&app, 160, 52));
+    let mut history = SwarmState::new(false);
+    history.refresh(dir.path(), 5200);
+    assert!(history.completion.is_none());
+    update("failed");
+    history.refresh(dir.path(), 5300);
+    assert!(history.completion.is_none());
+    history.pinned = Some("demo".into());
+    update("verified");
+    history.refresh(dir.path(), 5400);
+    assert!(history.completion.is_none());
+}

@@ -2,6 +2,7 @@
 name: cuttle-implement
 description: Cuttle local implement worker
 tools: read, grep, find, edit, write, bash
+subagentOnlyExtensions: ./cuttle-stream.ts
 systemPromptMode: replace
 inheritProjectContext: false
 defaultReads: false

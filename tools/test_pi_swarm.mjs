@@ -1,3 +1,4 @@
+import linkStream from "../assets/harness/agents/cuttle-stream.ts";
 import guardWorker from "../assets/harness/agents/cuttle-guard.ts";
 // Run after cargo build --bin cuttle. Use a disposable HOME and the real queue.
 import { test } from "node:test";
@@ -728,4 +729,18 @@ test("resume cannot silently undo a newly observed operator stop",async t=>{
   const q=await f.call("resume");
   assert.equal(q.paused,true);
   assert.equal(f.jobs.length,1);
+});
+
+test("only gateway pool workers tag requests, without changing messages",()=>{
+  const hooks={};
+  linkStream({on:(k,f)=>hooks[k]=f});
+  const id="c7740bbb-2b66-4b84-95e8-22792ab32eaa";
+  const payload={messages:[{role:"user",content:"test"}],metadata:{keep:true}};
+  const send=(provider,dir)=>hooks.before_provider_request({payload},{
+    model:{provider,id:"pool/example"},sessionManager:{getSessionFile:()=>"/tmp/"+dir+"/run-0/session.jsonl"}
+  });
+  assert.equal(send("remote",id),undefined);
+  assert.equal(send("gateway","unrelated"),undefined);
+  assert.deepEqual(send("gateway",id),{...payload,metadata:{keep:true,cuttle_worker:id}});
+  assert.deepEqual(payload.metadata,{keep:true});
 });

@@ -1,5 +1,8 @@
 //! Isometric Colony map. Text stays on the cell grid above the projected scene.
 mod halftone;
+mod life;
+pub(in crate::tui::swarm) use life::Orbit;
+use life::Glow;
 mod pixels;
 mod shells;
 mod waves;
@@ -89,7 +92,7 @@ impl Layout {
     }
 }
 
-pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
+pub(super) fn render(s: &SwarmState, view: &ViewState, d: ColorDepth, f: &mut Frame, a: Rect) {
     let t = s.phase;
     let count = s.visible().len();
     let dots = s.map.dots();
@@ -107,6 +110,9 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
             let task = &s.queue.tasks[id];
             let signal = recent(s, task);
             Node {
+                glow: Glow::Plain,
+                spin: 0.,
+                expansion: 1.,
                 size: 0.,
                 depth: 0.,
                 id,
@@ -129,6 +135,9 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     let shells = dots && !layout.orbit;
     if shells {
         shells::place(&layout, &mut nodes, t, s.selected);
+    }
+    if s.map == Map::Bioluminescence {
+        s.orbit.borrow_mut().project(s, view, a, layout.origin, &mut nodes);
     }
     // Keep simultaneous dispatches from obscuring the dense map. All workers
     // still show their own event colour, even when their link isn't drawn.
@@ -235,6 +244,9 @@ pub(super) fn render(s: &SwarmState, d: ColorDepth, f: &mut Frame, a: Rect) {
     }
     let mut captions = shells.then(|| shells::Captions::new(&layout, &nodes, title_y));
     for node in &nodes {
+        if node.expansion < 0.85 {
+            continue;
+        }
         let (mut x, y) = node.pos;
         let top = y + if dots {
             2. * ((halftone::radius(&layout, node) / 2.).floor() + 1.)
@@ -381,6 +393,9 @@ fn platform(grid: &mut Grid, cam: &Camera, width: f64, c: Rgb, power: f64) {
 }
 
 struct Node {
+    glow: Glow,
+    spin: f64,
+    expansion: f64,
     size: f64,
     depth: f64,
     id: usize,

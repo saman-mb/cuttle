@@ -1,4 +1,4 @@
-//! Colony follows a session queue. Streams are cluster traffic, never worker IDs.
+//! Colony follows a session queue. Only explicitly tagged streams belong to workers.
 use super::{
     app::CuttleApp,
     state::ViewState,
@@ -186,6 +186,9 @@ pub struct SwarmState {
     inspect: bool,
     compact: std::cell::Cell<bool>,
     positions: std::cell::RefCell<draw::Motion>,
+    orbit: std::cell::RefCell<draw::Orbit>,
+    awakening: Option<f64>,
+    completion: Option<f64>,
     scroll: u16,
     scroll_limit: std::cell::Cell<u16>,
     pinned: Option<String>,
@@ -356,14 +359,39 @@ impl SwarmState {
         let (stamp, id, queue, live) = choice.unwrap_or_default();
         if id != self.run {
             self.positions.get_mut().reset();
+            *self.orbit.get_mut() = draw::Orbit::default();
+            self.awakening = None;
+            self.completion = None;
             self.selected = queue.tasks.iter().position(Task::active).unwrap_or(0);
             self.inspect = false;
             self.scroll = 0;
         }
         self.stale = now.saturating_sub(live.as_ref().map_or(stamp, |s| s.updated_ms)) > 60_000;
         self.live = live.filter(|_| !self.stale).unwrap_or_default();
+        let next = Mantle::for_queue(&queue, self.stale);
+        // Observe transitions on the run ledger. A gap between batches, a
+        // heartbeat, or opening a completed run in history is not a finale.
+        if self.reduced || self.pinned.is_some() || self.stale || queue.paused {
+            self.awakening = None;
+            self.completion = None;
+        } else if next == Mantle::Complete {
+            if self.run == id && self.mantle != Mantle::Complete && !self.queue.tasks.is_empty() {
+                self.completion = Some(self.phase);
+            }
+            self.awakening = None;
+        } else {
+            self.completion = None;
+            if self.awakening.is_none() && queue.tasks.iter().any(Task::active) {
+                if let Some(first) = queue.tasks.iter().filter_map(|t| t.started_ms).min() {
+                    let age = now.saturating_sub(first);
+                    if age < 2_000 {
+                        self.awakening = Some(self.phase - age as f64 / 1000.);
+                    }
+                }
+            }
+        }
         self.run = id;
-        self.mantle = Mantle::for_queue(&queue, self.stale);
+        self.mantle = next;
         self.queue = queue;
         self.normalize();
     }

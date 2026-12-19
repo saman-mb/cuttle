@@ -112,7 +112,8 @@ impl Scene<'_> {
                 self.point(
                     (x + f64::from(i), y + f64::from(2 * j)),
                     60. + node.depth * 35. + w * r,
-                    shade * (0.91 + 0.27 * node.depth) + flash * 0.45,
+                    shade * (0.91 + 0.27 * node.depth) + flash * 0.45
+                        + node.glow.light(u, v, w, node.spin),
                     node.color,
                     None,
                 );
@@ -336,12 +337,15 @@ pub(super) fn render<'a>(
     if scene.bio {
         scene.contours(layout, nodes, t);
         scene.ripples(layout, nodes);
+        scene.transitions(layout, s);
     }
     for node in links {
         scene.stream(layout.origin, node, t);
     }
     for node in nodes {
-        scene.sphere(node, radius(layout, node), t);
+        if node.expansion > 0.12 {
+            scene.sphere(node, radius(layout, node) * node.expansion, t);
+        }
     }
     scene.brain(layout, s);
 }

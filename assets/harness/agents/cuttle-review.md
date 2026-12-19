@@ -2,6 +2,7 @@
 name: cuttle-review
 description: Cuttle local review worker
 tools: read, grep, find
+subagentOnlyExtensions: ./cuttle-stream.ts
 systemPromptMode: replace
 inheritProjectContext: false
 defaultReads: false

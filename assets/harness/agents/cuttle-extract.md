@@ -2,7 +2,7 @@
 name: cuttle-extract
 description: Cuttle local extract worker
 tools: read
-subagentOnlyExtensions: ./cuttle-guard.ts
+subagentOnlyExtensions: ./cuttle-guard.ts, ./cuttle-stream.ts
 systemPromptMode: replace
 inheritProjectContext: false
 defaultReads: false

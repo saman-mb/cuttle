@@ -2,7 +2,7 @@
 name: cuttle-test
 description: Cuttle local test worker
 tools: read, edit, write
-subagentOnlyExtensions: ./cuttle-guard.ts
+subagentOnlyExtensions: ./cuttle-guard.ts, ./cuttle-stream.ts
 systemPromptMode: replace
 inheritProjectContext: false
 defaultReads: false

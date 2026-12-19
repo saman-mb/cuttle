@@ -42,6 +42,7 @@ pub struct ModelTelemetry {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveStreamRow {
+    pub worker: Option<String>,
     pub id: u64,
     pub model: String,
     pub node: String,
@@ -533,6 +534,7 @@ pub fn apply_telemetry(view: &mut ViewState, telemetry: &Value) {
             arr.iter()
                 .filter_map(|s| {
                     Some(ActiveStreamRow {
+                        worker: s.get("worker").and_then(Value::as_str).map(str::to_owned),
                         id: s.get("id")?.as_u64()?,
                         model: s.get("model")?.as_str()?.to_string(),
                         node: s
