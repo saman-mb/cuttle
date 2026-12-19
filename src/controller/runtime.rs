@@ -24,6 +24,10 @@ mod lifecycle;
 
 pub type PortBusyFn = Arc<dyn Fn(u16) -> bool + Send + Sync>;
 
+/// Named async-lock handle for the per-model and per-host serialization
+/// maps on `Controller` (issue #133).
+type SharedLock = Arc<Mutex<()>>;
+
 #[derive(Debug, Clone)]
 pub struct ControllerConfig {
     pub raw: Value,
@@ -614,7 +618,13 @@ pub struct Controller {
     config: RwLock<ControllerConfig>,
     client: reqwest::Client,
     port_busy: PortBusyFn,
-    model_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    model_locks: Mutex<HashMap<String, SharedLock>>,
+    /// Issue #133: per-host/per-engine locks (keyed by host + control_url)
+    /// in addition to the per-model locks. Two ensures for *different*
+    /// models on the same host used to run their snapshot→evict→load
+    /// critical sections concurrently on stale listings and could mutually
+    /// evict each other.
+    host_load_locks: Mutex<HashMap<(String, String), SharedLock>>,
     vitals_cache: Mutex<Option<(Instant, HashMap<String, NodeVitals>)>>,
     host_health: Mutex<HashMap<String, HostHealthState>>,
     last_touched: Mutex<HashMap<(String, String, String), Instant>>,
@@ -637,6 +647,7 @@ impl Controller {
             client,
             port_busy: Arc::new(default_port_busy),
             model_locks: Mutex::new(HashMap::new()),
+            host_load_locks: Mutex::new(HashMap::new()),
             vitals_cache: Mutex::new(None),
             host_health: Mutex::new(HashMap::new()),
             last_touched: Mutex::new(HashMap::new()),
@@ -667,9 +678,21 @@ impl Controller {
         }
     }
 
-    async fn model_lock(&self, model: &str) -> Arc<Mutex<()>> {
+    async fn model_lock(&self, model: &str) -> SharedLock {
         let mut map = self.model_locks.lock().await;
         map.entry(model.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Issue #133: serialize the snapshot→evict→load critical section for
+    /// every model sharing one engine endpoint. The per-model lock only
+    /// stops two ensures of the *same* model; different models on one host
+    /// would otherwise compute eviction decisions from the same stale
+    /// listing and evict each other.
+    async fn host_load_lock(&self, host: &str, base: &str) -> SharedLock {
+        let mut map = self.host_load_locks.lock().await;
+        map.entry((host.to_string(), base.to_string()))
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
@@ -1980,6 +2003,13 @@ impl Controller {
         let host = placement.get("host").and_then(|v| v.as_str()).unwrap_or("");
         let adapter = self.adapter_for(placement);
         let backend = placement.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+        // Issue #133: hold a per-host lock across the whole
+        // snapshot→evict→load critical section so a concurrent ensure of a
+        // different model on the same engine cannot hand us (or act on) a
+        // stale listing. Complements the per-model lock, which only covers
+        // duplicate ensures of one model.
+        let host_lk = self.host_load_lock(host, base).await;
+        let _host_guard = host_lk.lock().await;
         let models = match adapter.models(&self.client, base).await {
             Ok(m) => m,
             Err(e) => {
@@ -2054,6 +2084,10 @@ impl Controller {
             act.max_bytes
         };
         let mut evicted: Vec<String> = Vec::new();
+        // Issue #133: unloads that failed (after one retry) or that the
+        // engine acknowledged without actually freeing memory are reported,
+        // never silently treated as freed RAM.
+        let mut unload_failures: Vec<String> = Vec::new();
         let busy_models = active_model_ids(&act);
 
         let solo = ceiling > 0 && (target.size_bytes as f64) > (ceiling as f64) * 0.6;
@@ -2072,10 +2106,17 @@ impl Controller {
                 );
             }
             for m in &models {
-                if m.loaded && m.id != model_id && !m.pinned && !m.is_default
-                    && adapter.unload(&self.client, base, &m.id).await.is_ok()
-                {
-                    evicted.push(m.id.clone());
+                if m.loaded && m.id != model_id && !m.pinned && !m.is_default {
+                    match unload_verified(&*adapter, &self.client, base, &m.id).await {
+                        Ok(()) => evicted.push(m.id.clone()),
+                        Err(e) => {
+                            eprintln!(
+                                "controller: unload of {model_id} candidate {} on {host} failed: {e}",
+                                m.id
+                            );
+                            unload_failures.push(m.id.clone());
+                        }
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2115,29 +2156,101 @@ impl Controller {
                     {
                         break;
                     }
-                    if adapter.unload(&self.client, base, &m.id).await.is_ok() {
-                        used = used.saturating_sub(m.size_bytes);
-                        evicted.push(m.id);
+                    match unload_verified(&*adapter, &self.client, base, &m.id).await {
+                        Ok(()) => {
+                            used = used.saturating_sub(m.size_bytes);
+                            evicted.push(m.id);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "controller: unload of {model_id} candidate {} on {host} failed: {e}",
+                                m.id
+                            );
+                            unload_failures.push(m.id);
+                        }
                     }
                 }
             }
         }
+
+        // Issue #133: verify eviction actually happened before loading.
+        // An unload we assumed freed memory may have failed (or been
+        // acknowledged while the model stayed resident); re-read the model
+        // list and activity so the final guard judges on real post-eviction
+        // state instead of the pre-eviction snapshot.
+        let models_after = match adapter.models(&self.client, base).await {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    503,
+                    json!({
+                        "model": model_id,
+                        "backend": backend,
+                        "error": format!("post-eviction re-check failed: {e}")
+                    }),
+                )
+            }
+        };
+        let act_after = match adapter.activity(&self.client, base).await {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                return (
+                    503,
+                    json!({ "model": model_id, "backend": backend, "error": "backend reports no activity" }),
+                );
+            }
+            Err(e) => {
+                return (
+                    503,
+                    json!({
+                        "model": model_id,
+                        "backend": backend,
+                        "error": format!("post-eviction activity re-check failed: {e}")
+                    }),
+                )
+            }
+        };
+        // Anything we believed we evicted but that is still loaded (or
+        // loading) did not free memory: report it and let the memory guard
+        // below judge on the fresh usage figure.
+        for id in &evicted {
+            if models_after
+                .iter()
+                .any(|m| &m.id == id && (m.loaded || m.loading))
+            {
+                eprintln!(
+                    "controller: {model_id} eviction on {host} unverified: {} still loaded after unload",
+                    id
+                );
+                unload_failures.push(id.clone());
+            }
+        }
+        evicted.retain(|id| !unload_failures.contains(id));
+
+        let target_after = match models_after.iter().find(|m| m.id == model_id) {
+            Some(m) => m.clone(),
+            None => {
+                return (
+                    503,
+                    json!({
+                        "model": model_id,
+                        "backend": backend,
+                        "error": "model disappeared from the engine listing after eviction"
+                    }),
+                )
+            }
+        };
 
         // Final guard: even after (or without) eviction the load may not fit.
         // Loading anyway hands the decision to oMLX, which answers by evicting
         // whatever is serving — exactly the swap storm this guard exists to
         // prevent.
         if ceiling > 0 {
-            let free = ceiling.saturating_sub(act.used_bytes);
-            let needed = target
+            let free = ceiling.saturating_sub(act_after.used_bytes);
+            let needed = target_after
                 .size_bytes
                 .saturating_add(headroom_bytes);
-            if act
-                .used_bytes
-                .saturating_add(needed)
-                .saturating_sub(evicted_bytes(&models, &evicted))
-                > ceiling
-            {
+            if act_after.used_bytes.saturating_add(needed) > ceiling {
                 let free_gb = ((free as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
                 let need_gb = ((needed as f64 / 1024_f64.powi(3)) * 10.0).round() / 10.0;
                 return (
@@ -2153,6 +2266,7 @@ impl Controller {
                         "free_gb": free_gb,
                         "needed_gb": need_gb,
                         "evicted": evicted,
+                        "unload_failures": unload_failures,
                     }),
                 );
             }
@@ -2166,6 +2280,7 @@ impl Controller {
                     "backend": backend,
                     "status": "failed",
                     "evicted": evicted,
+                    "unload_failures": unload_failures,
                     "error": format_probe_error(&e),
                 }),
             );
@@ -2184,6 +2299,7 @@ impl Controller {
                                 "host": host,
                                 "status": "loaded",
                                 "evicted": evicted,
+                                "unload_failures": unload_failures,
                                 "solo": solo,
                             }),
                         );
@@ -2196,6 +2312,7 @@ impl Controller {
                                 "backend": backend,
                                 "status": "failed",
                                 "evicted": evicted,
+                                "unload_failures": unload_failures,
                                 "solo": solo,
                             }),
                         );
@@ -2213,10 +2330,27 @@ impl Controller {
                 "host": host,
                 "status": "loading",
                 "evicted": evicted,
+                "unload_failures": unload_failures,
                 "solo": solo,
             }),
         )
     }
+}
+
+/// Issue #133: unload with one retry. A failed unload must never be treated
+/// as "memory freed": callers record the failure and verify against a fresh
+/// engine listing before loading anything new.
+async fn unload_verified(
+    adapter: &dyn Adapter,
+    client: &reqwest::Client,
+    base: &str,
+    model_id: &str,
+) -> anyhow::Result<()> {
+    let first = adapter.unload(client, base, model_id).await;
+    if first.is_ok() {
+        return Ok(());
+    }
+    adapter.unload(client, base, model_id).await
 }
 
 fn active_model_ids(act: &BackendActivity) -> Vec<String> {
@@ -2248,16 +2382,6 @@ fn build_id_map(models: &Map<String, Value>) -> HashMap<(String, String), (Strin
         }
     }
     id_map
-}
-
-/// Sum of the sizes of the models that were evicted for this load, so the
-/// final memory guard judges post-eviction usage rather than pre-eviction.
-fn evicted_bytes(models: &[BackendModel], evicted: &[String]) -> u64 {
-    models
-        .iter()
-        .filter(|m| evicted.contains(&m.id))
-        .map(|m| m.size_bytes)
-        .sum()
 }
 
 #[cfg(test)]
@@ -2352,5 +2476,292 @@ mod iss135_tests {
         let map = HashMap::from([("h".to_string(), measured)]);
         let (fits, _, _) = host_memory_assessment("h", 8.0, Some(false), &map, 85.0);
         assert!(fits, "measured roomy host must still admit");
+    }
+}
+
+#[cfg(test)]
+mod iss133_tests {
+    use super::*;
+    use axum::extract::Path;
+    use axum::routing::any;
+    use axum::Router;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn gib(n: u64) -> u64 {
+        n * 1024u64.pow(3)
+    }
+
+    /// Stateful oMLX-shaped engine fixture: models with load/unload endpoints
+    /// that track how many models are loaded simultaneously.
+    #[derive(Clone)]
+    struct EngineState {
+        /// Listing in fixed order: (id, loaded, size_bytes).
+        models: Arc<std::sync::Mutex<Vec<(String, bool, u64)>>>,
+        /// Transient unload failures: this many unload calls 500 before
+        /// succeeding.
+        fail_unloads_remaining: Arc<AtomicU64>,
+        /// Every unload call fails with 500.
+        fail_unloads_m0: Arc<AtomicBool>,
+        /// Unload acknowledges (200) but the model stays loaded.
+        ignore_unloads_m0: Arc<AtomicBool>,
+        unload_calls_m0: Arc<AtomicU64>,
+        current_loaded: Arc<AtomicU64>,
+        peak_loaded: Arc<AtomicU64>,
+    }
+
+    impl EngineState {
+        fn new(initial: Vec<(&str, bool, u64)>) -> Self {
+            let models: Vec<(String, bool, u64)> = initial
+                .into_iter()
+                .map(|(id, loaded, size)| (id.to_string(), loaded, size))
+                .collect();
+            let current = models.iter().filter(|(_, l, _)| *l).count() as u64;
+            Self {
+                models: Arc::new(std::sync::Mutex::new(models)),
+                fail_unloads_remaining: Arc::new(AtomicU64::new(0)),
+                fail_unloads_m0: Arc::new(AtomicBool::new(false)),
+                ignore_unloads_m0: Arc::new(AtomicBool::new(false)),
+                unload_calls_m0: Arc::new(AtomicU64::new(0)),
+                current_loaded: Arc::new(AtomicU64::new(current)),
+                peak_loaded: Arc::new(AtomicU64::new(current)),
+            }
+        }
+
+        fn used_bytes(&self) -> u64 {
+            self.models
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, loaded, _)| *loaded)
+                .map(|(_, _, size)| *size)
+                .sum()
+        }
+    }
+
+    fn engine_router(st: EngineState, soft_ceiling: u64) -> Router {
+        let listing_st = st.clone();
+        let activity_st = st.clone();
+        let load_st = st.clone();
+        let unload_st = st.clone();
+        Router::new()
+            .route(
+                "/admin/api/models",
+                any(move || {
+                    let st = listing_st.clone();
+                    async move {
+                        let list: Vec<Value> = st
+                            .models
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(id, loaded, size)| {
+                                json!({"id": id, "loaded": loaded, "actual_size": size})
+                            })
+                            .collect();
+                        axum::Json(json!({"models": list}))
+                    }
+                }),
+            )
+            .route(
+                "/admin/api/activity",
+                any(move || {
+                    let st = activity_st.clone();
+                    async move {
+                        axum::Json(json!({"active_models": {
+                            "model_memory_used": st.used_bytes(),
+                            "model_memory_max": soft_ceiling,
+                            "memory_pressure": {"soft_bytes": soft_ceiling},
+                            "total_active_requests": 0,
+                            "models": []
+                        }}))
+                    }
+                }),
+            )
+            .route(
+                "/admin/api/models/{id}/load",
+                any(move |Path(id): Path<String>| {
+                    let st = load_st.clone();
+                    async move {
+                        let mut models = st.models.lock().unwrap();
+                        if let Some(entry) = models.iter_mut().find(|(m, _, _)| *m == id) {
+                            if !entry.1 {
+                                entry.1 = true;
+                                let now =
+                                    st.current_loaded.fetch_add(1, Ordering::SeqCst) + 1;
+                                st.peak_loaded.fetch_max(now, Ordering::SeqCst);
+                            }
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({"status": "loading"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/admin/api/models/{id}/unload",
+                any(move |Path(id): Path<String>| {
+                    let st = unload_st.clone();
+                    async move {
+                        if id == "m0" {
+                            st.unload_calls_m0.fetch_add(1, Ordering::SeqCst);
+                            if st.fail_unloads_m0.load(Ordering::SeqCst) {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(json!({"error": "unload refused"})),
+                                );
+                            }
+                            let remaining =
+                                st.fail_unloads_remaining.load(Ordering::SeqCst);
+                            if remaining > 0 {
+                                st.fail_unloads_remaining
+                                    .store(remaining - 1, Ordering::SeqCst);
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(json!({"error": "transient unload failure"})),
+                                );
+                            }
+                            if st.ignore_unloads_m0.load(Ordering::SeqCst) {
+                                // Engine acknowledges the unload but keeps
+                                // the model resident.
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(json!({"status": "ok"})),
+                                );
+                            }
+                        }
+                        let mut models = st.models.lock().unwrap();
+                        if let Some(entry) = models.iter_mut().find(|(m, _, _)| *m == id) {
+                            if entry.1 {
+                                entry.1 = false;
+                                st.current_loaded.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({"status": "ok"})),
+                        )
+                    }
+                }),
+            )
+    }
+
+    async fn start_mock(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(l, app).await.unwrap();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn placement(base: &str, model_id: &str) -> Value {
+        json!({
+            "host": "fixture",
+            "backend": "omlx",
+            "model_id": model_id,
+            "control_url": base,
+        })
+    }
+
+    // Issue #133: two concurrent ensures for different models on one host
+    // serialize: both succeed in sequence and the models are never loaded
+    // simultaneously (the mutual-eviction/swap-storm race).
+    #[tokio::test]
+    async fn concurrent_ensures_on_one_host_serialize_without_mutual_eviction() {
+        // 100 GiB ceiling; m1 and m2 are 60 GiB each — both can never fit.
+        let st = EngineState::new(vec![("m1", false, gib(60)), ("m2", false, gib(60))]);
+        let base = start_mock(engine_router(st.clone(), gib(100))).await;
+        let ctl = Controller::new(json!({}));
+        let p1 = placement(&base, "m1");
+        let p2 = placement(&base, "m2");
+        let (r1, r2) = tokio::join!(
+            ctl.ensure_managed_load(&p1, "m1", 10_000, 0.5),
+            ctl.ensure_managed_load(&p2, "m2", 10_000, 0.5),
+        );
+        assert_eq!(r1.0, 200, "first ensure must load: {:?}", r1.1);
+        assert_eq!(
+            r2.0, 200,
+            "second ensure must load after re-snapshotting and evicting the first: {:?}",
+            r2.1
+        );
+        assert_eq!(
+            st.peak_loaded.load(Ordering::SeqCst),
+            1,
+            "two models must never have been loaded on the host at once"
+        );
+        let loaded: Vec<String> = {
+            let models = st.models.lock().unwrap();
+            models
+                .iter()
+                .filter(|(_, l, _)| *l)
+                .map(|(id, _, _)| id.clone())
+                .collect()
+        };
+        assert_eq!(loaded.len(), 1, "exactly one model resident at the end: {loaded:?}");
+    }
+
+    // Issue #133: a failing unload is retried once. A transient failure
+    // succeeds on retry and the eviction counts; a persistent failure is
+    // reported and the load is refused instead of silently assuming memory
+    // was freed.
+    #[tokio::test]
+    async fn failed_unload_is_retried_then_reported() {
+        // Transient: the first unload attempt fails, the retry succeeds.
+        let st = EngineState::new(vec![("m0", true, gib(60)), ("m1", false, gib(60))]);
+        st.fail_unloads_remaining.store(1, Ordering::SeqCst);
+        let base = start_mock(engine_router(st.clone(), gib(100))).await;
+        let ctl = Controller::new(json!({}));
+        let (status, body) = ctl
+            .ensure_managed_load(&placement(&base, "m1"), "m1", 10_000, 0.5)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["evicted"], json!(["m0"]), "{body}");
+        assert_eq!(body["unload_failures"], json!([]), "{body}");
+        assert_eq!(
+            st.unload_calls_m0.load(Ordering::SeqCst),
+            2,
+            "a failed unload must be retried once"
+        );
+
+        // Persistent: every unload attempt fails. The load must be refused
+        // (409) with the failure reported, and nothing loaded.
+        let st2 = EngineState::new(vec![("m0", true, gib(60)), ("m1", false, gib(60))]);
+        st2.fail_unloads_m0.store(true, Ordering::SeqCst);
+        let base2 = start_mock(engine_router(st2.clone(), gib(100))).await;
+        let ctl2 = Controller::new(json!({}));
+        let (status, body) = ctl2
+            .ensure_managed_load(&placement(&base2, "m1"), "m1", 10_000, 0.5)
+            .await;
+        assert_eq!(status, 409, "must not load on top of un-freed memory: {body}");
+        assert_eq!(body["unload_failures"], json!(["m0"]), "{body}");
+        assert_eq!(body["evicted"], json!([]), "{body}");
+        assert_eq!(st2.unload_calls_m0.load(Ordering::SeqCst), 2, "must retry before giving up");
+        assert!(
+            !st2
+                .models
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, l, _)| id == "m1" && *l),
+            "m1 must not have been loaded"
+        );
+    }
+
+    // Issue #133: an unload the engine acknowledges (200) but does not
+    // honor must be caught by the post-eviction re-read — the caller must
+    // not assume the memory was freed.
+    #[tokio::test]
+    async fn acknowledged_but_ignored_unload_is_detected() {
+        let st = EngineState::new(vec![("m0", true, gib(60)), ("m1", false, gib(60))]);
+        st.ignore_unloads_m0.store(true, Ordering::SeqCst);
+        let base = start_mock(engine_router(st.clone(), gib(100))).await;
+        let ctl = Controller::new(json!({}));
+        let (status, body) = ctl
+            .ensure_managed_load(&placement(&base, "m1"), "m1", 10_000, 0.5)
+            .await;
+        assert_eq!(status, 409, "must refuse to load: {body}");
+        assert_eq!(body["unload_failures"], json!(["m0"]), "{body}");
+        assert_eq!(body["evicted"], json!([]), "{body}");
     }
 }
