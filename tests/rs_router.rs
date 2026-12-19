@@ -6,6 +6,16 @@ use axum::{
     Json, Router,
 };
 use cuttle::router::{create_app, RouterService};
+
+/// Issue #127: the API-key gate reads `ConnectInfo` and fails closed when no
+/// peer address is recorded. Production serves via `run_router`, which uses
+/// `into_make_service_with_connect_info`; pin the same loopback peer here so
+/// unkeyed local test requests pass exactly as they do live.
+fn with_loopback_peer(app: axum::Router) -> axum::Router {
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    app.layer(axum::Extension(axum::extract::ConnectInfo(addr)))
+}
+
 use cuttle::router::server::{estimate_tokens, model_fits, RouterConfig};
 use futures_util::stream;
 use serde_json::{json, Value};
@@ -198,6 +208,8 @@ async fn auto_route_sse_streaming_injects_x_served_model() {
 
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
 
+    let app = with_loopback_peer(app);
+
     let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rport = rl.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -340,7 +352,8 @@ fn context_fit_uses_declared_windows_only() {
 async fn oversized_prompt_to_known_model_is_rejected_before_upstream() {
     let mut config = router_config_fixture("", "");
     config["contexts"] = json!({"small": 4096, "mid": 262144});
-    let (app, _service) = create_app(config, "http://127.0.0.1:9", 0, None);
+    let (app, _) = create_app(config, "http://127.0.0.1:9", 0, None);
+    let app = with_loopback_peer(app);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -443,6 +456,8 @@ async fn explicit_model_goes_through_the_memory_guard() {
 
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
 
+    let app = with_loopback_peer(app);
+
     let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rport = rl.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -543,6 +558,7 @@ async fn approved_host_pins_the_deployment() {
     std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
     std::env::set_var("CUTTLE_STATS_PATH", "none");
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
+    let app = with_loopback_peer(app);
 
     let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rport = rl.local_addr().unwrap().port();
@@ -633,6 +649,7 @@ async fn router_messages_and_responses_auto_route_and_forward_headers() {
     std::env::set_var("CUTTLE_DECISION_LOG", &log_path);
     std::env::set_var("CUTTLE_STATS_PATH", "none");
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{uport}"), 0, None);
+    let app = with_loopback_peer(app);
     let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rport = rl.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -1385,7 +1402,8 @@ async fn spawn_coordinator_proxy_app(
     std::env::set_var("CUTTLE_DECISION_LOG", home.path().join("decisions.jsonl"));
     std::env::set_var("CUTTLE_STATS_PATH", "none");
     std::env::set_var("HOME", home.path());
-    let (app, _svc) = create_app(router_config_fixture("", ""), "http://127.0.0.1:9", 0, site_path);
+    let (app, _) = create_app(router_config_fixture("", ""), "http://127.0.0.1:9", 0, site_path);
+    let app = with_loopback_peer(app);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {

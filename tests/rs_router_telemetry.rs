@@ -6,6 +6,14 @@ use axum::{
     Router,
 };
 use cuttle::router::{create_app, TelemetryStore};
+
+/// Issue #127: the API-key gate reads `ConnectInfo` and fails closed when no
+/// peer address is recorded; pin a loopback peer like run_router does.
+fn with_loopback_peer(app: axum::Router) -> axum::Router {
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    app.layer(axum::Extension(axum::extract::ConnectInfo(addr)))
+}
+
 use cuttle::router::telemetry::is_wedged;
 use futures_util::stream;
 use serde_json::{json, Value};
@@ -143,6 +151,7 @@ async fn http_router_streams_sse_and_exposes_telemetry() {
         "model_nodes": {"test-model": "studio"},
     });
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{up_port}"), 0, None);
+    let app = with_loopback_peer(app);
     let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let r_port = r_listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -247,6 +256,7 @@ async fn upstream_429_slot_exhaustion_marks_deployment_wedged_in_telemetry() {
         "model_nodes": {"test-model": "studio"},
     });
     let (app, _) = create_app(cfg, format!("http://127.0.0.1:{up_port}"), 0, None);
+    let app = with_loopback_peer(app);
     let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let r_port = r_listener.local_addr().unwrap().port();
     tokio::spawn(async move {
