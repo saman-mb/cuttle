@@ -109,6 +109,14 @@ pub struct RouterConfig {
     pub tier_header: String,
     pub direct_local_proxy: bool,
     pub queue_timeout_ms: u64,
+    /// Issue #126: overall wall-clock budget (ms) for one upstream forward —
+    /// connect, response headers, and every streamed chunk. A forward that
+    /// exceeds it is terminated, the lease released, and a 504 returned.
+    pub upstream_request_timeout_ms: u64,
+    /// Issue #126: per-chunk idle timeout (ms) for upstream responses. A
+    /// stream that yields no chunk within this window is treated as wedged
+    /// even when the overall budget has not elapsed.
+    pub upstream_idle_timeout_ms: u64,
 }
 
 /// Canonical hash of the routing generation sticky tiers are bound to.
@@ -297,6 +305,14 @@ impl RouterConfig {
                 .get("queue_timeout_ms")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(120_000),
+            upstream_request_timeout_ms: v
+                .get("upstream_request_timeout_ms")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(300_000),
+            upstream_idle_timeout_ms: v
+                .get("upstream_idle_timeout_ms")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(60_000),
             model_nodes,
             contexts,
             model_hosts: v

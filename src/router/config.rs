@@ -223,6 +223,21 @@ fn base_config(site: &Site) -> Value {
         .and_then(|p| p.get(YamlValue::from("queue_timeout_ms")))
         .and_then(|v| v.as_u64())
         .unwrap_or(120_000);
+    // Issue #126: upstream forward timeouts. `routing.policy.*` in
+    // cluster.yaml; omitted keys fall back to RouterConfig defaults.
+    // `lease_ttl_ms` is the scheduler safety net for wedged leases; absent
+    // means derive it from the request timeout.
+    let upstream_request_timeout_ms = policy
+        .and_then(|p| p.get(YamlValue::from("upstream_request_timeout_ms")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(300_000);
+    let upstream_idle_timeout_ms = policy
+        .and_then(|p| p.get(YamlValue::from("upstream_idle_timeout_ms")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(60_000);
+    let lease_ttl_ms = policy
+        .and_then(|p| p.get(YamlValue::from("lease_ttl_ms")))
+        .and_then(|v| v.as_u64());
     let migration_hysteresis = policy
         .and_then(|p| p.get(YamlValue::from("migration_hysteresis")))
         .and_then(|v| v.as_f64())
@@ -504,6 +519,10 @@ fn base_config(site: &Site) -> Value {
         "fail_open": fail_open,
         "direct_local_proxy": direct_local_proxy,
         "queue_timeout_ms": queue_timeout_ms,
+        // Issue #126: request/idle timeouts and lease TTL safety net.
+        "upstream_request_timeout_ms": upstream_request_timeout_ms,
+        "upstream_idle_timeout_ms": upstream_idle_timeout_ms,
+        "lease_ttl_ms": Value::from(lease_ttl_ms),
         "migration_hysteresis": migration_hysteresis,
         "migration_cooldown_s": migration_cooldown_s,
         "migration_horizon_turns": migration_horizon_turns,
@@ -586,6 +605,49 @@ routing:
         let site = Site::from_value("test-cluster.yaml", raw).unwrap();
         let cfg = routing_config(&site);
         assert_eq!(cfg["router_api_key"], serde_json::json!(""));
+    }
+
+    #[test]
+    fn upstream_timeout_policy_keys_reach_router_config() {
+        // Issue #126: `routing.policy` carries the new timeout knobs; absent
+        // keys fall back to the documented defaults and lease_ttl_ms stays
+        // null so the scheduler derives it.
+        let yaml = r#"
+name: test-cluster
+models:
+  m1:
+    memory_gb: 8
+routing:
+  tiers:
+    trivial: [m1]
+  policy:
+    upstream_request_timeout_ms: 45000
+    upstream_idle_timeout_ms: 5000
+    lease_ttl_ms: 90000
+"#;
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+        let site = Site::from_value("test-cluster.yaml", raw).unwrap();
+        let cfg = routing_config(&site);
+        assert_eq!(
+            cfg["upstream_request_timeout_ms"],
+            serde_json::json!(45000)
+        );
+        assert_eq!(cfg["upstream_idle_timeout_ms"], serde_json::json!(5000));
+        assert_eq!(cfg["lease_ttl_ms"], serde_json::json!(90000));
+
+        let yaml = yaml
+            .replace("    upstream_request_timeout_ms: 45000\n", "")
+            .replace("    upstream_idle_timeout_ms: 5000\n", "")
+            .replace("    lease_ttl_ms: 90000\n", "");
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+        let site = Site::from_value("test-cluster.yaml", raw).unwrap();
+        let cfg = routing_config(&site);
+        assert_eq!(
+            cfg["upstream_request_timeout_ms"],
+            serde_json::json!(300000)
+        );
+        assert_eq!(cfg["upstream_idle_timeout_ms"], serde_json::json!(60000));
+        assert!(cfg["lease_ttl_ms"].is_null());
     }
 
     #[test]

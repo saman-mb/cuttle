@@ -9,11 +9,135 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::io::Write as _;
 
 use super::RouterService;
 use crate::router::scheduler::LeaseGuard;
 use crate::router::telemetry::{StreamTracker, TelemetryStore};
+
+/// Issue #126: per-forward timeout budget. `request` is the overall
+/// wall-clock budget (connect, response headers, and every streamed chunk);
+/// `idle` fires when a stream yields no chunk inside the window even if the
+/// overall budget remains. Both default to the documented issue values so a
+/// config that omits the knobs still cannot pin a slot forever.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ForwardTimeouts {
+    pub request: Duration,
+    pub idle: Duration,
+}
+
+impl Default for ForwardTimeouts {
+    fn default() -> Self {
+        Self {
+            request: Duration::from_secs(300),
+            idle: Duration::from_secs(60),
+        }
+    }
+}
+
+impl ForwardTimeouts {
+    pub(crate) fn from_millis(request_ms: u64, idle_ms: u64) -> Self {
+        Self {
+            request: Duration::from_millis(request_ms.max(1)),
+            idle: Duration::from_millis(idle_ms.max(1)),
+        }
+    }
+}
+
+/// Issue #126: wait budget for the next upstream chunk: the idle window,
+/// clipped to whatever remains of the overall request budget. `None` means
+/// the overall budget is already exhausted.
+fn chunk_wait(timeouts: ForwardTimeouts, started: Instant) -> Option<Duration> {
+    let remaining = timeouts.request.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(timeouts.idle.min(remaining))
+    }
+}
+
+/// Issue #126: phase label for an exhausted overall budget vs. a stalled
+/// chunk gap. When the clipped wait consumed the whole remaining budget the
+/// timeout is an overall request timeout; otherwise it is an idle timeout.
+fn timeout_phase(timeouts: ForwardTimeouts, started: Instant) -> &'static str {
+    let remaining = timeouts.request.saturating_sub(started.elapsed());
+    if remaining <= timeouts.idle {
+        "upstream_request_timeout"
+    } else {
+        "upstream_idle_timeout"
+    }
+}
+
+/// Issue #126: same record shape and rotation guard as
+/// `RouterService::log_forward_failure`, usable from inside the streaming
+/// future where the router borrow cannot travel.
+fn record_forward_failure(log_path: &Path, model: &str, phase: &str, error: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let entry = json!({
+        "ts": ts,
+        "event": "forward_failed",
+        "model": model,
+        "phase": phase,
+        "error": error,
+    });
+    let _ = crate::router::telemetry::rotate_log_if_over_cap(
+        log_path,
+        crate::router::telemetry::log_cap_bytes(),
+    );
+    if let Ok(mut fh) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = writeln!(fh, "{entry}");
+    }
+}
+
+/// Issue #126: the client-facing 504 for a timed-out forward.
+fn timeout_response(phase: &str, detail: &str) -> Response {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(json!({ "error": {
+            "message": format!("upstream timed out: {detail}"),
+            "type": "upstream_timeout",
+            "phase": phase,
+        } })),
+    )
+        .into_response()
+}
+
+/// Issue #126: terminal error payload emitted into an already-streaming body
+/// when the forward times out mid-stream. SSE streams get a `data:` frame so
+/// well-behaved clients parse it; buffered streams get the raw JSON object.
+fn timeout_event(phase: &str, model: Option<&str>, is_sse: bool) -> Result<Bytes, std::io::Error> {
+    let payload = json!({ "error": {
+        "message": format!("upstream stream terminated by router {phase}"),
+        "type": "upstream_timeout",
+        "phase": phase,
+        "model": model,
+    } });
+    let text = match (is_sse, serde_json::to_string(&payload)) {
+        (true, Ok(s)) => format!("data: {s}\n\n"),
+        (_, Ok(s)) => s,
+        (_, Err(_)) => String::from("{\"error\":{\"type\":\"upstream_timeout\"}}"),
+    };
+    Ok(Bytes::from(text))
+}
+
+/// Issue #126: read the live forward-timeout knobs off the router config.
+async fn forward_timeouts(router: &RouterService) -> ForwardTimeouts {
+    let cfg = router.config.read().await;
+    ForwardTimeouts::from_millis(
+        cfg.upstream_request_timeout_ms,
+        cfg.upstream_idle_timeout_ms,
+    )
+}
 
 /// Issue #89: context for watching a forwarded request's upstream response
 /// for litellm slot-exhaustion errors (429 "all max_parallel_requests slots
@@ -30,6 +154,9 @@ pub(crate) struct SlotWatch {
 pub(crate) struct ForwardCtx<'a> {
     requested_model: &'a str,
     router: &'a RouterService,
+    /// Issue #126: decision-log target for mid-stream timeout records, which
+    /// are written from inside the streaming future (no router borrow there).
+    log_path: PathBuf,
 }
 
 /// Issue #33: litellm echoes the deployment alias (e.g. `example-model@node-b`)
@@ -254,14 +381,41 @@ pub(super) async fn forward_direct_local(
     let fwd = ForwardCtx {
         requested_model: canonical_model,
         router,
+        log_path: router.decision_log_path.clone(),
     };
-    stream_upstream_response(
-        req.json(body).send().await,
+    // Issue #126: the overall request budget starts before the send so a
+    // wedged connect/header wait cannot outlive it either; the lease drops
+    // when this function returns on the timeout path.
+    let timeouts = forward_timeouts(router).await;
+    let started = Instant::now();
+    let upstream_res =
+        match tokio::time::timeout(timeouts.request, req.json(body).send()).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(t) = tracker {
+                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
+                }
+                record_forward_failure(
+                    &fwd.log_path,
+                    fwd.requested_model,
+                    "upstream_request_timeout",
+                    "upstream did not answer within the overall request budget",
+                );
+                return timeout_response(
+                    "upstream_request_timeout",
+                    "upstream did not answer within the overall request budget",
+                );
+            }
+        };
+    stream_upstream_response_timed(
+        upstream_res,
         extra_headers,
         tracker,
         slot_watch,
         Some(fwd),
         lease,
+        timeouts,
+        started,
     )
     .await
 }
@@ -312,14 +466,41 @@ pub(crate) async fn forward_upstream(
     let fwd = ForwardCtx {
         requested_model: &requested_model,
         router,
+        log_path: router.decision_log_path.clone(),
     };
-    stream_upstream_response(
-        req.json(body).send().await,
+    // Issue #126: bound the whole forward — send, headers, and every
+    // streamed chunk — so a stalled upstream cannot pin the placement lease
+    // until TCP death. On timeout the lease drops with this frame.
+    let timeouts = forward_timeouts(router).await;
+    let started = Instant::now();
+    let upstream_res =
+        match tokio::time::timeout(timeouts.request, req.json(body).send()).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(t) = tracker {
+                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
+                }
+                record_forward_failure(
+                    &fwd.log_path,
+                    fwd.requested_model,
+                    "upstream_request_timeout",
+                    "upstream did not answer within the overall request budget",
+                );
+                return timeout_response(
+                    "upstream_request_timeout",
+                    "upstream did not answer within the overall request budget",
+                );
+            }
+        };
+    stream_upstream_response_timed(
+        upstream_res,
         extra_headers,
         tracker,
         slot_watch,
         Some(fwd),
         lease,
+        timeouts,
+        started,
     )
     .await
 }
@@ -327,13 +508,39 @@ pub(crate) async fn forward_upstream(
 const SLOT_EXHAUSTED_MARKER: &str = "max_parallel_requests slots";
 const SLOT_EXHAUSTED_PEEK_LIMIT: usize = 64 * 1024;
 
+/// Legacy entry point (router-internal passthrough): forward with the
+/// default issue #126 budget.
 pub(crate) async fn stream_upstream_response(
+    upstream_res: Result<reqwest::Response, reqwest::Error>,
+    extra_headers: Option<&[(&str, &str)]>,
+    tracker: Option<StreamTracker>,
+    slot_watch: Option<&SlotWatch>,
+    fwd: Option<ForwardCtx<'_>>,
+    lease: Option<LeaseGuard>,
+) -> Response {
+    stream_upstream_response_timed(
+        upstream_res,
+        extra_headers,
+        tracker,
+        slot_watch,
+        fwd,
+        lease,
+        ForwardTimeouts::default(),
+        Instant::now(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_upstream_response_timed(
     upstream_res: Result<reqwest::Response, reqwest::Error>,
     extra_headers: Option<&[(&str, &str)]>,
     mut tracker: Option<StreamTracker>,
     slot_watch: Option<&SlotWatch>,
     fwd: Option<ForwardCtx<'_>>,
     lease: Option<LeaseGuard>,
+    timeouts: ForwardTimeouts,
+    started: Instant,
 ) -> Response {
     let mut upstream = match upstream_res {
         Ok(r) => r,
@@ -374,12 +581,44 @@ pub(crate) async fn stream_upstream_response(
     if status == StatusCode::TOO_MANY_REQUESTS && !is_sse {
         let mut buf = Vec::new();
         let mut capped = false;
-        while let Some(chunk) = upstream.chunk().await.unwrap_or(None) {
-            buf.extend_from_slice(&chunk);
-            if buf.len() > SLOT_EXHAUSTED_PEEK_LIMIT {
-                capped = true;
+        let mut stalled = false;
+        loop {
+            // Issue #126: even the small slot-exhaustion error body can
+            // stall; bound it with the same idle/overall budget.
+            let Some(wait) = chunk_wait(timeouts, started) else {
+                stalled = true;
                 break;
+            };
+            match tokio::time::timeout(wait, upstream.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    buf.extend_from_slice(&chunk);
+                    if buf.len() > SLOT_EXHAUSTED_PEEK_LIMIT {
+                        capped = true;
+                        break;
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => {
+                    stalled = true;
+                    break;
+                }
             }
+        }
+        if stalled {
+            if let Some(t) = tracker.take() {
+                t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
+            }
+            let phase = timeout_phase(timeouts, started);
+            if let Some(fwd) = &fwd {
+                record_forward_failure(
+                    &fwd.log_path,
+                    fwd.requested_model,
+                    phase,
+                    "upstream stalled while returning a slot-exhaustion error",
+                );
+            }
+            // The lease (if any) drops here and the slot is released.
+            return timeout_response(phase, "upstream stalled while answering");
         }
         let hit = !capped
             && buf
@@ -420,8 +659,36 @@ pub(crate) async fn stream_upstream_response(
     if !is_sse {
         if let Some(fwd) = &fwd {
             let mut buf = Vec::new();
-            while let Some(chunk) = upstream.chunk().await.unwrap_or(None) {
-                buf.extend_from_slice(&chunk);
+            let mut stalled = false;
+            loop {
+                // Issue #126: a buffered upstream that stops mid-body (or
+                // never starts) must not pin the lease forever.
+                let Some(wait) = chunk_wait(timeouts, started) else {
+                    stalled = true;
+                    break;
+                };
+                match tokio::time::timeout(wait, upstream.chunk()).await {
+                    Ok(Ok(Some(chunk))) => buf.extend_from_slice(&chunk),
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        stalled = true;
+                        break;
+                    }
+                }
+            }
+            if stalled {
+                if let Some(t) = tracker.take() {
+                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
+                }
+                let phase = timeout_phase(timeouts, started);
+                record_forward_failure(
+                    &fwd.log_path,
+                    fwd.requested_model,
+                    phase,
+                    "upstream stalled while returning a buffered response",
+                );
+                // The lease (if any) drops here and the slot is released.
+                return timeout_response(phase, "upstream stalled before completing the response");
             }
             if let Some(t) = tracker.take() {
                 t.finish(status.as_u16());
@@ -480,6 +747,11 @@ pub(crate) async fn stream_upstream_response(
     // newline boundaries so a `model` alias split across chunks still gets
     // rewritten; the carry buffer stays empty (zero work) without one.
     let requested_model = fwd.as_ref().map(|f| f.requested_model.to_string());
+    // Issue #126: the decision-log target and SSE flag travel with the
+    // stream so a mid-stream timeout can record the failure and emit a
+    // terminal error frame; the lease rides in the state and is released
+    // when the stream ends or is dropped.
+    let log_path = fwd.as_ref().map(|f| f.log_path.clone());
     let stream = futures_util::stream::unfold(
         (
             upstream.bytes_stream(),
@@ -488,9 +760,75 @@ pub(crate) async fn stream_upstream_response(
             Vec::new(),
             requested_model,
             lease,
+            timeouts,
+            started,
+            log_path,
+            is_sse,
+            false,
         ),
-        |(mut inner, mut trk, st, mut carry, model, lease)| async move {
-            match inner.next().await {
+        |(
+            mut inner,
+            mut trk,
+            st,
+            mut carry,
+            model,
+            lease,
+            timeouts,
+            started,
+            log_path,
+            is_sse,
+            terminated,
+        )| async move {
+            // Issue #126: after a timeout frame the stream is done — the
+            // underlying upstream never yields again, so end instead of
+            // emitting a frame per poll.
+            if terminated {
+                return None;
+            }
+            // Issue #126: per-chunk idle timeout clipped to the remaining
+            // overall budget. On expiry, terminate the stream, drop the
+            // lease, and emit a terminal error frame.
+            let remaining = timeouts.request.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                let phase = timeout_phase(timeouts, started);
+                if let Some(t) = trk.take() {
+                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
+                }
+                if let Some(p) = &log_path {
+                    record_forward_failure(
+                        p,
+                        model.as_deref().unwrap_or(""),
+                        phase,
+                        "overall request budget exhausted while streaming",
+                    );
+                }
+                let tail: Result<Bytes, std::io::Error> =
+                    Ok(timeout_event(phase, model.as_deref(), is_sse).unwrap_or_default());
+                return Some((tail, (inner, trk, st, carry, model, None, timeouts, started, log_path, is_sse, true)));
+            }
+            let wait = timeouts.idle.min(remaining);
+            let next = match tokio::time::timeout(wait, inner.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    let phase = timeout_phase(timeouts, started);
+                    if let Some(t) = trk.take() {
+                        t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
+                    }
+                    if let Some(p) = &log_path {
+                        record_forward_failure(
+                            p,
+                            model.as_deref().unwrap_or(""),
+                            phase,
+                            "upstream yielded no chunk within the idle window",
+                        );
+                    }
+                    let tail: Result<Bytes, std::io::Error> =
+                        Ok(timeout_event(phase, model.as_deref(), is_sse).unwrap_or_default());
+                    // lease intentionally dropped here: slot released.
+                    return Some((tail, (inner, trk, st, carry, model, None, timeouts, started, log_path, is_sse, true)));
+                }
+            };
+            match next {
                 Some(Ok(bytes)) => {
                     if let Some(t) = trk.as_mut() {
                         t.on_chunk(&bytes);
@@ -517,13 +855,13 @@ pub(crate) async fn stream_upstream_response(
                             Bytes::from(out)
                         }
                     };
-                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model, lease)))
+                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model, lease, timeouts, started, log_path, is_sse, terminated)))
                 }
                 Some(Err(e)) => {
                     if let Some(t) = trk.take() {
                         t.finish(StatusCode::BAD_GATEWAY.as_u16());
                     }
-                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model, lease)))
+                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model, lease, timeouts, started, log_path, is_sse, terminated)))
                 }
                 None => {
                     if let Some(t) = trk.take() {
@@ -536,7 +874,7 @@ pub(crate) async fn stream_upstream_response(
                             Some(m) => rewrite_sse_line(&tail, m),
                             None => tail,
                         };
-                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model, lease)));
+                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model, lease, timeouts, started, log_path, is_sse, terminated)));
                     }
                     None
                 }

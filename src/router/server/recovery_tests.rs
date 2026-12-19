@@ -1,4 +1,5 @@
 use super::*;
+use tokio::net::TcpStream;
 use axum::extract::Query;
 use axum::routing::get;
 
@@ -213,4 +214,167 @@ async fn unregistered_model_is_refused_before_forwarding() {
     let router = Arc::new(RouterService::new(config("http://127.0.0.1:1","http://127.0.0.1:1"),"http://127.0.0.1:1",0));
     assert_eq!(chat(&router, "unregistered").await.status(),StatusCode::NOT_FOUND);
     assert!(super::handlers::provider_override(&json!({"api_base":"https://provider.example"})));
+}
+
+// ---- Issue #126: request and stream idle timeouts; lease release ----
+
+fn active_total(router: &RouterService) -> u64 {
+    let cap = router.scheduler.capacity_snapshot(&Default::default());
+    cap["pools"]["home"]["placements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["active"].as_u64().unwrap())
+        .sum()
+}
+
+async fn ensure_controller() -> String {
+    serve(AxumRouter::new().route(
+        "/ensure",
+        post(|| async { Json(json!({"host":"a","backend":"omlx","status":"loaded"})) }),
+    ))
+    .await
+}
+
+fn healthy_backends(router: &RouterService) {
+    router.scheduler.update_cluster_state(&json!({"backends":{
+        "a/omlx":{"host":"a","backend":"omlx","error":null,"models":[{"id":"mid-a"}]},
+        "b/omlx":{"host":"b","backend":"omlx","error":null,"models":[{"id":"mid-b"}]}
+    }}));
+}
+
+/// Upstream that accepts the request, sends SSE headers, and then never
+/// yields a chunk — the exact wedge from the issue #126 audit.
+async fn stalled_sse_engine() -> String {
+    serve(AxumRouter::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let pending =
+                futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                axum::body::Body::from_stream(pending),
+            )
+        }),
+    ))
+    .await
+}
+
+/// Upstream that accepts and starts a buffered JSON response but never
+/// completes the body.
+async fn stalled_json_engine() -> String {
+    serve(AxumRouter::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let pending =
+                futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from_stream(pending),
+            )
+        }),
+    ))
+    .await
+}
+
+/// Raw listener that accepts connections and never answers: the send/header
+/// phase itself wedges.
+async fn silent_listener() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held: Vec<TcpStream> = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn stalled_sse_forward_times_out_and_releases_the_lease() {
+    let gateway = stalled_sse_engine().await;
+    let ctl = ensure_controller().await;
+    let mut cfg = config(&ctl, &gateway);
+    cfg["upstream_idle_timeout_ms"] = json!(250);
+    let router = Arc::new(RouterService::new(cfg, &gateway, 0));
+    healthy_backends(&router);
+    assert_eq!(active_total(&router), 0);
+
+    let resp = chat(&router, "auto").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        active_total(&router),
+        1,
+        "the stalled stream must pin the placement lease"
+    );
+
+    let bytes = tokio::time::timeout(Duration::from_secs(10), axum::body::to_bytes(resp.into_body(), 64 * 1024))
+        .await
+        .expect("stream must terminate on the idle timeout, not hang")
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    assert!(
+        text.contains("upstream_timeout") && text.contains("data:"),
+        "client must see a clear terminal error frame: {text}"
+    );
+
+    assert_eq!(
+        active_total(&router),
+        0,
+        "the placement's active lease count must return to baseline"
+    );
+}
+
+#[tokio::test]
+async fn stalled_buffered_forward_returns_gateway_timeout_json() {
+    let gateway = stalled_json_engine().await;
+    let ctl = ensure_controller().await;
+    let mut cfg = config(&ctl, &gateway);
+    cfg["upstream_idle_timeout_ms"] = json!(250);
+    let router = Arc::new(RouterService::new(cfg, &gateway, 0));
+    healthy_backends(&router);
+
+    let resp = chat(&router, "auto").await;
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["type"], "upstream_timeout");
+    assert_eq!(
+        active_total(&router),
+        0,
+        "the lease must be released when the buffered forward times out"
+    );
+}
+
+#[tokio::test]
+async fn upstream_that_never_answers_hits_the_overall_request_timeout() {
+    let gateway = silent_listener().await;
+    let ctl = ensure_controller().await;
+    let mut cfg = config(&ctl, &gateway);
+    cfg["upstream_request_timeout_ms"] = json!(250);
+    cfg["upstream_idle_timeout_ms"] = json!(60_000);
+    let router = Arc::new(RouterService::new(cfg, &gateway, 0));
+    healthy_backends(&router);
+
+    let resp = chat(&router, "auto").await;
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["type"], "upstream_timeout");
+    assert_eq!(body["error"]["phase"], "upstream_request_timeout");
+    assert_eq!(active_total(&router), 0);
+}
+
+#[test]
+fn router_config_parses_issue_126_timeout_fields() {
+    let cfg = RouterConfig::from_value(&json!({}));
+    assert_eq!(cfg.upstream_request_timeout_ms, 300_000);
+    assert_eq!(cfg.upstream_idle_timeout_ms, 60_000);
+    let cfg = RouterConfig::from_value(&json!({
+        "upstream_request_timeout_ms": 1500,
+        "upstream_idle_timeout_ms": 300
+    }));
+    assert_eq!(cfg.upstream_request_timeout_ms, 1500);
+    assert_eq!(cfg.upstream_idle_timeout_ms, 300);
 }
