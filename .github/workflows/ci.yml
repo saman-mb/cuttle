@@ -5,8 +5,10 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-  # Publishing is deliberate: bump the version, tag it, then run this
-  # workflow from the tag. Tag pushes alone never upload to crates.io.
+  # Green pushes to main with build-affecting changes auto-bump (patch, if
+  # v<ver> already exists), tag, create the GitHub Release, attach binaries
+  # via release.yml, and publish to crates.io. Manual workflow_dispatch from
+  # a v* tag still works.
   workflow_dispatch:
 
 jobs:
@@ -44,20 +46,122 @@ jobs:
       # scripts, POSIX env assumptions), so Windows just verifies `cargo build`.
       - run: cargo build
 
+  prepare-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, windows-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-main
+      cancel-in-progress: false
+    outputs:
+      should_release: ${{ steps.prep.outputs.should_release }}
+      tag: ${{ steps.prep.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: prep
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "should_release=false" >> "$GITHUB_OUTPUT"
+          git fetch origin main --tags
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "main moved ahead; skipping so the latest run releases"
+            exit 0
+          fi
+          if [ -n "$(git tag --points-at HEAD 'v*')" ]; then
+            echo "HEAD is already tagged"
+            exit 0
+          fi
+          last_tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          if [ -n "$last_tag" ]; then
+            changed=$(git diff --name-only "$last_tag..HEAD" -- src/ Cargo.toml Cargo.lock assets/ skills/ scripts/install.sh)
+            if [ -z "$changed" ]; then
+              echo "No build-affecting changes since $last_tag; skipping release."
+              exit 0
+            fi
+          fi
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$ver"
+          if git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+            next_ver=$(python3 - "$ver" <<'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", ver)
+          if not m:
+              raise SystemExit(f"unsupported version format: {ver}")
+          maj, minor, patch = map(int, m.groups())
+          next_ver = f"{maj}.{minor}.{patch + 1}"
+
+          toml_path = pathlib.Path("Cargo.toml")
+          toml_text, n = re.subn(
+              rf'(?m)^version = "{re.escape(ver)}"$',
+              f'version = "{next_ver}"',
+              toml_path.read_text(),
+              count=1,
+          )
+          assert n == 1, f"expected 1 Cargo.toml version match for {ver}, got {n}"
+          toml_path.write_text(toml_text)
+
+          lock_path = pathlib.Path("Cargo.lock")
+          lock_text, n = re.subn(
+              rf'(?m)^(name = "cuttle-local-llm"\nversion = "){re.escape(ver)}(")$',
+              rf'\g<1>{next_ver}\g<2>',
+              lock_path.read_text(),
+              count=1,
+          )
+          assert n == 1, f"expected 1 Cargo.lock version match for {ver}, got {n}"
+          lock_path.write_text(lock_text)
+          print(next_ver)
+          PY
+          )
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "Release cuttle-local-llm $next_ver [skip ci]"
+            git push origin HEAD:main
+          else
+            next_ver="$ver"
+          fi
+          tag="v$next_ver"
+          git tag "$tag"
+          git push origin "$tag"
+          gh release create "$tag" --title "Cuttle $tag" --generate-notes --repo "$GITHUB_REPOSITORY"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare-release.outputs.tag }}
+    secrets: inherit
+
   publish:
-    if: github.event_name == 'workflow_dispatch'
-    needs: test
+    if: ${{ !failure() && !cancelled() && needs.test.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.prepare-release.outputs.should_release == 'true') }}
+    needs: [test, prepare-release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Ref must be a tag matching the manifest version
         run: |
+          TAG="${{ needs.prepare-release.outputs.tag || github.ref_name }}"
           ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          case "$GITHUB_REF" in
-            refs/tags/v*) ;;
-            *) echo "dispatch from the release tag (refs/tags/v$ver), not $GITHUB_REF"; exit 1 ;;
+          case "$TAG" in
+            v*) ;;
+            *) echo "release ref must be a v* tag (v$ver), not $TAG"; exit 1 ;;
           esac
-          test "v$ver" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match version $ver"; exit 1; }
+          test "v$ver" = "$TAG" || { echo "tag $TAG does not match version $ver"; exit 1; }
       - run: cargo publish --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"
