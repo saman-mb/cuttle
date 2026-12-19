@@ -1037,6 +1037,70 @@ mod local_workers_tests {
         assert!(!same_worker_pools(&json!(["one", "one"]), &pools));
     }
 
+    // Issue #140: read_only is enforced at the tool level, not by prompt.
+    // Every manifest the bridge may render for a read_only task (the
+    // extract/audit/review kinds plus the kindless fallback) must grant at
+    // most read/search tools. The embedded assets are the source of truth
+    // (rust_embed), so this checks the exact bytes a worker will receive.
+    #[test]
+    fn read_only_worker_renders_expose_no_write_capabilities() {
+        let assets: Vec<(String, Vec<u8>)> = worker_assets().collect();
+        for name in ["cuttle-audit", "cuttle-extract", "cuttle-review"] {
+            let (_, bytes) = assets
+                .iter()
+                .find(|(asset, _)| asset == &format!("agents/{name}.md"))
+                .unwrap_or_else(|| panic!("read-only manifest {name} missing from assets"));
+            let text = std::str::from_utf8(bytes).unwrap();
+            let tools = text
+                .lines()
+                .find_map(|line| line.strip_prefix("tools:"))
+                .unwrap_or_else(|| panic!("{name} manifest has no tools frontmatter"));
+            for tool in tools.split(',').map(str::trim) {
+                assert!(
+                    !matches!(tool, "write" | "edit" | "bash"),
+                    "read-only manifest {name} grants {tool}; read_only must be tool-enforced"
+                );
+            }
+            // The boundary is stated in the manifest body, not left implicit
+            // (checked for the manifests this change owns; the tools-list
+            // guarantee above still applies to every read-only manifest).
+            if matches!(name, "cuttle-audit" | "cuttle-extract") {
+                assert!(
+                    text.contains("enforced at the tool level"),
+                    "read-only manifest {name} must state the enforced boundary"
+                );
+            }
+        }
+    }
+
+    // A write-capable kind must never appear in the read-only set the bridge
+    // uses, and the write manifests stay disjoint from the read-only kinds.
+    #[test]
+    fn write_kinds_and_read_only_kinds_use_disjoint_manifests() {
+        let text: Vec<(String, Vec<u8>)> = worker_assets().collect();
+        let tools_of = |name: &str| -> String {
+            let (_, bytes) = text
+                .iter()
+                .find(|(asset, _)| asset == &format!("agents/{name}.md"))
+                .expect("manifest present");
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("tools:"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        // Write kinds keep their capability: the boundary narrows only
+        // read_only, it never silently disables write work.
+        assert!(tools_of("cuttle-implement").contains("edit"));
+        assert!(tools_of("cuttle-edit").contains("edit"));
+        // ... while every kind the bridge treats as read-only stays read-only.
+        for name in ["cuttle-audit", "cuttle-extract", "cuttle-review"] {
+            let tools = tools_of(name);
+            assert!(!tools.contains("edit") && !tools.contains("write") && !tools.contains("bash"));
+        }
+    }
+
     #[test]
     fn worker_delivery_respects_explicit_opt_out() {
         let dir = tempfile::tempdir().unwrap();

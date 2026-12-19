@@ -261,6 +261,23 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     return ["running","queued","starting","pending","resuming"].includes(run.state);
   }
 
+  // #140: read_only is enforced at the tool level, never by prompt. These
+  // are the only kinds whose managed manifests grant at most read/search
+  // tools. A read_only task may only ever spawn one of those manifests; a
+  // write-capable kind is refused before any spawn, and a kindless task falls
+  // to the managed cuttle-review instead of a user agent whose toolset
+  // Cuttle cannot verify.
+  const READ_ONLY_KINDS=new Set(["extract","audit","review"]);
+  function readOnlyRefusal(next:any) {
+    if (!next.read_only) return undefined;
+    return next.kind!==undefined && !READ_ONLY_KINDS.has(next.kind)
+      ? "Refused read_only task "+next.id+": kind "+next.kind+" requires write tools, which cannot be enforced read-only at the tool level. Resubmit without read_only, or with an extract/audit/review kind."
+      : undefined;
+  }
+  function launchAgent(next:any) {
+    return next.kind ? "cuttle-"+next.kind : next.read_only ? "cuttle-review" : "worker";
+  }
+
   async function reconcile(s: Session, observe=false) {
     const current = queue(s,"status");
     if (!current.tasks.some((t:Task)=>t.state==="running") && !replacements.size) return;
@@ -300,9 +317,15 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       notify(s,q);
       const next=q.launch;
       if (!next) break;
+      const refusal=readOnlyRefusal(next);
+      if (refusal) {
+        // Fail closed: nothing was spawned for this claim. Stop dispatch and
+        // surface why instead of launching an unverifiable writer.
+        return {...pauseWithWarning(s,refusal+" Inspect the queue and report the blocker."),warning:refusal};
+      }
       try {
         const result = await rpc("spawn",{
-          agent:next.kind ? "cuttle-"+next.kind : next.read_only ? "reviewer" : "worker",
+          agent:launchAgent(next),
           async:true, context:"fresh", control:{notifyChannels:["async"]},
           ...(next.independent_review
             ? {acceptance:{level:"none",reason:"Cuttle requires a separate independent check or coordinator review."}}
