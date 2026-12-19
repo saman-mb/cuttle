@@ -480,20 +480,25 @@ fn paused_runs_with_workers_and_pending_runs_do_not_expire() {
 }
 
 #[test]
-fn voxel_switches_and_tracks_the_same_workers() {
+fn colony_skips_voxel_and_tracks_the_same_workers() {
     let (_dir, mut app) = fixture();
     app.depth = ColorDepth::TrueColor;
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::BackTab);
     assert!(draw(&app, 168, 48).contains("HALFTONE"));
+    for hotkey in ['v', 'V'] {
+        key(&mut app, KeyCode::Char(hotkey));
+        let frame = draw(&app, 168, 48);
+        assert!(frame.contains("HALFTONE") && !frame.contains("Voxel"));
+    }
     key(&mut app, KeyCode::BackTab);
     let frame = draw(&app, 168, 48);
-    assert!(frame.contains("VOXEL") && frame.contains('▀'));
+    assert!(frame.contains("CONTROL"));
     assert!(frame.contains("API routing") && frame.contains("CLI tests"));
     key(&mut app, KeyCode::Enter);
     assert!(draw(&app, 168, 48).contains("W02  CLI tests"));
     key(&mut app, KeyCode::Esc);
-    for mode in ["HALFTONE", "NEURAL", "CONTROL", "VOXEL"] {
+    for mode in ["HALFTONE", "NEURAL", "CONTROL", "HALFTONE"] {
         key(&mut app, KeyCode::Tab);
         assert!(draw(&app, 168, 48).contains(mode));
         assert_eq!(app.swarm.selected, 1);
@@ -504,25 +509,25 @@ fn voxel_switches_and_tracks_the_same_workers() {
     key(&mut app, KeyCode::Char('h'));
     assert!(draw(&app, 168, 48).contains("W02"));
     key(&mut app, KeyCode::Char('h'));
-    assert!(draw(&app, 168, 48).contains("VOXEL"));
+    assert!(draw(&app, 168, 48).contains("HALFTONE"));
 }
 
 #[test]
-fn voxel_keeps_one_hundred_labels_and_pages_on_resize() {
+fn projected_map_keeps_one_hundred_labels_and_pages_on_resize() {
     let (_, mut app) = fixture();
     app.depth = ColorDepth::TrueColor;
-    key(&mut app, KeyCode::Char('v'));
+    key(&mut app, KeyCode::Char('d'));
     for n in [50, 100] {
         app.swarm.queue.tasks = (0..n)
             .map(|_| serde_json::from_str(r#"{"id":"job","state":"running","title":"Caption review"}"#).unwrap())
             .collect();
         let frame = draw(&app, 208, 80);
-        assert!(frame.contains("VOXEL"));
+        assert!(frame.contains("HALFTONE"));
         for id in 1..=n {
             assert!(frame.contains(&format!("W{id:02} Caption")), "missing {id}");
         }
     }
-    for style in ["HALFTONE", "ASCII", "BIOLUMINESCENCE"] {
+    for style in ["ASCII", "BIOLUMINESCENCE", "HALFTONE"] {
         key(&mut app, KeyCode::Char('d'));
         let frame = draw(&app, 180, 60);
         assert!(frame.contains(style));
@@ -530,7 +535,6 @@ fn voxel_keeps_one_hundred_labels_and_pages_on_resize() {
             assert!(frame.contains(&format!("W{id:02} Caption")), "missing {id}");
         }
     }
-    key(&mut app, KeyCode::Char('v'));
     app.swarm.selected = 99;
     for (w, h) in [(72, 18), (100, 28), (145, 42), (208, 80)] {
         assert!(draw(&app, w, h).contains("W100"));
@@ -538,11 +542,11 @@ fn voxel_keeps_one_hundred_labels_and_pages_on_resize() {
 }
 
 #[test]
-fn voxel_idle_freeze_reduced_motion_and_monochrome() {
+fn halftone_idle_freeze_reduced_motion_and_monochrome() {
     let mut app = CuttleApp::new("test", false);
     app.swarm_mode = true;
     app.depth = ColorDepth::Ansi256;
-    key(&mut app, KeyCode::Char('v'));
+    key(&mut app, KeyCode::Char('d'));
     let idle = draw(&app, 168, 48);
     assert!(idle.contains("STANDBY") && !idle.contains("W01"));
     app.swarm.tick(Duration::from_secs(1));
@@ -556,7 +560,7 @@ fn voxel_idle_freeze_reduced_motion_and_monochrome() {
     app.swarm.reduced = true;
     app.swarm.tick(Duration::from_secs(1));
     assert_eq!(next, draw(&app, 168, 48));
-    key(&mut app, KeyCode::Char('v'));
+    key(&mut app, KeyCode::Tab);
     app.depth = ColorDepth::Mono;
     for mode in ["CONTROL", "NEURAL"] {
         key(&mut app, KeyCode::Tab);

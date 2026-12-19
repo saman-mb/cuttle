@@ -112,7 +112,6 @@ struct Session {
 enum Map {
     #[default]
     Neural,
-    Voxel,
     Halftone,
     Ascii,
     Bioluminescence,
@@ -439,8 +438,8 @@ impl SwarmState {
                 self.pinned = Some(self.runs[0].clone());
                 self.history_pin = true;
             }
-            Char('v' | 'V' | 'd' | 'D') if depth == ColorDepth::Mono => {}
-            Tab | BackTab | Char('H' | 'h' | 'v' | 'V' | 'd' | 'D') => {
+            Char('d' | 'D') if depth == ColorDepth::Mono => {}
+            Tab | BackTab | Char('H' | 'h' | 'd' | 'D') => {
                 if self.history_pin {
                     self.history_pin = false;
                     self.pinned = None;
@@ -448,14 +447,10 @@ impl SwarmState {
                 use Map::*;
                 let target = match k {
                     Tab | BackTab if depth == ColorDepth::Mono => None,
-                    Tab if self.control => Some(Voxel),
-                    Tab if self.map == Voxel => Some(Halftone),
+                    Tab if self.control => Some(Halftone),
                     Tab if self.map.dots() => Some(Neural),
                     BackTab if self.control => Some(Neural),
                     BackTab if self.map == Neural => Some(Halftone),
-                    BackTab if self.map.dots() => Some(Voxel),
-                    Char('v' | 'V') if !self.control && self.map == Voxel => Some(Neural),
-                    Char('v' | 'V') => Some(Voxel),
                     Char('d' | 'D') if !self.control && self.map == Halftone => Some(Ascii),
                     Char('d' | 'D') if !self.control && self.map == Ascii => Some(Bioluminescence),
                     Char('d' | 'D') => Some(Halftone),

@@ -249,7 +249,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
                 Map::Halftone => "HALFTONE",
                 Map::Ascii => "ASCII",
                 Map::Bioluminescence => "BIOLUMINESCENCE",
-                _ => "VOXEL",
+                Map::Neural => "NEURAL",
             }
         } else {
             "NEURAL"
@@ -481,8 +481,6 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     if w >= 72 && a.height >= 18 {
         let can_project = a.height >= 26 && d != ColorDepth::Mono;
         let next = if s.control && can_project {
-            "Voxel"
-        } else if s.map == Map::Voxel && !s.control {
             "Halftone"
         } else if control || projected {
             "Neural"
@@ -496,9 +494,6 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
                 Map::Ascii => "Bioluminescence",
                 _ => "Halftone",
             });
-            if s.map == Map::Neural {
-                add("V", "Voxel");
-            }
         }
     }
     if !control {
