@@ -94,6 +94,16 @@ pub struct RouterConfig {
     /// Issue #16: total wait-and-retry budget (ms) for busy 409s from the
     /// controller `/ensure` guard. 0 disables the retry (refuse immediately).
     pub busy_retry_ms: u64,
+    /// Issue #132: base delay (ms) of the first busy-retry backoff step; each
+    /// later attempt doubles it (2^attempt) with jitter, capped at
+    /// `busy_retry_ms`. An upstream `Retry-After` header, when present, wins
+    /// over the computed backoff (still within the budget).
+    pub busy_retry_base_ms: u64,
+    /// Issue #132: cluster-wide cap (ms) on busy-retry sleep time shared by
+    /// all concurrent guards per one-second window, so parallel callers
+    /// cannot exceed the retry budget together. Defaults to 4x
+    /// `busy_retry_ms`.
+    pub busy_retry_budget_ms: u64,
     pub fail_open: bool,
     pub model_nodes: HashMap<String, String>,
     /// Declared context window per model. Absent means unknown — never reject.
@@ -258,6 +268,19 @@ impl RouterConfig {
             })
             .unwrap_or_default();
 
+        let busy_retry_ms = v
+            .get("busy_retry_ms")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(1500);
+        let busy_retry_base_ms = v
+            .get("busy_retry_base_ms")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(150);
+        let busy_retry_budget_ms = v
+            .get("busy_retry_budget_ms")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(busy_retry_ms.saturating_mul(4));
+
         Self {
             controller_url,
             decisioning_url,
@@ -273,10 +296,9 @@ impl RouterConfig {
             criteria,
             default_tier: val_str("default_tier"),
             wait_ms,
-            busy_retry_ms: v
-                .get("busy_retry_ms")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(1500),
+            busy_retry_ms,
+            busy_retry_base_ms,
+            busy_retry_budget_ms,
             fail_open: v
                 .get("fail_open")
                 .and_then(|x| x.as_bool())
@@ -514,12 +536,86 @@ pub struct RouterService {
     /// simultaneous wave launches observe each other's reserved host slots
     /// instead of thundering-herding a `max_parallel: 1` host.
     ensure_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Issue #132: shared busy-retry sleep budget across all concurrent
+    /// `/ensure` guards in this router.
+    busy_retry_budget: BusyRetryBudget,
     /// Deterministic physics-ETC lease scheduler for virtual capability pools.
     pub scheduler: Arc<ClusterScheduler>,
 }
 
 const HOST_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
 const HOST_AFFINITY_CAP: usize = 512;
+
+/// Issue #132: a single upstream `Retry-After` hint must never park a guard
+/// longer than this, however long the busy streak is.
+const RETRY_AFTER_CAP_MS: u64 = 5_000;
+
+/// Issue #132: exponential busy-retry backoff — `base * 2^attempt` capped at
+/// `cap_ms`, with full jitter so parallel callers do not retry in lockstep:
+/// the sleep lands in `[delay / 2, delay]` (`jitter` selects the offset).
+fn busy_backoff_ms(attempt: u32, base_ms: u64, cap_ms: u64, jitter: u64) -> u64 {
+    let delay = base_ms.saturating_mul(1u64 << attempt.min(16)).min(cap_ms.max(1));
+    let floor = delay / 2;
+    floor + jitter % (delay - floor + 1)
+}
+
+/// Issue #132: parse a `Retry-After: <seconds>` header (delta-seconds form
+/// only; HTTP-date and unparseable values fall back to the backoff), capped
+/// so one bad upstream hint cannot park the guard forever.
+fn parse_retry_after_ms(value: &str, cap_ms: u64) -> Option<u64> {
+    let secs: u64 = value.trim().parse().ok()?;
+    Some(secs.saturating_mul(1000).min(cap_ms))
+}
+
+/// Issue #132: wall-clock nanos as the jitter seed — good enough to spread
+/// parallel retries without a RNG dependency.
+fn busy_jitter() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Issue #132: cluster-wide throttle on busy-retry sleeps. Every guard
+/// reserves sleep milliseconds from a shared one-second window budget so
+/// parallel callers cannot pile onto a busy host beyond the budget together.
+#[derive(Default)]
+struct BusyRetryBudget {
+    inner: Mutex<BusyRetryBudgetState>,
+}
+
+#[derive(Default)]
+struct BusyRetryBudgetState {
+    window_start: Option<Instant>,
+    used_ms: u64,
+}
+
+impl BusyRetryBudget {
+    /// Reserve up to `want_ms` of the `limit_ms` per-second window budget,
+    /// returning the granted amount (possibly less than `want_ms`) or `None`
+    /// when the window is exhausted — the caller then refuses instead of
+    /// sleeping.
+    fn try_reserve(&self, limit_ms: u64, want_ms: u64) -> Option<u64> {
+        if want_ms == 0 {
+            return Some(0);
+        }
+        let mut st = self.inner.lock().unwrap();
+        match st.window_start {
+            Some(at) if at.elapsed() >= Duration::from_secs(1) => {
+                st.window_start = Some(Instant::now());
+                st.used_ms = 0;
+            }
+            None => st.window_start = Some(Instant::now()),
+            Some(_) => {}
+        }
+        let granted = want_ms.min(limit_ms.saturating_sub(st.used_ms));
+        if granted == 0 {
+            return None;
+        }
+        st.used_ms += granted;
+        Some(granted)
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct EnsureOutcome {
@@ -606,6 +702,7 @@ impl RouterService {
             telemetry,
             host_affinity: Mutex::new(HashMap::new()),
             ensure_locks: Mutex::new(HashMap::new()),
+            busy_retry_budget: BusyRetryBudget::default(),
             scheduler: Arc::new(ClusterScheduler::from_router_config(&config)),
         }
     }
@@ -1337,9 +1434,14 @@ impl RouterService {
     ///
     /// Issue #16: a busy 409 (stream draining) is transient — the guard
     /// waits it out within `cfg.busy_retry_ms` (default 1500; 0 disables)
-    /// instead of refusing outright. Non-busy refusals and other 4xx/5xx are
-    /// returned unchanged. The `cfg` snapshot is owned by the caller, so no
-    /// config lock is held across the retry sleeps (issue #82 pattern).
+    /// instead of refusing outright. Issue #132: the waits are exponential
+    /// backoff (2^attempt from `cfg.busy_retry_base_ms`) with jitter, an
+    /// upstream `Retry-After` header wins when present, and every sleep is
+    /// reserved from the shared `busy_retry_budget` so parallel callers
+    /// cannot exceed the retry budget together (refuse once it is spent).
+    /// Non-busy refusals and other 4xx/5xx are returned unchanged. The `cfg`
+    /// snapshot is owned by the caller, so no config lock is held across the
+    /// retry sleeps (issue #82 pattern).
     fn ensure_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.ensure_locks.lock().unwrap();
         Arc::clone(
@@ -1434,7 +1536,7 @@ impl RouterService {
                 .into_response())
         };
 
-        let retry_interval = Duration::from_millis(150);
+        let mut attempt: u32 = 0;
         let mut budget_left = Duration::from_millis(cfg.busy_retry_ms);
         loop {
             let resp = build_req().send().await;
@@ -1451,11 +1553,37 @@ impl RouterService {
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::CONFLICT && budget_left > Duration::ZERO => {
                     let status = r.status();
+                    let retry_after = r
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|h| parse_retry_after_ms(h, RETRY_AFTER_CAP_MS));
                     let payload = r.json::<Value>().await.unwrap_or(Value::Null);
                     if ensure_refusal_is_busy(&payload) {
-                        let nap = retry_interval.min(budget_left);
-                        budget_left -= nap;
-                        tokio::time::sleep(nap).await;
+                        // Issue #132: honor the upstream Retry-After when it
+                        // sent one, else exponential backoff with jitter;
+                        // both are capped by the remaining per-request budget
+                        // and by the shared cluster-wide retry budget.
+                        let want_ms = retry_after.unwrap_or_else(|| {
+                            busy_backoff_ms(
+                                attempt,
+                                cfg.busy_retry_base_ms,
+                                cfg.busy_retry_ms,
+                                busy_jitter(),
+                            )
+                        });
+                        let want_ms = want_ms.min(budget_left.as_millis() as u64);
+                        if want_ms == 0 {
+                            return refuse(status, payload);
+                        }
+                        let nap_ms =
+                            match self.busy_retry_budget.try_reserve(cfg.busy_retry_budget_ms, want_ms) {
+                                Some(ms) => ms,
+                                None => return refuse(status, payload),
+                            };
+                        budget_left = budget_left.saturating_sub(Duration::from_millis(nap_ms));
+                        tokio::time::sleep(Duration::from_millis(nap_ms)).await;
+                        attempt += 1;
                         continue;
                     }
                     return refuse(status, payload);
@@ -2125,6 +2253,124 @@ mod busy_retry_tests {
             "error": "insufficient memory: mid needs 30 GB with headroom",
         })));
         assert!(!ensure_refusal_is_busy(&Value::Null));
+    }
+
+    #[test]
+    fn backoff_doubles_per_attempt_and_stays_capped() {
+        // jitter 0 pins the floor of each octave: 50, 100, 200, 400 — the
+        // underlying delay doubles with every attempt (2^attempt).
+        let d = |a: u32| busy_backoff_ms(a, 100, 1000, 0);
+        assert_eq!((d(0), d(1), d(2), d(3)), (50, 100, 200, 400));
+        // No jitter value can push a sleep past the cap, however long the
+        // busy streak runs.
+        for jitter in [0u64, 7, 999, u64::MAX] {
+            assert!(busy_backoff_ms(20, 100, 800, jitter) <= 800);
+        }
+        // Jitter spreads the sleep within [delay/2, delay] (attempt 1 has
+        // delay 200, so the window is [100, 200]).
+        let lo = busy_backoff_ms(1, 100, 1000, 0);
+        let hi = busy_backoff_ms(1, 100, 1000, u64::MAX);
+        assert_eq!(lo, 100);
+        assert!(hi >= lo && hi <= 200);
+    }
+
+    #[test]
+    fn retry_after_is_honored_but_capped() {
+        assert_eq!(parse_retry_after_ms("2", 5_000), Some(2_000));
+        assert_eq!(parse_retry_after_ms(" 3 ", 5_000), Some(3_000));
+        assert_eq!(parse_retry_after_ms("30", 5_000), Some(5_000), "cap the hint");
+        assert_eq!(
+            parse_retry_after_ms("Wed, 21 Oct 2026 07:28:00 GMT", 5_000),
+            None,
+            "HTTP-date falls back to backoff"
+        );
+        assert_eq!(parse_retry_after_ms("soon", 5_000), None);
+    }
+
+    #[test]
+    fn cluster_retry_budget_shares_one_window_across_callers() {
+        let budget = BusyRetryBudget::default();
+        assert_eq!(budget.try_reserve(100, 60), Some(60));
+        assert_eq!(budget.try_reserve(100, 60), Some(40), "partial grant, no overrun");
+        assert_eq!(budget.try_reserve(100, 10), None, "window exhausted");
+    }
+
+    #[tokio::test]
+    async fn busy_retry_honors_upstream_retry_after_header() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let calls = calls.clone();
+            Router::new().route(
+                "/ensure",
+                post(move || {
+                    let calls = calls.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        let resp: axum::response::Response = if n == 0 {
+                            (
+                                StatusCode::CONFLICT,
+                                [(reqwest::header::RETRY_AFTER, "1")],
+                                Json(busy_payload()),
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({"status": "loaded", "host": "studio"})),
+                            )
+                                .into_response()
+                        };
+                        resp
+                    }
+                }),
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg_value = guard_cfg(&format!("http://127.0.0.1:{port}"), Some(2500));
+        let router = service(cfg_value.clone());
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let start = Instant::now();
+        let result = router.guard_explicit(&cfg, "mid", None).await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(&result, Ok(out) if out.host.as_deref() == Some("studio")),
+            "Retry-After wait must land inside the budget, got {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_millis(1000),
+            "the 1 s Retry-After must be honored, slept only {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_retry_budget_throttles_parallel_guards() {
+        let (url, _calls) = mock_controller(usize::MAX).await;
+        let mut cfg_value = guard_cfg(&url, Some(1500));
+        cfg_value["busy_retry_budget_ms"] = json!(100);
+        let router = service(cfg_value.clone());
+        let cfg = RouterConfig::from_value(&cfg_value);
+
+        let start = Instant::now();
+        let (first, second) = tokio::join!(
+            router.guard_explicit(&cfg, "mid", None),
+            router.guard_explicit(&cfg, "mid", None),
+        );
+        assert!(
+            first.is_err() && second.is_err(),
+            "a busy host with an exhausted cluster budget must refuse"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(1000),
+            "parallel guards must not each burn the full 1500 ms budget together"
+        );
     }
 }
 

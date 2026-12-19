@@ -1220,7 +1220,11 @@ impl ClusterScheduler {
             }
             hardware_slots += excl_max.values().sum::<u64>();
             let rec_workers = ((hardware_slots as f64) / duty).ceil() as u64;
-            let recommended_workers = rec_workers.clamp(hardware_slots, hardware_slots * 2);
+            // Issue #132: never recommend more workers than physical slots.
+            // The duty-cycle correction may inflate the raw count, but extra
+            // workers beyond hardware_slots only queue on hosts that cannot
+            // run them in parallel.
+            let recommended_workers = rec_workers.min(hardware_slots);
             pools_out.insert(
                 name.clone(),
                 json!({
@@ -1928,7 +1932,9 @@ mod tests {
         };
         let cap = sched.capacity_snapshot(&snap);
         assert_eq!(cap["pools"]["local-coder"]["hardware_slots"], 8);
-        assert_eq!(cap["pools"]["local-coder"]["recommended_workers"], 16);
+        // Issue #132: a 50% duty cycle used to recommend 2x slots (16); the
+        // recommendation is now capped at hardware_slots.
+        assert_eq!(cap["pools"]["local-coder"]["recommended_workers"], 8);
     }
 
     fn heterogeneous_scheduler() -> Arc<ClusterScheduler> {
