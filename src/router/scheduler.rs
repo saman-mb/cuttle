@@ -5,15 +5,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-use crate::controller::runtime::{now_ts, HEALTH_UP_WINDOW_S};
+use crate::controller::runtime::{
+    now_ts, parse_ttl_seconds, DEFAULT_LEASE_TTL_S, DEFAULT_SESSION_TTL_S, HEALTH_UP_WINDOW_S,
+    LEASE_TTL_FLOOR_S, SESSION_TTL_FLOOR_S,
+};
 
 const DEFAULT_EXPECTED_OUT_TOKENS: f64 = 1200.0;
 const COLD_LOAD_PENALTY_MS: f64 = 25_000.0;
 const QUEUE_SLOT_PENALTY_MS: f64 = 35_000.0;
 const STRESSED_PENALTY_MS: f64 = 60_000.0;
-const SESSION_KV_TTL: Duration = Duration::from_secs(30 * 60);
 const LIVE_SESSION_WINDOW: Duration = Duration::from_secs(90);
 const SESSION_KV_CAP: usize = 512;
+
+/// Issue #134: the stale reaper piggybacks on the router's periodic
+/// controller-refresh loop, throttled to at most one sweep per interval.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 fn default_true() -> bool {
     true
@@ -221,8 +227,10 @@ struct SchedulerState {
     migration_cooldown_s: u64,
     migration_horizon_turns: u64,
     /// Issue #126: leases older than this are force-released (see
-    /// `reap_stale_leases`). Zero means "reap anything" — useful for tests.
+    /// `reap_stale_locked`). Zero means "reap anything" — useful for tests.
     lease_ttl: Duration,
+    session_ttl: Duration,
+    last_sweep: Option<Instant>,
 }
 
 impl Default for SchedulerState {
@@ -243,6 +251,8 @@ impl Default for SchedulerState {
             migration_cooldown_s: 0,
             migration_horizon_turns: 0,
             lease_ttl: LEASE_TTL_DEFAULT,
+            session_ttl: Duration::from_secs_f64(crate::controller::runtime::DEFAULT_SESSION_TTL_S),
+            last_sweep: None,
             leases_acquired: 0,
             leases_released: 0,
         }
@@ -378,9 +388,19 @@ impl ClusterScheduler {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(300_000)
                         .saturating_mul(3)
-                        .max(LEASE_TTL_DEFAULT.as_millis() as u64)
                 }),
-        );
+        )
+        .max(Duration::from_secs_f64(LEASE_TTL_FLOOR_S));
+        // Issue #134: session-record TTL for the same sweep. Explicit
+        // `session_ttl_ms` wins; floored so a misconfigured value can never
+        // prune fresh session state.
+        st.session_ttl = Duration::from_millis(
+            cfg_json
+                .get("session_ttl_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| (DEFAULT_SESSION_TTL_S * 1000.0) as u64),
+        )
+        .max(Duration::from_secs_f64(SESSION_TTL_FLOOR_S));
     }
 
     pub fn update_cluster_state(&self, state_json: &Value) {
@@ -447,11 +467,31 @@ impl ClusterScheduler {
         st.last_refresh = Some(Instant::now());
         // Issue #126: periodic sweep — controller refreshes arrive on a
         // timer, so wedged leases are reclaimed even without new traffic.
-        Self::reap_stale_leases(&mut st);
+        Self::reap_stale_locked(&mut st);
         if changed {
             for waiter in &st.waiters {
                 waiter.woken.notify_one();
             }
+        }
+    }
+
+    /// Issue #134: run a stale-reaper sweep now. Also piggybacked on the
+    /// router's periodic controller-refresh loop (throttled by `sweep_if_due`).
+    pub fn reap_stale(&self) -> (usize, usize) {
+        let mut st = self.inner.lock().unwrap();
+        st.last_sweep = Some(Instant::now());
+        Self::reap_stale_locked(&mut st)
+    }
+
+    /// Issue #134: throttled piggyback sweep — at most once per `SWEEP_INTERVAL`,
+    /// so a 2s refresh loop pays only a timestamp check between real sweeps.
+    fn sweep_if_due(&self) {
+        let due = {
+            let st = self.inner.lock().unwrap();
+            st.last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_INTERVAL)
+        };
+        if due {
+            self.reap_stale();
         }
     }
 
@@ -460,6 +500,9 @@ impl ClusterScheduler {
         client: &reqwest::Client,
         controller_url: &str,
     ) {
+        // Issue #134: piggyback the stale reaper on the periodic refresh so
+        // pinned leases are reclaimed even while the controller is unreachable.
+        self.sweep_if_due();
         let url = format!("{}/state", controller_url.trim_end_matches('/'));
         // /state may wait for both a sleeping engine and remote vitals probes.
         if let Ok(resp) = client
@@ -538,8 +581,11 @@ impl ClusterScheduler {
                 },
             );
             if st.session_kv.len() > SESSION_KV_CAP {
-                st.session_kv
-                    .retain(|_, v| v.last_seen.elapsed() < SESSION_KV_TTL);
+                let session_ttl = st.session_ttl;
+                let now = Instant::now();
+                st.session_kv.retain(|_, v| {
+                    now.saturating_duration_since(v.last_seen) <= session_ttl
+                });
                 if st.session_kv.len() > SESSION_KV_CAP {
                     if let Some(oldest) = st
                         .session_kv
@@ -554,12 +600,18 @@ impl ClusterScheduler {
         }
         // Wake highest-priority waiter, breaking ties by KV-warm match on the
         // newly freed placement, then FIFO.
+        Self::wake_next_waiter_locked(st, Some(placement));
+    }
+
+    /// Wake the highest-priority waiter, breaking ties by KV-warm match on a
+    /// just-freed placement (when known), then FIFO.
+    fn wake_next_waiter_locked(st: &mut SchedulerState, freed: Option<&PlacementKey>) {
         if let Some((best_idx, _)) = st.waiters.iter().enumerate().max_by(|(_, a), (_, b)| {
             a.priority
                 .cmp(&b.priority)
                 .then_with(|| {
-                    let a_warm = a.session_kv_key.as_ref() == Some(placement);
-                    let b_warm = b.session_kv_key.as_ref() == Some(placement);
+                    let a_warm = freed.is_some() && a.session_kv_key.as_ref() == freed;
+                    let b_warm = freed.is_some() && b.session_kv_key.as_ref() == freed;
                     a_warm.cmp(&b_warm)
                 })
                 .then_with(|| b.enqueued_at.cmp(&a.enqueued_at))
@@ -570,20 +622,24 @@ impl ClusterScheduler {
         }
     }
 
-    /// Issue #126: safety net for wedged forwards. A `LeaseGuard` whose
-    /// forward hangs without dropping its stream keeps its slot pinned until
-    /// TCP death; any lease older than `lease_ttl` is force-released with the
-    /// same bookkeeping as a normal drop. Swept on every acquire and on each
-    /// controller state refresh so placement counts stay honest.
-    fn reap_stale_leases(st: &mut SchedulerState) -> usize {
-        let stale: Vec<u64> = st
+    /// Issue #126/#134 (merged): release leases held past `lease_ttl` —
+    /// a crashed or wedged worker whose `LeaseGuard` never ran — with the
+    /// same bookkeeping as a normal drop, and prune session-KV records
+    /// whose last sight is past `session_ttl`. Idempotent and cheap: only
+    /// expired entries are removed; freed slots immediately re-admit
+    /// waiters; healthy leases and fresh records are never touched.
+    /// Returns `(leases_reaped, sessions_pruned)`.
+    fn reap_stale_locked(st: &mut SchedulerState) -> (usize, usize) {
+        let now = Instant::now();
+        let lease_ttl = st.lease_ttl;
+        let reaped: Vec<u64> = st
             .active_leases
             .iter()
-            .filter(|(_, l)| l.acquired_at.elapsed() > st.lease_ttl)
+            .filter(|(_, l)| now.saturating_duration_since(l.acquired_at) > lease_ttl)
             .map(|(id, _)| *id)
             .collect();
-        let count = stale.len();
-        for id in stale {
+        let count = reaped.len();
+        for id in reaped {
             let Some(l) = st.active_leases.get(&id) else {
                 continue;
             };
@@ -592,7 +648,11 @@ impl ClusterScheduler {
             let kv_tokens = l.kv_tokens;
             Self::release_locked(st, id, session_key.as_deref(), &key, kv_tokens);
         }
-        count
+        let session_ttl = st.session_ttl;
+        let before_sessions = st.session_kv.len();
+        st.session_kv
+            .retain(|_, kv| now.saturating_duration_since(kv.last_seen) <= session_ttl);
+        (count, before_sessions - st.session_kv.len())
     }
 
     fn score_candidates(
@@ -625,10 +685,11 @@ impl ClusterScheduler {
             }
         }
 
+        let session_ttl = st.session_ttl;
         let prev_kv = req.session_key.as_deref().and_then(|sk| {
             st.session_kv
                 .get(sk)
-                .filter(|kv| kv.last_seen.elapsed() < SESSION_KV_TTL)
+                .filter(|kv| kv.last_seen.elapsed() <= session_ttl)
         });
 
         let mut live_sessions_by_key: HashMap<PlacementKey, u64> = HashMap::new();
@@ -873,7 +934,7 @@ impl ClusterScheduler {
     ) -> Result<(LeaseDecision, LeaseGuard), bool> {
         // Issue #126: reclaim wedged leases before scoring so a stale guard
         // can never keep a placement at capacity forever.
-        Self::reap_stale_leases(st);
+        Self::reap_stale_locked(st);
         let scored = Self::score_candidates(st, req, snap);
         self.reserve_locked(st, req, scored, strict_capacity, queued_ms)
     }
@@ -917,7 +978,6 @@ impl ClusterScheduler {
             },
         );
         st.leases_acquired += 1;
-
         let prev_kv = req.session_key.as_deref().and_then(|sk| st.session_kv.get(sk));
         let migrated_from = match prev_kv {
             Some(kv) if kv.key != key => Some(kv.key.1.clone()),
@@ -1150,7 +1210,7 @@ impl ClusterScheduler {
         let mut st = self.inner.lock().unwrap();
         // Issue #126: report honest counts — wedged leases past the TTL are
         // not real capacity consumers.
-        Self::reap_stale_leases(&mut st);
+        Self::reap_stale_locked(&mut st);
         let mut active_counts: HashMap<PlacementKey, u64> = HashMap::new();
         for lease in st.active_leases.values() {
             *active_counts.entry(lease.key.clone()).or_insert(0) += 1;
@@ -1314,6 +1374,7 @@ impl ClusterScheduler {
 }
 
 #[cfg(test)]
+
 mod tests {
     use super::*;
 
@@ -2161,7 +2222,7 @@ mod tests {
                     "family": "qwen"
                 }
             ],
-            "lease_ttl_ms": 0
+            "lease_ttl_ms": 60_000
         });
         let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
         let req = ScheduleRequest {
@@ -2172,8 +2233,16 @@ mod tests {
         let measured = HashMap::new();
         let wedged = HashSet::new();
         let (_dec, guard) = sched.acquire_lease(&req, &measured, &wedged).unwrap();
-        // Simulate the wedged forward: the guard is never dropped.
+        // Simulate the wedged forward: the guard is never dropped, and the
+        // lease has outlived the (floored) TTL.
         std::mem::forget(guard);
+        sched
+            .inner
+            .lock()
+            .unwrap()
+            .active_leases
+            .values_mut()
+            .for_each(|l| l.acquired_at = Instant::now() - Duration::from_secs(120));
         let (dec2, _g2) = sched
             .acquire_lease(&req, &measured, &wedged)
             .expect("stale lease must be reaped, freeing the single slot");
@@ -2196,11 +2265,177 @@ mod tests {
             sched.inner.lock().unwrap().lease_ttl,
             Duration::from_secs(1800)
         );
+        // Issue #134: an explicit value is honored above the floor and
+        // clamped up to it below (a too-small TTL would reap live work).
         let sched =
             ClusterScheduler::from_router_config(&json!({"lease_ttl_ms": 42_000}));
         assert_eq!(
             sched.inner.lock().unwrap().lease_ttl,
-            Duration::from_millis(42_000)
+            Duration::from_secs(60)
         );
+        let sched =
+            ClusterScheduler::from_router_config(&json!({"lease_ttl_ms": 120_000}));
+        assert_eq!(
+            sched.inner.lock().unwrap().lease_ttl,
+            Duration::from_secs(120)
+        );
+    }
+
+fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
+        let mut cfg = json!({
+            "placements": [
+                {
+                    "model": "qwen4-35b",
+                    "host": "framework",
+                    "backend": "llama_swap",
+                    "model_id": "qwen4-35b",
+                    "max_parallel": 1,
+                    "context": 131072,
+                    "memory_gb": 34.0,
+                    "family": "qwen"
+                }
+            ],
+            "pools": { "solo": { "models": ["qwen4-35b"] } }
+        });
+        if let (Some(map), Some(extra)) = (cfg.as_object_mut(), ttl_cfg.as_object()) {
+            for (k, v) in extra {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        sched.update_cluster_state(&json!({
+            "backends": {
+                "framework/llama_swap": {
+                    "host": "framework",
+                    "backend": "llama_swap",
+                    "error": null,
+                    "models": [{"id": "qwen4-35b", "loaded": true}]
+                }
+            }
+        }));
+        sched
+    }
+
+    fn solo_request(session_key: &str) -> ScheduleRequest {
+        ScheduleRequest {
+            pool: "solo".into(),
+            session_key: Some(session_key.into()),
+            need_tokens: 4000,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_lease_past_ttl_is_reaped_and_slot_re_admitted() {
+        let sched = solo_scheduler(json!({ "lease_ttl_ms": 60_000 }));
+        let snap = TelemetrySnapshot::default();
+        let (_dec, _held) = sched
+            .acquire_lease(&solo_request("s-pinned"), &HashMap::new(), &HashSet::new())
+            .unwrap();
+        // The slot is pinned while the lease is fresh: a queued request must
+        // not be admitted.
+        let blocked = sched
+            .acquire_lease_queued(&solo_request("s-new"), &snap, Duration::from_millis(100))
+            .await;
+        assert!(matches!(blocked, Err(AcquireError::QueueTimeout)));
+
+        // Age the pinned lease past its 60s TTL (simulates a crashed worker
+        // whose LeaseGuard never ran).
+        let aged = Instant::now() - Duration::from_secs(120);
+        sched
+            .inner
+            .lock()
+            .unwrap()
+            .active_leases
+            .values_mut()
+            .for_each(|l| l.acquired_at = aged);
+
+        assert_eq!(sched.reap_stale().0, 1);
+        assert!(sched.inner.lock().unwrap().active_leases.is_empty());
+
+        // The slot is re-admittable, and reaping again is a no-op.
+        let (_dec2, _held2) = sched
+            .acquire_lease_queued(&solo_request("s-new"), &snap, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(sched.reap_stale(), (0, 0));
+    }
+
+    #[test]
+    fn session_record_past_ttl_is_pruned_and_fresh_records_survive() {
+        let sched = solo_scheduler(json!({}));
+        let key: PlacementKey = ("qwen4-35b".into(), "framework".into(), "llama_swap".into());
+        let ttl = Duration::from_secs(DEFAULT_SESSION_TTL_S as u64);
+        {
+            let mut st = sched.inner.lock().unwrap();
+            st.session_kv.insert(
+                "sess-old".into(),
+                SessionKv {
+                    key: key.clone(),
+                    kv_tokens: 1000,
+                    last_seen: Instant::now() - ttl - Duration::from_secs(5),
+                    last_migrated_at: None,
+                },
+            );
+            st.session_kv.insert(
+                "sess-fresh".into(),
+                SessionKv {
+                    key,
+                    kv_tokens: 2000,
+                    last_seen: Instant::now(),
+                    last_migrated_at: None,
+                },
+            );
+        }
+        assert_eq!(sched.reap_stale(), (0, 1));
+        let st = sched.inner.lock().unwrap();
+        assert!(st.session_kv.contains_key("sess-fresh"));
+        assert!(!st.session_kv.contains_key("sess-old"));
+    }
+
+    #[test]
+    fn nothing_is_reaped_before_ttl() {
+        let sched = solo_scheduler(json!({}));
+        let (_dec, _held) = sched
+            .acquire_lease(&solo_request("s-young"), &HashMap::new(), &HashSet::new())
+            .unwrap();
+        // Both entries sit just inside the default TTLs.
+        let near = Instant::now() - Duration::from_secs(DEFAULT_LEASE_TTL_S as u64) + Duration::from_secs(10);
+        {
+            let mut st = sched.inner.lock().unwrap();
+            st.active_leases
+                .values_mut()
+                .for_each(|l| l.acquired_at = near);
+            st.session_kv.insert(
+                "sess-young".into(),
+                SessionKv {
+                    key: ("qwen4-35b".into(), "framework".into(), "llama_swap".into()),
+                    kv_tokens: 0,
+                    last_seen: near,
+                    last_migrated_at: None,
+                },
+            );
+        }
+        assert_eq!(sched.reap_stale(), (0, 0));
+        assert_eq!(sched.inner.lock().unwrap().active_leases.len(), 1);
+        assert_eq!(sched.inner.lock().unwrap().session_kv.len(), 2);
+    }
+
+    #[test]
+    fn reaper_ttl_is_configurable_and_floored() {
+        let tight = ClusterScheduler::from_router_config(&json!({ "lease_ttl_ms": 5_000 }));
+        {
+            let st = tight.inner.lock().unwrap();
+            assert_eq!(st.lease_ttl, Duration::from_secs(60));
+            assert_eq!(st.session_ttl, Duration::from_secs(1800));
+        }
+        let tuned = ClusterScheduler::from_router_config(
+            &json!({ "lease_ttl_ms": 120_000, "session_ttl_ms": 600_000 }),
+        );
+        {
+            let st = tuned.inner.lock().unwrap();
+            assert_eq!(st.lease_ttl, Duration::from_secs(120));
+            assert_eq!(st.session_ttl, Duration::from_secs(600));
+        }
     }
 }

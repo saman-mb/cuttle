@@ -222,6 +222,27 @@ struct ProbeBackoff {
     cached: Option<Map<String, Value>>,
 }
 
+/// Issue #134: stale-reaper tuning shared by the router scheduler. A crashed
+/// or wedged worker pins its slot lease until TCP death; the reaper releases
+/// leases held longer than `lease_ttl_s` and prunes session-KV records whose
+/// last sight is older than `session_ttl_s`. Both are configurable, but the
+/// floors below prevent a misconfigured TTL from reaping healthy in-flight
+/// work — the reaper only ever reclaims what is already lost.
+pub(crate) const DEFAULT_LEASE_TTL_S: f64 = 900.0;
+pub(crate) const LEASE_TTL_FLOOR_S: f64 = 60.0;
+pub(crate) const DEFAULT_SESSION_TTL_S: f64 = 1800.0;
+pub(crate) const SESSION_TTL_FLOOR_S: f64 = 300.0;
+
+/// Parse a TTL field from config (seconds). Non-numeric or missing values
+/// fall back to the default; anything below the floor is clamped up to it.
+pub(crate) fn parse_ttl_seconds(v: Option<&Value>, default_s: f64, floor_s: f64) -> Duration {
+    let secs = v
+        .and_then(Value::as_f64)
+        .filter(|s| s.is_finite())
+        .unwrap_or(default_s);
+    Duration::from_secs_f64(secs.max(floor_s))
+}
+
 /// Issue #17: pressure-aware preemption ratio. oMLX starts evicting models
 /// — possibly the hot, actively-streaming one — the moment used memory
 /// crosses `memory_pressure.soft_bytes`, so cuttle acts first: once usage
@@ -2847,5 +2868,41 @@ mod iss133_tests {
         assert_eq!(status, 409, "must refuse to load: {body}");
         assert_eq!(body["unload_failures"], json!(["m0"]), "{body}");
         assert_eq!(body["evicted"], json!([]), "{body}");
+    }
+}
+
+mod reap_ttl_tests {
+    use super::*;
+
+    /// Issue #134: TTL config parsing defaults, floors and fallbacks.
+    #[test]
+    fn ttl_config_defaults_and_floors() {
+        assert_eq!(
+            parse_ttl_seconds(None, DEFAULT_LEASE_TTL_S, LEASE_TTL_FLOOR_S),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            parse_ttl_seconds(Some(&json!(120.0)), DEFAULT_LEASE_TTL_S, LEASE_TTL_FLOOR_S),
+            Duration::from_secs(120)
+        );
+        // A misconfigured TTL below the floor must not permit reaping
+        // healthy in-flight work.
+        assert_eq!(
+            parse_ttl_seconds(Some(&json!(5.0)), DEFAULT_LEASE_TTL_S, LEASE_TTL_FLOOR_S),
+            Duration::from_secs(60)
+        );
+        // Non-numeric, negative and NaN values fall back or clamp.
+        assert_eq!(
+            parse_ttl_seconds(Some(&json!("soon")), DEFAULT_SESSION_TTL_S, SESSION_TTL_FLOOR_S),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            parse_ttl_seconds(Some(&json!(-5.0)), DEFAULT_SESSION_TTL_S, SESSION_TTL_FLOOR_S),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_ttl_seconds(Some(&Value::Null), DEFAULT_LEASE_TTL_S, LEASE_TTL_FLOOR_S),
+            Duration::from_secs(900)
+        );
     }
 }
