@@ -482,15 +482,64 @@ fn arc_point(frac: f64, r: f64) -> (f64, f64) {
     (r * rad.cos(), r * rad.sin())
 }
 
-fn band_token(frac: f64) -> Token {
-    if frac < 0.35 {
-        Token::Chroma
-    } else if frac < 0.65 {
-        Token::Biolume
-    } else if frac < 0.88 {
-        Token::Gold
-    } else {
-        Token::Violet
+#[derive(Default)]
+pub(crate) struct GaugeMotion {
+    previous: Option<(usize, f64)>,
+    phase: f64,
+    flash: f64,
+}
+
+impl GaugeMotion {
+    pub(crate) fn advance(&mut self, target: usize, peak: Option<f64>, dt: f64) {
+        let peak = peak.unwrap_or_default();
+        self.phase = (self.phase + dt * 1.15) % std::f64::consts::TAU;
+        self.flash = match self.previous {
+            Some((idx, old)) if idx == target && peak > old => 1.0,
+            Some((idx, old)) if idx == target && peak == old => (self.flash - dt * 1.8).max(0.0),
+            _ => 0.0,
+        };
+        self.previous = Some((target, peak));
+    }
+
+    fn sweep(&self, fraction: f64, depth: ColorDepth, motion: bool) -> Color {
+        // The scale leaves headroom above the peak. Reach red before that margin.
+        if depth != ColorDepth::TrueColor {
+            return match depth {
+                ColorDepth::Mono => Color::Reset,
+                _ => Color::Indexed(match fraction {
+                    x if x < 0.14 => 36,
+                    x if x < 0.31 => 44,
+                    x if x < 0.46 => 220,
+                    x if x < 0.58 => 208,
+                    x if x < 0.70 => 202,
+                    _ => 196,
+                }),
+            };
+        }
+        let stops = [
+            (0.00, [9., 135., 128.]),
+            (0.22, [30., 204., 220.]),
+            (0.40, [255., 207., 53.]),
+            (0.54, [255., 123., 25.]),
+            (0.68, [247., 54., 17.]),
+            (0.82, [255., 12., 25.]),
+            (1.00, [255., 12., 25.]),
+        ];
+        let i = stops.partition_point(|(at, _)| *at < fraction).clamp(1, stops.len() - 1);
+        let (low, start) = stops[i - 1];
+        let (high, end) = stops[i];
+        let t = (fraction - low) / (high - low);
+        let glow = if motion {
+            let crest = (self.phase - fraction * 5.).cos().max(0.);
+            (0.18 * crest.powi(14) + 0.26 * self.flash.powi(2)) * (1. - 0.72 * fraction)
+        } else {
+            0.
+        };
+        let channel = |i: usize| {
+            let base = start[i] + (end[i] - start[i]) * t;
+            (base + (255. - base) * glow).round() as u8
+        };
+        Color::Rgb(channel(0), channel(1), channel(2))
     }
 }
 
@@ -517,7 +566,15 @@ fn render_speedometer(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: 
     let r = (half_x - 6.0).clamp(10.0, 90.0);
     let label_space = inner.height >= 10 && inner.width >= 30;
 
-    let track_tok = Token::BorderDim;
+    // Size strokes in terminal dots so they stay fine on tall consoles.
+    let dot = (y_span / (4. * f64::from(inner.height) - 1.)).min(r * 0.1);
+    let motion = !app.reduced_motion;
+    let track = if motion && ratio == 0. && d == ColorDepth::TrueColor {
+        let breath = (6. * app.gauge.phase.sin()) as i8;
+        Color::Rgb((51 + breath) as u8, (65 + breath) as u8, (85 + breath) as u8)
+    } else {
+        c(Token::BorderDim, d)
+    };
     let canvas = Canvas::default()
         .marker(Marker::Braille)
         .x_bounds([-half_x, half_x])
@@ -525,30 +582,23 @@ fn render_speedometer(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: 
         .background_color(c(Token::Ink, d))
         .paint(move |ctx| {
             const STEPS: usize = 160;
-            let seg = |f0: f64, f1: f64, rr: f64, tok: Token| {
+            let seg = |f0: f64, f1: f64, rr: f64, color: Color| {
                 let (x1, y1) = arc_point(f0, rr);
                 let (x2, y2) = arc_point(f1, rr);
-                CLine { x1, y1, x2, y2, color: c(tok, d) }
+                CLine { x1, y1, x2, y2, color }
             };
-            // Track (unfilled remainder) as a fine single stroke.
             for i in 0..STEPS {
                 let f0 = i as f64 / STEPS as f64;
                 let f1 = (i + 1) as f64 / STEPS as f64;
-                if f1 > ratio || ratio <= 0.0 {
-                    ctx.draw(&seg(f0.max(ratio), f1, r - 1.0, track_tok));
-                }
-            }
-            // Filled sweep: a thick double stroke with chromatophore bands.
-            if ratio > 0.0 {
-                for i in 0..STEPS {
-                    let f0 = i as f64 / STEPS as f64;
-                    if f0 >= ratio {
-                        break;
+                if f1 > ratio {
+                    for offset in [0., 0.85] {
+                        ctx.draw(&seg(f0.max(ratio), f1, r - offset * dot, track));
                     }
-                    let f1 = ((i + 1) as f64 / STEPS as f64).min(ratio);
-                    let tok = band_token(f0);
-                    for rr in [r, r - 1.0, r - 2.0] {
-                        ctx.draw(&seg(f0, f1, rr, tok));
+                }
+                if f0 < ratio {
+                    let color = app.gauge.sweep(f0, d, motion);
+                    for offset in [0., 0.8, 1.6, 2.4] {
+                        ctx.draw(&seg(f0, f1.min(ratio), r - offset * dot, color));
                     }
                 }
             }
@@ -566,10 +616,15 @@ fn render_speedometer(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: 
                 let (x2, y2) = arc_point(pf, r - 6.0);
                 ctx.draw(&CLine { x1, y1, x2, y2, color: c(Token::Gold, d) });
             }
-            // Needle beacon at the tip
+            // Leave a clear hub for the digits and keep the needle behind the scale.
             if ratio > 0.0 {
-                let (x1, y1) = arc_point(ratio, r + 2.0);
-                let (x2, y2) = arc_point(ratio, r - 4.0);
+                if label_space {
+                    let (x1, y1) = arc_point(ratio, r * 0.46);
+                    let (x2, y2) = arc_point(ratio, r - 3. * dot);
+                    ctx.draw(&CLine { x1, y1, x2, y2, color: app.gauge.sweep(ratio, d, false) });
+                }
+                let (x1, y1) = arc_point(ratio, r + dot);
+                let (x2, y2) = arc_point(ratio, r - 3. * dot);
                 ctx.draw(&CLine { x1, y1, x2, y2, color: c(Token::Text, d) });
             }
             if label_space {
@@ -1300,5 +1355,49 @@ mod cluster_rate_tests {
         assert_eq!(sp.peak_tps, Some(530.0));
         assert_eq!(sp.peak_node, None);
         assert_eq!(cluster_spotlight(&CuttleApp::new("test", false)).peak_tps, None);
+    }
+
+    #[test]
+    fn speedometer_reaches_hot_red_before_the_auto_scale_headroom() {
+        let gauge = GaugeMotion::default();
+        let color = |rate| gauge.sweep(rate / dial_ceiling(422., 422.), ColorDepth::TrueColor, false);
+        assert!(matches!(color(110.), Color::Rgb(_, g, b) if g > 150 && b > 150));
+        assert!(matches!(color(250.), Color::Rgb(255, 120..=190, 0..=60)));
+        assert!(matches!(color(422.), Color::Rgb(255, 0..=30, 0..=40)));
+        assert_eq!(gauge.sweep(0.84, ColorDepth::Ansi256, false), Color::Indexed(196));
+    }
+
+    #[test]
+    fn speedometer_peak_glow_fades_and_does_not_follow_target_changes() {
+        let mut gauge = GaugeMotion::default();
+        gauge.advance(0, Some(120.), 0.1);
+        assert_eq!(gauge.flash, 0.);
+        gauge.advance(0, Some(130.), 0.1);
+        assert_eq!(gauge.flash, 1.);
+        gauge.advance(0, Some(130.), 0.6);
+        assert_eq!(gauge.flash, 0.);
+        gauge.advance(1, Some(280.), 0.1);
+        assert_eq!(gauge.flash, 0.);
+    }
+
+    #[test]
+    fn speedometer_breathes_only_with_motion_and_keeps_the_scale_fixed() {
+        let mut app = CuttleApp::new("test", false);
+        app.depth = ColorDepth::TrueColor;
+        app.metrics_mode = true;
+        let draw = |app: &CuttleApp| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 23)).unwrap();
+            term.draw(|f| render_speedometer(app, &cluster_spotlight(app), f, f.area())).unwrap();
+            term.backend().buffer().clone()
+        };
+        let first = draw(&app);
+        app.tick(std::time::Duration::from_millis(900));
+        let next = draw(&app);
+        assert!(first != next);
+        assert!(first.content().iter().zip(next.content()).all(|(a, b)| a.symbol() == b.symbol()));
+        app.reduced_motion = true;
+        let still = draw(&app);
+        app.tick(std::time::Duration::from_secs(1));
+        assert!(still == draw(&app));
     }
 }

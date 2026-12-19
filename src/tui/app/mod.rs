@@ -259,6 +259,7 @@ pub struct CuttleApp {
     pub metrics_mode: bool,
     pub metrics_target_idx: usize,
     pub metrics_display_tps: f64,
+    pub(crate) gauge: metrics::GaugeMotion,
     pub swarm_mode: bool,
     pub swarm: crate::tui::swarm::SwarmState,
     /// Admin screen (`A`): harness sync panel + gateway key management (#115).
@@ -328,6 +329,7 @@ impl CuttleApp {
             metrics_mode: false,
             metrics_target_idx: 0,
             metrics_display_tps: 0.0,
+            gauge: metrics::GaugeMotion::default(),
             swarm_mode: false,
             swarm: crate::tui::swarm::SwarmState::new(reduced_motion),
             admin_mode: false,
@@ -530,7 +532,13 @@ impl CuttleApp {
         if self.metrics_target_idx >= metrics::target_count(self) {
             self.metrics_target_idx = 0;
         }
-        let target = metrics::spotlight(self).live_tps.max(0.0);
+        let spot = metrics::spotlight(self);
+        let target = spot.live_tps.max(0.0);
+        if self.metrics_mode && !self.reduced_motion {
+            self.gauge.advance(self.metrics_target_idx, spot.peak_tps, dt.as_secs_f64());
+        } else {
+            self.gauge = metrics::GaugeMotion::default();
+        }
         let diff = target - self.metrics_display_tps;
         if self.reduced_motion || diff.abs() < 0.2 {
             self.metrics_display_tps = target;
