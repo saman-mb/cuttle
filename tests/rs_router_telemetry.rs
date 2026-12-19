@@ -273,13 +273,12 @@ async fn upstream_429_slot_exhaustion_marks_deployment_wedged_in_telemetry() {
         .send()
         .await
         .unwrap();
-    // The upstream error must pass through to the caller unchanged.
-    assert_eq!(chat_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Issue #131: a slot-exhaustion 429 no longer echoes the raw upstream
+    // response — the client gets the definitive capacity error, and the
+    // deployment still surfaces as wedged in /telemetry below.
+    assert_eq!(chat_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = chat_resp.json().await.unwrap();
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("max_parallel_requests slots"));
+    assert_eq!(body["error"]["type"], "capacity_exhausted");
 
     let tel: Value = client
         .get(format!("http://127.0.0.1:{r_port}/telemetry"))
