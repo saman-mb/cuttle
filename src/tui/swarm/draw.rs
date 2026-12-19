@@ -475,7 +475,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     if w >= 72 && a.height >= 18 {
         let can_project = a.height >= 26 && d != ColorDepth::Mono;
         let next = if s.control && can_project {
-            "Halftone"
+            "Bioluminescence"
         } else if control || projected {
             "Neural"
         } else {

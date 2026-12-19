@@ -222,7 +222,7 @@ by URL today; the agent data-plane proxy is on the roadmap.
 
 ## TUI Guide (`cuttle top`)
 
-**Colony** opens with `cuttle top --swarm` or `s` in the console. `Tab` cycles through Neural, Control and Halftone. Press `D` to cycle through Halftone, ASCII and Bioluminescence. Press `H` to toggle the full run list, with running workers first and verified history last. Compact terminals use the list. Select an assignment with the arrows, press `Enter` to inspect it, then use `←` or `→` to compare workers and `↑` or `↓` to scroll. `Esc` closes the inspector first. `Space` freezes only the display.
+**Colony** opens with `cuttle top --swarm` or `s` in the console. Bioluminescence opens by default on supported colour terminals. `Tab` cycles through Bioluminescence, Neural and Control. Press `D` to cycle through Halftone, ASCII and Bioluminescence. Press `H` to toggle the full run list, with running workers first and verified history last. Compact terminals use the list. Select an assignment with the arrows, press `Enter` to inspect it, then use `←` or `→` to compare workers and `↑` or `↓` to scroll. `Esc` closes the inspector first. `Space` freezes only the display.
 
 The Halftone, ASCII and Bioluminescence maps show workers orbiting the cuttlefish in tilted rings. Larger swarms spread across multiple rings, with nearer workers appearing brighter. The centre label follows the model reported by the active coordinator. All maps remove verified workers and keep their results in Control.
 

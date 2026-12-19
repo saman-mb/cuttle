@@ -110,10 +110,10 @@ struct Session {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Map {
-    #[default]
     Neural,
     Halftone,
     Ascii,
+    #[default]
     Bioluminescence,
 }
 
@@ -569,10 +569,10 @@ impl SwarmState {
                 use Map::*;
                 let target = match k {
                     Tab | BackTab if depth == ColorDepth::Mono => None,
-                    Tab if self.control => Some(Halftone),
+                    Tab if self.control => Some(Bioluminescence),
                     Tab if self.map.dots() => Some(Neural),
                     BackTab if self.control => Some(Neural),
-                    BackTab if self.map == Neural => Some(Halftone),
+                    BackTab if self.map == Neural => Some(Bioluminescence),
                     Char('d' | 'D') if !self.control && self.map == Halftone => Some(Ascii),
                     Char('d' | 'D') if !self.control && self.map == Ascii => Some(Bioluminescence),
                     Char('d' | 'D') => Some(Halftone),

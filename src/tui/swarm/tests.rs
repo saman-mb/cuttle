@@ -65,6 +65,7 @@ fn session_model_changes_and_expires() {
 #[test]
 fn selection_survives_switch_and_inspector_cycles() {
     let (_dir, mut app) = fixture();
+    app.swarm.map = Map::Neural;
     let neural = draw(&app, 124, 32);
     assert!(neural.contains("API routing") && neural.contains("CLI tests"));
     key(&mut app, KeyCode::Down);
@@ -195,7 +196,7 @@ fn list_keeps_history_with_running_workers_first() {
     let (_dir, mut app) = fixture();
     app.swarm.queue.tasks[0].state = "verified".into();
     app.swarm.normalize();
-    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::BackTab);
     let list = draw(&app, 140, 36);
     assert!(list.find("CLI tests").unwrap() < list.find("API routing").unwrap());
     assert!(list.contains("running") && list.contains("verified"));
@@ -317,6 +318,7 @@ fn idle_brain_moves_without_reporting_worker_activity() {
 #[test]
 fn mini_stays_within_nine_columns_and_five_rows_on_large_and_small_terminals() {
     let mut app = CuttleApp::new("demo", false);
+    app.swarm.map = Map::Neural;
     for (w, h) in [(72, 18), (144, 34), (207, 81)] {
         for _ in 0..8 {
             let dots: Vec<_> = draw(&app, w, h)
@@ -484,12 +486,11 @@ fn colony_skips_voxel_and_tracks_the_same_workers() {
     let (_dir, mut app) = fixture();
     app.depth = ColorDepth::TrueColor;
     key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::BackTab);
-    assert!(draw(&app, 168, 48).contains("HALFTONE"));
+    assert!(draw(&app, 168, 48).contains("BIOLUMINESCENCE"));
     for hotkey in ['v', 'V'] {
         key(&mut app, KeyCode::Char(hotkey));
         let frame = draw(&app, 168, 48);
-        assert!(frame.contains("HALFTONE") && !frame.contains("Voxel"));
+        assert!(frame.contains("BIOLUMINESCENCE") && !frame.contains("Voxel"));
     }
     key(&mut app, KeyCode::BackTab);
     let frame = draw(&app, 168, 48);
@@ -498,7 +499,7 @@ fn colony_skips_voxel_and_tracks_the_same_workers() {
     key(&mut app, KeyCode::Enter);
     assert!(draw(&app, 168, 48).contains("W02  CLI tests"));
     key(&mut app, KeyCode::Esc);
-    for mode in ["HALFTONE", "NEURAL", "CONTROL", "HALFTONE"] {
+    for mode in ["BIOLUMINESCENCE", "NEURAL", "CONTROL", "BIOLUMINESCENCE"] {
         key(&mut app, KeyCode::Tab);
         assert!(draw(&app, 168, 48).contains(mode));
         assert_eq!(app.swarm.selected, 1);
@@ -509,7 +510,7 @@ fn colony_skips_voxel_and_tracks_the_same_workers() {
     key(&mut app, KeyCode::Char('h'));
     assert!(draw(&app, 168, 48).contains("W02"));
     key(&mut app, KeyCode::Char('h'));
-    assert!(draw(&app, 168, 48).contains("HALFTONE"));
+    assert!(draw(&app, 168, 48).contains("BIOLUMINESCENCE"));
 }
 
 #[test]
@@ -679,9 +680,6 @@ fn bioluminescence_cycles_and_renders_only_actual_traffic() {
     app.depth = ColorDepth::TrueColor;
     app.swarm.reduced = false;
     app.swarm.now = 4000;
-    for _ in 0..3 {
-        key(&mut app, KeyCode::Char('d'));
-    }
     let idle = draw(&app, 180, 60);
     assert!(idle.contains("BIOLUMINESCENCE"));
     let tips = |app: &CuttleApp| {
