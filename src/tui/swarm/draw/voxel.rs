@@ -2,7 +2,7 @@
 mod halftone;
 mod pixels;
 mod shells;
-pub(super) mod waves;
+mod waves;
 use super::*;
 use pixels::{color, mix, Camera, Canvas as Grid, Point, Rgb, BG, WHITE};
 use std::f64::consts::{FRAC_PI_4, PI};

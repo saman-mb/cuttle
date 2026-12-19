@@ -228,7 +228,7 @@ by URL today; the agent data-plane proxy is on the roadmap.
 
 The Halftone, ASCII and Bioluminescence maps show workers orbiting the cuttlefish in tilted rings. Larger swarms spread across multiple rings, with nearer workers appearing brighter. The centre label follows the model reported by the active coordinator. All maps remove verified workers and keep their results in Control.
 
-Bioluminescence adds faint contours that bend around workers. Cyan pulses carry assignments outwards and amber double pulses show steering. Mint pulses indicate returning results and red pulses indicate failures. Each batch creates a ripple at the hub and returning signals create ripples at their workers. The cuttlefish changes colour and tempo with the swarm state. In terminals at least 32 rows tall, the divider shows token throughput in cyan and active streams in purple. Wave height uses a logarithmic scale. Read the exact values below it.
+Bioluminescence adds faint contours that bend around workers. Cyan pulses carry assignments outwards and amber double pulses show steering. Mint pulses indicate returning results and red pulses indicate failures. Each batch creates a ripple at the hub and returning signals create ripples at their workers. The cuttlefish changes colour and tempo with the swarm state.
 
 Colony follows recent local swarm queues. Use `[` or `]` to pin a run and `A` to follow automatically. The Brain and its context come from the reporting session. The cluster strip includes all traffic, even when a request cannot be attributed to a worker. With no recent queue, Colony shows the cluster. Set `CUTTLE_NO_MOTION=1` to disable animation.
 

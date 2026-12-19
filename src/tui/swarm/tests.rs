@@ -705,22 +705,14 @@ fn bioluminescence_cycles_and_renders_only_actual_traffic() {
 }
 
 #[test]
-fn bioluminescence_divider_tracks_traffic_even_without_workers() {
+fn bioluminescence_keeps_traffic_in_the_footer() {
     let mut app = CuttleApp::new("demo", false);
     app.depth = ColorDepth::TrueColor;
     app.swarm_mode = true;
     app.swarm.map = Map::Bioluminescence;
-    let divider = |app: &CuttleApp| {
-        draw(app, 180, 60).chars().skip(52 * 180).take(3 * 180).collect::<String>()
-    };
-    let quiet = divider(&app);
+    let body = |app: &CuttleApp| draw(app, 180, 60).chars().take(55 * 180).collect::<String>();
+    let quiet = body(&app);
     app.view.telemetry.cluster_live_tps = 100.;
-    let active = divider(&app);
-    assert_ne!(quiet, active);
-    app.swarm.tick(Duration::from_millis(400));
-    assert_ne!(active, divider(&app));
-    app.swarm.reduced = true;
-    let fixed = divider(&app);
-    app.swarm.tick(Duration::from_secs(1));
-    assert_eq!(fixed, divider(&app));
+    assert_eq!(quiet, body(&app));
+    assert!(draw(&app, 180, 60).contains("100.0 tok/s"));
 }

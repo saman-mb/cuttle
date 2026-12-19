@@ -319,15 +319,7 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
     } else {
         2
     };
-    let mut body = Rect::new(a.x, a.y + 2, a.width, a.height - 2 - footer);
-    let waves = projected && s.map == Map::Bioluminescence && footer >= 5 && a.height >= 32;
-    if waves {
-        body.height -= 3;
-        voxel::waves::divider(
-            f, Rect::new(body.x, body.bottom(), a.width, 3), d, s.phase,
-            tel.cluster_live_tps, tel.active_streams.len(),
-        );
-    }
+    let body = Rect::new(a.x, a.y + 2, a.width, a.height - 2 - footer);
     if control {
         table(s, v, d, f, body)
     } else if projected {
@@ -397,16 +389,14 @@ pub(super) fn render(s: &SwarmState, v: &ViewState, d: ColorDepth, f: &mut Frame
         let mut traffic = vec![
             text(Muted, d, "  CLUSTER  "),
             strong(
-                if waves { Violet } else { Biolume },
+                Biolume,
                 d,
                 format!("{} stream{}   ", tel.active_streams.len(),
                     if tel.active_streams.len() == 1 { "" } else { "s" }),
             ),
             strong(Biolume, d, format!("{:.1} tok/s   ", tel.cluster_live_tps.abs())),
         ];
-        if !waves {
-            traffic.push(text(Irid, d, sparkline_str(&tel.cluster_tps_history, w / 4)));
-        }
+        traffic.push(text(Irid, d, sparkline_str(&tel.cluster_tps_history, w / 4)));
         for st in tel.active_streams.iter().filter(|_| lanes == 0) {
             traffic.push(text(
                 if st.phase == "prefill" {
