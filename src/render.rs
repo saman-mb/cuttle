@@ -328,10 +328,25 @@ fn placement_deployment(
         .ok_or_else(|| anyhow!("backend {host}/{backend_name} missing gateway_url"))?;
     anyhow::ensure!(host_is_local(&gateway_url),"local gateway required");
     let api_key = opt_yaml_str(backend, "api_key").unwrap_or_else(|| "local".to_string());
-    let max_parallel = backend
+    // One source of truth for concurrency (#128): the same placement ->
+    // model -> backend chain the ensure path and scheduler resolve, clamped
+    // to at least 1 like scheduler admission. The backend map is only a
+    // fallback when no placement-level value exists.
+    let max_parallel = placement
         .get(YamlValue::from("max_parallel"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(1);
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            model
+                .get(YamlValue::from("max_parallel"))
+                .and_then(|v| v.as_u64())
+        })
+        .or_else(|| {
+            backend
+                .get(YamlValue::from("max_parallel"))
+                .and_then(|v| v.as_u64())
+        })
+        .unwrap_or(1)
+        .max(1);
 
     Ok(json!({
         "model_name": deployment_name,
@@ -1416,5 +1431,64 @@ models:
         let cmd = rendered_cmd(&site);
         assert!(cmd.contains("--model-draft /custom/draft.gguf"), "{cmd}");
         assert!(!cmd.contains("mtp-Q8_0.gguf"), "{cmd}");
+    }
+
+    // Issue #128: litellm's advertised max_parallel_requests must come from
+    // the same placement -> model -> backend chain the scheduler admits on,
+    // not blindly from the backend map.
+    fn litellm_site(placement_yaml: &str, backend_yaml: &str) -> Site {
+        let yaml = format!(
+            r#"
+hosts:
+  testhost:
+    backend:
+      omlx:
+        gateway_url: http://127.0.0.1:9999
+        api_key: local
+{backend}models:
+  qwen:
+    placements:
+      - host: testhost
+        backend: omlx
+{placement}"#,
+            backend = backend_yaml,
+            placement = placement_yaml
+        );
+        let raw: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        Site::from_value("test-cluster.yaml", raw).unwrap()
+    }
+
+    fn rendered_max_parallel(site: &Site) -> JsonValue {
+        let doc = render_litellm(site).unwrap();
+        doc["model_list"][0]["litellm_params"]["max_parallel_requests"].clone()
+    }
+
+    #[test]
+    fn placement_max_parallel_wins_over_absent_backend_map() {
+        let site = litellm_site("        max_parallel: 6\n", "");
+        assert_eq!(rendered_max_parallel(&site), json!(6));
+    }
+
+    #[test]
+    fn placement_max_parallel_wins_over_different_backend_value() {
+        let site = litellm_site(
+            "        max_parallel: 6\n",
+            "        max_parallel: 2\n",
+        );
+        assert_eq!(rendered_max_parallel(&site), json!(6));
+    }
+
+    // No placement or model value: the backend map remains the fallback.
+    #[test]
+    fn backend_max_parallel_is_fallback_without_placement_value() {
+        let site = litellm_site("", "        max_parallel: 4\n");
+        assert_eq!(rendered_max_parallel(&site), json!(4));
+    }
+
+    // Nowhere declared: clamp to at least 1 like scheduler admission.
+    #[test]
+    fn max_parallel_defaults_to_one_when_unset() {
+        let site = litellm_site("", "");
+        assert_eq!(rendered_max_parallel(&site), json!(1));
     }
 }
