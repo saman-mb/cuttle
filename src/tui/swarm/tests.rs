@@ -285,6 +285,7 @@ fn complete_shows_queue_elapsed_only_with_known_times() {
 #[test]
 fn map_uses_short_job_labels_even_on_dense_pages() {
     let (_dir, mut app) = fixture();
+    app.swarm.map = Map::Neural;
     app.swarm.queue.tasks = (0..50)
         .map(|_| {
             serde_json::from_str(
@@ -340,6 +341,7 @@ fn mini_stays_within_nine_columns_and_five_rows_on_large_and_small_terminals() {
 #[test]
 fn live_links_touch_mini_and_selection_does_not_thicken_them() {
     let (_dir, mut app) = fixture();
+    app.swarm.map = Map::Neural;
     let w = 180;
     let links = |app: &CuttleApp| {
         let frame: Vec<_> = draw(app, w, 44).chars().collect();
