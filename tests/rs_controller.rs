@@ -762,6 +762,46 @@ fn two_host_controller(first: &str, second: &str, headroom: f64) -> Controller {
 }
 
 #[tokio::test]
+async fn omlx_ensure_uses_engine_memory_estimate_only_for_active_ssd_offload() {
+    for (enabled, forced, mapped, actual, expected) in [
+        (true, false, 34, 0, 202),
+        (false, true, 34, 0, 202),
+        (false, false, 34, 0, 409),
+        (true, false, 0, 0, 409),
+        (true, false, 34, 90, 409),
+    ] {
+        let st = Arc::new(Mutex::new(MockEngine::default()));
+        {
+            let mut g = st.lock().unwrap();
+            g.routes.insert(
+                ("GET".into(), "/admin/api/models".into()),
+                (StatusCode::OK, json!({"models":[{
+                    "id":"mapped", "loaded":false, "actual_size":gib(actual),
+                    "estimated_size":gib(100), "deepseek_v41_engram_mmap_bytes":gib(mapped),
+                    "deepseek_v41_engram_ssd_offload_supported":true,
+                    "deepseek_v41_engram_ssd_offload_forced":forced,
+                    "settings":{"deepseek_v41_engram_ssd_offload":enabled}
+                }]})),
+            );
+            g.routes.insert(
+                ("GET".into(), "/admin/api/activity".into()),
+                (StatusCode::OK, json!({
+                    "active_models": {
+                        "model_memory_used":0, "model_memory_max":gib(64),
+                        "total_active_requests":0, "models":[]
+                    }
+                })),
+            );
+        }
+        let base = start_mock(st.clone()).await;
+        let ctl = omlx_controller(&base, "mapped", 4.0);
+        let (code, body) = ctl.ensure("m", Some(100), false).await;
+        assert_eq!(code, expected, "{body}");
+        assert_eq!(st.lock().unwrap().loads.len(), usize::from(expected == 202));
+    }
+}
+
+#[tokio::test]
 async fn omlx_ensure_refuses_when_the_soft_limit_leaves_no_room() {
     // The exact live incident: GLM loaded at 190 GiB, oMLX soft limit 201 GiB,
     // qwen4-35b is 34 GiB. The old code used model_memory_max (240) and

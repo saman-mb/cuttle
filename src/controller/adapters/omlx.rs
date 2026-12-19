@@ -10,6 +10,21 @@ use super::{
 
 pub struct OmlxAdapter;
 
+// oMLX reports full checkpoint size even when a table stays on disk.
+// Only use its RAM estimate for a supported, enabled or forced mapping.
+fn model_memory_bytes(model: &Value) -> u64 {
+    if let Some(actual) = model["actual_size"].as_u64().filter(|&n| n > 0) {
+        return actual;
+    }
+    model.as_object().into_iter().flatten().filter_map(|(key, value)| {
+        let prefix = key.strip_suffix("_mmap_bytes")?;
+        let flag = format!("{prefix}_ssd_offload");
+        let supported = model[format!("{flag}_supported")] == true;
+        let active = model[format!("{flag}_forced")] == true || model["settings"][&flag] == true;
+        value.as_u64().filter(|&n| n > 0 && supported && active)
+    }).max().unwrap_or_else(|| model["estimated_size"].as_u64().unwrap_or(0))
+}
+
 #[async_trait]
 impl Adapter for OmlxAdapter {
     fn backend_name(&self) -> &'static str {
@@ -37,12 +52,7 @@ impl Adapter for OmlxAdapter {
                     .to_string();
                 let loaded = m.get("loaded").is_some_and(is_truthy);
                 let loading = m.get("is_loading").is_some_and(is_truthy);
-                let actual = m.get("actual_size").and_then(|v| v.as_u64()).unwrap_or(0);
-                let est = m
-                    .get("estimated_size")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let size_bytes = if actual > 0 { actual } else { est };
+                let size_bytes = model_memory_bytes(m);
                 let last_access = m.get("last_access").filter(|v| !v.is_null()).cloned();
                 let pinned = m.get("pinned").is_some_and(is_truthy);
                 let is_default = m.get("is_default").is_some_and(is_truthy);
