@@ -96,20 +96,28 @@ pub(super) fn render(s: &SwarmState, view: &ViewState, d: ColorDepth, f: &mut Fr
     let t = s.phase;
     let count = s.visible().len();
     let dots = s.map.dots();
-    let layout = Layout::new(a, count, t, dots);
+    // Keep the same rings and camera through verification, even when the
+    // number of visible workers drops below the small-orbit threshold.
+    let bio = s.map == Map::Bioluminescence;
+    let population = if bio { s.queue.tasks.len() } else { count };
+    let layout = Layout::new(a, population, t, dots);
     let cap = if layout.orbit {
         8
     } else {
         2 * layout.rows * layout.cols
     };
     let (ids, start, total) = window(s, cap);
+    let slots = if bio { population.min(cap) } else { ids.len() };
+    let positions = (bio && population > cap).then(|| s.orbit.borrow().slots(&ids, slots));
     let mut nodes: Vec<_> = ids
         .iter()
         .enumerate()
         .map(|(i, &id)| {
             let task = &s.queue.tasks[id];
             let signal = recent(s, task);
+            let slot = positions.as_ref().map_or(if bio { id } else { i }, |slots| slots[i]);
             Node {
+                slot,
                 glow: Glow::Plain,
                 spin: 0.,
                 expansion: 1.,
@@ -119,7 +127,7 @@ pub(super) fn render(s: &SwarmState, view: &ViewState, d: ColorDepth, f: &mut Fr
                 pos: if dots && !layout.orbit {
                     (0., 0.) // Assigned together by shells::place.
                 } else {
-                    let (x, y) = layout.position(i, ids.len());
+                    let (x, y) = layout.position(slot, slots);
                     if dots {
                         (x.round(), ((y - 2.) / 2.).round() * 2.)
                     } else {
@@ -134,9 +142,14 @@ pub(super) fn render(s: &SwarmState, view: &ViewState, d: ColorDepth, f: &mut Fr
         .collect();
     let shells = dots && !layout.orbit;
     if shells {
-        shells::place(&layout, &mut nodes, t, s.selected);
+        shells::place(&layout, &mut nodes, slots, t, s.selected);
     }
-    if s.map == Map::Bioluminescence {
+    if layout.orbit && dots {
+        for node in &mut nodes {
+            node.size = 6.8 + 1.45 * (node.pos.1 - layout.origin.1) / (layout.height as f64 - 12.);
+        }
+    }
+    if bio {
         s.orbit.borrow_mut().project(s, view, a, layout.origin, &mut nodes);
     }
     // Keep simultaneous dispatches from obscuring the dense map. All workers
@@ -249,7 +262,7 @@ pub(super) fn render(s: &SwarmState, view: &ViewState, d: ColorDepth, f: &mut Fr
         }
         let (mut x, y) = node.pos;
         let top = y + if dots {
-            2. * ((halftone::radius(&layout, node) / 2.).floor() + 1.)
+            2. * ((node.size / 2.).floor() + 1.)
         } else if layout.small {
             4.
         } else {
@@ -392,7 +405,9 @@ fn platform(grid: &mut Grid, cam: &Camera, width: f64, c: Rgb, power: f64) {
     layer(4., width * 0.47, 0.1, [mix(BG, c, 0.12); 3]);
 }
 
+#[derive(Clone, Copy)]
 struct Node {
+    slot: usize,
     glow: Glow,
     spin: f64,
     expansion: f64,

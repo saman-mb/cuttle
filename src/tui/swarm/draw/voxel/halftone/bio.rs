@@ -69,25 +69,20 @@ pub(super) fn skin(s: &SwarmState) -> (Rgb, Rgb, f64) {
 impl Scene<'_> {
     pub(super) fn transitions(&mut self, layout: &Layout, s: &SwarmState) {
         let (cx, cy) = layout.origin;
-        for &((x, y), at) in &s.orbit.borrow().returns {
+        for &(source, at) in &s.orbit.borrow().returns {
             let age = s.phase - at;
-            // A short mint bloom, then a tapering trail absorbed by the mantle.
-            if age < 0.45 {
-                let r = 1. + 6. * age;
-                for i in 0..24 {
-                    let (sn, cs) = (TAU * f64::from(i) / 24.).sin_cos();
-                    self.point((x + r * cs, y + r * sn), 35., 0.9 - age * 1.7, MINT, None);
-                }
+            let node = source.returning(layout.origin, age);
+            // Keep the last rendered sphere and draw its wake behind it.
+            for i in (1..=9).rev() {
+                let trail = source.returning(layout.origin, age - f64::from(i) * 0.023);
+                self.point(trail.pos, 20., (0.84 - 0.08 * f64::from(i)) * (1. - age / life::RETURN_TIME), MINT, None);
             }
-            for i in 0..12 {
-                let u = (age - f64::from(i) * 0.018).clamp(0., 1.);
-                let k = u * u;
-                let p = (x + (cx - x) * k, y + (cy - y) * k);
-                self.point(p, 32., (0.95 - 0.07 * f64::from(i)) * (1. - k), MINT, None);
+            if node.size > 0.35 {
+                self.sphere(&node, node.size, s.phase);
             }
         }
         let Some(at) = s.completion else { return };
-        let u = (s.phase - at - 1.05) / 2.3;
+        let u = (s.phase - at - life::RETURN_TIME) / 2.3;
         if !(0. ..1.).contains(&u) {
             return;
         }
@@ -257,6 +252,7 @@ fn simultaneous_dispatches_share_a_wave_and_returns_interfere() {
             .iter()
             .enumerate()
             .map(|(id, &event)| Node {
+                slot: id,
                 glow: Glow::Plain,
                 spin: 0.,
                 expansion: 1.,

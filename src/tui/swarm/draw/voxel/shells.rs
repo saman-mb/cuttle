@@ -3,8 +3,7 @@
 use super::*;
 use std::f64::consts::TAU;
 
-pub(super) fn place(layout: &Layout, nodes: &mut [Node], t: f64, selected: usize) {
-    let count = nodes.len();
+pub(super) fn place(layout: &Layout, nodes: &mut [Node], count: usize, t: f64, selected: usize) {
     let rings = match count {
         0..=22 => 2,
         23..=54 => 3,
@@ -22,7 +21,8 @@ pub(super) fn place(layout: &Layout, nodes: &mut [Node], t: f64, selected: usize
         let tilt = if layer % 2 == 0 { 0.48 } else { -0.52 };
         let inclination = 0.62 + 0.17 * (layer % 3) as f64;
         let (sn, cs) = (tilt + 0.10 * (t * 0.09).sin()).sin_cos();
-        for (i, node) in nodes[start..end].iter_mut().enumerate() {
+        for node in nodes.iter_mut().filter(|n| (start..end).contains(&n.slot)) {
+            let i = node.slot - start;
             let angle = TAU * (i as f64 + 0.35) / (end - start) as f64
                 + layer as f64 * 1.24
                 + t * (0.065 - 0.007 * layer as f64);
@@ -41,7 +41,7 @@ pub(super) fn place(layout: &Layout, nodes: &mut [Node], t: f64, selected: usize
     }
     // Separate neighbouring workers, but let their orbits cross the hub.
     for _ in 0..8 {
-        for i in 0..count {
+        for i in 0..nodes.len() {
             let (prev, rest) = nodes.split_at_mut(i);
             let a = &mut rest[0];
             for b in prev {
@@ -146,14 +146,14 @@ fn workers_cross_the_model_label_without_being_pushed_around_it() {
     assert_eq!(captions.place(65., title, 12), (65., (title / 2.).floor() * 2.));
 
     let mut nodes = [Node {
-        id: 0, pos: (0., 0.), size: 0., depth: 0., live: true,
+        id: 0, slot: 0, pos: (0., 0.), size: 0., depth: 0., live: true,
         color: CYAN, signal: None, glow: Glow::Plain, spin: 0., expansion: 1.,
     }];
     // At 10 fps the projected horizontal speed is below one cell per tick.
     let mut last: Option<f64> = None;
     let mut crossed = false;
     for frame in 0..1200 {
-        place(&layout, &mut nodes, f64::from(frame) / 10., 0);
+        place(&layout, &mut nodes, 1, f64::from(frame) / 10., 0);
         let (x, y) = nodes[0].pos;
         if (y - title).abs() < 10. && (x - 65.).abs() < 12. {
             crossed = true;

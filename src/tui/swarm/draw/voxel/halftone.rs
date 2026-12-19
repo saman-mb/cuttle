@@ -52,14 +52,6 @@ pub(super) fn scale(layout: &Layout) -> f64 {
     ((layout.height as f64 - 6.) / 28.).min(max)
 }
 
-pub(super) fn radius(layout: &Layout, node: &Node) -> f64 {
-    if layout.orbit {
-        6.8 + 1.45 * (node.pos.1 - layout.origin.1) / (layout.height as f64 - 12.)
-    } else {
-        node.size
-    }
-}
-
 struct Scene<'a> {
     buffer: &'a mut ratatui::buffer::Buffer,
     area: Rect,
@@ -344,7 +336,7 @@ pub(super) fn render<'a>(
     }
     for node in nodes {
         if node.expansion > 0.12 {
-            scene.sphere(node, radius(layout, node) * node.expansion, t);
+            scene.sphere(node, node.size * node.expansion, t);
         }
     }
     scene.brain(layout, s);

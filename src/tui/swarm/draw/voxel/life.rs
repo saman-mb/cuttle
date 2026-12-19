@@ -5,8 +5,8 @@ use super::*;
 pub(in crate::tui::swarm) struct Orbit {
     area: Rect,
     last: f64,
-    previous: HashMap<usize, (Point, f64)>,
-    pub(super) returns: Vec<(Point, f64)>,
+    previous: HashMap<usize, (Node, Point)>,
+    pub(super) returns: Vec<(Node, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,7 +68,53 @@ impl Glow {
     }
 }
 
+pub(super) const RETURN_TIME: f64 = 1.2;
+
+impl Node {
+    pub(super) fn returning(self, origin: Point, age: f64) -> Self {
+        let u = (age / RETURN_TIME).clamp(0., 1.);
+        let progress = u * u * (3. - 2. * u);
+        let (dx, dy) = (origin.0 - self.pos.0, origin.1 - self.pos.1);
+        let bend = 0.52 * progress * (1. - progress);
+        Self {
+            pos: (
+                self.pos.0 + progress * dx - bend * dy,
+                self.pos.1 + progress * dy + bend * dx,
+            ),
+            size: self.size * self.expansion * (1. - progress),
+            expansion: 1.,
+            color: mix(self.color, MINT, (u * 4.).min(1.)),
+            depth: self.depth * (1. - progress) - progress,
+            glow: Glow::Plain,
+            signal: None,
+            ..self
+        }
+    }
+}
+
 impl Orbit {
+    // Only newly visible workers take a vacant slot. A page can span
+    // non-contiguous task IDs when earlier tasks have been verified.
+    pub(super) fn slots(&self, ids: &[usize], capacity: usize) -> Vec<usize> {
+        let mut used = vec![false; capacity];
+        let slots: Vec<_> =
+            ids.iter()
+                .map(|id| {
+                    self.previous.get(id).map(|(n, _)| n.slot).filter(|&slot| {
+                        slot < capacity && !std::mem::replace(&mut used[slot], true)
+                    })
+                })
+                .collect();
+        let mut free = used
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &taken)| (!taken).then_some(i));
+        slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| free.next().expect("page fits orbit")))
+            .collect()
+    }
+
     pub(super) fn project(
         &mut self,
         s: &SwarmState,
@@ -110,9 +156,19 @@ impl Orbit {
                 _ => 1.,
             };
             // Integrate the rate so telemetry changes never jump the highlight.
-            node.spin = old
-                .remove(&node.id)
-                .map_or(node.id as f64 * 2.4, |(_, p)| p + dt * speed);
+            if let Some((prev, target)) = old.remove(&node.id) {
+                node.spin = prev.spin + dt * speed;
+                // A batch can change every orbit slot. Ease the destination,
+                // separately from the launch, so existing workers never respawn.
+                let follow = 1. - (-dt * 4.5).exp();
+                node.pos.0 = target.0 + follow * (node.pos.0 - target.0);
+                node.pos.1 = target.1 + follow * (node.pos.1 - target.1);
+                node.size = prev.size + follow * (node.size - prev.size);
+                node.depth = prev.depth + follow * (node.depth - prev.depth);
+            } else {
+                node.spin = node.id as f64 * 2.4;
+            }
+            let target = node.pos;
             if task.active() {
                 if let Some(start) = task.started_ms {
                     let age =
@@ -125,14 +181,14 @@ impl Orbit {
                     node.pos = (origin.0 + k * dx - bend * dy, origin.1 + k * dy + bend * dx);
                 }
             }
-            self.previous.insert(node.id, (node.pos, node.spin));
+            self.previous.insert(node.id, (*node, target));
         }
-        for (id, (point, _)) in old {
+        for (id, (node, _)) in old {
             if s.queue.tasks.get(id).is_some_and(|t| t.state == "verified") {
-                self.returns.push((point, s.phase));
+                self.returns.push((node, s.phase));
             }
         }
-        self.returns.retain(|(_, at)| s.phase - at < 1.25);
+        self.returns.retain(|(_, at)| s.phase - at < RETURN_TIME);
     }
 }
 
@@ -160,4 +216,85 @@ fn phases_match_only_the_exact_worker_even_on_a_shared_model() {
     }
     assert!(Glow::Error.light(0., 0., 1., 0.18) > 0.);
     assert_eq!(Glow::Error.light(0., 0., 1., 3.), 0.);
+}
+
+#[test]
+fn existing_workers_ease_to_new_slots_then_shrink_from_their_last_position() {
+    let mut app = CuttleApp::new("demo", false);
+    app.swarm.reduced = false;
+    app.swarm.queue.tasks.push(Task {
+        state: "review".into(),
+        ..Task::default()
+    });
+    let mut orbit = Orbit::default();
+    let area = Rect::new(0, 0, 160, 48);
+    let hub = (80., 48.);
+    let mut nodes = [Node {
+        slot: 0,
+        id: 0,
+        pos: (140., 48.),
+        size: 6.,
+        depth: 0.,
+        live: false,
+        color: GOLD,
+        signal: None,
+        glow: Glow::Plain,
+        spin: 0.,
+        expansion: 1.,
+    }];
+    orbit.project(&app.swarm, &app.view, area, hub, &mut nodes);
+    app.swarm.phase = 0.02;
+    nodes[0].pos = (96., 20.);
+    orbit.project(&app.swarm, &app.view, area, hub, &mut nodes);
+    assert!((135. ..140.).contains(&nodes[0].pos.0));
+    app.swarm.queue.tasks[0].state = "verified".into();
+    orbit.project(&app.swarm, &app.view, area, hub, &mut []);
+    let (source, _) = orbit.returns[0];
+    assert_eq!(source.returning(hub, 0.).pos, nodes[0].pos);
+    let mid = source.returning(hub, RETURN_TIME / 2.);
+    assert_eq!(mid.size, 3.);
+    assert!(mid.pos.0 > hub.0 && mid.pos.0 < source.pos.0);
+    let end = source.returning(hub, RETURN_TIME);
+    assert_eq!(end.pos, hub);
+    assert_eq!(end.size, 0.);
+    app.swarm.phase += 0.7;
+    orbit.project(&app.swarm, &app.view, area, hub, &mut []);
+    assert_eq!(orbit.returns.len(), 1);
+    app.swarm.phase += 0.7;
+    orbit.project(&app.swarm, &app.view, area, hub, &mut []);
+    assert!(orbit.returns.is_empty());
+}
+
+#[test]
+fn finishing_workers_leave_the_remaining_orbits_intact() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut app = CuttleApp::new("demo", false);
+    app.depth = ColorDepth::TrueColor;
+    app.swarm.map = Map::Bioluminescence;
+    app.swarm.reduced = false;
+    app.swarm.queue.tasks = (0..15)
+        .map(|i| Task {
+            id: i.to_string(),
+            state: "review".into(),
+            ..Task::default()
+        })
+        .collect();
+    let mut term = Terminal::new(TestBackend::new(176, 47)).unwrap();
+    let mut observe = |app: &CuttleApp| {
+        term.draw(|f| render_colony(app, f, f.area())).unwrap();
+        let orbit = app.swarm.orbit.borrow();
+        let (node, _) = orbit.previous[&14];
+        (node.slot, node.pos, node.size)
+    };
+    let initial = observe(&app);
+    let page = app.swarm.orbit.borrow().slots(&[20, 4, 2, 1, 17], 5);
+    assert_eq!(page, [0, 4, 2, 1, 3]);
+    for i in 0..14 {
+        app.swarm.queue.tasks[i].state = "verified".into();
+        app.swarm.phase += 0.05;
+        let (slot, pos, size) = observe(&app);
+        assert_eq!(slot, initial.0);
+        assert!((pos.0 - initial.1 .0).hypot(pos.1 - initial.1 .1) < 6.);
+        assert!((size - initial.2).abs() < 0.3);
+    }
 }
