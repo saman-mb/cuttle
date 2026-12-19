@@ -96,6 +96,21 @@ fn get_f64(map: &Mapping, key: &str) -> Option<f64> {
     map.get(Value::from(key)).and_then(|v| v.as_f64())
 }
 
+/// Issue #143: capacity knobs (`context`, `max_parallel`, `slots`) must be
+/// positive integers wherever they can be declared. A non-positive value
+/// silently starves the scheduler or the engine, so reject it at validation
+/// instead of clamping downstream.
+fn check_positive_int(map: &Mapping, path: &str, key: &str, errors: &mut Vec<String>) {
+    let Some(val) = map.get(Value::from(key)) else {
+        return;
+    };
+    match val.as_i64() {
+        Some(n) if n > 0 => {}
+        Some(_) => errors.push(format!("{path}.{key}: must be > 0")),
+        None => errors.push(format!("{path}.{key}: must be an integer > 0")),
+    }
+}
+
 
 fn format_num(v: f64) -> String {
     if (v.fract()).abs() < 1e-9 {
@@ -278,7 +293,15 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                                 "hosts.{h_name}.backend.{b_name}: 'gateway_url' is required"
                             ));
                         }
+                    for key in ["context", "max_parallel", "slots"] {
+                        check_positive_int(
+                            b_map,
+                            &format!("hosts.{h_name}.backend.{b_name}"),
+                            key,
+                            &mut errors,
+                        );
                     }
+                }
                 }
             }
         }
@@ -313,6 +336,9 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                     _ => errors.push(format!("models.{m_name}.memory_gb: must be > 0")),
                 }
             }
+            for key in ["context", "max_parallel", "slots"] {
+                check_positive_int(m_map, &format!("models.{m_name}"), key, &mut errors);
+            }
             for flag_key in ["warm_standby", "standby"] {
                 if let Some(flag_val) = m_map.get(Value::from(flag_key)) {
                     if !flag_val.is_bool() {
@@ -336,6 +362,9 @@ pub fn validate_site(site: &Site) -> Vec<String> {
                             }
                             if get_str(pmap, "model_id").is_none() {
                                 errors.push(format!("{where_str}: 'model_id' is required"));
+                            }
+                            for key in ["context", "max_parallel", "slots"] {
+                                check_positive_int(pmap, &where_str, key, &mut errors);
                             }
                             if let Some(sel) = pmap.get(Value::from("select")) {
                                 if !sel.is_mapping() {
@@ -845,6 +874,134 @@ routing:
 "#
         );
         Site::from_value("cluster.yaml", serde_yaml_ng::from_str(&yaml).unwrap()).unwrap()
+    }
+
+    // Issue #143: context / max_parallel / slots must be positive integers
+    // wherever they can be declared (backend, model, placement). Build a valid
+    // base site, mutate one knob, and assert the validator rejects it.
+    const ISSUE_143_BASE: &str = r#"
+version: 2
+hosts:
+  studio:
+    os: macos
+    memory_gb: 64
+    backend:
+      llama_swap: {gateway_url: "http://127.0.0.1:8080/v1"}
+models:
+  workhorse:
+    memory_gb: 20
+    placements:
+      - host: studio
+        backend: llama_swap
+        model_id: workhorse
+        model_file: /models/w.gguf
+routing:
+  tiers: {normal: [workhorse]}
+"#;
+
+    fn site_with_knob(set: impl FnOnce(&mut Value)) -> Vec<String> {
+        let mut raw = serde_yaml_ng::from_str(ISSUE_143_BASE).unwrap();
+        set(&mut raw);
+        let site = Site::from_value("cluster.yaml", raw).unwrap();
+        validate_site(&site)
+    }
+
+    #[test]
+    fn validate_rejects_non_positive_context() {
+        // Positive context is accepted.
+        assert!(site_with_knob(|v| {
+            v["models"]["workhorse"]["placements"][0]["context"] = Value::from(4096);
+        })
+        .is_empty());
+        // Zero and negative values are rejected at placement and model level.
+        let errors = site_with_knob(|v| {
+            v["models"]["workhorse"]["placements"][0]["context"] = Value::from(0);
+        });
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == "models.workhorse.placements[0].context: must be > 0"),
+            "{errors:?}"
+        );
+        let errors = site_with_knob(|v| {
+            v["models"]["workhorse"]["context"] = Value::from(-4);
+        });
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == "models.workhorse.context: must be > 0"),
+            "{errors:?}"
+        );
+        // Non-integer values are rejected too.
+        let errors = site_with_knob(|v| {
+            v["models"]["workhorse"]["placements"][0]["context"] = Value::from("wide");
+        });
+        assert!(
+            errors.iter().any(
+                |e| e == "models.workhorse.placements[0].context: must be an integer > 0"
+            ),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_non_positive_max_parallel() {
+        assert!(site_with_knob(|v| {
+            v["models"]["workhorse"]["placements"][0]["max_parallel"] = Value::from(4);
+        })
+        .is_empty());
+        let errors = site_with_knob(|v| {
+            v["models"]["workhorse"]["placements"][0]["max_parallel"] = Value::from(0);
+        });
+        assert!(
+            errors.iter().any(
+                |e| e == "models.workhorse.placements[0].max_parallel: must be > 0"
+            ),
+            "{errors:?}"
+        );
+        let errors = site_with_knob(|v| {
+            v["models"]["workhorse"]["max_parallel"] = Value::from(0);
+        });
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == "models.workhorse.max_parallel: must be > 0"),
+            "{errors:?}"
+        );
+        let errors = site_with_knob(|v| {
+            v["hosts"]["studio"]["backend"]["llama_swap"]["max_parallel"] = Value::from(-1);
+        });
+        assert!(
+            errors.iter().any(|e| e
+                == "hosts.studio.backend.llama_swap.max_parallel: must be > 0"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_non_positive_slots() {
+        assert!(site_with_knob(|v| {
+            v["models"]["workhorse"]["placements"][0]["slots"] = Value::from(2);
+        })
+        .is_empty());
+        let errors = site_with_knob(|v| {
+            v["models"]["workhorse"]["placements"][0]["slots"] = Value::from(0);
+        });
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == "models.workhorse.placements[0].slots: must be > 0"),
+            "{errors:?}"
+        );
+        let errors = site_with_knob(|v| {
+            v["hosts"]["studio"]["backend"]["llama_swap"]["slots"] = Value::from(-2);
+        });
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == "hosts.studio.backend.llama_swap.slots: must be > 0"),
+            "{errors:?}"
+        );
     }
 
     // Issue #24: warm-standby policy accepts a list of models, a

@@ -9,7 +9,7 @@ use crate::agent::NodeEnrollment;
 use crate::controller::runtime::{Controller, ControllerConfig};
 use crate::daemon::{ChildStatus, Daemon};
 use crate::render::{host_is_local, render_controller};
-use crate::schema::{load_site, Site};
+use crate::schema::{load_site, Site, SiteError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostSummary {
@@ -313,34 +313,29 @@ pub fn hosts_from_state(
         .collect()
 }
 
-pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSnapshot {
+pub fn build_local_status(
+    cluster: &Path,
+    ctl_state: Option<Value>,
+) -> Result<StatusSnapshot, SiteError> {
+    // Issue #143: fail closed — an unreadable or invalid site file surfaces
+    // its real error instead of silently degrading to an empty snapshot.
+    let site = load_site(cluster)?;
+
     let daemon = Daemon::new(cluster, None, "rendered");
     let state = daemon.status();
     let children: BTreeMap<String, ChildStatus> = state.children.into_iter().collect();
 
-    let site = load_site(cluster).ok();
-    let (cluster_name, site_hosts, policy) = match &site {
-        Some(site) => {
-            let cname = site
-                .raw
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let hosts = render_controller(site)
-                .ok()
-                .and_then(|v| v.get("hosts").and_then(|h| h.as_object()).cloned());
-            let policy = policy_from_site(site);
-            (cname, hosts, policy)
-        }
-        None => (None, None, DecisioningStatus::default()),
-    };
+    let cluster_name = site
+        .raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let site_hosts = render_controller(&site)
+        .ok()
+        .and_then(|v| v.get("hosts").and_then(|h| h.as_object()).cloned());
+    let policy = policy_from_site(&site);
 
-    let wedged = fetch_wedged_blocking(
-        site.as_ref()
-            .map(gateway_port_from_site)
-            .unwrap_or(DEFAULT_GATEWAY_PORT),
-    )
-    .unwrap_or_default();
+    let wedged = fetch_wedged_blocking(gateway_port_from_site(&site)).unwrap_or_default();
 
     let coordinator = site_hosts
         .as_ref()
@@ -348,7 +343,7 @@ pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSna
         .unwrap_or_else(short_hostname);
     let hosts = hosts_from_state(site_hosts.as_ref(), ctl_state.as_ref());
 
-    StatusSnapshot {
+    Ok(StatusSnapshot {
         cluster: state.cluster,
         cluster_name,
         coordinator: Some(coordinator.clone()),
@@ -364,7 +359,7 @@ pub fn build_local_status(cluster: &Path, ctl_state: Option<Value>) -> StatusSna
             queried_from: None,
             via: None,
         }),
-    }
+    })
 }
 
 pub async fn build_controller_status(

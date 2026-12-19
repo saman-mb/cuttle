@@ -88,7 +88,13 @@ pub(crate) async fn cmd_status(
             Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
             _ => None,
         };
-        let snap = crate::status::build_local_status(&cluster, ctl);
+        let snap = match crate::status::build_local_status(&cluster, ctl) {
+            Ok(snap) => snap,
+            Err(err) => {
+                eprintln!("{err}");
+                return 1;
+            }
+        };
         print_status(&snap, json_out);
         print_tps_priors(&cluster, json_out);
         return 0;

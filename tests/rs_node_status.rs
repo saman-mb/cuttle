@@ -685,7 +685,7 @@ fn status_json_exposes_local_only_and_decisioning_from_site_config() {
     // (the doctor "local-only decisioning" line).
     let path = write_local_only_cluster(&dir, "https://api.openai.com/v1");
 
-    let snap = build_local_status(&path, None);
+    let snap = build_local_status(&path, None).unwrap();
     let out = render_status_json(&snap);
 
     assert_eq!(out["decisioning"]["model"], json!("glm-router"));
@@ -702,8 +702,23 @@ fn status_json_exposes_local_only_and_decisioning_from_site_config() {
     // Local classifier stays structured under local-only.
     let local_dir = TempDir::new().unwrap();
     let local_path = write_local_only_cluster(&local_dir, "http://127.0.0.1:8000/v1");
-    let local_out = render_status_json(&build_local_status(&local_path, None));
+    let local_out = render_status_json(&build_local_status(&local_path, None).unwrap());
     assert_eq!(local_out["decisioning"]["method"], json!("structured"));
+}
+
+#[test]
+fn build_local_status_fails_closed_on_unreadable_site() {
+    // Issue #143: status must surface the real load_site error instead of
+    // silently falling back to a default snapshot.
+    let dir = TempDir::new().unwrap();
+    let bad = dir.path().join("cluster.yaml");
+    std::fs::write(&bad, "version: 2\nhosts: [\n").unwrap();
+    let err = build_local_status(&bad, None).unwrap_err();
+    assert!(err.to_string().contains("YAML parse error"), "{err}");
+
+    let missing = dir.path().join("missing.yaml");
+    let err = build_local_status(&missing, None).unwrap_err();
+    assert!(err.to_string().contains("site file not found"), "{err}");
 }
 
 #[test]
