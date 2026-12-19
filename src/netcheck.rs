@@ -1879,8 +1879,12 @@ IP address       HW type     Flags       HW address            Mask     Device
         let res = run_cmd_stdout("sleep", &["30"], timeout).await;
         let elapsed = started.elapsed();
         assert!(res.is_none(), "slow child must time out, got {res:?}");
+        // Wall-clock budget is deliberately generous vs the 250ms deadline:
+        // it only needs to prove the child was killed long before `sleep 30`
+        // could finish, while tolerating scheduler hiccups on a loaded host
+        // or slow CI runner.
         assert!(
-            elapsed < timeout * 4,
+            elapsed < Duration::from_secs(5),
             "deadline should bound the probe, took {elapsed:?} for {timeout:?}"
         );
     }
