@@ -39,8 +39,7 @@ pub(super) fn place(layout: &Layout, nodes: &mut [Node], t: f64, selected: usize
         }
         start = end;
     }
-    // Push apart projected silhouettes at crossings. Keep the middle of the
-    // face clear, letting the fins occlude the far side of the inner orbit.
+    // Separate neighbouring workers, but let their orbits cross the hub.
     for _ in 0..8 {
         for i in 0..count {
             let (prev, rest) = nodes.split_at_mut(i);
@@ -59,17 +58,6 @@ pub(super) fn place(layout: &Layout, nodes: &mut [Node], t: f64, selected: usize
                 b.pos.0 -= dx * push;
                 b.pos.1 -= dy * push;
             }
-            // Leave extra space below the mantle for the model and page labels.
-            let scale = halftone::scale(layout);
-            let mid = layout.origin.1 + 6. * scale;
-            let dx = a.pos.0 - cx;
-            let dy = a.pos.1 - mid;
-            let rx = 20. + a.size;
-            let ry = 26. * scale + a.size + 3.;
-            let distance = (dx / rx).hypot(dy / ry);
-            if distance > 0. && distance < 1. {
-                a.pos = (cx + dx / distance, mid + dy / distance);
-            }
             a.pos.0 = a.pos.0.clamp(7., 2. * cx - 7.);
             a.pos.1 = a.pos.1.clamp(a.size.ceil(), 2. * cy - a.size.ceil() - 1.);
         }
@@ -81,7 +69,7 @@ pub(super) fn place(layout: &Layout, nodes: &mut [Node], t: f64, selected: usize
 }
 
 // Keep captions upright. Search outward from below each sphere, preferring
-// rows clear of artwork. Never overwrite another caption or the brain title.
+// rows clear of artwork. Worker captions can cross the brain title.
 pub(super) struct Captions {
     occupied: Vec<Vec<bool>>,
     art: Vec<Vec<bool>>,
@@ -89,14 +77,11 @@ pub(super) struct Captions {
 impl Captions {
     pub(super) fn new(layout: &Layout, nodes: &[Node], title_y: f64) -> Self {
         let (w, h) = (layout.width, layout.height);
-        let mut occupied = vec![vec![false; w]; h];
+        let occupied = vec![vec![false; w]; h];
         let mut art = occupied.clone();
-        for row in occupied.iter_mut().skip((title_y / 2.) as usize).take(2) {
-            row[w / 2 - 18..w / 2 + 18].fill(true);
-        }
         for row in art
             .iter_mut()
-            .take(h / 2 + 11)
+            .take((h / 2 + 11).min((title_y / 2.) as usize))
             .skip((h / 2).saturating_sub(10))
         {
             row[w / 2 - 16..w / 2 + 16].fill(true);
@@ -151,4 +136,32 @@ impl Captions {
         self.occupied[row][col..col + width].fill(true);
         ((col + width / 2) as f64, (row * 2) as f64)
     }
+}
+
+#[test]
+fn workers_cross_the_model_label_without_being_pushed_around_it() {
+    let layout = Layout::new(Rect::new(0, 0, 130, 32), 1, 0., true);
+    let title = layout.origin.1 + halftone::scale(&layout) * 27.;
+    let mut captions = Captions::new(&layout, &[], title);
+    assert_eq!(captions.place(65., title, 12), (65., (title / 2.).floor() * 2.));
+
+    let mut nodes = [Node {
+        id: 0, pos: (0., 0.), size: 0., depth: 0., live: true,
+        color: CYAN, signal: None, glow: Glow::Plain, spin: 0., expansion: 1.,
+    }];
+    // At 10 fps the projected horizontal speed is below one cell per tick.
+    let mut last: Option<f64> = None;
+    let mut crossed = false;
+    for frame in 0..1200 {
+        place(&layout, &mut nodes, f64::from(frame) / 10., 0);
+        let (x, y) = nodes[0].pos;
+        if (y - title).abs() < 10. && (x - 65.).abs() < 12. {
+            crossed = true;
+            if let Some(prev) = last {
+                assert!((x - prev).abs() <= 1.);
+            }
+        }
+        last = Some(x);
+    }
+    assert!(crossed);
 }
