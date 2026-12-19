@@ -89,6 +89,8 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   if (Number(process.env.PI_SUBAGENT_DEPTH) > 0) return;
   let active: Session | undefined;
   let reminded = "";
+  let deferredReview: Session | undefined;
+  const reviewPrompt="Worker output awaits review. Inspect the queue and verify or resolve pending results.";
   let monitor: ReturnType<typeof setInterval> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let coordinator:any;
@@ -197,7 +199,12 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     if (n?.kind==="paused") wake(s,"cuttle-paused",n.reason+" Inspect the queue before resuming.");
     if (n?.kind==="failed") wake(s,"cuttle-failed","Failed task "+n.id+(n.exhausted?" (retry exhausted)":"")+
       ". Inspect cuttle_swarm and any partial work. Verify, retry eligible work through the queue or block with evidence. Leave productive workers running.");
-    if (n?.kind==="review") wake(s,"cuttle-review","Worker output awaits review. Inspect the queue and verify or resolve pending results.");
+    if (n?.kind==="review" && active===s) {
+      // Busy turns check the live queue before settling. A queued follow-up
+      // would survive even if that turn verified every result.
+      if (coordinator?.isIdle?.()===false) deferredReview=s;
+      else wake(s,"cuttle-review",reviewPrompt);
+    }
   }
   let pending = Promise.resolve();
   function serialize<T>(fn: () => Promise<T>) {
@@ -488,6 +495,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     await pending;
     if (active!==s) return;
     const q=queue(s,"status");
+    deferredReview=undefined;
     const key=JSON.stringify([s.id,q.attention,q.ready]);
     if (q.paused || q.complete || key===reminded || !(q.attention.length || q.ready.length)) return;
     reminded=key;
@@ -495,9 +503,18 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       content:"The Cuttle queue still has actionable work. Inspect cuttle_swarm, report failed slices, check diffs and tests, verify or retry eligible terminal work once. Block exhausted work. Respect stops and runtime failures. Never claim completion while incomplete."}],continue:true};
   });
   pi.on("agent_settled",(event:any)=>{
+    // A worker can finish between the final queue check and the idle event.
+    const s=deferredReview;
+    deferredReview=undefined;
+    if (s && active===s && !event.aborted) {
+      const q=queue(s,"status");
+      if (!q.paused && !q.complete && q.tasks.some((t:Task)=>t.state==="review"))
+        wake(s,"cuttle-review",reviewPrompt);
+    }
     if (active && event.aborted && !queue(active,"status").complete) queue(active,"pause");
   });
   pi.on("session_shutdown",()=>{
+    deferredReview=undefined;
     clearInterval(monitor);
     clearInterval(heartbeat);
     if (active) try { writeLive(active.id); } catch {}

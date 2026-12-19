@@ -427,11 +427,41 @@ test("gateway outage reports the pause without retrying",async t=>{
 
 test("newly reviewable audit results wake the coordinator even after it settles",async t=>{
   const f=fixture(t);
+  f.ctx.isIdle=()=>true;
   await startAudit(f);
   f.done("1",true,"done","unverified");
   assert.equal((await f.call("status")).tasks[0].state,"review");
   assert.equal(f.mock.messages[0].customType,"cuttle-review");
   assert.equal(f.jobs.length,1);
+});
+
+test("reviews handled during an active turn leave no stale follow-ups",async t=>{
+  const f=fixture(t);
+  f.ctx.isIdle=()=>false;
+  await f.start();
+  for (const [index,id] of ["a","b","c"].entries()) {
+    f.done(String(index+1),true,"done","unverified");
+    assert.equal((await f.call("status")).tasks[index].state,"review");
+    await f.call("verify",{id,evidence:"independently checked"});
+  }
+  assert.equal((await f.call("status")).complete,true);
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+  await f.hooks.agent_settled({aborted:false},f.ctx);
+  assert.deepEqual(f.mock.messages,[]);
+});
+
+test("a review arriving after the settle check still wakes the coordinator once",async t=>{
+  const f=fixture(t);
+  f.ctx.isIdle=()=>false;
+  await startAudit(f);
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+  f.done("1",true,"done","unverified");
+  await f.call("status");
+  assert.deepEqual(f.mock.messages,[]);
+  f.ctx.isIdle=()=>true;
+  await f.hooks.agent_settled({aborted:false},f.ctx);
+  await f.hooks.agent_settled({aborted:false},f.ctx);
+  assert.deepEqual(f.mock.messages.map(m=>m.customType),["cuttle-review"]);
 });
 
 test("unknown native status never releases the worker and alerts once",async t=>{
