@@ -197,6 +197,11 @@ struct SchedulerState {
     backends: HashMap<(String, String), BackendLiveState>,
     last_refresh: Option<Instant>,
     active_leases: HashMap<u64, ActiveLease>,
+    // Issue #137: lifetime lease counters (counters only, no behavior
+    // change) so tests and telemetry can prove that guard-refused requests
+    // cause zero acquire/release churn.
+    leases_acquired: u64,
+    leases_released: u64,
     session_kv: HashMap<String, SessionKv>,
     next_lease_id: u64,
     next_waiter_id: u64,
@@ -455,6 +460,7 @@ impl ClusterScheduler {
     ) {
         let mut st = self.inner.lock().unwrap();
         st.active_leases.remove(&lease_id);
+        st.leases_released += 1;
         if let Some(sk) = session_key {
             let prev_migrated = st.session_kv.get(sk).and_then(|kv| kv.last_migrated_at);
             st.session_kv.insert(
@@ -810,6 +816,7 @@ impl ClusterScheduler {
         );
         st.active_leases
             .insert(lease_id, ActiveLease { key: key.clone() });
+        st.leases_acquired += 1;
 
         let prev_kv = req.session_key.as_deref().and_then(|sk| st.session_kv.get(sk));
         let migrated_from = match prev_kv {
@@ -975,8 +982,19 @@ impl ClusterScheduler {
             wedged: wedged.clone(),
             ..Default::default()
         };
+        self.preview_admission(req, &snap)
+    }
+
+    /// Issue #137: non-mutating preview of the placement this request would
+    /// get, so preflight/exhaustion guards can run BEFORE any lease is
+    /// acquired. Never inserts a lease; `lease_id` is 0.
+    pub fn preview_admission(
+        &self,
+        req: &ScheduleRequest,
+        snap: &TelemetrySnapshot,
+    ) -> Option<LeaseDecision> {
         let st = self.inner.lock().unwrap();
-        let scored = Self::score_candidates(&st, req, &snap);
+        let scored = Self::score_candidates(&st, req, snap);
         let (etc_ms, winner, loaded, active_before, kv_hit) = scored.into_iter().next()?;
         let (thinking_budget, reasoning_effort) = st
             .pools
@@ -1178,6 +1196,8 @@ impl ClusterScheduler {
         }
         json!({
             "active_leases": st.active_leases.len(),
+            "leases_acquired_total": st.leases_acquired,
+            "leases_released_total": st.leases_released,
             "queued_requests": st.waiters.len(),
             "active_by_placement": active_by_placement,
             "session_kv_count": st.session_kv.len(),
@@ -1472,6 +1492,49 @@ mod tests {
             sched.capacity_snapshot(&snap)["pools"]["local-coder"]["hardware_slots"],
             7
         );
+    }
+
+    #[test]
+    fn lease_counters_record_acquires_and_releases() {
+        // Issue #137: the counters must let a test prove a refused request
+        // caused zero acquire/release churn.
+        let sched = test_scheduler();
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            need_tokens: 4000,
+            ..Default::default()
+        };
+        let before = sched.debug_snapshot(&HashMap::new(), &HashSet::new());
+        assert_eq!(before["leases_acquired_total"], json!(0));
+        assert_eq!(before["leases_released_total"], json!(0));
+        let (_dec, guard) = sched
+            .acquire_lease(&req, &HashMap::new(), &HashSet::new())
+            .unwrap();
+        let held = sched.debug_snapshot(&HashMap::new(), &HashSet::new());
+        assert_eq!(held["leases_acquired_total"], json!(1));
+        assert_eq!(held["leases_released_total"], json!(0));
+        drop(guard);
+        let after = sched.debug_snapshot(&HashMap::new(), &HashSet::new());
+        assert_eq!(after["leases_acquired_total"], json!(1));
+        assert_eq!(after["leases_released_total"], json!(1));
+    }
+
+    #[test]
+    fn preview_admission_never_takes_a_lease() {
+        // Issue #137: the pre-acquire guard preview is read-only.
+        let sched = test_scheduler();
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            need_tokens: 4000,
+            ..Default::default()
+        };
+        let pv = sched
+            .preview_admission(&req, &TelemetrySnapshot::default())
+            .expect("local-coder has eligible placements");
+        assert_eq!(pv.lease_id, 0);
+        let snap = sched.debug_snapshot(&HashMap::new(), &HashSet::new());
+        assert_eq!(snap["leases_acquired_total"], json!(0));
+        assert_eq!(snap["leases_released_total"], json!(0));
     }
 
     #[test]

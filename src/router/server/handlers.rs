@@ -22,7 +22,7 @@ use super::forward::{
     request_has_tools, request_has_vision, stream_upstream_response, SlotWatch,
 };
 use super::sticky::{affinity_session_key, resolve_sticky_path, ClassifyHit};
-use super::RouterService;
+use super::{EnsureOutcome, RouterService};
 use crate::daemon::shutdown_signal;
 use crate::router::config::routing_config;
 use crate::router::scheduler::{AcquireError, Priority, ScheduleRequest, TelemetrySnapshot};
@@ -350,6 +350,27 @@ pub(crate) async fn handle_model_request(
         };
         let queue_timeout =
             Duration::from_millis(st.router.config.read().await.queue_timeout_ms.max(1000));
+        // Issue #137: run the preflight/memory guard BEFORE lease admission.
+        // A preview picks the placement this request would get without
+        // touching a slot, so a guard refusal answers with zero
+        // acquire/release churn instead of pinning capacity it will not use.
+        // The preview uses the same scoring as acquisition; a placement that
+        // flips loaded/unloaded between preview and acquire (a /state refresh
+        // landing in between) is skipped as loaded, matching the guard's
+        // own "loaded placements need no /ensure" rule.
+        let preview = st.router.scheduler.preview_admission(&sched_req, &snap);
+        let mut guard_approved: Option<EnsureOutcome> = None;
+        if let Some(pv) = preview.as_ref().filter(|pv| !pv.loaded) {
+            let cfg = st.router.config.read().await.clone();
+            match st
+                .router
+                .guard_explicit(&cfg, &pv.model, Some(&pv.host))
+                .await
+            {
+                Ok(approved) => guard_approved = Some(approved),
+                Err(refusal) => return refusal,
+            }
+        }
         let (mut decision, mut lease_guard) = match st
             .router
             .scheduler
@@ -389,16 +410,10 @@ pub(crate) async fn handle_model_request(
                     .into_response();
             }
         };
-        if !decision.loaded {
-            let cfg = st.router.config.read().await.clone();
-            let approved = match st
-                .router
-                .guard_explicit(&cfg, &decision.model, Some(&decision.host))
-                .await
-            {
-                Ok(approved) => approved,
-                Err(refusal) => return refusal,
-            };
+        // The guard already ran before the lease (issue #137); when it
+        // approved a different engine than the lease landed on, re-reserve
+        // exactly the approved placement.
+        if let Some(approved) = guard_approved {
             let host = approved.host.as_deref().unwrap_or(&decision.host);
             let backend = approved.backend.as_deref();
             if host != decision.host || backend.is_some_and(|b| b != decision.backend) {

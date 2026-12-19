@@ -2113,6 +2113,150 @@ mod busy_retry_tests {
 }
 
 #[cfg(test)]
+mod issue137_tests {
+    //! Issue #137: the preflight/memory guard runs BEFORE the slot lease is
+    //! acquired — a guard-refused request must cause zero lease
+    //! acquire/release churn, never momentarily pinning capacity a
+    //! concurrent request could use.
+    use super::*;
+    use axum::{routing::post, Router};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Config with a scheduled placement for "mid" and no backend state, so
+    /// the scheduler sees the placement as eligible but cold (guard needed).
+    fn placement_cfg(controller_url: &str) -> Value {
+        json!({
+            "controller_url": controller_url,
+            "tier_order": ["normal"],
+            "tiers": {"normal": ["mid"]},
+            "criteria": {"normal": "routine coding"},
+            "default_tier": "normal",
+            "wait_ms": {"normal": 6000},
+            "busy_retry_ms": 0,
+            "placements": [{
+                "model": "mid",
+                "host": "studio",
+                "backend": "omlx",
+                "model_id": "mid",
+                "max_parallel": 2,
+                "context": 32768,
+                "memory_gb": 12.0,
+                "family": "mid"
+            }]
+        })
+    }
+
+    async fn ensure_mock(status: u16, payload: Value) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let calls = calls.clone();
+            Router::new().route(
+                "/ensure",
+                post(move || {
+                    let calls = calls.clone();
+                    let payload = payload.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(payload),
+                        )
+                    }
+                }),
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}"), calls)
+    }
+
+    fn lease_totals(router: &RouterService) -> (u64, u64) {
+        let snap = router
+            .scheduler
+            .debug_snapshot(&HashMap::new(), &HashSet::new());
+        (
+            snap["leases_acquired_total"].as_u64().unwrap(),
+            snap["leases_released_total"].as_u64().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn guard_refusal_records_zero_lease_churn() {
+        // A permanent (non-busy) 409 is refused on the first /ensure call.
+        let (url, calls) = ensure_mock(
+            409,
+            json!({
+                "model": "mid",
+                "backend": "omlx",
+                "error": "insufficient memory: mid needs 30 GB with headroom, 12 GB free",
+            }),
+        )
+        .await;
+        let router = Arc::new(RouterService::with_options(
+            placement_cfg(&url),
+            "http://127.0.0.1:1",
+            0,
+            Arc::new(TelemetryStore::new_default()),
+            None,
+        ));
+        assert!(router.scheduler.has_placements_for("mid"));
+        let st = AppState {
+            router: Arc::clone(&router),
+            site_path: None,
+        };
+        let body = json!({"model": "mid", "messages": [{"role": "user", "content": "hi"}]});
+        let resp = handle_model_request(
+            st,
+            HeaderMap::new(),
+            body,
+            "/v1/chat/completions",
+            "hi".to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "guard 409 must surface");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the guard ran exactly once");
+        let (acquired, released) = lease_totals(&router);
+        assert_eq!(acquired, 0, "a guard-refused request must not acquire a lease");
+        assert_eq!(released, 0, "a guard-refused request must not release a lease");
+    }
+
+    #[tokio::test]
+    async fn guard_approval_admits_exactly_one_lease() {
+        let (url, calls) =
+            ensure_mock(200, json!({"status": "loaded", "host": "studio"})).await;
+        let router = Arc::new(RouterService::with_options(
+            placement_cfg(&url),
+            "http://127.0.0.1:1",
+            0,
+            Arc::new(TelemetryStore::new_default()),
+            None,
+        ));
+        let st = AppState {
+            router: Arc::clone(&router),
+            site_path: None,
+        };
+        let body = json!({"model": "mid", "messages": [{"role": "user", "content": "hi"}]});
+        // The forward to the unreachable litellm URL fails fast; admission
+        // (guard first, then exactly one lease) is what this test proves.
+        let _resp = handle_model_request(
+            st,
+            HeaderMap::new(),
+            body,
+            "/v1/chat/completions",
+            "hi".to_string(),
+        )
+        .await;
+        assert!(calls.load(Ordering::SeqCst) >= 1, "the guard ran before admission");
+        let (acquired, _released) = lease_totals(&router);
+        assert_eq!(acquired, 1, "an approved request admits exactly one lease");
+    }
+}
+
+#[cfg(test)]
 mod issue82_tests {
     //! Issue #82: the request path must not hold the config read guard
     //! across the controller guard await. A config reload (write lock,
