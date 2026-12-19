@@ -759,3 +759,78 @@ fn bio_finale_requires_a_live_transition_to_all_verified() {
     history.refresh(dir.path(), 5400);
     assert!(history.completion.is_none());
 }
+
+/// Issue #141: while the controller feed is fresh, its swarm section is the
+/// authoritative worker list — the local ledger copy must not mask it.
+#[test]
+fn controller_payload_preferred_over_local_ledger() {
+    let (dir, mut app) = fixture();
+    let ctl = serde_json::json!({
+        "swarm": {
+            "run": "demo",
+            "queue": {"pool": "pool/local-worker", "slots": 2, "tasks": [
+                {"id": "ctl", "task": "Controller work", "title": "From controller",
+                 "state": "running", "worker": "z"}
+            ]},
+            "live": {"run": "demo", "brain": "demo/Orca", "updated_ms": 1000,
+                "workers": {"z": {"model": "demo/Orca", "started_ms": 900}}}
+        }
+    });
+    app.swarm.apply_controller_state(&ctl, 1100);
+    app.swarm.refresh(dir.path(), 1100);
+    assert_eq!(app.swarm.run, "demo");
+    assert!(!app.swarm.stale);
+    assert_eq!(app.swarm.queue.tasks.len(), 1);
+    let frame = draw(&app, 160, 50);
+    assert!(frame.contains("From controller"), "controller task must render");
+    assert!(!frame.contains("API routing"), "stale ledger task must not mask the feed");
+}
+
+/// Issue #141: once the controller stops reporting, the view falls back to
+/// the ledger copy but is visibly marked last-known instead of pretending
+/// the copy is current. A fresh poll clears the mark again.
+#[test]
+fn stale_controller_feed_marks_fallback_stale() {
+    let (dir, mut app) = fixture();
+    let ctl = serde_json::json!({
+        "swarm": {
+            "run": "demo",
+            "queue": {"pool": "pool/local-worker", "slots": 2, "tasks": [
+                {"id": "ctl", "task": "Controller work", "title": "From controller",
+                 "state": "running", "worker": "z"}
+            ]},
+            "live": {"run": "demo", "brain": "demo/Orca", "updated_ms": 1000,
+                "workers": {"z": {"model": "demo/Orca", "started_ms": 900}}}
+        }
+    });
+    app.swarm.apply_controller_state(&ctl, 1000);
+    app.swarm.refresh(dir.path(), 1000);
+    assert!(!app.swarm.stale);
+    assert!(draw(&app, 160, 50).contains("From controller"));
+    // The controller goes quiet past the freshness window: the ledger copy
+    // may have diverged (revived workers, new ids), so mark it last-known.
+    app.swarm.refresh(dir.path(), 1000 + CONTROLLER_FRESH_MS + 1);
+    assert!(app.swarm.stale, "fallback without a fresh feed must be marked stale");
+    let frame = draw(&app, 160, 50);
+    assert!(frame.contains("LAST KNOWN"), "divergence must be visible");
+    assert!(frame.contains("API routing"), "ledger fallback stays visible");
+    // The next controller poll makes the feed authoritative again.
+    app.swarm.apply_controller_state(&ctl, 1000 + CONTROLLER_FRESH_MS + 2);
+    app.swarm.refresh(dir.path(), 1000 + CONTROLLER_FRESH_MS + 2);
+    assert!(!app.swarm.stale);
+    assert!(draw(&app, 160, 50).contains("From controller"));
+}
+
+/// Issue #141: a controller poll without a swarm section still proves the
+/// controller is reachable — the ledger fallback must be marked as possibly
+/// diverged rather than silently shown as current.
+#[test]
+fn controller_without_swarm_section_marks_divergence() {
+    let (dir, mut app) = fixture();
+    app.swarm.apply_controller_state(&serde_json::json!({"ts": 1.0}), 1000);
+    app.swarm.refresh(dir.path(), 1000);
+    assert!(app.swarm.stale);
+    let frame = draw(&app, 160, 50);
+    assert!(frame.contains("LAST KNOWN"));
+    assert!(frame.contains("API routing"));
+}

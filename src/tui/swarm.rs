@@ -24,7 +24,7 @@ mod draw;
 #[cfg(test)]
 mod tests;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 #[serde(default)]
 struct Task {
     id: String,
@@ -64,7 +64,7 @@ impl Task {
         }
     }
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 struct Queue {
     pool: String,
     slots: usize,
@@ -82,7 +82,7 @@ impl Queue {
                 .all(|t| matches!(t.state.as_str(), "verified" | "failed" | "blocked"))
     }
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 #[serde(default)]
 struct Worker {
     replaces: Option<String>,
@@ -97,7 +97,7 @@ struct Worker {
     history: Vec<String>,
     started_ms: Option<u64>,
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 #[serde(default)]
 struct Session {
     run: String,
@@ -177,6 +177,10 @@ pub struct SwarmState {
     queue: Queue,
     live: Session,
     stale: bool,
+    // Issue #141: authoritative colony snapshot from the controller /state
+    // poll, plus when we last heard from the controller at all.
+    controller: Option<ControllerFeed>,
+    controller_contact_ms: u64,
     selected: usize,
     control: bool,
     // Control doubles as the history overlay. Remember which map H returns to.
@@ -199,6 +203,23 @@ pub struct SwarmState {
     mantle_phase: f64,
     mantle: Mantle,
     reduced: bool,
+}
+
+/// Issue #141: how long a controller swarm feed stays authoritative before
+/// the view falls back to the local ledger copy and marks itself stale.
+/// The TUI polls the controller every ~2s; 5s tolerates two missed polls.
+const CONTROLLER_FRESH_MS: u64 = 5_000;
+
+/// Issue #141: the authoritative worker list as reported by a controller
+/// `/state` poll. While fresh it replaces the local `.cuttle/swarm` ledger
+/// copy in [`SwarmState::refresh`]; the ledger is only a fallback and the
+/// view says so once the controller stops reporting.
+#[derive(Clone)]
+struct ControllerFeed {
+    run: String,
+    queue: Queue,
+    live: Option<Session>,
+    received_ms: u64,
 }
 
 fn clean(s: &str) -> String {
@@ -263,6 +284,42 @@ impl SwarmState {
             self.mantle_phase += dt.as_secs_f64() * self.mantle.speed();
         }
     }
+
+    /// Issue #141: ingest one controller `/state` poll. When the payload
+    /// carries a `swarm` section (`run`, `queue`, `live`) it is the
+    /// authoritative worker list until it ages out. A poll without the
+    /// section still proves the controller is reachable, so the ledger
+    /// fallback is marked as potentially diverged instead of silently
+    /// pretending to be current.
+    pub fn apply_controller_state(&mut self, ctl: &serde_json::Value, now: u64) {
+        self.controller_contact_ms = now;
+        let Some(swarm) = ctl.get("swarm").filter(|v| v.is_object()) else {
+            self.controller = None;
+            return;
+        };
+        let mut run = swarm
+            .get("run")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let queue = swarm
+            .get("queue")
+            .and_then(|v| serde_json::from_value::<Queue>(v.clone()).ok())
+            .unwrap_or_default();
+        let live = swarm
+            .get("live")
+            .and_then(|v| serde_json::from_value::<Session>(v.clone()).ok())
+            .filter(|s| run.is_empty() || s.run == run);
+        if run.is_empty() {
+            run = live.as_ref().map_or(String::new(), |s| s.run.clone());
+        }
+        self.controller = Some(ControllerFeed {
+            run,
+            queue,
+            live,
+            received_ms: now,
+        });
+    }
     pub fn refresh(&mut self, dir: &Path, now: u64) {
         if self.frozen.is_some() {
             return;
@@ -300,6 +357,13 @@ impl SwarmState {
         }
         files.sort_unstable_by(|a, b| b.cmp(a));
         self.runs = files.iter().map(|(_, _, s)| s.clone()).collect();
+        // Issue #141: the controller's run belongs in history even when the
+        // ledger copy has not caught up (or never existed).
+        if let Some(f) = self.controller.as_ref() {
+            if !f.run.is_empty() && !self.runs.contains(&f.run) {
+                self.runs.push(f.run.clone());
+            }
+        }
         // Simultaneous sessions update their live files independently. Stay on
         // the current live run even if a different heartbeat is newer.
         let following = self.queue.tasks.iter().any(Task::active)
@@ -356,6 +420,30 @@ impl SwarmState {
                 || !q.finished()
                 || now.saturating_sub(modified(&dir.join(format!("{id}.json")))) < 8000
         });
+        // Issue #141: while the controller feed is fresh it is the
+        // authoritative worker list; the local ledger copy is only a
+        // fallback. Pins and history inspection still win — those are
+        // explicit user choices of a ledger run.
+        let feed = self
+            .controller
+            .as_ref()
+            .filter(|f| now.saturating_sub(f.received_ms) <= CONTROLLER_FRESH_MS);
+        let choice = if let (Some(f), true) = (feed, self.pinned.is_none() && !self.inspect) {
+            let mut live = f.live.clone();
+            if let Some(s) = &mut live {
+                // The controller poll is itself the heartbeat: a fresh feed
+                // must not be marked stale by an old ledger timestamp.
+                s.updated_ms = s.updated_ms.max(f.received_ms);
+            }
+            let id = if f.run.is_empty() {
+                live.as_ref().map_or(String::new(), |s| s.run.clone())
+            } else {
+                f.run.clone()
+            };
+            Some((f.received_ms, id, f.queue.clone(), live))
+        } else {
+            choice
+        };
         let (stamp, id, queue, live) = choice.unwrap_or_default();
         if id != self.run {
             self.positions.get_mut().reset();
@@ -366,7 +454,13 @@ impl SwarmState {
             self.inspect = false;
             self.scroll = 0;
         }
-        self.stale = now.saturating_sub(live.as_ref().map_or(stamp, |s| s.updated_ms)) > 60_000;
+        // Issue #141: once the controller has been heard from, a missing or
+        // aged-out feed means the ledger copy may have diverged (revived
+        // workers, new ids). Fall back to the files but show the view as
+        // last-known instead of pretending it is current.
+        let fallback = feed.is_none() && self.controller_contact_ms > 0;
+        self.stale = fallback
+            || now.saturating_sub(live.as_ref().map_or(stamp, |s| s.updated_ms)) > 60_000;
         self.live = live.filter(|_| !self.stale).unwrap_or_default();
         let next = Mantle::for_queue(&queue, self.stale);
         // Observe transitions on the run ledger. A gap between batches, a

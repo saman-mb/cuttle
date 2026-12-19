@@ -16,6 +16,9 @@ const MAX_MEASURED_SAMPLES: usize = 32;
 const MAX_MEASURED_KEYS: usize = 256;
 const LIVE_WINDOW: Duration = Duration::from_secs(2);
 const MIN_DECODE_SECS: f64 = 0.05;
+/// Issue #141: ttft below this floor is measurement noise; dividing fresh
+/// prompt tokens by it would report absurd prefill tok/s.
+const MIN_PREFILL_TTFT_MS: f64 = 5.0;
 const MAX_JSON_ACCUM_BYTES: usize = 2 * 1024 * 1024;
 /// Issue #89: slot-exhausted errors older than this window no longer count
 /// toward wedged detection; the placement has likely recovered or rotated.
@@ -872,7 +875,11 @@ impl TelemetryStore {
             .map(|ns| ns.total_completion_tokens)
             .sum();
         let active_tokens: u64 = guard.active.iter().map(|s| s.completion_tokens).sum();
-        let total_tokens_served = historic_tokens + active_tokens;
+        // Issue #141: only tokens from finished streams were actually served.
+        // In-flight tokens of a stalled stream must not inflate the served
+        // total, so they are reported separately as an explicit inflight
+        // metric instead of being folded into total_tokens_served.
+        let total_tokens_served = historic_tokens;
 
         let recent_requests: Vec<Value> = guard
             .recent
@@ -1054,6 +1061,7 @@ impl TelemetryStore {
             "cluster_5m_max_tps": cluster_5m_max.map(round1),
             "cluster_avg_prefill_tps": cluster_avg_prefill_tps,
             "total_tokens_served": total_tokens_served,
+            "inflight_tokens": active_tokens,
             "active_streams": active_streams,
             "recent_requests": recent_requests,
             "models": Value::Object(models_out),
@@ -1395,9 +1403,12 @@ fn round1(v: f64) -> f64 {
 
 /// Prefill throughput from the tokens actually processed, excluding KV cache hits.
 /// A prompt re-sent with most of its context cached must not report absurd tok/s.
+/// Issue #141: the denominator is guarded twice — ttft below MIN_PREFILL_TTFT_MS
+/// is too noisy to divide by, and a non-positive fresh-token count yields no
+/// sample at all rather than a divide-by-tiny-number spike.
 pub fn prefill_tps(prompt: Option<u64>, cached: Option<u64>, ttft_ms: Option<f64>) -> Option<f64> {
     match (prompt, ttft_ms) {
-        (Some(p), Some(ttft)) if p > 0 && ttft >= 5.0 => {
+        (Some(p), Some(ttft)) if p > 0 && ttft >= MIN_PREFILL_TTFT_MS => {
             let fresh = p.saturating_sub(cached.unwrap_or(0));
             (fresh > 0).then(|| fresh as f64 / (ttft / 1000.0))
         }
@@ -1527,6 +1538,54 @@ mod tests {
         assert_eq!(store.snapshot()["active_streams"][0]["phase"], "streaming");
         tagged.finish(200);
         assert!(!store.snapshot().to_string().contains("worker-x"));
+    }
+
+    /// Issue #141: a stalled in-flight stream must contribute zero served
+    /// tokens. Its tokens stay observable via the explicit inflight metric,
+    /// and only join total_tokens_served once the stream completes.
+    #[test]
+    fn stalled_stream_contributes_zero_served_tokens() {
+        let store = Arc::new(TelemetryStore::with_stats_path(None));
+        let mut stalled = store.begin_stream("llama", "host-a", None);
+        // The stalled stream streams content but never completes.
+        stalled.on_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n");
+        let snap = store.snapshot();
+        assert_eq!(snap["total_tokens_served"], 0, "in-flight tokens must not count as served");
+        assert!(snap["inflight_tokens"].as_u64().unwrap() > 0, "chunk tokens stay observable as inflight");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "usage": {"completion_tokens": 64, "prompt_tokens": 120}
+        }))
+        .unwrap();
+        stalled.on_json_response(&body);
+        let snap = store.snapshot();
+        assert_eq!(snap["total_tokens_served"], 0, "in-flight tokens must not count as served");
+        assert_eq!(snap["inflight_tokens"], 64, "in-flight tokens stay observable separately");
+        // Completing the stream moves the tokens into the served total.
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        stalled.finish(200);
+        let snap = store.snapshot();
+        assert_eq!(snap["total_tokens_served"], 64);
+        assert_eq!(snap["inflight_tokens"], 0);
+    }
+
+    /// Issue #141: prefill_tps must refuse degenerate denominators instead of
+    /// reporting absurd tok/s — ttft below the noise floor, a fully cached
+    /// prompt (zero fresh tokens), or missing inputs.
+    #[test]
+    fn prefill_tps_guards_degenerate_denominators() {
+        use super::prefill_tps;
+        // ttft below the 5ms floor is noise, not a measurement.
+        assert_eq!(prefill_tps(Some(1000), Some(0), Some(4.9)), None);
+        assert_eq!(prefill_tps(Some(1000), Some(0), Some(0.0)), None);
+        // A fully (or over-) cached prompt leaves no fresh tokens to divide.
+        assert_eq!(prefill_tps(Some(1000), Some(1000), Some(50.0)), None);
+        assert_eq!(prefill_tps(Some(1000), Some(1500), Some(50.0)), None);
+        // Missing inputs yield no sample.
+        assert_eq!(prefill_tps(None, None, Some(50.0)), None);
+        assert_eq!(prefill_tps(Some(1000), None, None), None);
+        // Healthy sample: 500 fresh tokens over 100ms = 5000 tok/s.
+        let v = prefill_tps(Some(1000), Some(500), Some(100.0)).expect("healthy sample");
+        assert!((v - 5000.0).abs() < 1e-6, "expected 5000 tok/s, got {v}");
     }
 
     #[test]
