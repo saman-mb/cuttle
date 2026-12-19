@@ -68,6 +68,117 @@ pub struct LinuxGpuSample {
     pub power_w: Option<f64>,
 }
 
+// ---------------------------------------------------------------------------
+// Memory pressure & admission (issue #135)
+//
+// Every memory-pressure spelling is normalized onto one canonical form; an
+// explicitly unknown level never counts as healthy, and a host whose measured
+// OS memory is unknown never green-lights a new load.
+// ---------------------------------------------------------------------------
+
+pub const MEM_PRESSURE_OK: &str = "ok";
+pub const MEM_PRESSURE_WARN: &str = "warn";
+pub const MEM_PRESSURE_CRITICAL: &str = "critical";
+pub const MEM_PRESSURE_UNKNOWN: &str = "unknown";
+
+/// Normalize every memory-pressure spelling onto one canonical form:
+/// `ok` / `warn` / `critical` / `unknown`. Covers macOS
+/// `kern.memorystatus_vm_pressure_level` values (1=normal, 2=warn,
+/// 4=critical), common words in any casing, and free-form remote probe
+/// strings. Absent or unrecognized input is `unknown` — never silently `ok`.
+pub fn normalize_mem_pressure(raw: Option<&str>) -> &'static str {
+    let s = match raw {
+        None => return MEM_PRESSURE_UNKNOWN,
+        Some(s) => s.trim().to_ascii_lowercase(),
+    };
+    match s.as_str() {
+        "ok" | "normal" | "low" | "green" | "none" | "0" | "1" => MEM_PRESSURE_OK,
+        "warn" | "warning" | "medium" | "moderate" | "elevated" | "yellow" | "2"
+        | "advisory" => MEM_PRESSURE_WARN,
+        "critical" | "urgent" | "high" | "red" | "3" | "4" | "full" => MEM_PRESSURE_CRITICAL,
+        _ => MEM_PRESSURE_UNKNOWN,
+    }
+}
+
+/// Canonical "is this host under memory pressure" check (issue #135).
+/// Absent data stays neutral; `ok` is the only non-stressed level. A
+/// measured-but-unrecognized level normalizes to `unknown` and counts as
+/// stressed, so an explicit unknown never admits a load.
+pub fn mem_pressure_stressed(raw: Option<&str>) -> bool {
+    match raw {
+        None => false,
+        Some(s) => normalize_mem_pressure(Some(s)) != MEM_PRESSURE_OK,
+    }
+}
+
+/// Fail-closed admission gate (issue #135). Returns `Some(reason)` when a
+/// host must be excluded from a NEW load because its measured OS memory is
+/// unknown — an unmeasured remote, config-only vitals, or a zero/absent
+/// total. Known usage (including 0) against a positive total is measured.
+pub fn unknown_memory_admission_block(host: &str, nv: &NodeVitals) -> Option<String> {
+    let measured = nv.mem_used_gb.is_some() && nv.mem_total_gb.is_some_and(|t| t > 0.0);
+    if measured {
+        None
+    } else {
+        Some(format!(
+            "host '{host}' has no measured OS memory (unknown or stale vitals); admission fails closed"
+        ))
+    }
+}
+
+/// Issue #135: a cached vitals generation is only trusted when it covers
+/// exactly the current host set. A host added or removed since the cache
+/// was built makes it stale — the caller must recompute.
+pub fn vitals_cache_covers(
+    cached: &HashMap<String, NodeVitals>,
+    hosts: &HashMap<String, Value>,
+) -> bool {
+    let same_host_set = |keys: &mut Vec<&str>| keys.sort_unstable();
+    let mut a: Vec<&str> = cached.keys().map(String::as_str).collect();
+    let mut b: Vec<&str> = hosts.keys().map(String::as_str).collect();
+    same_host_set(&mut a);
+    same_host_set(&mut b);
+    a == b
+}
+
+/// Order-independent fingerprint of a config generation. Used to detect
+/// config changes that must invalidate cached vitals (issue #135). Object
+/// keys are hashed in sorted order, so key reordering alone does not change
+/// the fingerprint; array order is significant.
+pub fn vitals_config_fingerprint(config: &Value) -> String {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_json_value(config, &mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn hash_json_value(v: &Value, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => (1u8, b).hash(h),
+        Value::Number(n) => (2u8, n.to_string()).hash(h),
+        Value::String(s) => (3u8, s).hash(h),
+        Value::Array(items) => {
+            (4u8, items.len()).hash(h);
+            for it in items {
+                hash_json_value(it, h);
+            }
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            (5u8, keys.len()).hash(h);
+            for k in keys {
+                k.hash(h);
+                if let Some(v) = map.get(k) {
+                    hash_json_value(v, h);
+                }
+            }
+        }
+    }
+}
+
 pub fn parse_macos_ioaccelerator(text: &str) -> MacGpuSample {
     let mut out = MacGpuSample::default();
     if let Ok(re) = Regex::new(r#""model"\s*=\s*"([^"]+)""#) {
@@ -159,23 +270,22 @@ pub fn parse_remote_kv_vitals(host: &str, text: &str) -> NodeVitals {
         },
     };
 
-    let pressure = kv.get("PRESSURE").cloned().or_else(|| {
-        if let (Some(u), Some(t)) = (mem_used_gb, mem_total_gb.filter(|&x| x > 0.0)) {
+    let pressure = match kv.get("PRESSURE") {
+        // Issue #135: remote pressure strings normalize onto one canonical
+        // form; anything unrecognized becomes an explicit unknown.
+        Some(raw) => Some(normalize_mem_pressure(Some(raw.as_str())).to_string()),
+        None => mem_used_gb.zip(mem_total_gb.filter(|&x| x > 0.0)).map(|(u, t)| {
             let pct = u / t;
-            Some(
-                if pct >= 0.92 {
-                    "critical"
-                } else if pct >= 0.80 {
-                    "warn"
-                } else {
-                    "ok"
-                }
-                .to_string(),
-            )
-        } else {
-            None
-        }
-    });
+            let level = if pct >= 0.92 {
+                MEM_PRESSURE_CRITICAL
+            } else if pct >= 0.80 {
+                MEM_PRESSURE_WARN
+            } else {
+                MEM_PRESSURE_OK
+            };
+            level.to_string()
+        }),
+    };
 
     NodeVitals {
         host: host.to_string(),
@@ -353,12 +463,11 @@ pub fn collect_local_vitals(host: &str, cfg_chip: Option<&str>, cfg_mem_gb: Opti
         {
             if out.status.success() {
                 let level = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                vitals.mem_pressure = Some(match level.as_str() {
-                    "1" => "ok".to_string(),
-                    "2" => "warn".to_string(),
-                    "4" => "critical".to_string(),
-                    _ => "ok".to_string(),
-                });
+                // Issue #135: an unrecognized pressure level is an explicit
+                // unknown — never silently treated as healthy. (macOS levels:
+                // 1=normal→ok, 2=warn, 4=critical.)
+                vitals.mem_pressure =
+                    Some(normalize_mem_pressure(Some(level.as_str())).to_string());
             }
         }
     }
@@ -380,11 +489,11 @@ pub fn collect_local_vitals(host: &str, cfg_chip: Option<&str>, cfg_mem_gb: Opti
             {
                 let pct = u / t;
                 vitals.mem_pressure = Some(if pct >= 0.92 {
-                    "critical".into()
+                    MEM_PRESSURE_CRITICAL.into()
                 } else if pct >= 0.80 {
-                    "warn".into()
+                    MEM_PRESSURE_WARN.into()
                 } else {
-                    "ok".into()
+                    MEM_PRESSURE_OK.into()
                 });
             }
         }
@@ -538,6 +647,11 @@ pub async fn collect_remote_vitals(
                 if let Ok(mut v) = resp.json::<NodeVitals>().await {
                     v.host = host.to_string();
                     v.source = "agent".to_string();
+                    if let Some(p) = v.mem_pressure.as_deref() {
+                        // Issue #135: an older agent may report pressure in
+                        // any spelling; canonicalize before it is trusted.
+                        v.mem_pressure = Some(normalize_mem_pressure(Some(p)).to_string());
+                    }
                     if v.chip.is_none() {
                         v.chip = cfg_chip.clone();
                     }
@@ -678,5 +792,124 @@ mod tests {
         assert!(!v.online);
         assert_eq!(v.host, "deadbox");
         assert_eq!(v.mem_total_gb, Some(32.0));
+    }
+
+    // Issue #135: pressure spellings from every source normalize onto one
+    // canonical form; unrecognized input becomes an explicit unknown.
+    #[test]
+    fn vitals_pressure_strings_normalize_to_one_form() {
+        assert_eq!(normalize_mem_pressure(Some(" Normal ")), MEM_PRESSURE_OK);
+        // macOS kern.memorystatus_vm_pressure_level values.
+        assert_eq!(normalize_mem_pressure(Some("1")), MEM_PRESSURE_OK);
+        assert_eq!(normalize_mem_pressure(Some("2")), MEM_PRESSURE_WARN);
+        assert_eq!(normalize_mem_pressure(Some("4")), MEM_PRESSURE_CRITICAL);
+        assert_eq!(normalize_mem_pressure(Some("WARN")), MEM_PRESSURE_WARN);
+        assert_eq!(normalize_mem_pressure(Some("Urgent")), MEM_PRESSURE_CRITICAL);
+        assert_eq!(normalize_mem_pressure(Some("banana")), MEM_PRESSURE_UNKNOWN);
+        assert_eq!(normalize_mem_pressure(None), MEM_PRESSURE_UNKNOWN);
+
+        // Remote probe ingest normalizes instead of storing garbage raw.
+        let v = parse_remote_kv_vitals(
+            "h",
+            "MEM_TOTAL_KB=67108864\nMEM_AVAIL_KB=33554432\nPRESSURE=Something Weird\n",
+        );
+        assert_eq!(v.mem_pressure.as_deref(), Some(MEM_PRESSURE_UNKNOWN));
+        let v = parse_remote_kv_vitals("h", "PRESSURE=warn\n");
+        assert_eq!(v.mem_pressure.as_deref(), Some(MEM_PRESSURE_WARN));
+        // No PRESSURE key: derived from usage, still canonical.
+        let v = parse_remote_kv_vitals("h", "MEM_TOTAL_KB=67108864\nMEM_AVAIL_KB=1000000\n");
+        assert_eq!(v.mem_pressure.as_deref(), Some(MEM_PRESSURE_CRITICAL));
+    }
+
+    // Issue #135: an explicit unknown (or garbage) pressure level is
+    // stressed; absent data stays neutral; `ok` is the only free pass.
+    #[test]
+    fn vitals_unknown_pressure_never_reads_as_healthy() {
+        assert!(mem_pressure_stressed(Some("unknown")));
+        assert!(mem_pressure_stressed(Some("banana")));
+        assert!(mem_pressure_stressed(Some("URGENT")));
+        assert!(mem_pressure_stressed(Some("warn")));
+        assert!(!mem_pressure_stressed(Some("ok")));
+        assert!(!mem_pressure_stressed(Some("1")));
+        assert!(!mem_pressure_stressed(None));
+    }
+
+    // Issue #135: unknown measured memory never green-lights a load.
+    #[test]
+    fn vitals_unknown_memory_fails_closed_for_admission() {
+        let measured = NodeVitals {
+            mem_used_gb: Some(10.0),
+            mem_total_gb: Some(64.0),
+            ..Default::default()
+        };
+        assert!(unknown_memory_admission_block("h", &measured).is_none());
+        // Known-zero usage against a positive total is measured, not unknown.
+        let idle = NodeVitals {
+            mem_used_gb: Some(0.0),
+            mem_total_gb: Some(64.0),
+            ..Default::default()
+        };
+        assert!(unknown_memory_admission_block("h", &idle).is_none());
+        // Config-only vitals: a declared total but no measured usage.
+        let unmeasured = NodeVitals {
+            mem_total_gb: Some(64.0),
+            ..Default::default()
+        };
+        let reason = unknown_memory_admission_block("h", &unmeasured);
+        assert!(reason.is_some(), "unknown usage must block admission");
+        assert!(reason.unwrap().contains("fails closed"));
+        // Usage known but no usable total.
+        let no_total = NodeVitals {
+            mem_used_gb: Some(10.0),
+            ..Default::default()
+        };
+        assert!(unknown_memory_admission_block("h", &no_total).is_some());
+        let zero_total = NodeVitals {
+            mem_used_gb: Some(10.0),
+            mem_total_gb: Some(0.0),
+            ..Default::default()
+        };
+        assert!(unknown_memory_admission_block("h", &zero_total).is_some());
+    }
+
+    // Issue #135: a cached vitals generation is only trusted for the exact
+    // host set it was collected for.
+    #[test]
+    fn vitals_cache_trust_follows_the_host_set() {
+        let hosts_ab: HashMap<String, Value> =
+            serde_json::from_value(json!({"a": {}, "b": {}})).unwrap();
+        let hosts_a: HashMap<String, Value> =
+            serde_json::from_value(json!({"a": {}})).unwrap();
+        let cached_ab: HashMap<String, NodeVitals> = HashMap::from([
+            ("a".to_string(), NodeVitals::default()),
+            ("b".to_string(), NodeVitals::default()),
+        ]);
+        assert!(vitals_cache_covers(&cached_ab, &hosts_ab));
+        assert!(
+            !vitals_cache_covers(&cached_ab, &hosts_a),
+            "a stale cache for the old host set must not be trusted"
+        );
+    }
+
+    // Issue #135: the config fingerprint detects generation changes and
+    // ignores pure key reordering.
+    #[test]
+    fn vitals_config_fingerprint_tracks_generations() {
+        let base = json!({"hosts": {"x": {"memory_gb": 32}, "y": {"memory_gb": 64}}});
+        let reordered = json!({"hosts": {"y": {"memory_gb": 64}, "x": {"memory_gb": 32}}});
+        assert_eq!(
+            vitals_config_fingerprint(&base),
+            vitals_config_fingerprint(&reordered)
+        );
+        let changed = json!({"hosts": {"x": {"memory_gb": 16}, "y": {"memory_gb": 64}}});
+        assert_ne!(
+            vitals_config_fingerprint(&base),
+            vitals_config_fingerprint(&changed)
+        );
+        let added = json!({"hosts": {"x": {"memory_gb": 32}, "y": {"memory_gb": 64}, "z": {}}});
+        assert_ne!(
+            vitals_config_fingerprint(&base),
+            vitals_config_fingerprint(&added)
+        );
     }
 }

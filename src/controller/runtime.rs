@@ -16,7 +16,8 @@ use crate::controller::adapters::{
 };
 use crate::proc;
 use crate::vitals::{
-    aggregate_cluster_vitals, collect_local_vitals, collect_remote_vitals, NodeVitals,
+    aggregate_cluster_vitals, collect_local_vitals, collect_remote_vitals, mem_pressure_stressed,
+    unknown_memory_admission_block, vitals_cache_covers, vitals_config_fingerprint, NodeVitals,
 };
 
 mod lifecycle;
@@ -336,6 +337,14 @@ fn host_memory_assessment(
     let Some(nv) = node_vitals.get(host) else {
         return (true, 0.0, None);
     };
+    // Issue #135: measured memory unknown ⇒ fail closed. Unmeasured or
+    // stale vitals never green-light a new load; a host already serving
+    // the model is exempt (there is nothing new to admit).
+    if is_loaded != Some(true) {
+        if let Some(reason) = unknown_memory_admission_block(host, nv) {
+            return (false, HOST_STRESS_PENALTY, Some(reason));
+        }
+    }
     let (Some(mem_total_gb), Some(mem_used_gb)) = (nv.mem_total_gb, nv.mem_used_gb) else {
         return (true, 0.0, None);
     };
@@ -345,10 +354,9 @@ fn host_memory_assessment(
     let cur_pct = (mem_used_gb / mem_total_gb) * 100.0;
     let cap_gb = (max_host_memory_pct / 100.0) * mem_total_gb;
     let host_free_gb = (cap_gb - mem_used_gb).max(0.0);
-    let pressure_stressed = nv
-        .mem_pressure
-        .as_deref()
-        .is_some_and(|p| p != "ok");
+    // Issue #135: pressure is compared in one canonical form; an explicit
+    // unknown level counts as stressed and never admits.
+    let pressure_stressed = mem_pressure_stressed(nv.mem_pressure.as_deref());
     let stressed = cur_pct >= max_host_memory_pct || pressure_stressed;
 
     if is_loaded != Some(true) {
@@ -647,8 +655,16 @@ impl Controller {
     }
 
     pub async fn reload(&self, config: Value) {
+        // Issue #135: vitals cached under a previous config generation are
+        // stale — drop the cache whenever the generation actually changes.
+        let next_fp = vitals_config_fingerprint(&config);
         let mut guard = self.config.write().await;
+        let generation_changed = vitals_config_fingerprint(&guard.raw) != next_fp;
         *guard = ControllerConfig::from_value(config);
+        drop(guard);
+        if generation_changed {
+            *self.vitals_cache.lock().await = None;
+        }
     }
 
     async fn model_lock(&self, model: &str) -> Arc<Mutex<()>> {
@@ -1105,15 +1121,6 @@ impl Controller {
         cfg: &ControllerConfig,
         hot_path: bool,
     ) -> HashMap<String, NodeVitals> {
-        {
-            let guard = self.vitals_cache.lock().await;
-            if let Some((at, ref map)) = *guard {
-                if at.elapsed() < Duration::from_secs(3) {
-                    return map.clone();
-                }
-            }
-        }
-
         let mut host_entries: HashMap<String, Value> = cfg
             .hosts
             .iter()
@@ -1149,6 +1156,18 @@ impl Controller {
                     host.to_string(),
                     json!({ "is_local": is_local, "allow_ssh": false }),
                 );
+            }
+        }
+
+        {
+            let guard = self.vitals_cache.lock().await;
+            if let Some((at, ref map)) = *guard {
+                // Issue #135: a cached generation is trusted only while it is
+                // fresh AND covers exactly the current host set — after a
+                // host-set change the cache is stale and must recompute.
+                if at.elapsed() < Duration::from_secs(3) && vitals_cache_covers(map, &host_entries) {
+                    return map.clone();
+                }
             }
         }
 
@@ -2243,3 +2262,95 @@ fn evicted_bytes(models: &[BackendModel], evicted: &[String]) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod iss135_tests {
+    use super::*;
+
+    fn fake_vitals(host: &str, used: f64, total: f64) -> HashMap<String, NodeVitals> {
+        HashMap::from([(host.to_string(), NodeVitals {
+            host: host.to_string(),
+            mem_used_gb: Some(used),
+            mem_total_gb: Some(total),
+            ..Default::default()
+        })])
+    }
+
+    // Issue #135: a cache built for one host set must not be served after
+    // the host set changes — the stale generation is dropped and recomputed.
+    #[tokio::test]
+    async fn vitals_cache_recomputed_after_host_set_change() {
+        let ctl = Controller::new(json!({"hosts": {"alpha": {"is_local": true}}}));
+        ctl.set_vitals_cache(fake_vitals("ghost", 1.0, 2.0)).await;
+        let cfg = ctl.config_snapshot().await;
+        let map = tokio::time::timeout(Duration::from_secs(20), ctl.collect_all_vitals(&cfg, true))
+            .await
+            .expect("local vitals must not block");
+        assert!(map.contains_key("alpha"), "host-set change must recompute: {map:?}");
+        assert!(
+            !map.contains_key("ghost"),
+            "stale entry from the old host set must not survive: {map:?}"
+        );
+    }
+
+    // Issue #135: a config-generation change drops the vitals cache, while
+    // an identical reload keeps trusting it.
+    #[tokio::test]
+    async fn vitals_reload_invalidates_cache_only_when_config_changes() {
+        let ctl = Controller::new(json!({"hosts": {"alpha": {"is_local": true}}}));
+        ctl.set_vitals_cache(fake_vitals("alpha", 1234.5, 9999.0)).await;
+
+        // Identical generation: the cached sample survives and is served.
+        ctl.reload(json!({"hosts": {"alpha": {"is_local": true}}})).await;
+        let cfg = ctl.config_snapshot().await;
+        let map = ctl.collect_all_vitals(&cfg, true).await;
+        assert_eq!(
+            map.get("alpha").and_then(|v| v.mem_used_gb),
+            Some(1234.5),
+            "unchanged config generation must keep trusting the cache"
+        );
+
+        // Changed generation: the cache is dropped and recomputed fresh.
+        ctl.reload(
+            json!({"hosts": {"alpha": {"is_local": true}, "beta": {"is_local": true}}}),
+        )
+        .await;
+        let cfg = ctl.config_snapshot().await;
+        let map = ctl.collect_all_vitals(&cfg, true).await;
+        assert!(map.contains_key("beta"), "new host must be collected after reload");
+        assert_ne!(
+            map.get("alpha").and_then(|v| v.mem_used_gb),
+            Some(1234.5),
+            "stale cached sample must not survive a config generation change"
+        );
+    }
+
+    // Issue #135: unknown measured memory never green-lights a new load —
+    // admission fails closed with an observable reason; an already-loaded
+    // host is exempt and a measured host still fits.
+    #[test]
+    fn vitals_unknown_memory_admission_fails_closed() {
+        let unmeasured = NodeVitals {
+            host: "h".into(),
+            mem_total_gb: Some(64.0),
+            ..Default::default()
+        };
+        let map = HashMap::from([("h".to_string(), unmeasured)]);
+        let (fits, _, reason) = host_memory_assessment("h", 8.0, Some(false), &map, 85.0);
+        assert!(!fits, "unknown memory must not admit a new load");
+        assert!(reason.is_some(), "the exclusion must be observable");
+
+        let (fits_loaded, _, _) = host_memory_assessment("h", 8.0, Some(true), &map, 85.0);
+        assert!(fits_loaded, "an already-loaded host is not a new admission");
+
+        let measured = NodeVitals {
+            host: "h".into(),
+            mem_used_gb: Some(10.0),
+            mem_total_gb: Some(64.0),
+            ..Default::default()
+        };
+        let map = HashMap::from([("h".to_string(), measured)]);
+        let (fits, _, _) = host_memory_assessment("h", 8.0, Some(false), &map, 85.0);
+        assert!(fits, "measured roomy host must still admit");
+    }
+}
