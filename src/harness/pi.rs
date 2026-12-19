@@ -381,6 +381,63 @@ pub fn sync_pi(site: &Site, agent: &Path, dry_run: bool) -> Result<PiInstallResu
     }
 }
 
+// pi-subagents consults its own config for result delivery. Preserve explicit
+// preferences and keep the install receipt separate from Pi's settings.
+fn worker_delivery(agent: &Path, install: bool, dry_run: bool) -> Result<Option<String>> {
+    let path = agent.join("extensions/subagent/config.json");
+    let mut record = receipt::load_receipt(&path).unwrap_or_default();
+    if !install && record.projection.is_empty() {
+        return Ok(None);
+    }
+    let mut config: Map<String, Value> = if path.exists() {
+        serde_json::from_slice(&fs::read(&path)?)?
+    } else {
+        Map::new()
+    };
+    let key = "intercomBridge";
+    if install {
+        let mut bridge = match config.get(key) {
+            None => Map::new(),
+            Some(Value::Object(map)) if !map.contains_key("resultDelivery") => map.clone(),
+            _ => return Ok(None),
+        };
+        bridge.insert("resultDelivery".into(), json!(true));
+        let mut projection = Map::new();
+        projection.insert(key.into(), Value::Object(bridge));
+        receipt::record_replaced(&mut record, &config, &projection);
+        config.extend(projection);
+    } else {
+        for (name, prior) in receipt::restore_plan(&record, &config, &[key]) {
+            if let Some(value) = prior {
+                config.insert(name, value);
+            } else {
+                config.remove(&name);
+            }
+        }
+    }
+    if !dry_run {
+        if !install && config.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+        } else {
+            let text = serde_json::to_string_pretty(&config)? + "\n";
+            crate::harness::write_atomic_text(&path, &text)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        if install {
+            receipt::save_receipt(&path, &record)?;
+        } else {
+            fs::remove_file(receipt::receipt_path_for(&path))?;
+        }
+    }
+    Ok(Some(format!("update worker result delivery in {}", path.display())))
+}
+
 pub fn install_local_workers(
     site: &Site,
     pi_agent_dir: Option<&Path>,
@@ -409,6 +466,9 @@ pub fn install_local_workers(
     let changes = worker_changes(&agent)?;
     let settings = local_worker_settings(&path, &pools)?;
     let mut result = install_pi(site, Some(&agent), false, dry_run)?;
+    if let Some(action) = worker_delivery(&agent, true, dry_run)? {
+        result.actions.push(action);
+    }
     for (file, bytes) in changes {
         result.actions.push(format!("write {}", file.display()));
         if !dry_run {
@@ -631,6 +691,9 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
         None => proc::home_dir().join(".pi").join("agent"),
     };
     let mut actions = Vec::new();
+    if let Some(action) = worker_delivery(&agent_dir, false, false)? {
+        actions.push(action);
+    }
     let worker_receipt=receipt::load_receipt(&agent_dir.join("settings.json")).unwrap_or_default();
     for (name,_) in worker_assets(){
         if agent_dir.join("agents").is_symlink() {break;}
@@ -975,6 +1038,17 @@ mod local_workers_tests {
     }
 
     #[test]
+    fn worker_delivery_respects_explicit_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("extensions/subagent/config.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let original = br#"{"intercomBridge":{"resultDelivery":false}}"#;
+        fs::write(&config, original).unwrap();
+        assert!(worker_delivery(dir.path(), true, false).unwrap().is_none());
+        assert_eq!(fs::read(&config).unwrap(), original);
+    }
+
+    #[test]
     fn worker_install_is_reversible_and_detects_drift() {
         let site = Site::from_value("cluster.yaml", serde_yaml_ng::from_str(
             "version: 2\nname: demo\nhosts: {}\nmodels: {}\nrouting:\n  pools:\n    local-worker: {models: [test]}\n    other: {models: [test]}\n",
@@ -987,10 +1061,19 @@ mod local_workers_tests {
         install_local_workers(&site, Some(agent), true).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), old.to_string());
         assert!(!agent.join("models.json").exists());
+        let config = agent.join("extensions/subagent/config.json");
+        assert!(!config.exists());
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let original_config = json!({"timeoutMs": 5000, "intercomBridge":{"mode":"always"}});
+        fs::write(&config, original_config.to_string()).unwrap();
         let bridge = agent.join("extensions/cuttle-swarm.ts");
         assert!(!bridge.exists());
         for _ in 0..2 {
             install_local_workers(&site, Some(agent), false).unwrap();
+            let installed: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            assert_eq!(installed["intercomBridge"]["resultDelivery"], true);
+            assert_eq!(installed["intercomBridge"]["mode"], "always");
+            assert_eq!(installed["timeoutMs"], 5000);
             assert!(bridge.is_file());
             assert!(agent.join("agents/cuttle-extract.md").is_file());
         assert!(agent.join("agents/cuttle-guard.ts").is_file());
@@ -1018,6 +1101,7 @@ mod local_workers_tests {
         uninstall_pi(Some(agent)).unwrap();
         assert_eq!(fs::read_to_string(custom).unwrap(),"custom");
         assert!(!agent.join("agents/cuttle-edit.md").exists());
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&config).unwrap()).unwrap(), original_config);
         assert!(!bridge.exists());
         let restored: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(restored, old);

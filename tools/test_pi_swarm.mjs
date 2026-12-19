@@ -25,7 +25,8 @@ function fixture(t) {
   });
   let tool;
   const mock = {runs:[], down:false, messages:[], capacity:{"pool/local-worker-speed":8,"pool/local-worker":8}};
-  install({sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
+  mock.journal=[];
+  install({appendEntry:(type,data)=>mock.journal.push({type,data}),sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
     events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity);
   bus.on("subagents:rpc:v1:request", ({method,params,requestId})=>{
     if (method==="spawn") jobs.push(params);
@@ -743,4 +744,61 @@ test("only gateway pool workers tag requests, without changing messages",()=>{
   assert.equal(send("gateway","unrelated"),undefined);
   assert.deepEqual(send("gateway",id),{...payload,metadata:{keep:true,cuttle_worker:id}});
   assert.deepEqual(payload.metadata,{keep:true});
+});
+
+test("failures resolved during the same turn never wake a completed queue",async t=>{
+  const f=fixture(t);
+  f.ctx.isIdle=()=>false;
+  await f.call("start",{pool:"pool/local-worker-speed",slots:1,tasks:[{id:"a",task:"Inspect input",cwd:"."}]});
+  f.done("1",false,"failed");
+  assert.equal((await f.call("status")).tasks[0].state,"failed");
+  await f.call("verify",{id:"a",evidence:"independent check confirmed work",rescued:true});
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+  await f.hooks.agent_settled({aborted:false},f.ctx);
+  assert.deepEqual(f.mock.messages,[]);
+});
+
+test("failure during settle wakes once when still unresolved",async t=>{
+  const f=fixture(t);
+  f.ctx.isIdle=()=>false;
+  await f.start();
+  await f.hooks.agent_before_settle({entries:[]},f.ctx);
+  f.done("1",false,"failed");
+  await f.call("status");
+  assert.deepEqual(f.mock.messages,[]);
+  f.ctx.isIdle=()=>true;
+  await f.hooks.agent_settled({aborted:false},f.ctx);
+  await f.hooks.agent_settled({aborted:false},f.ctx);
+  assert.deepEqual(f.mock.messages.map(m=>m.customType),["cuttle-failed"]);
+});
+
+test("owned async results get one journal receipt without a second native wake",async t=>{
+  const f=fixture(t);
+  await f.start();
+  const replies=[];
+  f.bus.on("subagent:result-intercom-delivery",e=>replies.push(e));
+  const deliver=(runId,requestId,source="async")=>f.bus.emit("subagent:result-intercom",
+    {runId,requestId,source,status:"completed",message:"secret output"});
+  deliver("other","x");
+  deliver("1","y","foreground");
+  deliver("1","first");
+  deliver("1","again");
+  assert.deepEqual(replies,[{requestId:"first",delivered:true},{requestId:"again",delivered:true}]);
+  assert.equal(f.mock.journal.length,1);
+  assert.doesNotMatch(JSON.stringify(f.mock.journal),/secret output/);
+  f.done("1",true,"done","result");
+  assert.equal((await f.call("status")).tasks[0].state,"review");
+  assert.equal(f.mock.messages.length,1);
+  assert.deepEqual(f.jobs[0].control.notifyChannels,["async"]);
+});
+
+test("only answered or duplicate supervisor requests owned by this queue are filtered",async t=>{
+  const f=fixture(t);
+  await f.start();
+  const request=(runId,requestId)=>({role:"custom",customType:"subagent_supervisor_request",details:{requestId,runId}});
+  const answered=request("1","closed"), live=request("1","new"), other=request("external","q");
+  f.ctx.sessionManager.getBranch=()=>[answered,other].map(m=>({type:"custom",customType:"subagent_supervisor_reply",data:m.details}));
+  const messages=[answered,live,live,other];
+  assert.deepEqual((await f.hooks.context({messages},f.ctx)).messages,[live,other]);
+  assert.equal(messages.length,4);
 });

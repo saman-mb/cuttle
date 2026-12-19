@@ -89,13 +89,15 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   if (Number(process.env.PI_SUBAGENT_DEPTH) > 0) return;
   let active: Session | undefined;
   let reminded = "";
-  let deferredReview: Session | undefined;
+  let deferredAttention: Session | undefined;
   const reviewPrompt="Worker output awaits review. Inspect the queue and verify or resolve pending results.";
   let monitor: ReturnType<typeof setInterval> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let coordinator:any;
   let brain:string | undefined;
   let running=new Set<string>();
+  const owned=new Set<string>();
+  const received=new Set<string>();
   let workers=new Map<string,ReturnType<typeof workerActivity>>();
   let refreshing=false, lastPoll=0;
 
@@ -143,6 +145,10 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     workers=next;
   }
   function track(q:any,snapshot?:any) {
+    for (const task of q.tasks) {
+      if (task.worker) owned.add(task.worker);
+      if (task.previous_worker) owned.add(task.previous_worker);
+    }
     running=new Set(q.tasks.filter((t:Task)=>t.state==="running").map((t:Task)=>t.worker));
     for (const id of workers.keys()) if (!running.has(id)) workers.delete(id);
     if (snapshot) observe(snapshot);
@@ -197,14 +203,18 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   function notify(s:Session,q:any) {
     const n=q.notice;
     if (n?.kind==="paused") wake(s,"cuttle-paused",n.reason+" Inspect the queue before resuming.");
-    if (n?.kind==="failed") wake(s,"cuttle-failed","Failed task "+n.id+(n.exhausted?" (retry exhausted)":"")+
-      ". Inspect cuttle_swarm and any partial work. Verify, retry eligible work through the queue or block with evidence. Leave productive workers running.");
-    if (n?.kind==="review" && active===s) {
-      // Busy turns check the live queue before settling. A queued follow-up
-      // would survive even if that turn verified every result.
-      if (coordinator?.isIdle?.()===false) deferredReview=s;
-      else wake(s,"cuttle-review",reviewPrompt);
-    }
+    if (active!==s || (n?.kind!=="failed" && n?.kind!=="review")) return;
+    // A queued follow-up cannot be retracted. The settle hook reads the live
+    // ledger instead, including work resolved during this same turn.
+    if (coordinator?.isIdle?.()===false) deferredAttention=s;
+    else signalAttention(s,q);
+  }
+  function signalAttention(s:Session,q:any) {
+    if (q.paused || q.complete) return;
+    const failed=q.tasks.find((t:Task)=>t.state==="failed");
+    if (failed) wake(s,"cuttle-failed","Failed task "+failed.id+(failed.attempts>=2?" (retry exhausted)":"")+
+      ". Inspect cuttle_swarm and partial work. Retry eligible work through the queue or block with evidence. Leave productive workers running.");
+    else if (q.tasks.some((t:Task)=>t.state==="review")) wake(s,"cuttle-review",reviewPrompt);
   }
   let pending = Promise.resolve();
   function serialize<T>(fn: () => Promise<T>) {
@@ -293,7 +303,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
       try {
         const result = await rpc("spawn",{
           agent:next.kind ? "cuttle-"+next.kind : next.read_only ? "reviewer" : "worker",
-          async:true, context:"fresh",
+          async:true, context:"fresh", control:{notifyChannels:["async"]},
           ...(next.independent_review
             ? {acceptance:{level:"none",reason:"Cuttle requires a separate independent check or coordinator review."}}
             : {}),
@@ -444,7 +454,12 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         // A stop observed during this request wins over the earlier resume intent.
         let result = observed?.interrupted ? queue(s,"status") : queue(s,action,data);
         if (action==="start" || action==="resume") {
-          active=s;
+          if (active?.id!==s.id || action==="start") {
+          owned.clear();
+          received.clear();
+          reminded="";
+        }
+        active=s;
           select(ctx);
           clearInterval(heartbeat);
           heartbeat=setInterval(()=>{publish();void refresh()},2500);
@@ -458,6 +473,39 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
       });
     }
+  });
+
+  // Acknowledge only our own results. Native artifacts and async-complete
+  // remain authoritative; the native notifier otherwise queues a second turn.
+  pi.events.on("subagent:result-intercom",(event:any)=>{
+    const id=event?.runId;
+    if (!active || event?.source!=="async" || !event.requestId || !owned.has(id)) return;
+    if (!received.has(id)) {
+      pi.appendEntry("cuttle-worker-result",{runId:id,status:event.status});
+      received.add(id);
+    }
+    pi.events.emit("subagent:result-intercom-delivery",{requestId:event.requestId,delivered:true});
+  });
+
+  // Keep the session log intact. A native request may reach the prompt
+  // after its reply was already recorded by the supervisor tool.
+  pi.on("context",(event:any,ctx:any)=>{
+    if (!active || session(ctx).id!==active.id) return;
+    const requests=event.messages.filter((m:any)=>m.customType==="subagent_supervisor_request"
+      && owned.has(m.details?.runId) && m.details.requestId);
+    if (!requests.length) return;
+    const seen=new Set<string>();
+    for (const entry of ctx.sessionManager.getBranch?.() ?? []) {
+      if (entry.customType==="subagent_supervisor_reply" && owned.has(entry.data?.runId))
+        seen.add(entry.data.requestId);
+    }
+    const messages=event.messages.filter((m:any)=>{
+      if (!requests.includes(m)) return true;
+      if (seen.has(m.details.requestId)) return false;
+      seen.add(m.details.requestId);
+      return true;
+    });
+    if (messages.length!==event.messages.length) return {messages};
   });
 
   pi.events.on("subagent:async-complete",(event:any)=>{
@@ -495,7 +543,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     await pending;
     if (active!==s) return;
     const q=queue(s,"status");
-    deferredReview=undefined;
+    deferredAttention=undefined;
     const key=JSON.stringify([s.id,q.attention,q.ready]);
     if (q.paused || q.complete || key===reminded || !(q.attention.length || q.ready.length)) return;
     reminded=key;
@@ -504,17 +552,13 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   });
   pi.on("agent_settled",(event:any)=>{
     // A worker can finish between the final queue check and the idle event.
-    const s=deferredReview;
-    deferredReview=undefined;
-    if (s && active===s && !event.aborted) {
-      const q=queue(s,"status");
-      if (!q.paused && !q.complete && q.tasks.some((t:Task)=>t.state==="review"))
-        wake(s,"cuttle-review",reviewPrompt);
-    }
+    const s=deferredAttention;
+    deferredAttention=undefined;
+    if (s && active===s && !event.aborted) signalAttention(s,queue(s,"status"));
     if (active && event.aborted && !queue(active,"status").complete) queue(active,"pause");
   });
   pi.on("session_shutdown",()=>{
-    deferredReview=undefined;
+    deferredAttention=undefined;
     clearInterval(monitor);
     clearInterval(heartbeat);
     if (active) try { writeLive(active.id); } catch {}
@@ -526,6 +570,8 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     reportReplacements(undefined);
     replacements.clear();
     ownershipWarning=false;
+    owned.clear();
+    received.clear();
     active=undefined;
     reminded="";
   });

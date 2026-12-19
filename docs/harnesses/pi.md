@@ -128,6 +128,10 @@ Use `cuttle top --swarm` to follow the queue. Keep the optional `title` and `obj
 
 On start or resume, Pi reports the selected coordinator provider and model, follows model changes and includes context usage when available. The adapter refreshes the private `~/.cuttle/swarm/SESSION_ID.live.json` file on native job changes and every 2.5 seconds while the queue is incomplete. Pi session shutdown removes the file. A crash can leave an old report, which the live view treats as stale after a minute.
 
+For local workers, the installer enables `intercomBridge.resultDelivery` in the pi-subagents configuration unless you have already set it. The bridge acknowledges results only for jobs owned by the current Cuttle queue and records a receipt in the session log. Other jobs use native delivery. Explicitly disabling result delivery keeps native completion prompts.
+
+While the coordinator is busy, Cuttle checks the queue at the end of the turn before requesting more work. Pending supervisor questions still reach the coordinator. Duplicate and answered requests are filtered from the model input while their records stay in the session log. Reload the extension in an idle session. Messages already queued by a previous version may still arrive.
+
 Worker activity comes from native status snapshots for jobs in this queue. The file can include the step model, known tool names, turn and tool counts, timestamps and recent activity. It excludes prompts, tool arguments, free-form progress and output. Native snapshots do not identify the serving node or context usage by worker ID.
 
 Cuttle chooses the next eligible task and reserves its slot in one operation. The adapter supplies the current capacity, launches the selected native worker and returns its ID. Cuttle retains both attempt IDs across reloads. If a launch acknowledgement is lost, dispatch pauses until ownership is resolved.
