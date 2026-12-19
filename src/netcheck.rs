@@ -1130,7 +1130,9 @@ pub fn detect_local_interfaces() -> Vec<LocalInterface> {
 }
 
 async fn run_cmd_stdout(program: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
-    let fut = Command::new(program).args(args).output();
+    let mut child = Command::new(program);
+    child.args(args).kill_on_drop(true);
+    let fut = child.output();
     let out = tokio::time::timeout(timeout, fut).await.ok()?.ok()?;
     let combined = if out.stdout.is_empty() {
         String::from_utf8_lossy(&out.stderr).into_owned()
@@ -1262,7 +1264,10 @@ async fn probe_ping(ip: IpAddr, timeout: Duration) -> Option<bool> {
             let ms = timeout.as_millis().clamp(500, 3000).to_string();
             run_cmd_stdout("ping", &["-c", "1", "-W", &ms, &ip_str], wait_timeout).await
         }
-        IpAddr::V6(_) => run_cmd_stdout("ping6", &["-c", "1", &ip_str], wait_timeout).await,
+        IpAddr::V6(_) => {
+            let ms = timeout.as_millis().clamp(500, 3000).to_string();
+            run_cmd_stdout("ping6", &["-c", "1", "-W", &ms, &ip_str], wait_timeout).await
+        }
     };
     #[cfg(not(target_os = "macos"))]
     let res = {
@@ -1861,6 +1866,22 @@ IP address       HW type     Flags       HW address            Mask     Device
             &refused_report.results[0],
             VerdictKind::FirewallRefusingPort,
             "firewall refusing port",
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cmd_stdout_kills_slow_child_at_deadline() {
+        let timeout = Duration::from_millis(250);
+        let started = Instant::now();
+        // `sleep 30` far exceeds the deadline; the probe must return None at the
+        // deadline instead of waiting for the child, and kill_on_drop must reap it.
+        let res = run_cmd_stdout("sleep", &["30"], timeout).await;
+        let elapsed = started.elapsed();
+        assert!(res.is_none(), "slow child must time out, got {res:?}");
+        assert!(
+            elapsed < timeout * 4,
+            "deadline should bound the probe, took {elapsed:?} for {timeout:?}"
         );
     }
 }
