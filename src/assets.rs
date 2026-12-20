@@ -21,6 +21,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installer_assets_are_available_without_a_source_checkout() {
+        // Files read at runtime have owned buffers. Static bundles borrow
+        // their bytes from the executable even in a development build.
+        for file in [
+            SkillsAssets::get("cuttle-setup/SKILL.md"),
+            HarnessAssets::get("pi_router.ts"),
+        ] {
+            assert!(matches!(file.unwrap().data, std::borrow::Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
     fn required_assets_are_embedded() {
         assert!(DashboardTemplates::get("index.html").is_some());
         assert!(DashboardStatic::get("dashboard.js").is_some());

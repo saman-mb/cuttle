@@ -74,44 +74,36 @@ duplicated; `--cluster PATH` is explicit.
 
 ## Agent skills and the install prompt
 
-cuttle ships five skills inside the binary. Installed into a coding agent's
-skills directory, they give it the exact procedures and ownership rules for
-driving cuttle:
+The binary includes six skills. The installer selects a subset based on client capabilities. A source checkout is unnecessary.
 
-| Skill | Use it for |
-|---|---|
-| `cuttle-setup` | installing cuttle, `cuttle setup`, a first cluster, adding machines |
-| `cuttle-admin` | day-2 work: status, loads, unloads, sweeps, routing checks |
-| `cuttle-troubleshoot` | a child is down, a port is taken, routing is falling back |
-| `cuttle-swarm` | parallel local workers: light delegate pass, or multi-file feature delivery with spec lock and cross-family review |
-| `cuttle-dream` | propose PITFALLS updates and skill tweaks from recent swarm runs; local file by default, draft pull request only when enabled |
-
-List and install them:
+| Skill | Purpose | Availability |
+|---|---|---|
+| `cuttle-setup` | First run, pairing and verification | Common |
+| `cuttle-admin` | Status, loads, unloads, sweeps and routing | Common |
+| `cuttle-troubleshoot` | Diagnose a failing node, model or gateway | Common |
+| `cuttle-benchmark` | Compare models, placements and worker capacity | Common |
+| `cuttle-swarm` | Coordinate managed local workers | Pi with its [worker adapter](harnesses/pi.md#keep-the-current-coordinator-and-use-local-workers) |
+| `cuttle-dream` | Review this project's runs on a named local model | Optional with `--include-dream` or retained on upgrade |
 
 ```bash
 cuttle skills list
+cuttle skills clients
+cuttle skills install --dry-run
 cuttle skills install
+cuttle skills status
 ```
 
-Both `cuttle skills install` and `cuttle install-prompt` with no output file
-install once in `~/.agents/skills`. Each skill includes its `SKILL.md` and
-bundled references. Reinstalling replaces matching files. Back up local
-customizations first. For a client without shared discovery, use
-`cuttle skills install --dest <directory>` to target that directory alone.
+The common skills go into `~/.agents/skills` once. Clients with separate discovery rules can get their own entries. The managed worker skill stays in the worker client's private directory. Use `--client` to override detection. See [the compatibility audit](harnesses/skills.md) for supported IDs, paths and examples.
 
 ### Upgrading an installation with duplicate skills
 
-Older versions copied skills into client-specific directories too. If a
-client reports a name collision, compare its active copy with the shared
-one, including references and scripts. Preserve any edits, then move the
-redundant Cuttle directories outside all discovery paths. Leave unrelated
-skills alone. The installer does not delete existing client files.
-Restart the client and confirm each skill resolves once from the shared
-directory. Check any client that relies on a private directory separately.
+Start with the preview above. Recognized older files are backed up under `~/.cuttle/backups/skills/` when replaced or archived. A conflicting local edit, unexpected link or extra file stops installation before any skills change. Compare and preserve customizations outside the discovery locations before retrying. Leave unrelated skills intact.
+
+Refresh the active client and check each skill resolves once. Verify the gateway and worker setup separately. A successful skills install does not configure providers, launch workers or schedule a review.
 
 ### Install prompt
 
-`cuttle install-prompt` prints a ready-to-paste brief for a coding agent:
+`cuttle install-prompt` applies the default skill installation and prints a setup brief. With `--out`, it only writes the brief.
 
 ```bash
 cuttle install-prompt                 # stdout

@@ -60,7 +60,16 @@ For Pi with the `pi-subagents` extension, enable worker profiles on the
 cluster first. Check the extension is installed and enabled in Pi.
 Cuttle does not install third-party packages.
 
+[Skill installation](skills.md) keeps the four common skills in the shared
+directory. Only `cuttle-swarm` belongs in the Pi agent's skills directory.
+For a custom Pi home set `PI_CODING_AGENT_DIR` consistently for the installer,
+Pi and readiness checks. The one-off `--pi-agent-dir` flag only overrides the
+harness command that receives it. Use the default skill installation to migrate
+all detected clients together.
+
 ```sh
+cuttle skills install --dry-run
+cuttle skills install
 cuttle harness install pi --local-workers --dry-run
 cuttle harness install pi --local-workers
 cuttle harness status

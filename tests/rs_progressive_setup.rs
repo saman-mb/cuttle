@@ -7,6 +7,11 @@ fn run(home: &TempDir, args: &[&str]) -> Output {
         .args(args)
         .current_dir(home.path())
         .env("HOME", home.path())
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("HERMES_HOME")
+        .env_remove("XDG_CONFIG_HOME")
         .env_remove("CUTTLE_CLUSTER")
         .env_remove("LITELLM_MASTER_KEY")
         .env_remove("MASTER_KEY")
@@ -313,20 +318,25 @@ fn setup_defers_a_specific_model_for_a_planned_host() {
 }
 
 #[test]
-fn skill_install_and_prompt_use_only_the_shared_directory() {
-    let clients = [".pi/agent", ".codex", ".config/opencode", ".claude"];
+fn skill_install_and_prompt_scope_workers_to_the_supported_client() {
     for args in [&["skills", "install"][..], &["install-prompt"][..]] {
         let home = TempDir::new().unwrap();
-        for client in clients {
-            fs::create_dir_all(home.path().join(client).join("skills")).unwrap();
+        let root = home.path();
+        for client in [".pi/agent", ".codex", ".config/opencode", ".claude"] {
+            fs::create_dir_all(root.join(client).join("skills")).unwrap();
         }
         success(run(&home, args));
-        for name in cuttle::skills::skill_names() {
+        for name in ["cuttle-admin", "cuttle-setup", "cuttle-troubleshoot", "cuttle-benchmark"] {
             let file = format!("skills/{name}/SKILL.md");
-            assert!(home.path().join(".agents").join(&file).is_file());
-            for client in clients {
-                assert!(!home.path().join(client).join(&file).exists(), "{client}/{file}");
+            assert!(root.join(".agents").join(&file).is_file());
+            assert!(root.join(".claude").join(&file).is_file());
+            for client in [".pi/agent", ".codex", ".config/opencode"] {
+                assert!(!root.join(client).join(&file).exists(), "{client}/{file}");
             }
+        }
+        assert!(root.join(".pi/agent/skills/cuttle-swarm/SKILL.md").is_file());
+        for dir in [".agents", ".claude", ".config/opencode", ".codex"] {
+            assert!(!root.join(dir).join("skills/cuttle-swarm/SKILL.md").exists());
         }
     }
 }
@@ -375,6 +385,13 @@ fn swarm_readiness_is_scoped_and_invalidates_on_change_or_failure() {
     let changed = check("write", pool);
     success(invoke("record", "write", pool, changed["token"].as_str().unwrap()));
     assert_eq!(check("read", pool)["cached"], true);
+    let private = home.path().join(".pi/agent/skills/cuttle-swarm/references/worker-brief.md");
+    fs::create_dir_all(private.parent().unwrap()).unwrap();
+    fs::write(private, "changed instructions").unwrap();
+    assert_eq!(check("read", pool)["cached"], false);
+    let revised = check("write", pool);
+    success(invoke("record", "write", pool, revised["token"].as_str().unwrap()));
+    assert_eq!(check("write", pool)["cached"], true);
     success(invoke("invalidate", "read", pool, ""));
     assert_eq!(check("read", pool)["cached"], false);
     assert_eq!(check("write", pool)["cached"], false);

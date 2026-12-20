@@ -12,6 +12,7 @@ readme = "README.md"
 keywords = ["llm", "local-llm", "inference", "ollama", "orchestration"]
 categories = ["command-line-utilities", "artificial-intelligence"]
 exclude = [
+    ".agents",
     ".dockerignore",
     ".env.example",
     ".github",
@@ -42,7 +43,7 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
-rust-embed = "8"
+rust-embed = { version = "8", features = ["debug-embed"] }
 sysinfo = "0.33"
 shlex = "1"
 which = "7"

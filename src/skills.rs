@@ -1,10 +1,15 @@
-use anyhow::Result;
+mod install;
+mod legacy;
+mod tree;
+
+pub use crate::harness::skill_clients::{catalog, Client, Swarm};
+use anyhow::{ensure, Result};
+pub use install::{Action, Plan, Selection};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::assets::SkillsAssets;
-use crate::proc;
 
 pub const INSTALL_PROMPT: &str = r#"Set up Cuttle on my home machines. Start with the one I can use now.
 Use the installed cuttle-setup skill. If needed, run `cuttle skills install`
@@ -38,37 +43,16 @@ pub fn skill_names() -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// Export the entire bundle to a custom staging directory. The CLI uses
+/// client selection for active discovery locations.
 pub fn install_skills(dest: &str) -> Result<Vec<String>> {
-    let target = proc::expand_tilde(dest);
-    fs::create_dir_all(&target)?;
-    let mut installed = Vec::new();
-    // Write every embedded file under skills/, preserving relative paths, so
-    // reference docs and scripts survive install (not just SKILL.md).
-    for path in <SkillsAssets as rust_embed::RustEmbed>::iter() {
-        let rel = path.as_ref();
-        let Some((name, _)) = rel.split_once('/') else {
-            continue;
-        };
-        let Some(file) = SkillsAssets::get(rel) else {
-            continue;
-        };
-        let out_path = target.join(rel);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&out_path, file.data.as_ref())?;
-        if !installed.iter().any(|n: &String| n == name) {
-            installed.push(name.to_string());
-        }
+    let plan = Selection {
+        dest: Some(dest.into()),
+        ..Default::default()
     }
-    installed.sort();
-    Ok(installed)
-}
-
-/// Clients can discover the same skills from multiple roots. Install one
-/// shared copy even when client-specific configuration directories exist.
-pub fn default_dests() -> Vec<String> {
-    vec![proc::home_dir().join(".agents/skills").to_string_lossy().into_owned()]
+    .run(false)?;
+    ensure!(!plan.blocked(), "destination contains customized skills");
+    Ok(plan.entries.into_iter().map(|entry| entry.skill).collect())
 }
 
 pub fn write_prompt(path: impl AsRef<Path>) -> Result<PathBuf> {

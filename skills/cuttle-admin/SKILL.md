@@ -152,4 +152,4 @@ Offer `cuttle mode set auto --dry-run` after checking both profiles. With Auto a
 
 ## Client and worker readiness
 
-When installing, upgrading, auditing or diagnosing a client or worker, follow the [shared readiness checklist](../cuttle-swarm/references/readiness.md). Verify skill discovery, enrollment, provider selection and a real client request before declaring a harness ready. Preserve local customizations.
+When installing, upgrading, auditing or diagnosing a client or worker, follow the [shared readiness checklist](../cuttle-setup/references/readiness.md). Verify skill discovery, enrollment, provider selection and a real client request before declaring a harness ready. Preserve local customizations.

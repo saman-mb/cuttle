@@ -1,5 +1,7 @@
 # Harness integrations
 
+For instructions on installing skills, see [client compatibility](skills.md). Skills, gateway adapters and managed workers have separate requirements.
+
 `cuttle harness install` wires your coding harnesses to the cuttle gateway in
 one command — no manual URLs, no copied API keys, no hand-edited config files.
 
@@ -20,7 +22,7 @@ Every harness integration follows the same rules:
 | `claude` (alias `claude-code`) | Claude Code | `claude` on `PATH` or `~/.claude/` | `~/.claude/settings.json` | `env.ANTHROPIC_BASE_URL` (`http://127.0.0.1:<port>`), `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_MODEL` (`auto`), `env.ANTHROPIC_DEFAULT_HAIKU_MODEL` |
 | `codex` | Codex | `codex` on `PATH` or `~/.codex/` | `~/.codex/config.toml` | `[model_providers.cuttle]` (`base_url = "http://127.0.0.1:<port>/v1"`, `wire_api = "responses"`, `requires_openai_auth = false`, `http_headers` with Bearer token) |
 | `opencode` | OpenCode | `~/.config/opencode/opencode.json` | `~/.config/opencode/opencode.json` | `provider.litellm` pointing at `http://localhost:<port>/v1` (`model: "auto"`) |
-| `pi` | Pi | `~/.pi/agent` (or `--pi-agent-dir`) | `~/.pi/agent/{cuttle-router.json,extensions/cuttle-router.ts,models.json,settings.json}` | Virtual `cuttle/auto` model + router extension ([details](pi.md)) |
+| `pi` | Pi | `~/.pi/agent`, `PI_CODING_AGENT_DIR` or `--pi-agent-dir` | `~/.pi/agent/{cuttle-router.json,extensions/cuttle-router.ts,models.json,settings.json}` | Virtual `cuttle/auto` model + router extension ([details](pi.md)) |
 
 Cuttle's router serves `model: "auto"` across OpenAI Chat Completions
 (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic

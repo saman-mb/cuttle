@@ -33,7 +33,7 @@ use crate::render::render_all;
 use crate::router::telemetry::load_persisted_stats;
 use crate::router::{routing_config, run_router, RouterService};
 use crate::schema::{load_and_validate, load_site, validate_site};
-use crate::skills::{default_dests, install_skills, skill_names, write_prompt, INSTALL_PROMPT};
+use crate::skills::{write_prompt, INSTALL_PROMPT};
 use crate::tui::{print_plain, run_top_with_options};
 
 mod harness;
@@ -41,6 +41,7 @@ mod misc;
 mod model;
 mod node;
 mod setup;
+mod skills;
 mod up;
 
 use harness::harness_sync;
@@ -179,7 +180,7 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: SkillsCmd,
     },
-    /// Print the canonical agent install prompt
+    /// Install default skills and print the setup prompt, or only write the prompt with --out
     InstallPrompt {
         #[arg(long)]
         out: Option<PathBuf>,
@@ -421,16 +422,7 @@ pub enum KeyCmd {
     Rotate,
 }
 
-#[derive(Subcommand)]
-pub enum SkillsCmd {
-    /// Show the shipped skills
-    List,
-    /// Install skills once in ~/.agents/skills or in the directory given by --dest
-    Install {
-        #[arg(long)]
-        dest: Option<String>,
-    },
-}
+pub use skills::SkillsCmd;
 
 #[derive(Subcommand)]
 pub enum ModelCmd {
@@ -1108,32 +1100,7 @@ async fn dispatch(cmd: Commands) -> i32 {
             cluster,
         } => cmd_sweep(idle_minutes, cluster).await,
         Commands::Reload { cluster } => cmd_reload(cluster).await,
-        Commands::Skills { cmd } => match cmd {
-            SkillsCmd::List => {
-                for name in skill_names() {
-                    println!("  {name:<22} skills/{name}/SKILL.md");
-                }
-                0
-            }
-            SkillsCmd::Install { dest } => {
-                let dests = match dest {
-                    Some(d) => vec![d],
-                    None => default_dests(),
-                };
-                for d in dests {
-                    match install_skills(&d) {
-                        Ok(installed) => println!("installed {} -> {d}", installed.join(", ")),
-                        Err(e) => {
-                            eprintln!("error: {e}");
-                            return 1;
-                        }
-                    }
-                }
-                println!("your agent now knows how to run cuttle for you.");
-                println!("the canonical agent prompt:  cuttle install-prompt");
-                0
-            }
-        },
+        Commands::Skills { cmd } => skills::run(cmd),
         Commands::InstallPrompt { out } => {
             if let Some(p) = out {
                 match write_prompt(&p) {
@@ -1145,16 +1112,8 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
                 return 0;
             }
-            let dests = default_dests();
-            for dest in &dests {
-                match install_skills(dest) {
-                    Ok(names) => println!(
-                        "installed {} into {}",
-                        names.join(", "),
-                        dest
-                    ),
-                    Err(e) => eprintln!("warning: {dest}: {e}"),
-                }
+            if skills::install_default() != 0 {
+                return 1;
             }
             println!();
             println!("{INSTALL_PROMPT}");
@@ -1802,7 +1761,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                 let want_codex =
                     matches!(target, HarnessTarget::All | HarnessTarget::Codex);
                 let pi_present = pi_agent_dir.is_some()
-                    || crate::proc::home_dir().join(".pi").join("agent").exists();
+                    || crate::harness::pi::agent_dir(&crate::proc::home_dir()).exists();
                 let opencode_present = crate::harness::opencode::detected();
                 let claude_present =
                     claude_settings.is_some() || crate::harness::claude::detected();
@@ -1836,7 +1795,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                         }
                     }
                 } else if target == HarnessTarget::Pi {
-                    eprintln!("error: Pi not detected (~/.pi/agent missing); pass --pi-agent-dir");
+                    eprintln!("error: Pi agent directory missing. Pass --pi-agent-dir");
                     code = 1;
                 }
 
@@ -2038,7 +1997,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                         return 1;
                     }
                 };
-                let pi_dir = crate::proc::home_dir().join(".pi").join("agent");
+                let pi_dir = crate::harness::pi::agent_dir(&crate::proc::home_dir());
                 let pi_present = pi_dir.exists();
                 let pi_configured = crate::harness::pi::router_current(&s, &pi_dir);
                 let oc_present = crate::harness::opencode::detected();

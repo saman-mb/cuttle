@@ -60,8 +60,10 @@ off green."
 **[swarm/slicing] Plan around workspace ownership as well as file ownership.**
 Serialize overlapping edits or bundle them. Keep parallel writers in
 independent workspaces. Check available workspaces before promising concurrency.
-A shared directory can serialize even disjoint targets. Never weaken the
-writer exclusion to fill slots.
+Use a separate working directory for each independent writer. Keep its scope
+reserved during review without consuming a worker slot. In the 2026-12-20
+live comparison, the same three edits ran together with sibling workspaces
+and one at a time with a shared root. The queue must explain idle slots.
 Evidence from `20261213-0900-o-bundle` and `20261213-1500-p-bundle` shows
 file conflicts. The 2026-12-19 queue fixture admitted one of 32 independent
 edits in one directory and all 32 in separate directories (`Queue::ready`).
@@ -91,9 +93,11 @@ requested continuation after an error with review outstanding.
 
 **[swarm/verification] Verify scope as well as output.**
 Compare against a task-owned baseline, including created and deleted paths.
-Keep partial edits for inspection. Separate worker completion, independent
-verification and integration. In a 2026-12-19 fixture a correct target
-digest plus an unrelated edit passed the queue's file check.
+Preserve partial edits and compare worker completion, independent verification
+and final acceptance separately. In two 2026-12-20 trials all target and
+companion files matched but one task still lacked verification. A late
+acceptance after a failed attempt is a recovery even if no human edited it.
+In a 2026-12-19 fixture a correct target digest hid an unrelated edit.
 
 ## Cluster & gateway behavior (cuttle as a product)
 
@@ -102,8 +106,10 @@ Respect cooldowns. A capacity error permits only an eligible alternative
 within the remaining deadline, before any output reaches the caller.
 Check the actual model, host, engine, reservation and trace on both direct
 and proxy paths. Let the scheduler own transport retries.
-The December 1–12 review found 96 cooldown responses. In a 2026-12-19
-fixture a slot rejection redirected work to an excluded host.
+A 2026-12-19 fixture redirected a rejected job to an excluded host. On
+2026-12-20 simultaneous cold admissions queued behind one host despite
+spare capacity. Keep cold approval specific to the placement. Check that
+an eligible warm peer can still serve the same model when the host fills.
 
 **[cluster/models] Never route through a model whose backend needs speculative
 decoding without a draft model.** Rule: capability-check the adapter (or the
@@ -120,11 +126,6 @@ service wiring with known and unknown peer identities.
 The initial review counted 611 missing-key errors. In the 2026-12-19
 protected-router fixture, capacity and verification both returned 401
 even with matching configured key values.
-
-**[context/fit] Bound the worker's input to the bound model.** Rule: summarize
-large inputs per run; never re-read whole files into context. Evidence: 80×
-`ContextWindowExceededError` in the Dec window, plus worker truncation failures
-recorded in run `20261213-0200-h-bundle`.
 
 **[ci/flaky] macOS CI: python `http.server` + `getfqdn` startup races block
 daemon health tests.** Rule: when a daemon/health test fails only on macOS CI,
@@ -164,8 +165,10 @@ and coordinator rescues alongside first-pass and final correctness. Include
 missing paths, unavailable tools and stale edit targets in trials. Check that
 workers return a blocker before exhausting context, even when they alternate
 between two failing calls. A successful retry must leave the first failure visible.
-Evidence: the 2026-12-18 pilot had high final accuracy despite many failed
-tool calls. In a live run the same patterns exhausted worker contexts.
+Check for unchanged reads after a successful edit, including cycles across
+tools. Changing results can be progress. On 2026-12-20 a looping worker had
+already made the correct edit. Only recover it with independent proof of
+the intended change and scope. A stop alone proves neither.
 
 **[swarm/readiness] Exercise the tools the job actually requires.**
 Seed an existing disposable file for an edit probe. Check the exact change,
@@ -184,21 +187,14 @@ supplied patch as transcription and check the intended test failure separately.
 Evidence: on 2026-12-18 the test fixture in `tools/swarm_bench.py` supplied
 the assertion. Live tasks admitted as `test` required inferring missing APIs.
 
-**[routing/stages] Score the swarm objective and worker tasks separately.**
-Resolve the profile once per swarm. Test simple tasks inside complex projects
-and short requests that require implementation. Check the actual pool and
-host returned by the gateway. Report profile, tier and worker-role errors
-separately because multiple tiers can map to the same pool.
-Evidence from the 2026-12-16 live trials (#122, implementation 470855e)
-showed correct profile choices alongside routine jobs sent to fast workers.
-
-**[routing/benchmark] Freeze the prompt and reserve unseen cases.**
-Record the rendered criteria, model revision, precision, decoding settings
-and output format for each run. Compare adapters against the same base with
-the same prompt. Count invalid answers and heuristic fallbacks. Keep tuning
-examples separate from the final evaluation and report warm and cold latency.
-In the 2026-12-16 paired evaluation (#122), two extra correct tier choices
-in 200 cases came with one more profile error and higher median latency.
+**[routing/benchmark] Evaluate both routing stages on held-out cases.**
+Freeze prompts, settings and model revisions. Resolve the profile once per
+swarm. Score worker tier, role, actual pool and host separately. Include
+ambiguous cases, simple tasks inside complex projects, invalid answers and
+heuristic fallbacks. Compare warm and cold latency against the same baseline.
+On 2026-12-16 (#122), two more correct tier choices in 200 cases came with
+one more profile error and higher median latency. Different worker tiers
+could also share a pool and conceal an incorrect choice (470855e).
 
 **[models/compatibility] Verify the exact inference path before switching.**
 Track download, load, valid inference and live routing as separate milestones.
@@ -212,37 +208,33 @@ failed.
 In the 2026-12-16 compatibility trials (#122), a loaded classifier refused
 all 40 native decisions despite working with its dedicated readout.
 
-**[swarm/capacity] Measure correct completions per minute under shared load.**
-Compare fixed batches on each host, mixed models on one host and split work
-across hosts. Check output validity, per-slot context, tail latency, memory
-pressure and swap before raising limits. Repeat at several concurrency levels.
-Report the tested range. An abbreviated passing probe only establishes a
-lower bound. Check the same explicit pool under each default profile.
-A two-worker smoke test on 2026-12-19 passed every sample but reported
-failure against eight advertised slots. Changing the default also changed
-the explicit pool's capacity in a separate fixture.
-In the 2026-12-16 trials (#122), mixing models on one device reduced throughput
-while splitting a structured extraction batch across hosts cut elapsed time.
+**[swarm/capacity] Measure useful throughput and actual overlap.**
+Run fixed batches across hosts separately and together. Distinguish workers,
+requests, simultaneous generation and verified completions per minute. Check
+tail latency, pressure and swap at each width. On 2026-12-20 a short batch
+filled all worker slots but only a fraction streamed together. Long outputs
+exercised simultaneous generation. Neither trial substitutes for the other.
+Check the explicit pool under each default. On 2026-12-19 a small smoke
+test overstated coverage and changing defaults changed the explicit limit.
 
 **[routing/context] Compare the per-request window with a live slot.**
 A launch context can be shared across several workers. The engine may round
 the per-slot allocation. Prefer live slot sizes, use the launch flags as an
-estimate and check both sides of the admission boundary. On 2026-12-20 a
-profile advertised the entire allocation to each worker. Short edit trials
-passed without exercising that limit.
-
-**[routing/cold-start] Check simultaneous admissions before and after warmup.**
-A burst can preview one cold slot many times while the engine loads.
-Keep cold approval specific to the model and placement. Test that qualified,
-already-loaded peers can still serve the same model while the first host
-is full. Track first and last token overlap separately from active leases.
-The 2026-12-20 cold burst queued behind a single host despite spare capacity.
+estimate and check both sides of the admission boundary. Repeat after idle
+unload, a fresh start and a settings change. On 2026-12-20 a profile offered
+the full allocation to each worker. An unload erased a smaller measurement.
+Bound worker inputs and summarize large files. In run
+`20261213-0200-h-bundle`, repeated reads exhausted the available context.
 
 **[swarm/accounting] Reconcile the entire parent session.**
 Include preparation, continuations, recovery and acceptance. A single trace
 can omit later notifications. Compare a prepared workload separately from
-a request that requires the coordinator to plan it. In the 2026-12-20 trial
-the first trace excluded most of the coordinator's estimated cost.
+a request that requires the coordinator to plan it. Give both runs the same
+starting files, acceptance checks, model, reasoning settings and tool access.
+Include unsuccessful attempts. Only compare savings for equivalent accepted
+work. In the 2026-12-20 trials the first trace missed later turns and a
+prepared batch skipped the cost of splitting the job. A retest with a
+different coordinator established recovery only.
 
 **[models/precision] Keep precision visible and engine IDs stable.**
 Check the weight metadata for each placement before grouping models under
@@ -251,14 +243,14 @@ tier, fallback, profile and pool references together. Recheck explicit calls.
 The 2026-12-16 inventory found two different precisions behind one logical
 name (e782c32). Higher precision did not consistently improve routing.
 
-- **[skills/discovery] Install once and verify the source.** A client may
-  search both its private skills folder and `~/.agents/skills`. Mirroring
-  Cuttle into both caused six Pi collision warnings and let stale private
-  copies shadow upgrades. Use the shared directory by default for installs,
-  upgrades and install prompts. Reserve `--dest` for an explicit destination.
-  Compare entire trees before moving old copies outside discovery, preserve
-  custom files, then check the resolved paths and startup warnings in a fresh
-  client. A count of six commands alone can hide six skipped duplicates.
-  Check the installed bridge, worker definitions and guards from an unrelated
-  project. Compare status, dry-run and actual repair. A 2026-12-19 fixture
-  still reported a configured client after its swarm bridge was removed.
+**[skills/discovery] Verify what each client actually loads.**
+Compare whole trees before archiving known duplicates. Preserve custom files.
+Keep common skills shared and managed worker instructions private to a supported
+client. Mirrored installs caused six Pi collision warnings even when six names
+appeared. On 2026-12-20 the shared worker skill appeared in three clients
+with only one compatible adapter. A development build listed zero skills
+when the source checkout was unavailable. Check fresh and upgraded homes
+without checkout access, including references and startup warnings.
+Test provider configuration and worker readiness separately. A 2026-12-19
+fixture still reported a configured client after its swarm bridge was removed.
+Keep project lessons separate from the distributed skill.

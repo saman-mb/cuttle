@@ -8,8 +8,9 @@ pub(crate) fn harness_sync(site: &crate::schema::Site, dry_run: bool) -> i32 {
     use crate::harness;
     let mut code = 0;
     let home = crate::proc::home_dir();
+    let pi_dir = harness::pi::agent_dir(&home);
     let sentinels: Vec<(&str, std::path::PathBuf)> = vec![
-        ("pi", home.join(".pi/agent/cuttle-router.json")),
+        ("pi", pi_dir.join("cuttle-router.json")),
         (
             "opencode",
             harness::opencode::config_path(),
@@ -19,7 +20,7 @@ pub(crate) fn harness_sync(site: &crate::schema::Site, dry_run: bool) -> i32 {
     ];
     for (name, path) in &sentinels {
         let present = match *name {
-            "pi" => home.join(".pi/agent").exists(),
+            "pi" => pi_dir.exists(),
             "opencode" => harness::opencode::detected(),
             "claude" => harness::claude::detected(),
             _ => harness::codex::detected(),
@@ -30,7 +31,7 @@ pub(crate) fn harness_sync(site: &crate::schema::Site, dry_run: bool) -> i32 {
         }
         let before = std::fs::read(path).ok();
         let res = match *name {
-            "pi" => harness::pi::sync_pi(site, &home.join(".pi/agent"), dry_run).map(|r| (r.actions, r.backups.iter().map(std::path::PathBuf::from).collect())),
+            "pi" => harness::pi::sync_pi(site, &pi_dir, dry_run).map(|r| (r.actions, r.backups.iter().map(std::path::PathBuf::from).collect())),
             "opencode" => harness::opencode::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
             "claude" => harness::claude::install(site, None, dry_run).map(|r| (r.actions, r.backups)),
             _ => harness::codex::install(site, None, dry_run).map(|r| (r.actions, r.backups)),

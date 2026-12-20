@@ -472,6 +472,13 @@ fn worker_delivery(agent: &Path, install: bool, dry_run: bool) -> Result<Option<
     Ok(Some(format!("update worker result delivery in {}", path.display())))
 }
 
+pub fn agent_dir(home: &Path) -> PathBuf {
+    std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|value| proc::expand_tilde(&value.to_string_lossy()))
+        .unwrap_or_else(|| home.join(".pi/agent"))
+}
+
 pub fn install_local_workers(
     site: &Site,
     pi_agent_dir: Option<&Path>,
@@ -479,7 +486,7 @@ pub fn install_local_workers(
 ) -> Result<PiInstallResult> {
     let agent = pi_agent_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| proc::home_dir().join(".pi/agent"));
+        .unwrap_or_else(|| agent_dir(&proc::home_dir()));
     let path = agent.join("settings.json");
     let pools = local_worker_pools(site);
     let models = agent.join("models.json");
@@ -555,7 +562,7 @@ pub fn install_pi(
 ) -> Result<PiInstallResult> {
     let agent_dir = match pi_agent_dir {
         Some(p) => p.to_path_buf(),
-        None => proc::home_dir().join(".pi").join("agent"),
+        None => agent_dir(&proc::home_dir()),
     };
     let mut actions = Vec::new();
     let mut backups = Vec::new();
@@ -674,7 +681,7 @@ pub fn install_pi(
 pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
     let agent_dir = match pi_agent_dir {
         Some(p) => p.to_path_buf(),
-        None => proc::home_dir().join(".pi").join("agent"),
+        None => agent_dir(&proc::home_dir()),
     };
     let mut actions = Vec::new();
     if let Some(action) = worker_delivery(&agent_dir, false, false)? {
@@ -1162,9 +1169,7 @@ mod local_workers_tests {
 pub(super) const WORKER_GUIDANCE: &str = "For a new authorized swarm use cuttle_swarm action=prepare with data={objective,access,profile?} when available. For manual write readiness seed a file first and have cuttle-edit modify it. Inspect before resuming. Start with data={pool,slots,solo_cost?,delegated_cost?,tasks:[{id,title,objective,cwd,task,target,after,read_only,kind,check,escalate_to}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Use advise before start. Yield between exceptions. After integration and final checks use accept with evidence. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
 
 pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let agent = std::env::var_os("PI_CODING_AGENT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".pi/agent"));
+    let agent = agent_dir(home);
     let mut files = [
         "install/current-version",
         "npm/node_modules/pi-subagents/package.json",
@@ -1174,7 +1179,11 @@ pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
     ].map(|p| agent.join(p)).to_vec();
     for root in [agent, cwd.join(".pi")] {
         files.extend(worker_assets().map(|(name,_)|root.join(name)));
-        for name in ["settings.json", "models.json", "agents/worker.md", "agents/reviewer.md"] {
+        for name in [
+            "settings.json", "models.json", "agents/worker.md", "agents/reviewer.md",
+            "skills/cuttle-swarm/SKILL.md", "skills/cuttle-swarm/references/readiness.md",
+            "skills/cuttle-swarm/references/worker-brief.md", "skills/cuttle-swarm/references/recovery.md",
+        ] {
             files.push(root.join(name));
         }
     }

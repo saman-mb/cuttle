@@ -110,31 +110,18 @@ Open the gateway web UI anytime in your default browser with `cuttle gateway` (o
 
 ## Agent skills
 
-cuttle ships five skills — embedded in the binary — that teach a coding
-agent to install, run, and repair the cluster:
+Cuttle bundles six skills. Four work through the CLI in a client with terminal access. Setup guides installation, Admin manages a running cluster, Troubleshoot diagnoses failures and Benchmark compares routing and worker capacity.
 
-| Skill | Covers |
-|---|---|
-| `cuttle-setup` | install, first run, adding machines |
-| `cuttle-admin` | day-2 operations: loads, unloads, sweeps, routing checks |
-| `cuttle-troubleshoot` | diagnosis and recovery |
-| `cuttle-swarm` | parallel local workers: light delegate pass, or multi-file feature delivery with spec lock and cross-family review |
-| `cuttle-dream` | local consolidation of recent swarm runs into PITFALLS and skill proposals; a draft pull request is opt-in |
+`cuttle-swarm` requires a managed worker adapter. Currently Pi has one. `cuttle-dream` is an optional review of the current project's run history on a named local model. It requires no project wiki.
 
 ```bash
-cuttle skills list                              # what ships
-cuttle skills install                  # shared user skills in ~/.agents/skills
-cuttle skills install --dest <dir>     # alternative for clients without shared discovery
-cuttle install-prompt                           # the canonical setup prompt
+cuttle skills clients
+cuttle skills install --dry-run
+cuttle skills install
+cuttle skills status
 ```
 
-The setup skill is the supported way to let an agent install, join, and verify
-the cluster end to end — including the one-line worker bootstrap. The skills
-encode the ownership rules — adopt, never clobber; every config write
-validates and backs up first; a 409 is reported, never worked around.
-`cuttle install-prompt` prints the brief that points an agent at the skills
-and makes it verify the result with a real `model: "auto"` completion. Details:
-[docs/install.md#agent-skills-and-the-install-prompt](docs/install.md#agent-skills-and-the-install-prompt).
+See [client compatibility](docs/harnesses/skills.md) for discovery paths and worker requirements. The [install prompt](docs/install.md#agent-skills-and-the-install-prompt) guides a coding agent through setup.
 
 ## Supported engines
 

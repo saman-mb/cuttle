@@ -104,4 +104,4 @@ Check `cuttle mode status`, `cuttle status --json` and `cuttle top --plain`. For
 
 ## Client and worker readiness
 
-When installing, upgrading, auditing or diagnosing a client or worker, follow the [shared readiness checklist](../cuttle-swarm/references/readiness.md). Verify skill discovery, enrollment, provider selection and a real client request before declaring a harness ready. Preserve local customizations.
+When installing, upgrading, auditing or diagnosing a client or worker, follow the [shared readiness checklist](../cuttle-setup/references/readiness.md). Verify skill discovery, enrollment, provider selection and a real client request before declaring a harness ready. Preserve local customizations.
