@@ -176,6 +176,9 @@ struct Task {
     guard_stops: u8,
     #[serde(default)]
     rescued: bool,
+    // A failed/blocked attempt accepted on review may need no coordinator edit.
+    #[serde(default)]
+    recovered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<Baseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +194,10 @@ fn now_ms() -> Option<u64> {
 }
 
 impl Task {
+    fn first_pass(&self) -> bool {
+        self.state == "verified" && self.attempts == 1 && self.guard_stops == 0 && !self.rescued && !self.recovered
+    }
+
     fn pool<'a>(&'a self, default: &'a str) -> &'a str {
         if self.attempts >= 2 || (self.attempts == 1 && self.state == "queued") {
             self.spec.escalate_to.as_deref().unwrap_or(default)
@@ -223,6 +230,12 @@ impl Task {
                 .as_ref()
                 .is_some_and(|b| self.snapshot().is_some_and(|new| b.same_scope(&new)))
     }
+    // A later writer would invalidate the baseline needed for review or retry.
+    // Keep the workspace reserved without occupying a running worker slot.
+    fn holds_scope(&self) -> bool {
+        self.spec.target.is_some() && matches!(self.state.as_str(), "review" | "failed")
+    }
+
     fn conflicts(&self, other: &Task) -> bool {
         !(self.spec.read_only && other.spec.read_only)
             && (self.spec.cwd.starts_with(&other.spec.cwd)
@@ -234,6 +247,23 @@ impl Task {
         self.state = if success { "review" } else { "failed" }.into();
         if let Some(reason @ ("tool_loop" | "context_limit")) = data["guard"].as_str() {
             self.guard_stops += 1;
+            // A bounded editor may have completed the exact requested change
+            // before repeating an edit. Keep the stop visible and only credit
+            // a changed, independently checked file with an intact workspace.
+            if reason == "tool_loop"
+                && data["runtime_failure"] != true
+                && data["reconciled"] != true
+                && self.spec.kind.as_deref() == Some("edit")
+                && matches!(&self.spec.check, Some(check @ Check::File { .. }) if check.passed(&self.spec.cwd, None))
+                && self.baseline.as_ref().is_some_and(|old| {
+                    self.snapshot().is_some_and(|new| old != &new && old.same_scope(&new))
+                })
+            {
+                self.state = "verified".into();
+                self.recovered = true;
+                self.evidence = "independent file and scope checks passed after tool loop stop".into();
+                return;
+            }
             self.evidence =
                 format!("worker stopped by guard ({reason}), inspect changes before retry");
             self.state = "failed".into();
@@ -286,7 +316,8 @@ impl Queue {
         json!({
             "guard_stops":self.tasks.iter().map(|t|u64::from(t.guard_stops)).sum::<u64>(),
             "rescued":self.tasks.iter().filter(|t|t.rescued).count(),
-            "first_pass":self.tasks.iter().filter(|t|t.state=="verified" && t.attempts==1 && !t.rescued).count(),
+            "recovered":self.tasks.iter().filter(|t|t.recovered).count(),
+            "first_pass":self.tasks.iter().filter(|t| t.first_pass()).count(),
             "verified":self.tasks.iter().filter(|t|t.state=="verified").count(),
             "retries":self.tasks.iter().filter(|t|t.attempts>1).count(),
             "failed":self.tasks.iter().filter(|t|t.state=="failed").count()
@@ -392,6 +423,7 @@ impl Queue {
                 evidence: String::new(),
                 guard_stops: 0,
                 rescued: false,
+                recovered: false,
                 baseline: None,
                 model: None,
                 attempt_id: None,
@@ -408,26 +440,33 @@ impl Queue {
         })
     }
     fn ready(&self) -> Vec<String> {
-        self.candidates(true)
+        self.candidates(true).0
     }
 
     // The advertised batch must fit together. A single reservation can also
     // select a later eligible task if an earlier task's pool is unavailable.
-    fn candidates(&self, batch: bool) -> Vec<String> {
-        let live: Vec<_> = self
-            .tasks
-            .iter()
-            .filter(|t| matches!(t.state.as_str(), "running" | "launching"))
-            .collect();
-        if self.paused || live.len() >= self.slots {
-            return vec![];
+    // The second value distinguishes idle slots caused by workspace overlap
+    // from dependencies, exhausted capacity or a paused queue.
+    fn candidates(&self, batch: bool) -> (Vec<String>, bool) {
+        let mut live = 0;
+        let mut reserved = Vec::new();
+        for task in &self.tasks {
+            let running = matches!(task.state.as_str(), "running" | "launching");
+            if running {
+                live += 1;
+            }
+            if running || task.holds_scope() {
+                reserved.push(task);
+            }
         }
-        let free = self.slots - live.len();
+        if self.paused || live >= self.slots {
+            return (vec![], false);
+        }
+        let free = self.slots - live;
+        let mut overlap = false;
         let mut selected: Vec<&Task> = Vec::new();
         for t in &self.tasks {
             if t.state != "queued"
-                || live.iter().any(|w| t.conflicts(w))
-                || (batch && selected.iter().any(|w| t.conflicts(w)))
                 || !t.spec.after.iter().all(|id| {
                     self.tasks
                         .iter()
@@ -436,16 +475,23 @@ impl Queue {
             {
                 continue;
             }
+            if reserved.iter().any(|w| t.conflicts(w))
+                || (batch && selected.iter().any(|w| t.conflicts(w)))
+            {
+                overlap = true;
+                continue;
+            }
             selected.push(t);
             if batch && selected.len() == free {
                 break;
             }
         }
-        selected.iter().map(|t| t.spec.id.clone()).collect()
+        let limited = overlap && selected.len() < free;
+        (selected.iter().map(|t| t.spec.id.clone()).collect(), limited)
     }
     // Select and reserve one launch under the ledger lock. Never expose the verifier.
     fn dispatch(&mut self, capacity: &Value) -> Result<(Value, &'static str)> {
-        let ready = self.candidates(false);
+        let (ready, _) = self.candidates(false);
         let live: Vec<_> = self
             .tasks
             .iter()
@@ -497,6 +543,23 @@ impl Queue {
         Ok((Value::Null, reason))
     }
 
+    // Batch reviews while independent work can still make progress. Wake early
+    // for a prerequisite so a long-running sibling cannot stall the next step.
+    fn pending_review(&self) -> Option<&Task> {
+        let first = self.tasks.iter().find(|t| t.state == "review")?;
+        if !self.tasks.iter().any(|t| matches!(t.state.as_str(), "running" | "launching"))
+            && self.ready().is_empty()
+        {
+            return Some(first);
+        }
+        self.tasks.iter().find(|t| {
+            t.state == "review" && self.tasks.iter().any(|next| {
+                next.state == "queued"
+                    && (next.spec.after.contains(&t.spec.id) || (t.holds_scope() && t.conflicts(next)))
+            })
+        })
+    }
+
     fn notice(&self, worker: &str) -> Value {
         let Some(t) = self
             .tasks
@@ -507,13 +570,9 @@ impl Queue {
         };
         match t.state.as_str() {
             "failed" => json!({"kind":"failed","id":t.spec.id,"exhausted":t.attempts >= 2}),
-            "review"
-                if self.tasks.iter().filter(|x| x.state == "review").count() == 1
-                    || !self.tasks.iter().any(|x| x.state == "running") =>
-            {
-                json!({"kind":"review","id":t.spec.id})
-            }
-            _ => Value::Null,
+            _ => self.pending_review().map_or(Value::Null, |review| {
+                json!({"kind":"review","id":review.spec.id})
+            }),
         }
     }
 
@@ -595,7 +654,7 @@ impl Queue {
                 let id = field(data, "id")?;
                 if action == "claim" {
                     ensure!(
-                        self.candidates(false).iter().any(|x| x == id),
+                        self.candidates(false).0.iter().any(|x| x == id),
                         "not runnable"
                     );
                 }
@@ -688,6 +747,7 @@ impl Queue {
                                 "verify the complete workspace scope before accepting this change"
                             );
                             t.rescued |= data["rescued"] == true;
+                            t.recovered |= matches!(t.state.as_str(), "failed" | "blocked");
                             t.state = "verified".into();
                         } else {
                             ensure!(t.attempts < 2, "retry budget exhausted");
@@ -818,7 +878,7 @@ impl Args {
                 item
             })
             .collect::<Vec<_>>();
-        let ready = q.ready();
+        let (ready, workspace_limited) = q.candidates(true);
         let reconcile: Vec<_> = q
             .tasks
             .iter()
@@ -827,9 +887,10 @@ impl Args {
             .collect();
         let mut output = json!({
             "dispatchable": ready.len(), "reconcile": reconcile, "capacity_state": capacity_state,
+            "workspace_limited": workspace_limited,
             "run": self.run, "pool": q.pool, "revision": q.revision, "paused": q.paused,
             "slots": q.slots, "ready": ready, "tasks": tasks,
-            "launch": launch, "notice": notice,
+            "launch": launch, "notice": notice, "review_due": q.pending_review().is_some(),
             "attention": q.tasks.iter().filter(|t| matches!(t.state.as_str(), "failed" | "review" | "launching"))
                 .map(|t| &t.spec.id).collect::<Vec<_>>(),
             "metrics":q.metrics(),
@@ -882,6 +943,100 @@ mod tests {
             dir.to_path_buf(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn overlapping_writer_waits_for_scope_review_without_blocking_other_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for ok in [true, false] {
+            let mut q = ledger(&root, &["a", "b", "c"]);
+            let cwd = root.join("a");
+            q.tasks[0].spec.target = Some("first".into());
+            q.tasks[1].spec.cwd = cwd.clone();
+            q.tasks[1].spec.target = Some("second".into());
+            fs::write(cwd.join("first"), "before").unwrap();
+            q.update("claim", &json!({"id":"a"})).unwrap();
+            q.update("started", &json!({"id":"a","worker":"w1"})).unwrap();
+            fs::write(cwd.join("first"), "after").unwrap();
+            q.update("ended", &json!({"worker":"w1","success":ok})).unwrap();
+            assert_eq!(q.ready(), ["c"]);
+            assert!(q.update("claim", &json!({"id":"b"})).is_err());
+            assert_eq!(q.notice("w1")["kind"], if ok { "review" } else { "failed" });
+            q.update("verify", &json!({"id":"a","evidence":"checked file and scope"})).unwrap();
+            assert_eq!(q.ready(), ["b","c"]);
+        }
+    }
+
+    #[test]
+    fn verification_after_failure_counts_as_recovery_even_without_a_coordinator_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = ledger(&dir.path().canonicalize().unwrap(), &["a", "b"]);
+        for (id, success) in [("a", false), ("b", true)] {
+            q.update("claim", &json!({"id":id})).unwrap();
+            q.update("started", &json!({"id":id,"worker":id})).unwrap();
+            q.update("ended", &json!({"worker":id,"success":success})).unwrap();
+            q.update("verify", &json!({"id":id,"evidence":"independent tests passed"})).unwrap();
+        }
+        let resumed: Queue = serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+        assert_eq!(resumed.metrics()["first_pass"], 1);
+        assert_eq!(resumed.metrics()["recovered"], 1);
+        assert_eq!(resumed.metrics()["rescued"], 0);
+    }
+
+    #[test]
+    fn reviews_wait_for_the_batch_unless_they_unlock_other_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = ledger(&dir.path().canonicalize().unwrap(), &["a", "b", "c"]);
+        for (id, worker) in [("a", "w1"), ("b", "w2")] {
+            q.update("claim", &json!({"id":id})).unwrap();
+            q.update("started", &json!({"id":id,"worker":worker})).unwrap();
+        }
+        q.update("ended", &json!({"worker":"w1","success":true})).unwrap();
+        assert!(q.notice("w1").is_null());
+        q.tasks[2].spec.after.push("a".into());
+        assert_eq!(q.notice("w1")["kind"], "review");
+        q.tasks[2].spec.after.clear();
+        q.tasks[2].state = "verified".into();
+        q.tasks[1].spec.check = Some(Check::Answer { equals: "ok".into() });
+        q.update("ended", &json!({"worker":"w2","success":true,"output":"ok"})).unwrap();
+        assert_eq!(q.tasks[1].state, "verified");
+        assert_eq!(q.notice("w2"), json!({"kind":"review","id":"a"}));
+    }
+
+    #[test]
+    fn a_guarded_edit_needs_an_independent_exact_change_and_clean_scope() {
+        use sha2::{Digest, Sha256};
+        for (content, collateral, stopped, initially_ok, accepted) in [
+            ("correct", false, false, false, true),
+            ("incorrect", false, false, false, false),
+            ("correct", true, false, false, false),
+            ("correct", false, true, false, false),
+            ("correct", false, false, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let path = cwd.join("item");
+            fs::write(&path, if initially_ok { "correct" } else { "old" }).unwrap();
+            let mut q = Queue::new(&json!({
+                "pool":"pool/local-worker-speed","slots":1,"tasks":[{
+                    "id":"test","task":"edit","kind":"edit","cwd":cwd,
+                    "check":{"file":"item","sha256":hex::encode(Sha256::digest(b"correct"))}
+                }]
+            }), cwd.clone()).unwrap();
+            q.update("claim", &json!({"id":"test"})).unwrap();
+            q.update("started", &json!({"id":"test","worker":"w"})).unwrap();
+            fs::write(path, content).unwrap();
+            if collateral {
+                fs::write(cwd.join("other"), "unexpected").unwrap();
+            }
+            q.update("ended", &json!({"worker":"w","guard":"tool_loop","success":false,
+                "runtime_failure":stopped})).unwrap();
+            assert_eq!(q.tasks[0].state, if accepted { "verified" } else { "failed" });
+            assert_eq!(q.metrics()["guard_stops"], 1);
+            assert_eq!(q.metrics()["first_pass"], 0);
+            assert_eq!(q.paused, stopped);
+        }
     }
 
     // #136 bullet 1: verify is evidence-gated.

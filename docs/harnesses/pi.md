@@ -94,13 +94,22 @@ only if it still matches what Cuttle wrote.
 
 ### Worker discovery and readiness
 
-Use `--client pi` with the active Pi and pi-subagents versions in the
+For a new run, use `cuttle_swarm` with action `prepare` and data such as
+`{"objective":"Update the supplied labels","access":"write"}`. Add `profile`
+for an explicit choice. It resolves the objective, checks live capacity
+and reuses a scoped readiness receipt. On a miss it calls native workers
+with fresh context in temporary directories. A reader must return a hidden
+value. For write access an editor must change an existing file exactly.
+The adapter checks the selected pool and discards the fixtures. If you
+need new files, verify a creation-capable worker separately.
+
+For manual checks use `--client pi` with the active Pi and pi-subagents versions in the
 [readiness identity](README.md#swarm-probe-reuse). The adapter also tracks
 the installed extension manifest, user and project settings, models, worker
 and reviewer definitions, and routing configuration. After updating, start a
 fresh session so the loaded tools match the installation.
 
-Use the native subagent tool directly. If capabilities are unknown, request
+Only the manual probe path needs direct subagent tool calls. If capabilities are unknown, request
 `{"action":"list"}` once. Reuse the result for the session. Avoid guessing
 scripting tool names and optional output formats. The adapter returns this
 guidance on both cache hits and misses.
@@ -139,6 +148,17 @@ Cuttle chooses the next eligible task and reserves its slot in one operation. Th
 The adapter checks for missed terminal events every two minutes. Silence alone never triggers a prompt or a replacement. The queue handles confirmed failures and decides when to request review. A cancelled worker pauses dispatch even when discovered during resume. Inspect the queue before resuming again.
 
 To exercise recovery without a cluster, build the debug CLI and run `node --experimental-strip-types --test tools/test_pi_swarm.mjs` with a recent Node.js version supporting mock timers.
+
+After dispatch, end the turn. Independent reviews are grouped until the
+batch drains. Failed jobs and reviews that unblock dependencies can wake
+the coordinator earlier. `inspect` returns unresolved tasks and short,
+untrusted worker previews. Use `data.id` to inspect an individual completed
+task. After reload, use native artifacts for missing or truncated output.
+
+For cost comparisons, sum all parent turns, including planning and final
+acceptance, across every continuation. Cross-check any tracing integration
+against the session totals. A single trace may exclude later notifications.
+The private usage file covers the active queue only.
 
 ## Bounded local workers
 

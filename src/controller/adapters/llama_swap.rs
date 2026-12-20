@@ -8,6 +8,21 @@ use super::{get_json, post_text, quote, Adapter, BackendActivity, BackendModel, 
 
 pub struct LlamaSwapAdapter;
 
+pub(crate) async fn upstream_slots(
+    client: &reqwest::Client,
+    base: &str,
+    model_id: &str,
+) -> Result<serde_json::Value> {
+    let url = format!("{base}/upstream/{}/slots", quote(model_id));
+    get_json(client, &url, Duration::from_secs(2)).await
+}
+
+// The launch context may be shared across slots. The upstream chooses the
+// slot, so only the smallest reported window is safe.
+pub(crate) fn slot_context(slots: &[serde_json::Value]) -> Option<u64> {
+    slots.iter().filter_map(|s| s["n_ctx"].as_u64()).filter(|&n| n > 0).min()
+}
+
 #[async_trait]
 impl Adapter for LlamaSwapAdapter {
     fn backend_name(&self) -> &'static str {
@@ -82,10 +97,7 @@ impl Adapter for LlamaSwapAdapter {
             let Some(id) = m.get("model").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let Ok(slots) =
-                get_json(client, &format!("{base}/upstream/{id}/slots"), Duration::from_secs(2))
-                    .await
-            else {
+            let Ok(slots) = upstream_slots(client, base, id).await else {
                 continue;
             };
             let Some(arr) = slots.as_array() else {
@@ -106,7 +118,11 @@ impl Adapter for LlamaSwapAdapter {
                 continue;
             };
             total_busy += busy;
-            models.push(json!({ "id": id, "active_requests": busy }));
+            let mut model = json!({ "id": id, "active_requests": busy });
+            if let Some(limit) = slot_context(arr) {
+                model["slot_context"] = json!(limit);
+            }
+            models.push(model);
         }
         if models.is_empty() {
             return Ok(None);

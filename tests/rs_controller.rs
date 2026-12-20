@@ -689,6 +689,8 @@ async fn supervised_ensure_busy_guard_unload_and_http_routes() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(body["status"], "loaded", "{body}");
+    assert_eq!(body["model"], "sup-model", "{body}");
+    assert_eq!(body["model_id"], "test-model", "{body}");
     assert!(proc::alive("studio-llama_cpp"));
 
     // Open a live TCP connection -> unload refuses with 409
@@ -1015,6 +1017,8 @@ async fn omlx_ensure_serves_from_the_host_with_room() {
         st1.lock().unwrap().loads.is_empty(),
         "the full host must not be touched"
     );
+    assert_eq!(body["model"], "m", "{body}");
+    assert_eq!(body["model_id"], "qwen", "{body}");
     assert_eq!(st2.lock().unwrap().loads, vec!["qwen".to_string()]);
 }
 
@@ -1071,6 +1075,9 @@ async fn omlx_ensure_loaded_anywhere_is_a_fast_no_op() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["status"], "loaded", "{body}");
     assert_eq!(body["host"], "h1", "{body}");
+    // Keep the public model name consistent with check-only and the router lease.
+    assert_eq!(body["model"], "m", "{body}");
+    assert_eq!(body["model_id"], "qwen", "{body}");
     assert!(st1.lock().unwrap().loads.is_empty(), "already loaded");
     assert!(st2.lock().unwrap().loads.is_empty(), "no churn elsewhere");
 }
@@ -2665,7 +2672,7 @@ async fn state_reports_adapter_activity_for_non_omlx_engines() {
             ("GET".into(), "/upstream/qwen/slots".into()),
             (
                 StatusCode::OK,
-                json!([{"id": 0, "task": [{"id": 0}]}, {"id": 1, "task": []}]),
+                json!([{"id": 0, "task": [{"id": 0}], "n_ctx": 4096}, {"id": 1, "task": [], "n_ctx": 2048}]),
             ),
         );
     }
@@ -2687,6 +2694,7 @@ async fn state_reports_adapter_activity_for_non_omlx_engines() {
         Some(1),
         "llama_swap slot load must reach state via the adapter: {b}"
     );
+    assert_eq!(b["models"][0]["slot_context"], 2048, "smallest live slot must reach routing: {b}");
     assert_eq!(b["error"].as_str().map(|e| e.to_string()), None, "{b}");
 }
 

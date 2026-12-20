@@ -167,6 +167,14 @@ between two failing calls. A successful retry must leave the first failure visib
 Evidence: the 2026-12-18 pilot had high final accuracy despite many failed
 tool calls. In a live run the same patterns exhausted worker contexts.
 
+**[swarm/readiness] Exercise the tools the job actually requires.**
+Seed an existing disposable file for an edit probe. Check the exact change,
+scope and actual worker route. Probe file creation separately when required.
+Test from a clean project, then repeat with a valid receipt. A parent can
+spend more turns on readiness than on the whole batch. In the 2026-12-20
+trial a worker tried to create a file with an edit-only tool and repeatedly
+failed before the coordinator changed roles.
+
 **[swarm/task-fit] Check what the worker must infer before dispatch.**
 Keep discovery and test design with the coordinator when the interface is
 undecided. Give a worker a known target, a bounded operation and an independent
@@ -215,6 +223,26 @@ failure against eight advertised slots. Changing the default also changed
 the explicit pool's capacity in a separate fixture.
 In the 2026-12-16 trials (#122), mixing models on one device reduced throughput
 while splitting a structured extraction batch across hosts cut elapsed time.
+
+**[routing/context] Compare the per-request window with a live slot.**
+A launch context can be shared across several workers. The engine may round
+the per-slot allocation. Prefer live slot sizes, use the launch flags as an
+estimate and check both sides of the admission boundary. On 2026-12-20 a
+profile advertised the entire allocation to each worker. Short edit trials
+passed without exercising that limit.
+
+**[routing/cold-start] Check simultaneous admissions before and after warmup.**
+A burst can preview one cold slot many times while the engine loads.
+Keep cold approval specific to the model and placement. Test that qualified,
+already-loaded peers can still serve the same model while the first host
+is full. Track first and last token overlap separately from active leases.
+The 2026-12-20 cold burst queued behind a single host despite spare capacity.
+
+**[swarm/accounting] Reconcile the entire parent session.**
+Include preparation, continuations, recovery and acceptance. A single trace
+can omit later notifications. Compare a prepared workload separately from
+a request that requires the coordinator to plan it. In the 2026-12-20 trial
+the first trace excluded most of the coordinator's estimated cost.
 
 **[models/precision] Keep precision visible and engine IDs stable.**
 Check the weight metadata for each placement before grouping models under

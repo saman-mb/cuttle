@@ -154,6 +154,7 @@ pub type PlacementKey = (String, String, String);
 #[derive(Debug, Clone, Default)]
 pub struct BackendLiveState {
     pub loaded_models: HashSet<String>,
+    pub slot_context: HashMap<String, u64>,
     pub healthy: bool,
     pub pressure_stressed: bool,
     pub prefill_tps_by_model: HashMap<String, f64>,
@@ -171,8 +172,10 @@ pub struct SessionKv {
 pub struct ScheduleRequest {
     pub pool: String,
     pub explicit_model: Option<String>,
-    /// A preflight approval binds all three dimensions for this admission.
+    /// A cold load requires approval of this exact model, host and backend.
     pub approved: Option<PlacementKey>,
+    /// A warm preview cannot authorize a new cold load while waiting for capacity.
+    pub warm_only: bool,
     pub session_key: Option<String>,
     pub need_tokens: u64,
     pub exclude_families: Vec<String>,
@@ -396,6 +399,17 @@ impl SchedulerState {
 }
 
 impl PlacementSpec {
+    fn context_on(&self, backend: Option<&BackendLiveState>) -> u64 {
+        let observed = backend.and_then(|b| {
+            b.slot_context.get(&self.model_id).or_else(|| b.slot_context.get(&self.model))
+        });
+        match observed {
+            Some(&limit) if self.context == 0 => limit,
+            Some(&limit) => limit.min(self.context),
+            None => self.context,
+        }
+    }
+
     fn loaded_on(&self, backend: Option<&BackendLiveState>) -> bool {
         backend.is_some_and(|b| {
             b.loaded_models.contains(&self.model_id) || b.loaded_models.contains(&self.model)
@@ -447,6 +461,10 @@ impl ClusterScheduler {
 
     pub fn reload(&self, cfg_json: &Value) {
         let mut st = self.inner.lock().unwrap();
+        // An edited backend may now point at a different server.
+        for backend in st.backends.values_mut() {
+            backend.slot_context.clear();
+        }
         Self::apply_config_to_state(&mut st, cfg_json);
     }
 
@@ -575,12 +593,16 @@ impl ClusterScheduler {
                 .and_then(|v| v.as_str())
                 .is_some_and(|p| p != "ok");
             let mut loaded_models = HashSet::new();
+            let mut slot_context = HashMap::new();
             if let Some(models) = bv.get("models").and_then(|v| v.as_array()) {
                 for m in models {
                     if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
                         let is_loaded = m.get("loaded").and_then(|v| v.as_bool()).unwrap_or(true);
                         if is_loaded {
                             loaded_models.insert(id.to_string());
+                            if let Some(limit) = m["slot_context"].as_u64().filter(|&n| n > 0) {
+                                slot_context.insert(id.to_string(), limit);
+                            }
                         }
                     }
                 }
@@ -599,6 +621,7 @@ impl ClusterScheduler {
                 (host.to_string(), backend.to_string()),
                 BackendLiveState {
                     loaded_models,
+                    slot_context,
                     healthy,
                     pressure_stressed,
                     prefill_tps_by_model,
@@ -606,10 +629,22 @@ impl ClusterScheduler {
             );
         }
         let mut st = self.inner.lock().unwrap();
+        // An idle unload or a missing slot probe is not evidence of a larger
+        // window. Carry forward only configured model IDs on that same engine.
+        for p in &st.placements {
+            let key = (p.host.clone(), p.backend.clone());
+            if let (Some(prev), Some(next)) = (st.backends.get(&key), next_backends.get_mut(&key)) {
+                if let Some(&limit) = prev.slot_context.get(&p.model_id) {
+                    next.slot_context.entry(p.model_id.clone()).or_insert(limit);
+                }
+            }
+        }
         // A returning worker creates slots even if no active lease ends.
         let changed = st.placements.iter().any(|p| {
             let key = (p.host.clone(), p.backend.clone());
             st.healthy(st.backends.get(&key)) != next_backends.get(&key).is_some_and(|b| b.healthy)
+                || p.loaded_on(st.backends.get(&key)) != p.loaded_on(next_backends.get(&key))
+                || p.context_on(st.backends.get(&key)) != p.context_on(next_backends.get(&key))
         });
         st.backends = next_backends;
         st.last_refresh = Some(Instant::now());
@@ -975,7 +1010,9 @@ impl ClusterScheduler {
             {
                 continue;
             }
-            if p.context > 0 && req.need_tokens > p.context {
+            let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
+            let context = p.context_on(b_state);
+            if context > 0 && req.need_tokens > context {
                 continue;
             }
             if req.requires_vision && !p.supports_vision {
@@ -988,9 +1025,12 @@ impl ClusterScheduler {
             {
                 continue;
             }
-            if req.approved.as_ref().is_some_and(|(model, host, backend)| {
-                model != &p.model || host != &p.host || backend != &p.backend
-            }) {
+            let loaded = p.loaded_on(b_state);
+            if (req.warm_only && !loaded)
+                || req.approved.as_ref().is_some_and(|(model, host, backend)| {
+                    model != &p.model || (!loaded && (host != &p.host || backend != &p.backend))
+                })
+            {
                 continue;
             }
             let slots = st.slots(p, pool_models, snap);
@@ -1001,7 +1041,6 @@ impl ClusterScheduler {
                 continue;
             }
             let key = (p.model.clone(), p.host.clone(), p.backend.clone());
-            let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
             let bstate = slots.breaker;
             let t_half_open = if bstate == BreakerState::HalfOpen {
                 HALF_OPEN_PENALTY_MS
@@ -1011,7 +1050,6 @@ impl ClusterScheduler {
             let k = slots.active;
             let m = k + slots.free;
 
-            let loaded = p.loaded_on(b_state);
             let t_load = if loaded { 0.0 } else { COLD_LOAD_PENALTY_MS };
             let t_queue = if k < m {
                 0.0
@@ -1112,6 +1150,16 @@ impl ClusterScheduler {
             let mut placement = p.clone();
             placement.max_parallel = m;
             scored.push((etc_h.round() as u64, placement, loaded, k, kv_hit));
+        }
+
+        // Concurrent cold requests may all have previewed the same slot.
+        // Honor the approved placement first. Only a full, still-eligible
+        // placement may overflow to an already warm copy of the same model.
+        if let Some((_, host, backend)) = &req.approved {
+            let exact = |p: &PlacementSpec| p.host == *host && p.backend == *backend;
+            if !scored.iter().any(|(_, p, _, k, _)| exact(p) && *k >= p.max_parallel) {
+                scored.retain(|(_, p, _, _, _)| exact(p));
+            }
         }
 
         scored.sort_by(|a, b| {
@@ -1517,6 +1565,7 @@ impl ClusterScheduler {
                     "active": slots.active,
                     "max_parallel": slots.limit,
                     "physical_max_parallel": p.max_parallel,
+                    "context": p.context_on(b_state),
                     "free_slots": slots.free,
                     "exclusive_group": p.exclusive_group,
                     "supports_vision": p.supports_vision,
@@ -2300,6 +2349,7 @@ mod tests {
                 ("studio".into(), "omlx".into()),
                 BackendLiveState {
                     loaded_models: loaded.clone(),
+                    slot_context: HashMap::new(),
                     healthy: true,
                     pressure_stressed: false,
                     prefill_tps_by_model: HashMap::new(),
@@ -2309,6 +2359,7 @@ mod tests {
                 ("framework".into(), "llama_swap".into()),
                 BackendLiveState {
                     loaded_models: loaded,
+                    slot_context: HashMap::new(),
                     healthy: true,
                     pressure_stressed: false,
                     prefill_tps_by_model: HashMap::new(),
@@ -2639,6 +2690,85 @@ fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
             .is_none());
         drop(live);
         assert_eq!(sched.capacity_snapshot(&snap)["active_leases"], 0);
+    }
+
+    #[test]
+    fn live_slot_context_caps_only_the_matching_placement() {
+        let cfg = json!({
+            "placements": (["one", "two"].map(|host| json!({
+                "host":host,"model":"worker","model_id":"native",
+                "backend":"engine","max_parallel":2,"context":8192,"memory_gb":1,"family":"example"
+            }))),
+            "pools":{"workers":{"models":["worker"]}}
+        });
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        let state = |limit: u64| json!({"backends":{
+            "one/engine":{"host":"one","backend":"engine","models":[{"id":"native","slot_context":limit}]},
+            "two/engine":{"host":"two","backend":"engine","models":[
+                {"id":"different","slot_context":512},{"id":"native","slot_context":16384}
+            ]}
+        }});
+        sched.update_cluster_state(&state(2048));
+        let snap = TelemetrySnapshot::default();
+        let capacity = || sched.capacity_snapshot(&snap)["pools"]["workers"]["placements"].clone();
+        let hosts = |need_tokens| {
+            let req = ScheduleRequest { pool:"workers".into(), need_tokens, ..Default::default() };
+            ClusterScheduler::score_candidates(&sched.inner.lock().unwrap(), &req, &snap)
+                .into_iter().map(|(_, p, ..)| p.host.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(capacity()[0]["context"], 2048);
+        assert_eq!(capacity()[1]["context"], 8192);
+        assert_eq!(hosts(2048).len(), 2);
+        assert_eq!(hosts(2049), ["two"]);
+        assert!(hosts(8193).is_empty());
+        let mut cold = state(0);
+        cold["backends"]["one/engine"]["models"] = json!([]);
+        sched.update_cluster_state(&cold);
+        assert_eq!(capacity()[0]["loaded"], false);
+        assert_eq!(hosts(4096), ["two"], "idle unload must not expand the measured slot");
+        sched.update_cluster_state(&state(0));
+        assert_eq!(hosts(4096), ["two"], "missing slot metrics are not a larger measurement");
+        sched.update_cluster_state(&state(6144));
+        assert_eq!(hosts(4096).len(), 2);
+        sched.reload(&cfg);
+        sched.update_cluster_state(&cold);
+        assert_eq!(capacity()[0]["context"], 8192);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_approvals_overflow_only_to_a_warm_copy_of_the_same_model() {
+        let cfg = json!({
+            "placements": ([("one","m"),("two","m"),("three","other")].map(|(host,model)| json!({
+                "host":host,"model":model,"model_id":format!("{model}-native"),
+                "backend":"engine","max_parallel":1,"context":8192,"memory_gb":1,"family":"example"
+            }))),
+            "pools":{"workers":{"models":["m","other"]}}
+        });
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        let state = |loaded| json!({"backends":{
+            "one/engine":{"host":"one","backend":"engine","models":[]},
+            "two/engine":{"host":"two","backend":"engine","models":[{"id":"m-native","loaded":loaded}]},
+            "three/engine":{"host":"three","backend":"engine","models":[{"id":"other-native","loaded":true}]}
+        }});
+        sched.update_cluster_state(&state(false));
+        let req = ScheduleRequest {
+            pool: "workers".into(),
+            approved: Some(("m".into(),"one".into(),"engine".into())),
+            ..Default::default()
+        };
+        let snap = TelemetrySnapshot::default();
+        let (first, _held) = sched.acquire_lease(&req, &Default::default(), &Default::default()).unwrap();
+        assert_eq!(first.host,"one");
+        let waiting = sched.acquire_lease_queued(&req, &snap, Duration::from_secs(1));
+        tokio::pin!(waiting);
+        // A second approval for a now-occupied slot cannot authorize a cold peer or another model.
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut waiting).await.is_err());
+        sched.update_cluster_state(&state(true));
+        let (second, _peer) = tokio::time::timeout(Duration::from_millis(300), waiting)
+            .await.expect("a newly warm peer must wake queued work").unwrap();
+        assert_eq!(second.host, "two");
+        assert!(second.loaded);
+        assert_eq!(second.model, "m");
     }
 
     #[test]

@@ -77,8 +77,7 @@ pub(super) fn history(dir: &Path, project: &Path) -> Result<Vec<Value>> {
                     .entry((model, task.spec.kind.as_deref()))
                     .or_insert([0usize; 2]);
                 row[0] += 1;
-                row[1] +=
-                    usize::from(task.state == "verified" && !task.rescued && task.attempts == 1);
+                row[1] += usize::from(task.first_pass());
             }
         }
         let routes:Vec<_>=routes.into_iter().map(|((model,kind),[tasks,first_pass])|

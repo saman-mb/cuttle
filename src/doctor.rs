@@ -388,8 +388,8 @@ const SERVED_CONTEXT_KEYS: [&str; 7] = [
 ];
 
 /// Context figure from one engine listing entry: a known context field, or
-/// (llama-swap) the last `-c`/`--ctx-size` on the launch command — the value
-/// llama-server actually runs with — or (llama.cpp `/props`) the server's
+/// (llama-swap) a per-slot estimate from launch flags if live slot sizes
+/// were unavailable, or (llama.cpp `/props`) the server's
 /// default generation settings.
 fn observed_context(entry: &serde_json::Value) -> Option<u64> {
     served_context_from(entry)
@@ -416,23 +416,22 @@ fn served_context_from(entry: &serde_json::Value) -> Option<u64> {
         .or_else(|| entry.get("model_context_length").and_then(|v| v.as_u64()))
 }
 
-/// llama-server's argument parser takes the *last* `-c`/`--ctx-size` on the
-/// command line, so parse the final occurrence, not the first.
+/// An explicit context is shared by the configured parallel slots. Compare
+/// the last flags with the per-request declaration. Auto sizing needs a live probe.
 fn context_from_cmdline(cmd: &str) -> Option<u64> {
-    let tokens: Vec<&str> = cmd.split_whitespace().collect();
-    let mut found = None;
-    let mut i = 0;
-    while i + 1 < tokens.len() {
-        if matches!(tokens[i], "-c" | "--ctx-size") {
-            if let Ok(n) = tokens[i + 1].parse::<u64>() {
-                found = Some(n);
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
+    let mut tokens = cmd.split_whitespace();
+    let mut total = None;
+    let mut parallel = Some(1_u64);
+    while let Some(token) = tokens.next() {
+        let (flag, inline) = token.split_once('=').map_or((token, None), |(k, v)| (k, Some(v)));
+        let field = match flag {
+            "-c" | "--ctx-size" => &mut total,
+            "-np" | "--parallel" => &mut parallel,
+            _ => continue,
+        };
+        *field = inline.or_else(|| tokens.next()).and_then(|v| v.parse::<u64>().ok());
     }
-    found
+    total?.checked_div(parallel?).filter(|n| *n > 0)
 }
 
 /// Listing entries key models as `id` (oMLX, LM Studio) or `model`
@@ -567,7 +566,25 @@ async fn fetch_served_snapshot(
                 return Some(ServedSnapshot::Server(json));
             }
         } else if let Some(arr) = json.get(array_key).and_then(|v| v.as_array()) {
-            return Some(ServedSnapshot::Models(arr.clone()));
+            let mut entries = arr.clone();
+            if backend == "llama_swap" {
+                use crate::controller::adapters::llama_swap::{slot_context, upstream_slots};
+                // Probe only live instances. A request to an inactive upstream
+                // can start a model. Keep failures on the launch-flag fallback.
+                futures_util::future::join_all(entries.iter_mut().map(|entry| async {
+                    if entry["state"].as_str().is_some_and(|s| s != "ready") {
+                        entry["loaded"] = false.into();
+                    } else if entry["state"] == "ready" {
+                        let Some(id) = entry["model"].as_str() else { return };
+                        if let Ok(slots) = upstream_slots(client, &candidate, id).await {
+                            if let Some(limit) = slots.as_array().and_then(|arr| slot_context(arr)) {
+                                entry["max_context_window"] = limit.into();
+                            }
+                        }
+                    }
+                })).await;
+            }
+            return Some(ServedSnapshot::Models(entries));
         }
     }
     None
@@ -1357,6 +1374,38 @@ mod context_tests {
             Some(32768)
         );
         assert_eq!(context_from_cmdline("llama-server -m a.gguf"), None);
+    }
+
+    #[test]
+    fn swap_context_is_per_slot_and_unknown_parallelism_is_not_a_limit() {
+        assert_eq!(context_from_cmdline("-np 4 -c 131072"), Some(32768));
+        assert_eq!(context_from_cmdline("--ctx-size=131072 --parallel=8"), Some(16384));
+        assert_eq!(context_from_cmdline("-np 3 -c 4096 --parallel 2"), Some(2048));
+        assert_eq!(context_from_cmdline("-c 4096 --parallel auto"), None);
+        assert_eq!(context_from_cmdline("-np 0 -c 4096"), None);
+        assert_eq!(context_from_cmdline("-np 8 -c 65536 --ctx-size invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn swap_doctor_prefers_live_slot_size_and_only_probes_ready_models() {
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+        let app = Router::new()
+            .route("/running", get(|| async {
+                Json(json!({"running":[
+                    {"model":"m","state":"ready","cmd":"server -c 8192 -np 3"},
+                    {"model":"n","state":"starting","cmd":"server -c 4096"}
+                ]}))
+            }))
+            .route("/upstream/m/slots", get(|| async { Json(json!([{"n_ctx":2816},{"n_ctx":3072}])) }))
+            .route("/upstream/n/slots", get(|| async { Json(json!([{"n_ctx":1}])) }));
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", sock.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
+        let snapshot = fetch_served_snapshot(&reqwest::Client::new(), "llama_swap", &base).await.unwrap();
+        server.abort();
+        assert_eq!(observed_for(&snapshot, "m"), (true, Some(2816)));
+        assert_eq!(observed_for(&snapshot, "n"), (false, None));
     }
 
     #[test]

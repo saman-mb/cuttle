@@ -1,21 +1,22 @@
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
-// Run only in native children using the bounded pool. A stall in one job must
-// not masquerade as a user cancellation of the whole queue.
+// Guard repeated, unchanged tool failures in local children. Only the
+// bounded pool limits exploration before an edit or caps context use.
 export default function guardWorker(pi:any) {
   const maxReads=64;
-  let consecutive=0, reads=0;
+  let consecutive=0, reads=0, edited=false;
   const recent:string[]=[];
   // Remember only fingerprints. A changing response to the same read is progress.
-  function repeated(call:any,result:any) {
-    if (!call || !["read","grep","find"].includes(result.toolName)) {
+  function repeated(call:any,result:any,watchReads:boolean) {
+    const reading=watchReads && ["read","grep","find"].includes(result.toolName);
+    if (!call || (!reading && !result.isError)) {
       recent.length=0;
       return false;
     }
-    reads++;
+    if (reading) reads++;
     const args=Object.entries(call.arguments ?? {}).sort(([a],[b])=>a.localeCompare(b));
-    recent.push(createHash("sha256").update(JSON.stringify([result.toolName,args,result.content])).digest("hex"));
+    recent.push(createHash("sha256").update(JSON.stringify([result.toolName,args,result.isError,result.content])).digest("hex"));
     if (recent.length>12) recent.shift();
     for (const period of [1,2,3]) {
       const tail=recent.slice(-4*period);
@@ -49,7 +50,8 @@ export default function guardWorker(pi:any) {
     return {content:[{type:"text",text:snippet+"\n["+hint+"]"+reminder}]};
   });
   pi.on("turn_end",(event:any,ctx:any)=>{
-    if (ctx.model?.provider!=="gateway" || ctx.model.id!=="pool/local-worker-swarm") return;
+    if (ctx.model?.provider!=="gateway" || !/^pool\/local-worker(?:-speed|-intelligence|-swarm)?$/.test(ctx.model.id)) return;
+    const bounded=ctx.model.id==="pool/local-worker-swarm";
     const results=event.toolResults ?? [];
     if (!results.length) return;
     const calls=(event.message?.content ?? []).filter((c:any)=>c.type==="toolCall");
@@ -57,8 +59,10 @@ export default function guardWorker(pi:any) {
     for (const result of results) {
       consecutive=result.isError ? consecutive+1 : 0;
       const call=calls.find((c:any)=>c.id===result.toolCallId);
-      if (repeated(call,result)) loop=true;
+      if (result.toolName==="edit" && !result.isError) edited=true;
+      if (repeated(call,result,bounded || edited)) loop=true;
     }
+    if (!bounded && !loop) return;
     const usage=ctx.getContextUsage?.();
     const tight=usage?.tokens!=null && usage.contextWindow>0 &&
       usage.tokens >= usage.contextWindow - Math.min(8192,usage.contextWindow*0.12);

@@ -338,6 +338,7 @@ pub(crate) async fn handle_model_request(
         let snap = telemetry_snapshot(&st.router.telemetry);
         let sched_req = ScheduleRequest {
             approved: None,
+            warm_only: false,
             pool: pool.clone(),
             explicit_model: (!is_pool).then(|| model.clone()),
             session_key: aff_key.clone(),
@@ -352,6 +353,7 @@ pub(crate) async fn handle_model_request(
         // Guard the exact model before reserving, even if the pool has
         // multiple models on the same engine. The policy survives retries.
         let mut admission = sched_req.clone();
+        admission.warm_only = true;
         if let Some(pv) = st
             .router
             .scheduler
@@ -367,6 +369,7 @@ pub(crate) async fn handle_model_request(
                 Ok(approved) => approved,
                 Err(refusal) => return refusal,
             };
+            admission.warm_only = false;
             admission.approved = Some((
                 pv.model,
                 approval.host.unwrap_or(pv.host),

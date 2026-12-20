@@ -576,6 +576,22 @@ fn with_exclusions(mut body: Value, excluded: &[Value]) -> Value {
     body
 }
 
+/// Engine adapters speak native IDs. The router reserves the configured
+/// alias. Translate only the exact ID of the selected placement.
+fn placement_result(
+    model: &str,
+    placement: &Value,
+    (code, mut body): (u16, Value),
+) -> (u16, Value) {
+    if let Some(id) = placement["model_id"].as_str().filter(|id| !id.is_empty()) {
+        if id != model && body["model"].as_str() == Some(id) {
+            body["model_id"] = json!(id);
+            body["model"] = json!(model);
+        }
+    }
+    (code, body)
+}
+
 fn is_supervised(placement: &Value) -> bool {
     placement.get("kind").and_then(|v| v.as_str()) == Some("supervised")
 }
@@ -1062,6 +1078,9 @@ impl Controller {
                                     if let Some(obj) = mobj.as_object_mut() {
                                         if let Some(ar) = am.get("active_requests").and_then(|v| v.as_u64()) {
                                             obj.insert("active_requests".into(), json!(ar));
+                                        }
+                                        if let Some(limit) = am["slot_context"].as_u64() {
+                                            obj.insert("slot_context".into(), json!(limit));
                                         }
                                         if let Some(wr) = am.get("waiting_requests").and_then(|v| v.as_u64()) {
                                             obj.insert("waiting_requests".into(), json!(wr));
@@ -1597,7 +1616,8 @@ impl Controller {
         if self.adapter_for(winner_p).capabilities().supports_ensure {
             // Status strings and JSON shape preserved (no reason field); it
             // performs the load. Exclusion diagnostics are attached around it.
-            let (code, body) = self.ensure_managed_load(winner_p, model_id, wait, cfg.headroom_gb).await;
+            let result = self.ensure_managed_load(winner_p, model_id, wait, cfg.headroom_gb).await;
+            let (code, body) = placement_result(model, winner_p, result);
             return (code, with_exclusions(body, &excluded));
         }
 
@@ -1890,7 +1910,8 @@ impl Controller {
         // first controllable placement is almost never one — find the first
         // supervised placement anywhere in the set before falling back.
         if let Some(p) = controllable.iter().find(|p| is_supervised(p)) {
-            return self.ensure_supervised(p, wait, host_inflight).await;
+            let result = self.ensure_supervised(p, wait, host_inflight).await;
+            return placement_result(model, p, result);
         }
         if let Some(p) = controllable.first() {
             let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
@@ -1900,7 +1921,8 @@ impl Controller {
             // #63: capability gate, not an engine name — managed-load engines
             // go through their adapter's ensure path.
             if adapter.capabilities().supports_ensure {
-                return self.ensure_managed_load(p, model_id, wait, cfg.headroom_gb).await;
+                let result = self.ensure_managed_load(p, model_id, wait, cfg.headroom_gb).await;
+                return placement_result(model, p, result);
             }
             let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
             let avail = match adapter.available(&self.client, base).await {

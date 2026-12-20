@@ -10,7 +10,7 @@ import { EventEmitter } from "node:events";
 import install from "../assets/harness/pi_swarm.ts";
 
 process.env.PATH = resolve(process.env.CARGO_TARGET_DIR || "target", "debug") + ":" + process.env.PATH;
-function fixture(t) {
+function fixture(t,readiness) {
   const home=process.env.HOME;
   const cwd = process.env.HOME = mkdtempSync(join(tmpdir(), "swarm-"));
   const live=join(cwd,".cuttle","swarm","example.live.json");
@@ -27,17 +27,18 @@ function fixture(t) {
   const mock = {runs:[], down:false, messages:[], capacity:{"pool/local-worker-speed":8,"pool/local-worker":8}};
   mock.journal=[];
   install({appendEntry:(type,data)=>mock.journal.push({type,data}),sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
-    events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity);
+    events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity,readiness);
   bus.on("subagents:rpc:v1:request", ({method,params,requestId})=>{
     if (method==="spawn") jobs.push(params);
     bus.emit("subagents:rpc:v1:reply:"+requestId, mock.down ? {success:false,error:{message:"gateway unavailable"}} :
       {success:true,data:{details:{runId:String(jobs.length)},asyncSnapshot:{runs:mock.runs}}});
   });
-  const call=async(action,data)=> (await tool.execute("id",{action,data},undefined,undefined,ctx)).details;
+  const execute=(action,data)=>tool.execute("id",{action,data},undefined,undefined,ctx);
+  const call=async(action,data)=>(await execute(action,data)).details;
   const start=()=>call("start",{pool:"pool/local-worker-speed",slots:1,tasks:["a","b","c"].map(id=>{
     mkdirSync(join(cwd,id));return {id,cwd:join(cwd,id),task:"edit "+id};
   })});
-  return {jobs,hooks,ctx,call,start,mock,bus,live,readLive:()=>JSON.parse(readFileSync(live,"utf8")),
+  return {jobs,hooks,ctx,call,execute,start,mock,bus,live,readLive:()=>JSON.parse(readFileSync(live,"utf8")),
     done:(id,success,summary,output)=>bus.emit("subagent:async-complete",{id,success,summary,results:[{output}]})};
 }
 test("private live snapshot follows the coordinator across model changes, reload and resume",async t=>{
@@ -118,6 +119,7 @@ test("short labels stay with the ledger and a verified queue stops the heartbeat
 });
 test("timeout refills, plan-only needs review, settle is bounded, abort stops dispatch",async t=>{
   const {jobs,hooks,ctx,call,start,done}=fixture(t);
+  ctx.isIdle=()=>false;
   await start();
   assert.equal(jobs.length,1);
   assert.equal(jobs[0].model,"gateway/pool/local-worker-speed");
@@ -788,7 +790,11 @@ test("owned async results get one journal receipt without a second native wake",
   assert.doesNotMatch(JSON.stringify(f.mock.journal),/secret output/);
   f.done("1",true,"done","result");
   assert.equal((await f.call("status")).tasks[0].state,"review");
-  assert.equal(f.mock.messages.length,1);
+  assert.equal(f.mock.messages.length,0);
+  f.done("2",true,"done","result");
+  f.done("3",true,"done","result");
+  await f.call("status");
+  assert.deepEqual(f.mock.messages.map(m=>m.customType),["cuttle-review"]);
   assert.deepEqual(f.jobs[0].control.notifyChannels,["async"]);
 });
 
@@ -876,3 +882,216 @@ for(const busy of [true,false]) {
     assert.doesNotMatch(JSON.stringify(usage),/private/);
   });
 }
+
+test("inspect exposes bounded worker evidence, never in routine progress",async t=>{
+  const f=fixture(t);
+  f.ctx.isIdle=()=>true;
+  await startAudit(f);
+  const evidence="private result "+ "x".repeat(2500);
+  f.done("1",true,"done",evidence);
+  assert.doesNotMatch(JSON.stringify(await f.call("status")),/private result/);
+  assert.doesNotMatch(JSON.stringify(f.mock.messages),/private result/);
+  const task=(await f.call("inspect")).tasks[0];
+  assert.match(task.worker_output,/^private result/);
+  assert.ok(task.worker_output.length<=1024);
+  assert.equal(task.output_truncated,true);
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+});
+
+test("one review per worker batch, no automatic continuation after a handled notification",async t=>{
+  const f=fixture(t);
+  f.ctx.isIdle=()=>true;
+  await f.call("start",{pool:"pool/local-worker-speed",slots:2,tasks:["a","b"].map(id=>({
+    id,task:"extract "+id,cwd:".",read_only:true,kind:"extract"
+  }))});
+  f.done("1",true,"done","ONE");
+  await f.call("status");
+  assert.deepEqual(f.mock.messages,[]);
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+  f.done("2",true,"done","TWO");
+  const q=await f.call("inspect");
+  assert.deepEqual(q.tasks.map(t=>t.worker_output),["ONE","TWO"]);
+  assert.deepEqual(f.mock.messages.map(m=>m.customType),["cuttle-review"]);
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+});
+
+test("mixed automatic and manual verification drains review, clears preview after verify",async t=>{
+  const f=fixture(t);
+  await f.call("start",{pool:"pool/local-worker-speed",slots:2,tasks:[
+    {id:"manual",cwd:".",task:"extract",read_only:true},
+    {id:"automatic",cwd:".",task:"answer",read_only:true,check:{equals:"42"}}]});
+  f.done("1",true,"done","sensitive evidence");
+  f.done("2",true,"done","42");
+  const q=await f.call("inspect");
+  assert.deepEqual(f.mock.messages.map(m=>m.customType),["cuttle-review"]);
+  assert.equal(q.tasks[0].worker_output,"sensitive evidence");
+  assert.equal(q.tasks[1].worker_output,undefined);
+  await f.call("verify",{id:"manual",evidence:"independent input checked"});
+  assert.doesNotMatch(JSON.stringify(await f.call("inspect")),/sensitive evidence/);
+  assert.doesNotMatch(readFileSync(f.live.replace(".live.", "."),"utf8"),/sensitive evidence/);
+});
+
+test("a review of a new attempt can wake again without leaking the previous result",async t=>{
+  const f=fixture(t);
+  await startAudit(f);
+  f.done("1",true,"ok","attempt one");
+  await f.call("retry",{id:"edges",evidence:"missing data"});
+  assert.doesNotMatch(JSON.stringify(await f.call("inspect")),/attempt one/);
+  f.done("2",true,"ok","attempt two");
+  assert.equal((await f.call("inspect")).tasks[0].worker_output,"attempt two");
+  assert.deepEqual(f.mock.messages.map(m=>m.customType),["cuttle-review","cuttle-review"]);
+});
+
+test("identical edit failures stop locally on general profiles without limiting productive reads",t=>{
+  for (const profile of ["pool/local-worker","pool/local-worker-speed","pool/local-worker-intelligence"]) {
+    const {ctx,hook}=workerHooks(t);
+    ctx.model.id=profile;
+    const edit=(isError,oldText="A")=>hook({
+      message:{content:[{type:"toolCall",id:"e",name:"edit",arguments:{path:"one",edits:[{oldText,newText:"B"}]}}]},
+      toolResults:[{toolCallId:"e",toolName:"edit",isError,content:[{type:"text",text:isError?"no match":"ok"}]}]
+    },ctx);
+    for(let i=0;i<8;i++) edit(true,String(i));
+    for(let i=0;i<3;i++) edit(true);
+    edit(false);
+    for(let i=0;i<3;i++) edit(true);
+    assert.equal(ctx.stopped,false);
+    edit(true);
+    assert.equal(ctx.stopped,true);
+    assert.equal(readFileSync(ctx.sessionManager.getSessionFile()+".cuttle-stop","utf8"),"tool_loop");
+  }
+});
+test("inspection sends only unresolved tasks to the parent and permits targeted detail",async t=>{
+  const f=fixture(t);
+  await f.call("start",{pool:"pool/local-worker-speed",slots:2,tasks:[
+    {id:"first",cwd:".",task:"long private work order",read_only:true,check:{equals:"ok"}},
+    {id:"second",cwd:".",task:"read another",read_only:true}]});
+  f.done("1",true,"done","ok");
+  f.done("2",true,"done","short report");
+  const reply=await f.execute("inspect");
+  const body=JSON.parse(reply.content[0].text);
+  assert.deepEqual(body.tasks.map(t=>t.id),["second"]);
+  const run=await f.execute("inspect",{id:body.run});
+  assert.deepEqual(JSON.parse(run.content[0].text).tasks,body.tasks);
+  assert.equal(body.metrics.verified,1);
+  assert.equal(body.tasks[0].worker_output,"short report");
+  assert.doesNotMatch(reply.content[0].text,/long private work order/);
+  const one=JSON.parse((await f.execute("inspect",{id:"first"})).content[0].text);
+  assert.deepEqual(one.tasks.map(t=>t.id),["first"]);
+  assert.match(one.tasks[0].task,/long private work order/);
+  await assert.rejects(f.execute("inspect",{id:"missing"}),/unknown/i);
+});
+
+test("an idle slot blocked by overlapping writes explains the lower parallelism",async t=>{
+  const f=fixture(t);
+  mkdirSync(join(f.ctx.cwd,"nested"));
+  const tasks=[{id:"outer",cwd:".",task:"edit one"},{id:"inner",cwd:"nested",task:"edit two"}];
+  const start=await f.execute("start",{pool:"pool/local-worker-speed",slots:2,tasks});
+  assert.equal(f.jobs.length,1);
+  assert.match(JSON.parse(start.content[0].text).parallelism,/overlapping/i);
+  f.done("1",true,"done","ok");
+  const later=await f.execute("status");
+  assert.equal(f.jobs.length,2);
+  assert.equal(JSON.parse(later.content[0].text).parallelism,undefined);
+});
+
+function preflightFixture(t) {
+  const calls=[],probes=[];
+  let cached=false;
+  const pool="pool/local-worker-speed";
+  const f=fixture(t,(_s,args)=>{
+    calls.push(args);
+    if(args[0]==="mode")return pool;
+    if(args[2]==="record") {
+      assert.equal(args.at(-1),"private-token");
+      cached=true;
+    }
+    return JSON.stringify({cached,token:"private-token"});
+  });
+  f.bus.on("subagents:rpc:v1:request",({method,params:args})=>{
+    if(method!=="spawn" || !args.cwd.includes("cuttle-probe-")) return;
+    assert.equal(args.model,"gateway/"+pool);
+    assert.equal(args.context,"fresh");
+    assert.equal(args.async,true);
+    probes.push(args);
+    const path=join(args.cwd,"probe.txt");
+    const before=readFileSync(path,"utf8").trim();
+    assert.ok(before && !args.task.includes(before));
+    let output=before;
+    if(args.agent==="cuttle-edit") {
+      writeFileSync(path,"ready\n");
+      output="DONE";
+    }
+    const event={id:String(f.jobs.length),cwd:args.cwd,success:true,results:[{model:args.model+":off",output}]};
+    f.mock.probe?.(args,event);
+    // A very fast worker can finish before the RPC has returned to the caller.
+    const finish=()=>f.bus.emit("subagent:async-complete",event);
+    if(f.mock.delayed) setImmediate(finish); else finish();
+  });
+  return {...f,calls,probes,pool};
+}
+test("prepare resolves once, verifies both tools and returns a reusable compact receipt",async t=>{
+  const f=preflightFixture(t);
+  const data={objective:"Update labels",access:"write"};
+  const ready=await f.call("prepare",data);
+  assert.equal(ready.pool,f.pool);
+  assert.equal(ready.slots,8);
+  assert.equal(ready.cached,false);
+  assert.deepEqual(f.calls[0],["mode","resolve","--context","Update labels"]);
+  assert.deepEqual(f.probes.map(p=>p.agent),["cuttle-extract","cuttle-edit"]);
+  assert.ok(f.probes.every(p=>!existsSync(p.cwd)));
+  assert.equal(existsSync(f.live),false);
+  assert.doesNotMatch(JSON.stringify(ready),/private-token/);
+  assert.equal((await f.call("prepare",data)).cached,true);
+  assert.equal(f.probes.length,2);
+  assert.equal(f.jobs.length,2);
+});
+test("prepare never records a wrong model, failed write, tool-free answer or interrupted probe",async t=>{
+  for (const fault of ["model","write","no-tool","interrupt"]) {
+    const f=preflightFixture(t);
+    f.mock.probe=(args,r)=>{
+      if(fault==="write" && args.agent==="cuttle-edit") writeFileSync(join(args.cwd,"probe.txt"),"wrong");
+      if(fault==="model") r.results[0].model="other";
+      if(fault==="no-tool") r.results[0].output="unknown";
+      if(fault==="interrupt") r.success=false;
+    };
+    await assert.rejects(f.call("prepare",{profile:"speed",access:"write"}),/probe/i);
+    assert.deepEqual(f.calls[0],["mode","resolve","speed"]);
+    assert.ok(f.calls.every(a=>a[2]!=="record"));
+    assert.ok(f.probes.every(p=>!existsSync(p.cwd)));
+  }
+});
+test("prepare needs live capacity, respects read access and avoids probing a resumed session",async t=>{
+  const f=preflightFixture(t);
+  const args={profile:"speed",access:"read"};
+  await assert.rejects(f.call("prepare",{profile:"random",access:"write"}));
+  await assert.rejects(f.call("prepare",{profile:"speed"}));
+  f.mock.capacity={};
+  await assert.rejects(f.call("prepare",args),/capacity/i);
+  assert.equal(f.probes.length,0);
+  f.mock.capacity={[f.pool]:2};
+  await f.call("prepare",args);
+  assert.deepEqual(f.probes.map(p=>p.agent),["cuttle-extract"]);
+  await f.start();
+  await assert.rejects(f.call("prepare",args),/inspect/i);
+});
+
+test("prepare works through native dispatch when nested model-only tools are unavailable",async t=>{
+  const f=preflightFixture(t);
+  f.mock.delayed=true;
+  f.ctx.tools=[];
+  f.ctx.executeTool=()=>assert.fail("cannot invoke model-only tools");
+  await f.call("prepare",{profile:"speed",access:"read"});
+  assert.equal(f.probes.length,1);
+  assert.equal(f.mock.messages.length,0);
+  assert.equal(f.bus.listenerCount("subagent:async-complete"),1);
+});
+
+test("rechecking an edit indefinitely stops on every profile, changing results remain progress",t=>{
+  for(const pool of ["speed","intelligence","swarm"]) {
+    const read=replayReads(t,"pool/local-worker-"+pool);
+    read("file","written","edit");
+    for(let i=0;i<10;i++)assert.equal(read("file",String(i)),false);
+    for(let i=0;i<3;i++)assert.equal(read(),false);
+    assert.equal(read(),true);
+  }
+});

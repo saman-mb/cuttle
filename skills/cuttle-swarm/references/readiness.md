@@ -2,6 +2,8 @@
 
 ## Fast path for a swarm
 
+If the session queue offers preparation, run it once with the objective, access level and requested profile. On success use its verified pool and capacity directly. Keep failed checks visible and resolve the cause. For a manual check, follow the steps below.
+
 From the project root, check `cuttle status --json` and `cuttle top --plain`. Resolve the objective once using `cuttle mode resolve --context "$objective"`. Reuse its exact pool, confirm available slots and stop if unhealthy. Check that the active client can enforce local worker routing.
 
 Use the same project root and arguments throughout. Set `client` to the stable lowercase client name, `identity` to a stable nonsecret combination of client version, delegation extension version and any custom settings revision, `pool` to the resolved pool and `access` to `read` or `write`. For an unknown identity or untracked overrides, skip cache reuse and recording. Use the full checks below if the command is unavailable.
@@ -42,7 +44,7 @@ Use the same subagent path and request protocol as real work. Verify the provide
 
 Create a disposable directory with a file named `probe.txt` containing a new unpredictable value. Launch one fresh read-only worker with the selected pool. Ask it to read the file with a tool and return only the value. Keep the answer out of the prompt. If a client lacks per-worker selection, consult its integration guide and verify any alternative with the same probe.
 
-Confirm the tool ran, the exact value came back and gateway activity matches the selected pool. A process exit alone is insufficient. For a writing workflow, also test creating and verifying one disposable file inside an isolated writable worktree. Never grant wider permissions just to pass the probe. For other clients use their equivalent per-run provider and model controls. Do not count a native subagent as local unless its provider and pool are verifiable. Distinguish missing client binaries, unsupported request fields, timeouts and incorrect answers.
+Confirm the tool ran, the exact value came back and gateway activity matches the selected pool. A process exit alone is insufficient. For editing, seed an existing disposable file with a unique line, ask the worker to replace that line and verify the exact bytes and unchanged surroundings. If the job requires file creation, use a worker with creation capability for a separate check. Never grant wider permissions just to pass the probe. For other clients use their equivalent per-run provider and model controls. Do not count a native subagent as local unless its provider and pool are verifiable. Distinguish missing client binaries, unsupported request fields, timeouts and incorrect answers.
 
 ## Record outcomes
 
