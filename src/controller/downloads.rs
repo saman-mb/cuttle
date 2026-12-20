@@ -1,9 +1,9 @@
 //! Controller-owned download jobs. Downloads used to run inside the TUI
 //! process, so quitting (or crashing) the TUI killed the download. The
 //! controller daemon outlives the TUI, so it owns the job: the TUI submits an
-//! `InstallPlan` over HTTP and polls the job for progress and outcome.
+//! `InstallRequest` over HTTP and polls the job for progress and outcome.
 
-use crate::tui::browser::{BrowserOutcome, DownloadProgress, InstallPlan};
+use crate::model_get::install::{InstallOutcome, InstallProgress, InstallRequest};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -12,12 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Runs an install plan to completion, streaming progress. Production wires
-/// this to `tui::browser::execute_install_plan`; tests inject a stub.
+/// this to `model_get::install::execute_install_plan`; tests inject a stub.
 pub type DownloadExecutor = Arc<
     dyn Fn(
-            InstallPlan,
-            UnboundedSender<DownloadProgress>,
-        ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<BrowserOutcome>> + Send>>
+            InstallRequest,
+            UnboundedSender<InstallProgress>,
+        ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<InstallOutcome>> + Send>>
         + Send
         + Sync,
 >;
@@ -58,8 +58,8 @@ pub struct DownloadJob {
     pub status: JobStatus,
     pub model_alias: String,
     pub target_host: String,
-    pub progress: Option<DownloadProgress>,
-    pub outcome: Option<BrowserOutcome>,
+    pub progress: Option<InstallProgress>,
+    pub outcome: Option<InstallOutcome>,
     pub error: Option<String>,
     pub created_at: SystemTime,
 }
@@ -109,7 +109,7 @@ impl DownloadStore {
     /// Submits a plan for execution. Returns the job id, or Err with the id of
     /// the job already running (one download at a time keeps disk and
     /// cluster.yaml mutations serialized).
-    pub fn submit(self: &Arc<Self>, plan: InstallPlan) -> Result<String, String> {
+    pub fn submit(self: &Arc<Self>, plan: InstallRequest) -> Result<String, String> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(active) = &inner.active {
             return Err(active.clone());
@@ -129,7 +129,7 @@ impl DownloadStore {
         inner.active = Some(id.clone());
         drop(inner);
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgress>();
         // Forward progress into the job record.
         let store1 = self.clone();
         let id1 = id.clone();
@@ -145,7 +145,12 @@ impl DownloadStore {
         let handle = tokio::spawn(async move {
             match fut.await {
                 Ok(outcome) => {
-                    store2.finish(&id2, JobStatus::Done, Some(outcome), None);
+                    if outcome.ok {
+                        store2.finish(&id2, JobStatus::Done, Some(outcome), None);
+                    } else {
+                        let error = outcome.message.clone();
+                        store2.finish(&id2, JobStatus::Failed, Some(outcome), Some(error));
+                    }
                 }
                 Err(e) => {
                     store2.finish(&id2, JobStatus::Failed, None, Some(e.to_string()));
@@ -195,7 +200,7 @@ impl DownloadStore {
         inner.jobs.iter().find(|j| j.id == id).map(|j| j.to_json())
     }
 
-    fn set_progress(&self, id: &str, progress: DownloadProgress) {
+    fn set_progress(&self, id: &str, progress: InstallProgress) {
         if let Some(job) = self
             .inner
             .lock()
@@ -212,7 +217,7 @@ impl DownloadStore {
         &self,
         id: &str,
         status: JobStatus,
-        outcome: Option<BrowserOutcome>,
+        outcome: Option<InstallOutcome>,
         error: Option<String>,
     ) {
         let mut inner = self.inner.lock().unwrap();
@@ -250,7 +255,7 @@ pub fn default_executor() -> DownloadExecutor {
                 .no_proxy()
                 .build()
                 .map_err(|e| anyhow::anyhow!("http client: {e}"))?;
-            crate::tui::browser::execute_install_plan(plan, &client, progress_tx).await
+            crate::model_get::install::execute_install_plan(plan, &client, progress_tx).await
         })
     })
 }
@@ -276,10 +281,10 @@ mod tests {
         let store = DownloadStore::new(Arc::new(|_plan, _tx| {
             Box::pin(async {
                 // Never completes on its own; only a cancel can end it.
-                std::future::pending::<anyhow::Result<BrowserOutcome>>().await
+                std::future::pending::<anyhow::Result<InstallOutcome>>().await
             })
         }));
-        let plan = crate::tui::browser::InstallPlan {
+        let plan = InstallRequest {
             model_alias: "m".into(),
             model_id: "m".into(),
             target_host: "h".into(),

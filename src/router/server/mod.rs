@@ -5,11 +5,6 @@
 mod classify;
 mod forward;
 mod guards;
-// `handlers::run_router` is superseded by this module's `run_router`
-// (issue #127): the app must be served with `ConnectInfo` so the API-key
-// gate can identify the peer address. Keep the module lint-quiet about the
-// superseded entry point.
-#[allow(dead_code)]
 mod handlers;
 #[cfg(test)]
 mod recovery_tests;
@@ -70,10 +65,69 @@ pub const HEAVY_KEYWORDS: &[&str] = &[
     "novel",
 ];
 
+#[derive(Debug, Clone, PartialEq)]
+struct EvaluatorPlacement {
+    backend: String,
+    model_id: String,
+    memory_gb: Option<f64>,
+}
+
+impl EvaluatorPlacement {
+    fn resolve(config: &Value, url: &str, model: &str) -> Option<Self> {
+        let address = reqwest::Url::parse(url).ok()?;
+        let host = address.host_str()?.trim_matches(['[', ']']);
+        let local = matches!(host, "localhost" | "host.docker.internal")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !local || model.is_empty() || !crate::render::host_is_local(url) {
+            return None;
+        }
+        let mut matches = config["placements"].as_array()?.iter().filter(|p| {
+            (p["model"] == model || p["model_id"] == model)
+                && p["coordinator"] != false
+                && ["gateway_url", "control_url"].iter().any(|key| {
+                    p[*key].as_str().and_then(|v| reqwest::Url::parse(v).ok())
+                        .is_some_and(|u| u.origin() == address.origin())
+                })
+        });
+        let p = matches.next()?;
+        if matches.next().is_some() {
+            return None; // ambiguous placement
+        }
+        let host = p["host"].as_str().filter(|s| !s.is_empty())?;
+        let backend = p["backend"].as_str().filter(|s| !s.is_empty())?;
+        Some(Self {
+            backend: format!("{host}/{backend}"),
+            model_id: p["model_id"].as_str().filter(|s| !s.is_empty())?.to_owned(),
+            memory_gb: p["memory_gb"].as_f64().filter(|n| *n > 0.0),
+        })
+    }
+
+    fn fits(&self, snapshot: &Value) -> bool {
+        let entry = &snapshot["backends"][&self.backend];
+        let Some(collected) = entry["probed_at"].as_f64() else { return false };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        if !(0.0..=3.0).contains(&(now - collected)) || !entry["error"].is_null() {
+            return false;
+        }
+        let Some(loaded) = entry["models"].as_array() else { return false };
+        if loaded.iter().any(|m| m["id"] == self.model_id) {
+            return true;
+        }
+        let ceiling = entry["soft_gb"].as_f64().or_else(|| entry["max_gb"].as_f64());
+        let (Some(used), Some(limit), Some(size), Some(reserve)) = (
+            entry["used_gb"].as_f64(), ceiling, self.memory_gb, snapshot["headroom_gb"].as_f64(),
+        ) else { return false };
+        entry["active_requests"] == 0 && entry["activity_error"].is_null()
+            && entry["pressure"].as_str().is_none_or(|p| matches!(p, "ok" | "normal" | ""))
+            && used >= 0.0 && reserve >= 0.0 && used + size + reserve <= limit
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RouterConfig {
     pub controller_url: String,
     pub decisioning_url: String,
+    evaluator: Option<EvaluatorPlacement>,
     pub active_mode: String,
     pub decision_method: String,
     pub decisioning_model: String,
@@ -283,6 +337,7 @@ impl RouterConfig {
 
         Self {
             controller_url,
+            evaluator: EvaluatorPlacement::resolve(v, &decisioning_url, &decisioning_model),
             decisioning_url,
             decisioning_model,
             active_mode: val_str("active_mode"),
@@ -410,7 +465,7 @@ fn auth_decision(configured_key: &str, presented: Option<&str>, peer_is_loopback
 /// config on every request so a `/reload` can rotate it; the key value is
 /// never logged.
 async fn api_key_auth(
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
     router: Arc<RouterService>,
 ) -> Response {
@@ -426,6 +481,9 @@ async fn api_key_auth(
     let presented = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
     let configured = router.config.read().await.router_api_key.clone();
     if auth_decision(&configured, presented, peer_is_loopback) {
+        if !configured.is_empty() {
+            req.headers_mut().remove("x-api-key");
+        }
         return next.run(req).await;
     }
     (
@@ -443,7 +501,10 @@ pub fn create_app(
     port: u16,
     site_path: Option<PathBuf>,
 ) -> (axum::Router, Arc<RouterService>) {
-    let (app, router) = handlers::create_app(config, litellm_url, port, site_path);
+    let (app, router) = handlers::create_app(config, litellm_url, port, site_path.clone());
+    if let Some(path) = site_path {
+        let _ = router.controller_site.set(path);
+    }
     let gate_router = Arc::clone(&router);
     let app = app.layer(axum::middleware::from_fn(move |req, next| {
         let gate_router = Arc::clone(&gate_router);
@@ -517,6 +578,7 @@ fn extract_json_object(raw: &str) -> Option<Value> {
 }
 
 pub struct RouterService {
+    controller_site: std::sync::OnceLock<PathBuf>,
     pub config: RwLock<RouterConfig>,
     pub litellm_url: String,
     pub port: u16,
@@ -619,8 +681,23 @@ impl BusyRetryBudget {
 
 #[derive(Debug, Clone, Default)]
 struct EnsureOutcome {
+    model: Option<String>,
     host: Option<String>,
     backend: Option<String>,
+}
+
+impl EnsureOutcome {
+    fn parse(payload: &Value, expected: &str) -> Result<Self, &'static str> {
+        let outcome = Self {
+            model: payload["model"].as_str().map(str::to_owned),
+            host: payload["host"].as_str().map(str::to_owned),
+            backend: payload["backend"].as_str().map(str::to_owned),
+        };
+        if outcome.model.as_deref().is_some_and(|name| name != expected) {
+            return Err("controller approved a different model");
+        }
+        Ok(outcome)
+    }
 }
 
 impl RouterService {
@@ -686,6 +763,7 @@ impl RouterService {
 
         Self {
             config: RwLock::new(RouterConfig::from_value(&config)),
+            controller_site: std::sync::OnceLock::new(),
             litellm_url: litellm_url.into().trim_end_matches('/').to_string(),
             port,
             api_client,
@@ -712,6 +790,7 @@ impl RouterService {
         let next = RouterConfig::from_value(&config);
         let mut guard = self.config.write().await;
         let routing_changed = guard.routing_hash != next.routing_hash
+            || guard.evaluator != next.evaluator
             || guard.decisioning_model != next.decisioning_model
             || guard.decisioning_url != next.decisioning_url
             || guard.decision_method != next.decision_method;
@@ -773,6 +852,7 @@ impl RouterService {
         let instruction = build_classifier_instruction(cfg);
         let snippet: String = prompt.chars().take(6000).collect();
         let native = cfg.decision_method == "decisions";
+        let model_id = &cfg.evaluator.as_ref()?.model_id;
         let endpoint = if native { "decisions" } else { "chat/completions" };
         let url = format!("{}/{endpoint}", cfg.decisioning_url);
         let key = self.decisioning_key().await;
@@ -782,7 +862,7 @@ impl RouterService {
             .post(&url)
             .timeout(Duration::from_secs(12))
             .json(&json!({
-                "model": cfg.decisioning_model,
+                "model": model_id,
                 "messages": [{
                     "role": "user",
                     "content": format!("{instruction}\n\nUser request: {snippet}"),
@@ -798,7 +878,7 @@ impl RouterService {
 
         if native {
             let choices: Vec<_> = cfg.tier_order.iter().map(|t| json!({"value":t,"description":cfg.criteria.get(t)})).collect();
-            req = req.json(&json!({"model":cfg.decisioning_model,"input":snippet,
+            req = req.json(&json!({"model":model_id,"input":snippet,
                 "questions":[{"type":"choice","name":"tier","instructions":instruction,"choices":choices}]}));
         }
         let mark_down = || {
@@ -1021,6 +1101,7 @@ impl RouterService {
         ClassifyHit {
             tier: final_tier,
             reason: match reason {
+                _ if classify_failed => "heuristic fallback".to_string(),
                 Some(r) => format!("classified ({r})"),
                 None if stub_floor_applied => "classified (continuation session floor)".to_string(),
                 None => "classified".to_string(),
@@ -1092,132 +1173,14 @@ impl RouterService {
     }
 
     async fn decisioning_fits_without_eviction(&self, cfg: &RouterConfig) -> bool {
-        if !crate::render::host_is_local(&cfg.decisioning_url) || cfg.controller_url.is_empty() {
-            return true;
-        }
-        let state_url = format!("{}/state", cfg.controller_url.trim_end_matches('/'));
-        let Ok(resp) = self
-            .api_client
-            .get(&state_url)
-            .timeout(Duration::from_millis(400))
-            .send()
-            .await
-        else {
-            return true;
-        };
-        if !resp.status().is_success() {
-            return true;
-        }
-        let Ok(state) = resp.json::<Value>().await else {
-            return true;
-        };
-
-        fn url_authority(raw: &str) -> String {
-            let trimmed = raw
-                .trim()
-                .trim_start_matches("http://")
-                .trim_start_matches("https://");
-            trimmed.split('/').next().unwrap_or("").to_ascii_lowercase()
-        }
-
-        let dec_auth = url_authority(&cfg.decisioning_url);
-        let headroom_gb = state
-            .get("headroom_gb")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(8.0);
-
-        let mut target_backends: Vec<String> = Vec::new();
-        let mut dec_mem_gb: Option<f64> = None;
-
-        if let Some(models) = state.get("models").and_then(|v| v.as_object()) {
-            for (alias, info) in models {
-                let mem = info.get("memory_gb").and_then(|v| v.as_f64());
-                let Some(placements) = info.get("placements").and_then(|v| v.as_array()) else {
-                    continue;
-                };
-                for p in placements {
-                    let mid = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let matches_model = alias.eq_ignore_ascii_case(&cfg.decisioning_model)
-                        || mid.eq_ignore_ascii_case(&cfg.decisioning_model);
-                    if !matches_model {
-                        continue;
-                    }
-                    let gw = p.get("gateway_url").and_then(|v| v.as_str()).unwrap_or("");
-                    let cu = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
-                    let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                    let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
-                    if dec_auth.is_empty()
-                        || url_authority(gw) == dec_auth
-                        || url_authority(cu) == dec_auth
-                    {
-                        target_backends.push(format!("{host}/{backend}"));
-                        if dec_mem_gb.is_none() {
-                            dec_mem_gb = mem;
-                        }
-                    }
-                }
-            }
-        }
-
-        let Some(backends) = state.get("backends").and_then(|v| v.as_object()) else {
-            return true;
-        };
-        for (bkey, entry) in backends {
-            if !target_backends.is_empty() && !target_backends.contains(bkey) {
-                continue;
-            }
-            if target_backends.is_empty() {
-                continue;
-            }
-            let loaded_models = entry
-                .get("models")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            // Already resident in memory — safe to call immediately.
-            if loaded_models.iter().any(|m| {
-                m.get("id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&cfg.decisioning_model))
-            }) {
-                return true;
-            }
-            if loaded_models.is_empty() {
-                continue;
-            }
-            // Classifier is NOT loaded, while another model IS loaded on this backend.
-            let active_reqs = entry
-                .get("active_requests")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if active_reqs > 0 {
-                return false;
-            }
-            let used_gb = entry.get("used_gb").and_then(|v| v.as_f64()).unwrap_or_else(|| {
-                loaded_models
-                    .iter()
-                    .filter_map(|m| m.get("size_gb").and_then(|v| v.as_f64()))
-                    .sum()
-            });
-            let ceiling_gb = entry
-                .get("soft_gb")
-                .and_then(|v| v.as_f64())
-                .filter(|&v| v > 0.0)
-                .or_else(|| {
-                    entry
-                        .get("max_gb")
-                        .and_then(|v| v.as_f64())
-                        .filter(|&v| v > 0.0)
-                })
-                .unwrap_or(0.0);
-            if ceiling_gb > 0.0 {
-                let needed = dec_mem_gb.unwrap_or(16.0) + headroom_gb;
-                if used_gb + needed > ceiling_gb || used_gb > ceiling_gb * 0.60 {
-                    return false;
-                }
-            }
-        }
-        true
+        let Some(target) = &cfg.evaluator else { return false };
+        let url = format!("{}/state", cfg.controller_url.trim_end_matches('/'));
+        let Ok(response) = self.api_client.get(url)
+            .query(&[("backend", &target.backend)])
+            .timeout(Duration::from_millis(400)).send().await
+        else { return false };
+        response.status().is_success()
+            && response.json::<Value>().await.is_ok_and(|state| target.fits(&state))
     }
 
     pub async fn decisioning_status(&self) -> String {
@@ -1331,23 +1294,25 @@ impl RouterService {
         model: &str,
         dry_run: bool,
         preferred_host: Option<&str>,
-    ) -> (bool, String, Option<String>) {
+    ) -> (bool, String, EnsureOutcome) {
         let in_tiers = cfg
             .tiers
             .values()
             .any(|members| members.iter().any(|m| m == model));
         if !in_tiers {
-            return (true, "not_in_tiers".to_string(), None);
+            return (true, "not_in_tiers".to_string(), EnsureOutcome::default());
         }
         let wait = Self::wait_for_cfg(cfg, model);
         if wait == 0 && !dry_run {
             self.counters.lock().unwrap().preflight_skip += 1;
-            return (true, "skip".to_string(), None);
+            return (true, "skip".to_string(), EnsureOutcome::default());
         }
         let start = Instant::now();
         let timeout_s = ((wait as f64 / 1000.0).max(2.0)) + 2.0;
         let url = format!("{}/ensure", cfg.controller_url);
-        let mut req = self.api_client.post(&url);
+        let mut req = crate::credentials::controller(
+            self.api_client.post(&url), self.controller_site.get().map(PathBuf::as_path),
+        );
         let wait_str = wait.to_string();
         let inflight = Self::host_inflight_query(&self.telemetry);
         if dry_run {
@@ -1385,22 +1350,18 @@ impl RouterService {
         }
 
         match resp {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => {
-                self.counters.lock().unwrap().preflight_ensure += 1;
-                let host = r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("host").and_then(|h| h.as_str()).map(ToString::to_string));
-                (true, "loaded".to_string(), host)
-            }
-            Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
-                let host = r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("host").and_then(|h| h.as_str()).map(ToString::to_string));
-                (true, "loading".to_string(), host)
+            Ok(r) if matches!(r.status(), StatusCode::OK | StatusCode::ACCEPTED) => {
+                let reason = if r.status() == StatusCode::OK {
+                    self.counters.lock().unwrap().preflight_ensure += 1;
+                    "loaded"
+                } else {
+                    "loading"
+                };
+                let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                match EnsureOutcome::parse(&payload, model) {
+                    Ok(approved) => (true, reason.to_owned(), approved),
+                    Err(error) => (false, error.to_owned(), EnsureOutcome::default()),
+                }
             }
             Ok(r) => {
                 // Issue #23: a busy 409 is named `busy` so route/skip reasons
@@ -1415,13 +1376,13 @@ impl RouterService {
                 } else {
                     format!("status_{}", r.status().as_u16())
                 };
-                (false, reason, None)
+                (false, reason, EnsureOutcome::default())
             }
             Err(_) => {
                 if cfg.fail_open {
-                    (true, "fail_open".to_string(), None)
+                    (true, "fail_open".to_string(), EnsureOutcome::default())
                 } else {
-                    (false, "controller_unreachable".to_string(), None)
+                    (false, "controller_unreachable".to_string(), EnsureOutcome::default())
                 }
             }
         }
@@ -1516,17 +1477,8 @@ impl RouterService {
             if let Some(pref) = preferred_host.filter(|h| !h.is_empty()) {
                 req = req.query(&[("preferred_host", pref)]);
             }
-            req.timeout(Duration::from_secs_f64(timeout_s))
-        };
-        let outcome_of = |payload: &Value| EnsureOutcome {
-            host: payload
-                .get("host")
-                .and_then(|h| h.as_str())
-                .map(ToString::to_string),
-            backend: payload
-                .get("backend")
-                .and_then(|b| b.as_str())
-                .map(ToString::to_string),
+            crate::credentials::controller(req, self.controller_site.get().map(PathBuf::as_path))
+                .timeout(Duration::from_secs_f64(timeout_s))
         };
         let refuse = |status: reqwest::StatusCode, payload: Value| {
             Err((
@@ -1544,12 +1496,16 @@ impl RouterService {
             match resp {
                 Ok(r) if r.status() == reqwest::StatusCode::OK => {
                     let payload = r.json::<Value>().await.unwrap_or(Value::Null);
-                    return Ok(outcome_of(&payload));
+                    return EnsureOutcome::parse(&payload, model).map_err(|reason| {
+                        (StatusCode::CONFLICT, Json(json!({"error":{"message":reason}}))).into_response()
+                    });
                 }
                 // Still loading on another placement: the forward waits it out.
                 Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
                     let payload = r.json::<Value>().await.unwrap_or(Value::Null);
-                    return Ok(outcome_of(&payload));
+                    return EnsureOutcome::parse(&payload, model).map_err(|reason| {
+                        (StatusCode::CONFLICT, Json(json!({"error":{"message":reason}}))).into_response()
+                    });
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::CONFLICT && budget_left > Duration::ZERO => {
                     let status = r.status();
@@ -1669,7 +1625,7 @@ impl RouterService {
                 .auto_preflight(&cfg, &model, &req, &snap, dry_run)
                 .await
             {
-                Ok(host) => return (Some((model, host)), skipped),
+                Ok(approved) => return (Some((model, approved.host)), skipped),
                 Err(reason) => skipped.push((model, reason)),
             }
         }
@@ -1697,7 +1653,7 @@ impl RouterService {
         req: &ScheduleRequest,
         snap: &TelemetrySnapshot,
         dry_run: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<EnsureOutcome, String> {
         let scheduled = self.scheduler.has_placements_for(model);
         let unavailable = || "no_available_worker".to_string();
         let pref = if scheduled {
@@ -1711,37 +1667,39 @@ impl RouterService {
                 .as_deref()
                 .and_then(|k| self.preferred_host(k, model))
         };
-        let (ok, reason, host) = self.preflight(cfg, model, dry_run, pref.as_deref()).await;
+        let (ok, reason, mut approved) = self.preflight(cfg, model, dry_run, pref.as_deref()).await;
         if !ok {
             return Err(reason);
         }
         if !scheduled {
-            return Ok(host);
+            return Ok(approved);
         }
-        if host.is_some() && host != pref {
+        if approved.host.is_some() && approved.host != pref {
             self.scheduler
-                .available_host(req, snap, host.as_deref())
+                .available_host(req, snap, approved.host.as_deref())
                 .ok_or_else(unavailable)?;
         }
-        Ok(host.or(pref))
+        approved.host = approved.host.or(pref);
+        Ok(approved)
     }
 
     async fn reserve_auto(
         &self,
         tier: &str,
         mut req: ScheduleRequest,
-    ) -> Option<(String, Option<String>, Option<LeaseGuard>)> {
+    ) -> Option<(String, Option<String>, Option<(crate::router::scheduler::LeaseDecision, LeaseGuard)>)> {
         let cfg = self.config.read().await.clone();
         let snap = handlers::telemetry_snapshot(&self.telemetry);
         for model in tier_candidates(&cfg, tier, req.need_tokens) {
             req.explicit_model = Some(model.clone());
-            let Ok(host) = self.auto_preflight(&cfg, &model, &req, &snap, false).await else {
+            let Ok(approved) = self.auto_preflight(&cfg, &model, &req, &snap, false).await else {
                 continue;
             };
+            let host = approved.host;
             let lease = if self.scheduler.has_placements_for(&model) {
-                let Some((_, lease)) =
+                let Some(lease) =
                     self.scheduler
-                        .reserve_approved(&req, &snap, host.as_deref(), None, 0)
+                        .reserve_approved(&req, &snap, host.as_deref(), approved.backend.as_deref(), 0)
                 else {
                     continue;
                 };
@@ -3053,6 +3011,8 @@ mod issue88_tests {
 
     fn config_fixture(dec_url: &str) -> Value {
         json!({
+            "controller_url":dec_url.trim_end_matches("/v1"),
+            "placements":[{"host":"local","backend":"test","model":"decider","model_id":"decider","gateway_url":dec_url}],
             "decisioning_url": dec_url,
             "decisioning_model": "decider",
             "tier_order": ["trivial", "normal", "heavy"],
@@ -3097,7 +3057,12 @@ mod issue88_tests {
                     }))
                 }
             }),
-        );
+        ).route("/state", axum::routing::get(|| async {
+            Json(json!({"backends":{"local/test":{
+                "probed_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+                "models":[{"id":"decider"}]
+            }}}))
+        }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -3700,5 +3665,74 @@ mod issue127_tests {
         assert_eq!(cfg.router_api_key, "sk-from-config");
         let cfg = RouterConfig::from_value(&cfg_with_key(""));
         assert_eq!(cfg.router_api_key, "");
+    }
+}
+
+#[cfg(test)]
+mod evaluator_contract_tests {
+    use super::*;
+    use axum::routing::get;
+
+    async fn serve(app: AxumRouter) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn reliability_evaluator_requires_residency_or_positive_coordinator_capacity() {
+        let app = AxumRouter::new()
+            .route("/admin/api/models", get(|| async {
+                Json(json!({"models":[{"id":"work","loaded":true}]}))
+            }))
+            .route("/admin/api/activity", get(|| async {
+                Json(json!({"active_models":{
+                    "model_memory_used": 4_u64 << 30,
+                    "model_memory_max": 32_u64 << 30,
+                    "total_active_requests": 1
+                }}))
+            }));
+        let base = serve(app).await;
+        let placement = json!({"model":"evaluator", "host":"local", "backend":"omlx",
+            "model_id":"judge","memory_gb":2,"gateway_url":format!("{base}/v1"),"control_url":base});
+        let ctl = Arc::new(crate::controller::Controller::new(json!({"models":{
+            "evaluator":{"memory_gb":2,"placements":[placement]}
+        }})));
+        let url = serve(crate::controller::make_router(ctl, None)).await;
+        let mut cfg = json!({"decisioning_url": format!("{base}/v1"), "decisioning_model":"judge",
+            "placements":[placement],"controller_url":url});
+        let router = RouterService::new(cfg.clone(), "", 0);
+        let router = &router;
+        let fits = |v: Value| async move { router.decisioning_fits_without_eviction(&RouterConfig::from_value(&v)).await };
+        assert!(!fits(cfg.clone()).await, "busy backend with production state shape");
+
+        let snapshot = |models: Value, busy: Value, probed_at: f64| {
+            let mut state = json!({"headroom_gb":2,"models":{"evaluator":{"memory_gb":2,"placements":[placement]}},
+                "backends":{"local/omlx":{"models":models,"active_requests":busy,"max_gb":32,"used_gb":4,
+                    "probed_at":probed_at}}});
+            state["models"]["evaluator"]["placements"][0].as_object_mut().unwrap().remove("gateway_url");
+            AxumRouter::new().route("/state", get(move || async move { Json(state) }))
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        cfg["controller_url"] = json!(serve(snapshot(json!([]), json!(0), now)).await);
+        assert!(fits(cfg.clone()).await, "probed idle and adequate memory");
+        cfg["controller_url"] = json!(serve(snapshot(json!([]), Value::Null, now)).await);
+        assert!(!fits(cfg.clone()).await, "unknown activity");
+        cfg["controller_url"] = json!(serve(snapshot(json!([{"id":"judge"}]), json!(2), now)).await);
+        assert!(fits(cfg.clone()).await, "resident evaluator may be reused");
+        let mut unknown = cfg.clone();
+        unknown["placements"] = json!([]);
+        assert!(!fits(unknown).await, "unresolved identity");
+        let mut worker = cfg.clone();
+        worker["placements"][0]["coordinator"] = json!(false);
+        assert!(!fits(worker).await, "worker-only placement");
+        cfg["controller_url"] = json!(serve(snapshot(json!([{"id":"judge"}]), json!(0), now-60.)).await);
+        assert!(!fits(cfg.clone()).await, "stale data");
+        cfg["controller_url"] = json!(serve(AxumRouter::new().route("/state", get(|| async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Json(json!({}))
+        }))).await);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), fits(cfg)).await.unwrap());
     }
 }

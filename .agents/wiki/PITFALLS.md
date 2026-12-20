@@ -1,9 +1,11 @@
 # PITFALLS — lessons for agents working on cuttle
 
-Distilled 2026-12-14 from an audit of all cuttle-related Langfuse sessions
+Originally distilled 2026-12-14 from an audit of all cuttle-related Langfuse sessions
 (~4.6k traces, 2026-10-18 → 2026-12-14), `.agents/runs/*.json` swarm records,
-and `git log --since=2026-11-30`. Each entry cites its evidence. Workers and
-coordinators should read this before dispatching or editing. Keep the live file
+and `git log --since=2026-11-30`. The 2026-12-19 audit added local fixture
+observations from revision `2417678`. Recheck these risks on the current
+revision before assuming any fix has shipped. Each entry cites its evidence.
+Read this before dispatching workers or editing. Keep the live file
 at ≤ 30 entries; replace same-key entries, never stack duplicates.
 
 ## Tools & editing
@@ -22,7 +24,7 @@ Evidence: session `01a228ab` — repeat-guard fired twice ("this exact bash call
 has already failed 2/3 times in a row"); the agent was retrying `ls` on a
 nonexistent temp dir it had just created and lost.
 
-**[tools/bash] Never compose multi-line shell with raw backticks or open
+**[tools/quoting] Never compose multi-line shell with raw backticks or open
 heredocs inline.** Rule: write the script to a file in the worktree and execute
 it. Inline quoting burned a coordinator session three times ("unexpected EOF
 while looking for matching \`").
@@ -55,29 +57,53 @@ Evidence: run `20261212-2145-g-wave2` checkpoint 22:30 — "B and C timed out at
 30min with zero file changes; re-dispatched once with verified anchors… handed
 off green."
 
-**[swarm/slicing] Never assign two live tickets that touch the same hot file to
-different workers.** Rule: serialize behind the owning worker or bundle them
-into one slice. Evidence: wave planning notes across runs — "#61 waits on
-controller/runtime.rs (#24)", "#63's cli.rs split waits on #56" (runs
-`20261213-0900-o-bundle`, `20261213-1500-p-bundle`).
+**[swarm/slicing] Plan around workspace ownership as well as file ownership.**
+Serialize overlapping edits or bundle them. Keep parallel writers in
+independent workspaces. Check available workspaces before promising concurrency.
+A shared directory can serialize even disjoint targets. Never weaken the
+writer exclusion to fill slots.
+Evidence from `20261213-0900-o-bundle` and `20261213-1500-p-bundle` shows
+file conflicts. The 2026-12-19 queue fixture admitted one of 32 independent
+edits in one directory and all 32 in separate directories (`Queue::ready`).
 
-**[swarm/fix-rounds] After two exhausted fix rounds, finish the slice
-in-coordinator.** Rule: a third dispatch of the same stuck worker wastes the
-slot; the coordinator completes it directly. Evidence: run
-`20261213-0200-h-bundle` — worker B exhausted two fix rounds (timeout,
-truncation); coordinator finished the slice.
+**[swarm/fix-rounds] Reconcile the existing attempt before retrying.**
+A lost launch receipt or missing snapshot leaves ownership uncertain. Keep
+the claim and surface the task for reconciliation. Confirm the previous
+writer stopped and inspect partial changes before any retry. Use the managed
+queue's attempt limit. On exhaustion, narrow the work or return a concrete
+decision to the coordinator.
+Run `20261213-0200-h-bundle` exhausted two rounds. In the 2026-12-19 queue
+fixture, resuming after a lost receipt retained a launch without attention,
+and a failed checked edit could be requeued over partial changes.
 
 **[swarm/writeback] Fix clippy/warnings inside your own slice before handoff.**
 Rule: coordinator may only patch cross-slice gate breaks (e.g. async test lock);
 per-slice warnings are the worker's debt. Evidence: run `20261213-0045-g-wave4`
 checkpoint 01:30.
 
+**[swarm/coordinator] Count coordinator progress separately from worker activity.**
+Changing a no-effect command can avoid identical-call checks. Replay a series
+of successful no-op turns alongside a productive worker. Check that stopping
+or pausing suppresses automatic follow-ups, that repeated notices coalesce
+and that manual resumption still works. A slow worker can be productive.
+A 2026-12-19 session repeated changing echo-only turns. A callback fixture
+requested continuation after an error with review outstanding.
+
+**[swarm/verification] Verify scope as well as output.**
+Compare against a task-owned baseline, including created and deleted paths.
+Keep partial edits for inspection. Separate worker completion, independent
+verification and integration. In a 2026-12-19 fixture a correct target
+digest plus an unrelated edit passed the queue's file check.
+
 ## Cluster & gateway behavior (cuttle as a product)
 
-**[cluster/routing] 409 / "No deployments available … all in cooldown" →
-re-dispatch that task elsewhere once, never poll.** Evidence: 96 occurrences
-Dec 1–12 in Langfuse, peak 66 on Dec 1 (session-NULL gateway traces); the swarm
-skill now treats this as skip-not-retry.
+**[cluster/routing] Keep the original constraints on every attempt.**
+Respect cooldowns. A capacity error permits only an eligible alternative
+within the remaining deadline, before any output reaches the caller.
+Check the actual model, host, engine, reservation and trace on both direct
+and proxy paths. Let the scheduler own transport retries.
+The December 1–12 review found 96 cooldown responses. In a 2026-12-19
+fixture a slot rejection redirected work to an excluded host.
 
 **[cluster/models] Never route through a model whose backend needs speculative
 decoding without a draft model.** Rule: capability-check the adapter (or the
@@ -86,10 +112,14 @@ engine) before binding a worker. Evidence: 60× `Failed to load model
 model`; fixed product-side by adapter capabilities replacing oMLX
 special-casing (#63, commit `d825979`).
 
-**[gateway/auth] Always send the gateway API key, even to backends that ignore
-it.** Evidence: 611× `Authentication Error, No api key passed in.` — the single
-largest error class in the window; caused by keyless clients hitting
-middleware that requires one.
+**[gateway/auth] Use the credential contract for the destination.**
+Treat router, controller, gateway and engine credentials separately. Check
+capacity and verification with distinct configured keys and after rotation.
+Keep internal credentials out of engine traffic and logs. Test the real
+service wiring with known and unknown peer identities.
+The initial review counted 611 missing-key errors. In the 2026-12-19
+protected-router fixture, capacity and verification both returned 401
+even with matching configured key values.
 
 **[context/fit] Bound the worker's input to the bound model.** Rule: summarize
 large inputs per run; never re-read whole files into context. Evidence: 80×
@@ -105,6 +135,26 @@ failure.** Rule: correlate across traces before declaring a node down; probe
 error causes were being swallowed into false "unreachable" hints. Evidence:
 commits `9f039c0` (false 499 telemetry), `9c48e6b` (false unreachable/privacy
 hints, Closes #106).
+
+**[cluster/config] Check for stale drafts before committing a change.**
+Exercise competing edits, backup failure and a rejected render. A stale
+editor must report a conflict. Verify the previous configuration remains
+recoverable and healthy services stay up when preparation fails.
+In the 2026-12-19 fixtures an old editor draft reverted a newer port and
+the dashboard writer reported a backup that did not exist.
+
+**[cluster/activity] Require evidence of idleness before unloading.**
+Use a stable host and engine identity. Recheck after endpoint or alias
+changes. Exercise busy, idle and unavailable probes with a second sweep.
+On 2026-12-19 the fixture issued an unload after an activity probe failed.
+Reloading a corrected endpoint also retained its previous failure.
+
+**[router/lifecycle] Check cancellations and incomplete bodies at the transport.**
+Disconnect queued clients and assert waiters drain. Keep healthy siblings
+accounted for. Test delayed error bodies and mid-response failures against
+the overall deadline, and reconcile buffered and streaming usage.
+On 2026-12-19 disconnected waiters remained visible after work drained,
+and truncated buffered replies were returned as successful.
 
 ## Model selection and swarm evaluation
 
@@ -147,6 +197,10 @@ Track download, load, valid inference and live routing as separate milestones.
 Test the expected response schema and confirm which classifier handled the
 request. Keep a working fallback until the replacement passes. Check resident
 memory with the classifier, cache and OS reserves included before a load.
+Match the coordinator evaluator against the real controller snapshot.
+Test resident reuse, cold admission and uncertain activity. The 2026-12-19
+fixture requested a cold evaluator on a busy engine when identity lookup
+failed.
 In the 2026-12-16 compatibility trials (#122), a loaded classifier refused
 all 40 native decisions despite working with its dedicated readout.
 
@@ -154,6 +208,11 @@ all 40 native decisions despite working with its dedicated readout.
 Compare fixed batches on each host, mixed models on one host and split work
 across hosts. Check output validity, per-slot context, tail latency, memory
 pressure and swap before raising limits. Repeat at several concurrency levels.
+Report the tested range. An abbreviated passing probe only establishes a
+lower bound. Check the same explicit pool under each default profile.
+A two-worker smoke test on 2026-12-19 passed every sample but reported
+failure against eight advertised slots. Changing the default also changed
+the explicit pool's capacity in a separate fixture.
 In the 2026-12-16 trials (#122), mixing models on one device reduced throughput
 while splitting a structured extraction batch across hosts cut elapsed time.
 
@@ -172,3 +231,6 @@ name (e782c32). Higher precision did not consistently improve routing.
   Compare entire trees before moving old copies outside discovery, preserve
   custom files, then check the resolved paths and startup warnings in a fresh
   client. A count of six commands alone can hide six skipped duplicates.
+  Check the installed bridge, worker definitions and guards from an unrelated
+  project. Compare status, dry-run and actual repair. A 2026-12-19 fixture
+  still reported a configured client after its swarm bridge was removed.

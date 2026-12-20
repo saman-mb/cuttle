@@ -479,6 +479,7 @@ pub struct PlacementOutcome {
     pub host_backend_added: bool,
     pub tier_added: Option<String>,
     pub rendered_files: Vec<PathBuf>,
+    pub activation: Option<crate::apply::ApplyReport>,
     pub controller_reloaded: bool,
     pub router_reloaded: bool,
     pub placement_model_id: String,

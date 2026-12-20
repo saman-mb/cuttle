@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 
 type Session = { id: string, cwd: string };
 type Task = { id: string, state: string, worker?: string, previous_worker?: string };
-const actions = ["start","status","inspect","pause","resume","verify","retry","block"];
+const actions = ["advise","accept","start","status","inspect","pause","resume","verify","retry","block"];
 const session = (ctx: any): Session => ({id:ctx.sessionManager.getSessionId(), cwd:ctx.cwd});
 
 function command(s: Session, action: string, data?: unknown) {
@@ -46,7 +46,7 @@ function workerActivity(run:any, history:string[]) {
   };
 }
 
-function writeLive(id:string, report?:object, suffix:"live"|"replacements"="live") {
+function writeLive(id:string, report?:object, suffix:"live"|"replacements"|"usage"="live") {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return;
   const base=join(homedir(),".cuttle"), dir=join(base,"swarm");
   const path=join(dir,id+"."+suffix+".json");
@@ -89,6 +89,32 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   if (Number(process.env.PI_SUBAGENT_DEPTH) > 0) return;
   let active: Session | undefined;
   let reminded = "";
+  let halted=false, noEffect=0, paused=false, completed=false, integrated=false;
+  let awaitingIntegration=false;
+  const readyPrompt="All worker checks passed. Integrate results, check the original request and accept with evidence. Report any remaining blockers.";
+  let lastWake="";
+  // Aggregate counters only. Native billing estimates are optional.
+  const emptyUsage=()=>({turns:0,tokens:0,estimated_cost:0,priced_turns:0,wakes:0,stops:0,
+    tool_calls:0,echo_turns:0,queue_checks:0,queue_actions:0});
+  let usageBrain:string | undefined;
+  let usageTotals=emptyUsage();
+  function recordUsage() {
+    if (!active) return;
+    if (brain && usageBrain && brain!==usageBrain) usageBrain="mixed";
+    else usageBrain ??= brain;
+    try { writeLive(active.id,{...usageTotals,brain:usageBrain,run:active.id},"usage"); } catch {}
+  }
+  function stopAutomatic(s:Session, reason:string) {
+    if (active!==s || halted) return;
+    halted=true;
+    deferredAttention=undefined;
+    usageTotals.stops++;
+    recordUsage();
+    if (!completed) {
+      try { queue(s,"pause"); } catch { paused=true; }
+    }
+    coordinator?.ui?.notify?.(reason,"warning");
+  }
   let deferredAttention: Session | undefined;
   const reviewPrompt="Worker output awaits review. Inspect the queue and verify or resolve pending results.";
   let monitor: ReturnType<typeof setInterval> | undefined;
@@ -152,6 +178,10 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     running=new Set(q.tasks.filter((t:Task)=>t.state==="running").map((t:Task)=>t.worker));
     for (const id of workers.keys()) if (!running.has(id)) workers.delete(id);
     if (snapshot) observe(snapshot);
+    paused=q.paused;
+    completed=q.complete;
+    integrated=q.integrated;
+    if (integrated) awaitingIntegration=false;
     if (q.complete) clearInterval(heartbeat);
     publish();
   }
@@ -187,7 +217,20 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   });
   let ownershipWarning=false;
   function wake(s:Session,customType:string,content:string) {
-    if (active===s) pi.sendMessage({customType,content,display:true},{triggerTurn:true,deliverAs:"followUp"});
+    if (active!==s || halted || integrated || (completed && customType!=="cuttle-ready")) return;
+    if (paused) {
+      if (customType==="cuttle-paused") {
+        if (coordinator?.ui?.notify) coordinator.ui.notify(content,"warning");
+        else pi.sendMessage({customType,content,display:true},{triggerTurn:false});
+      }
+      return;
+    }
+    const key=JSON.stringify([s.id,customType,content]);
+    if (lastWake===key) return;
+    lastWake=key;
+    usageTotals.wakes++;
+    recordUsage();
+    pi.sendMessage({customType,content,display:true},{triggerTurn:true,deliverAs:"followUp"});
   }
   function uncertain(s:Session) {
     if (s!==active || ownershipWarning) return;
@@ -203,18 +246,25 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   function notify(s:Session,q:any) {
     const n=q.notice;
     if (n?.kind==="paused") wake(s,"cuttle-paused",n.reason+" Inspect the queue before resuming.");
-    if (active!==s || (n?.kind!=="failed" && n?.kind!=="review")) return;
+    if (active!==s || halted || q.paused || q.integrated) return;
+    awaitingIntegration=q.complete;
+    if (!awaitingIntegration && n?.kind!=="failed" && n?.kind!=="review") return;
     // A queued follow-up cannot be retracted. The settle hook reads the live
     // ledger instead, including work resolved during this same turn.
     if (coordinator?.isIdle?.()===false) deferredAttention=s;
     else signalAttention(s,q);
   }
   function signalAttention(s:Session,q:any) {
-    if (q.paused || q.complete) return;
+    if (q.paused || q.integrated || halted) return;
+    if (q.complete) {
+      if (awaitingIntegration) wake(s,"cuttle-ready",readyPrompt);
+      awaitingIntegration=false;
+      return;
+    }
     const failed=q.tasks.find((t:Task)=>t.state==="failed");
-    if (failed) wake(s,"cuttle-failed","Failed task "+failed.id+(failed.attempts>=2?" (retry exhausted)":"")+
+    if (failed) wake(s,"cuttle-failed","Failed task "+failed.id+" attempt "+failed.attempts+(failed.attempts>=2?" (retry exhausted)":"")+
       ". Inspect cuttle_swarm and partial work. Retry eligible work through the queue or block with evidence. Leave productive workers running.");
-    else if (q.tasks.some((t:Task)=>t.state==="review")) wake(s,"cuttle-review",reviewPrompt);
+    else if (q.tasks.some((t:Task)=>t.state==="review")) wake(s,"cuttle-review",reviewPrompt+" Pending: "+q.tasks.filter((t:Task)=>t.state==="review").map((t:Task)=>t.id).slice(0,8).join(", "));
   }
   let pending = Promise.resolve();
   function serialize<T>(fn: () => Promise<T>) {
@@ -270,7 +320,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   const READ_ONLY_KINDS=new Set(["extract","audit","review"]);
   function readOnlyRefusal(next:any) {
     if (!next.read_only) return undefined;
-    return next.kind!==undefined && !READ_ONLY_KINDS.has(next.kind)
+    return next.kind!=null && !READ_ONLY_KINDS.has(next.kind)
       ? "Refused read_only task "+next.id+": kind "+next.kind+" requires write tools, which cannot be enforced read-only at the tool level. Resubmit without read_only, or with an extract/audit/review kind."
       : undefined;
   }
@@ -299,7 +349,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
           uncertain(s);
           continue;
         }
-        const q=queue(s,"ended",{worker:run.id,success:run.state==="complete",reconciled:true,
+        const q=queue(s,"ended",{worker:run.id,model:workerActivity(run,[]).model,success:run.state==="complete",reconciled:true,
           runtime_failure:stopped,confirmed:run.state==="failed"});
         interrupted ||= stopped && q.paused;
         if (observe) notify(s,q);
@@ -311,7 +361,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
 
   async function refill(s:Session,q:any) {
     let limits: Record<string,number> | undefined;
-    while (active===s && q.ready.length) {
+    while (active===s && !halted && !q.paused && q.ready.length) {
       try { limits ??= readCapacity(s); } catch { limits={}; }
       q=queue(s,"dispatch",{capacity:limits});
       notify(s,q);
@@ -335,7 +385,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         });
         const worker = result.details?.runId || result.details?.asyncId;
         if (!worker) throw new Error("No worker ID. Check native jobs before recovery.");
-        q=queue(s,"started",{id:next.id,worker});
+        q=queue(s,"started",{id:next.id,worker,attempt_id:next.attempt_id});
       } catch (error) {
         // A lost acknowledgement can hide a running writer. Never release its claim.
         return {...pauseWithWarning(s,"Launch acknowledgement lost. Confirm native ownership before any retry."),warning:String(error)};
@@ -448,13 +498,19 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     description:"Manage an explicitly requested Cuttle swarm in this session. Start dispatches approved tasks individually. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Swarm edits and tests require one target file. Mark rescued:true when the Brain supplies the solution. Status is read-only. Inspect before resume. When the user explicitly requests Speed or Intelligence on resume, pass the resolved pool in data.pool. Without it resume retains the saved profile. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch. Always use the queue for recovery, including while paused. Never interrupt a quiet worker based on elapsed time.",
     parameters:{type:"object",required:["action"],additionalProperties:false,properties:{
       action:{type:"string",enum:actions},
-      data:{type:"object",description:"start: {pool,slots,tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. resume: {pool?} to change the profile of an idle run. verify/retry/block: {id,evidence,rescued?:boolean,task?:updated retry brief}."}
+      data:{type:"object",description:"advise or start: {pool,slots,solo_cost?:number,delegated_cost?:number,tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. advise compares optional full-job estimated costs in the same units. accept: {evidence} after integration and original acceptance checks. resume: {pool?} to change the profile of an idle run. verify/retry/block: {id,evidence,scope_reviewed?:boolean,rescued?:boolean,task?:updated retry brief}."}
     }},
     async execute(_id:string,params:any,signal:any,_update:any,ctx:any) {
       const s = session(ctx);
       return serialize(async()=>{
         const {action,data}=params;
         if (!actions.includes(action) || signal?.aborted) throw new Error("Invalid or cancelled queue action");
+        if (action==="advise") {
+          const brain=identifier(ctx.model?.provider) && identifier(ctx.model?.id) ?
+            ctx.model.provider+"/"+ctx.model.id : undefined;
+          const advice=command(s,"advise",{...data,brain});
+          return {content:[{type:"text",text:JSON.stringify(advice)}],details:advice};
+        }
         if (action==="retry") await checkOwnership(queue(s,"status"),ctx,data?.id);
         if (action==="resume") {
           const saved=queue(s,"status");
@@ -482,6 +538,23 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
           received.clear();
           reminded="";
         }
+        if (action==="start" || active?.id!==s.id) {
+          usageTotals=emptyUsage();
+          usageBrain=undefined;
+          const path=join(homedir(),".cuttle","swarm",s.id+".usage.json");
+          try {
+            const stat=lstatSync(path);
+            if (action==="resume" && stat.isFile() && stat.size<4096) {
+              const old=JSON.parse(readFileSync(path,"utf8"));
+              if (old.run!==s.id) throw new Error("mismatched usage receipt");
+              usageBrain=identifier(old.brain);
+              for (const k of Object.keys(usageTotals) as (keyof typeof usageTotals)[]) {
+                if (Number.isFinite(old[k]) && old[k]>=0) usageTotals[k]=old[k];
+              }
+            }
+          } catch { /* No counters for older sessions. */ }
+        }
+        halted=false; noEffect=0; lastWake=""; reminded=""; awaitingIntegration=false;
         active=s;
           select(ctx);
           clearInterval(heartbeat);
@@ -493,7 +566,15 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         if (active?.id===s.id && !["pause","status","inspect"].includes(action)) {
           result = await refill(active,result);
         }
-        return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
+        const compact=action==="inspect" ? result : {
+          run:result.run, pool:result.pool, revision:result.revision, paused:result.paused,
+          complete:result.complete, integrated:result.integrated, metrics:result.metrics,
+          running:result.tasks.filter((t:Task)=>t.state==="running").length,
+          dispatchable:result.dispatchable, reconcile:result.reconcile,
+          attention:result.attention, notice:result.notice, warning:result.warning,
+          capacity:result.capacity_state
+        };
+        return {content:[{type:"text",text:JSON.stringify(compact)}],details:result};
       });
     }
   });
@@ -553,32 +634,88 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         confirmed=true;
       }
       const output=event.results?.length===1 ? event.results[0]?.output : undefined;
-      const after=queue(s,"ended",{worker:event.id,guard,confirmed,unavailable,
+      const after=queue(s,"ended",{worker:event.id,guard,confirmed,unavailable,model:workers.get(event.id)?.model,
         success:!guard && !stopped && event.success===true,runtime_failure:unavailable || stopped,
         output:typeof output==="string" && output.length<=65536 ? output : undefined});
       notify(s,after);
       await refill(s,after);
     }).catch(()=>uncertain(s));
   });
+  // Only count provable no-op coordinator turns. Polling progress and elapsed time
+  // cannot tell us whether a worker is doing useful work.
+  pi.on("turn_end",(event:any,ctx:any)=>{
+    const s=active;
+    if (!s || halted || integrated || session(ctx).id!==s.id) return;
+    const message=event.message;
+    const usage=message?.usage;
+    const calls=Array.isArray(message?.content) ? message.content.filter((c:any)=>c.type==="toolCall") : [];
+    usageTotals.turns++;
+    usageTotals.tool_calls+=calls.length;
+    for (const c of calls) {
+      if (c.name!=="cuttle_swarm") continue;
+      if (["status","inspect"].includes(c.arguments?.action)) usageTotals.queue_checks++;
+      else usageTotals.queue_actions++;
+    }
+    usageTotals.tokens+=count(usage?.totalTokens) ?? 0;
+    if (Number.isFinite(usage?.cost?.total) && usage.cost.total>=0) {
+      usageTotals.priced_turns++;
+      usageTotals.estimated_cost+=usage.cost.total;
+    }
+    if (event.outcome==="aborted" || event.outcome==="error" ||
+        ["aborted","error"].includes(message?.stopReason)) {
+      stopAutomatic(s,"Coordinator interrupted. Review and resume explicitly.");
+      return;
+    }
+    const empty=calls.length && calls.every((c:any)=>c.name==="bash" &&
+      typeof c.arguments?.command==="string" &&
+      /^echo(?:[ \t]+[^$|<>`&;\r\n()\\]*)?$/.test(c.arguments.command.trim()));
+    if (empty) usageTotals.echo_turns++;
+    recordUsage();
+    noEffect=empty ? noEffect+1 : 0;
+    if (noEffect<5) return;
+    try { stopAutomatic(s,"Repeated coordinator echo turns. Inspect the queue before resuming."); }
+    finally { ctx.abort?.(); }
+  });
   pi.on("agent_before_settle",async(event:any,ctx:any)=>{
     const s=active;
-    if (!s || event.aborted || event.continue || session(ctx).id!==s.id) return;
+    if (!s || halted || integrated || session(ctx).id!==s.id) return;
+    if (event.aborted || event.outcome==="error" || event.outcome==="aborted") {
+      stopAutomatic(s,"Coordinator interrupted. Review and resume explicitly.");
+      return;
+    }
+    if (event.continue) return;
     await pending;
     if (active!==s) return;
+    if (halted) return;
     const q=queue(s,"status");
     deferredAttention=undefined;
+    if (q.paused || q.integrated) return;
+    if (q.complete) {
+      if (!awaitingIntegration) return;
+      awaitingIntegration=false;
+      usageTotals.wakes++;
+      recordUsage();
+      return {entries:[...event.entries,{type:"custom_message",customType:"cuttle-ready",
+        display:false,content:readyPrompt}],continue:true};
+    }
     const key=JSON.stringify([s.id,q.attention,q.ready]);
-    if (q.paused || q.complete || key===reminded || !(q.attention.length || q.ready.length)) return;
+    if (key===reminded || !(q.attention.length || q.ready.length)) return;
     reminded=key;
+    usageTotals.wakes++;
+    recordUsage();
     return {entries:[...event.entries,{type:"custom_message",customType:"cuttle-review",display:false,
       content:"The Cuttle queue still has actionable work. Inspect cuttle_swarm, report failed slices, check diffs and tests, verify or retry eligible terminal work once. Block exhausted work. Respect stops and runtime failures. Never claim completion while incomplete."}],continue:true};
   });
-  pi.on("agent_settled",(event:any)=>{
+  pi.on("agent_settled",(event:any,ctx:any)=>{
+    if (!active || integrated || (ctx && session(ctx).id!==active.id)) return;
+    if (event.aborted || event.outcome==="aborted" || event.outcome==="error") {
+      stopAutomatic(active,"Coordinator stopped.");
+      return;
+    }
     // A worker can finish between the final queue check and the idle event.
     const s=deferredAttention;
     deferredAttention=undefined;
-    if (s && active===s && !event.aborted) signalAttention(s,queue(s,"status"));
-    if (active && event.aborted && !queue(active,"status").complete) queue(active,"pause");
+    if (s && active===s) signalAttention(s,queue(s,"status"));
   });
   pi.on("session_shutdown",()=>{
     deferredAttention=undefined;
@@ -595,6 +732,13 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     ownershipWarning=false;
     owned.clear();
     received.clear();
+    halted=false;
+    noEffect=0;
+    completed=false;
+    integrated=false;
+    usageBrain=undefined;
+    awaitingIntegration=false;
+    paused=false;
     active=undefined;
     reminded="";
   });

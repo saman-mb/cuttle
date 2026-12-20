@@ -146,7 +146,10 @@ fn checked_swarm_uses_one_stronger_retry_and_keeps_verifier_private() {
         );
         if i == 0 {
             assert_eq!(state["ready"], json!(["a"]));
-            assert_eq!(call("inspect", json!({}))["tasks"][0]["pool"], "pool/local-worker-intelligence");
+            assert_eq!(
+                call("inspect", json!({}))["tasks"][0]["pool"],
+                "pool/local-worker-intelligence"
+            );
             assert!(!state.to_string().contains("count: 73"));
         } else {
             assert_eq!(state["complete"], true);
@@ -193,6 +196,16 @@ fn swarm_rejects_unsafe_contracts_and_never_verifies_a_stale_file() {
         }
         let q = step(tmp.path(), "ended", json!({"worker":w,"success":true})).unwrap();
         assert_eq!(q["complete"], w == "2");
+        if w == "1" {
+            assert_eq!(q["ready"], json!([]));
+            std::fs::write(&f, "abc").unwrap();
+            step(
+                tmp.path(),
+                "retry",
+                json!({"id":"a","evidence":"restored baseline"}),
+            )
+            .unwrap();
+        }
     }
 }
 
@@ -226,8 +239,14 @@ fn swarm_writes_need_one_owned_file_and_report_rescues() {
     let tmp = tempfile::tempdir().unwrap();
     let start = |extra: Value| {
         let mut job = json!({"id":"a","cwd":".","kind":"test","task":"cover a boundary"});
-        job.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        step(tmp.path(), "start", json!({"pool":"pool/local-worker-swarm","slots":1,"tasks":[job]}))
+        job.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        step(
+            tmp.path(),
+            "start",
+            json!({"pool":"pool/local-worker-swarm","slots":1,"tasks":[job]}),
+        )
     };
     assert!(start(json!({})).is_err());
     for invalid in ["../file", "/file", ".", "", "tests/*.py"] {
@@ -237,10 +256,23 @@ fn swarm_writes_need_one_owned_file_and_report_rescues() {
     let run = |a, v| step(tmp.path(), a, v).unwrap();
     run("claim", json!({"id":"a"}));
     run("started", json!({"id":"a","worker":"w"}));
-    let q = run("ended", json!({"worker":"w","success":false,"guard":"tool_loop"}));
+    let q = run(
+        "ended",
+        json!({"worker":"w","success":false,"guard":"tool_loop"}),
+    );
     assert_eq!(q["metrics"]["guard_stops"], 1);
     assert_eq!(q["tasks"][0]["state"], "failed");
-    let q = run("verify", json!({"id":"a","evidence":"coordinator supplied correction","rescued":true}));
+    assert!(step(
+        tmp.path(),
+        "verify",
+        json!({"id":"a","evidence":"no target yet"})
+    )
+    .is_err());
+    std::fs::write(tmp.path().join("test.py"), "assert True").unwrap();
+    let q = run(
+        "verify",
+        json!({"id":"a","evidence":"coordinator supplied correction","rescued":true}),
+    );
     assert_eq!(q["metrics"]["rescued"], 1);
     assert_eq!(q["metrics"]["first_pass"], 0);
     assert_eq!(q["metrics"]["guard_stops"], 1);
@@ -249,10 +281,16 @@ fn swarm_writes_need_one_owned_file_and_report_rescues() {
 #[test]
 fn bounded_edits_cannot_silently_invent_missing_sources() {
     let tmp = tempfile::tempdir().unwrap();
-    let start = |name: &str| step(tmp.path(), "start", json!({
-        "pool":"pool/local-worker-swarm","slots":1,
-        "tasks":[{"id":"fix","cwd":".","kind":"edit","target":name,"task":"Fix the boundary"}]
-    }));
+    let start = |name: &str| {
+        step(
+            tmp.path(),
+            "start",
+            json!({
+                "pool":"pool/local-worker-swarm","slots":1,
+                "tasks":[{"id":"fix","cwd":".","kind":"edit","target":name,"task":"Fix the boundary"}]
+            }),
+        )
+    };
     assert!(start("missing.py").is_err());
     std::fs::create_dir(tmp.path().join("src")).unwrap();
     assert!(start("src").is_err());
@@ -265,27 +303,34 @@ fn reprofile_preserves_results_and_attempts_and_rejects_live_workers() {
     let tmp = tempfile::tempdir().unwrap();
     let run = |action, data| step(tmp.path(), action, data);
     let change = json!({"pool":"pool/local-worker-speed","slots":3});
-    run("start",json!({"pool":"pool/local-worker-swarm","slots":25,"tasks":[
-        {"id":"a","kind":"audit","read_only":true,"cwd":".","task":"check A"},
-        {"id":"b","kind":"audit","read_only":true,"cwd":".","task":"check B"}
-    ]})).unwrap();
+    run(
+        "start",
+        json!({"pool":"pool/local-worker-swarm","slots":25,"tasks":[
+            {"id":"a","kind":"audit","read_only":true,"cwd":".","task":"check A"},
+            {"id":"b","kind":"audit","read_only":true,"cwd":".","task":"check B"}
+        ]}),
+    )
+    .unwrap();
     for id in ["a", "b"] {
-        run("claim",json!({"id":id})).unwrap();
-        run("started",json!({"id":id,"worker":id})).unwrap();
-        assert!(run("reprofile",change.clone()).is_err());
-        run("ended",json!({"worker":id,"success":id=="a"})).unwrap();
+        run("claim", json!({"id":id})).unwrap();
+        run("started", json!({"id":id,"worker":id})).unwrap();
+        assert!(run("reprofile", change.clone()).is_err());
+        run("ended", json!({"worker":id,"success":id=="a"})).unwrap();
     }
-    run("verify",json!({"id":"a","evidence":"checked"})).unwrap();
-    run("pause",json!({})).unwrap();
-    let q=run("reprofile",change).unwrap();
-    assert_eq!(q["slots"],3);
-    assert_eq!(q["paused"],true);
-    assert_eq!(q["tasks"][0]["state"],"verified");
-    assert_eq!(q["tasks"][1]["attempts"],1);
-    assert_eq!(q["tasks"][1]["state"],"failed");
-    assert!(run("reprofile",json!({"pool":"invalid","slots":4})).is_err());
-    run("retry",json!({"id":"b","evidence":"confirmed stopped"})).unwrap();
-    assert_eq!(run("inspect",json!({})).unwrap()["tasks"][1]["pool"],"pool/local-worker-speed");
+    run("verify", json!({"id":"a","evidence":"checked"})).unwrap();
+    run("pause", json!({})).unwrap();
+    let q = run("reprofile", change).unwrap();
+    assert_eq!(q["slots"], 3);
+    assert_eq!(q["paused"], true);
+    assert_eq!(q["tasks"][0]["state"], "verified");
+    assert_eq!(q["tasks"][1]["attempts"], 1);
+    assert_eq!(q["tasks"][1]["state"], "failed");
+    assert!(run("reprofile", json!({"pool":"invalid","slots":4})).is_err());
+    run("retry", json!({"id":"b","evidence":"confirmed stopped"})).unwrap();
+    assert_eq!(
+        run("inspect", json!({})).unwrap()["tasks"][1]["pool"],
+        "pool/local-worker-speed"
+    );
 }
 
 #[test]
@@ -293,10 +338,13 @@ fn dispatch_owns_capacity_claims_and_keeps_checks_private() {
     let tmp = tempfile::tempdir().unwrap();
     let run = |a, v| step(tmp.path(), a, v).unwrap();
     let pool = "pool/local-worker-speed";
-    run("start", json!({"pool":pool,"slots":4,"tasks":[
-        {"id":"a","cwd":".","task":"count","read_only":true,"check":{"equals":"secret"}},
-        {"id":"b","cwd":".","task":"inspect","read_only":true}
-    ]}));
+    run(
+        "start",
+        json!({"pool":pool,"slots":4,"tasks":[
+            {"id":"a","cwd":".","task":"count","read_only":true,"check":{"equals":"secret"}},
+            {"id":"b","cwd":".","task":"inspect","read_only":true}
+        ]}),
+    );
     let limits = json!({"capacity":{(pool):1}});
     let first = run("dispatch", limits.clone());
     assert_eq!(first["launch"]["id"], "a");
@@ -305,7 +353,10 @@ fn dispatch_owns_capacity_claims_and_keeps_checks_private() {
     assert!(run("dispatch", limits.clone())["launch"].is_null());
     run("started", json!({"id":"a","worker":"one"}));
     assert!(run("dispatch", limits.clone())["launch"].is_null());
-    run("ended", json!({"worker":"one","success":true,"output":"secret"}));
+    run(
+        "ended",
+        json!({"worker":"one","success":true,"output":"secret"}),
+    );
     assert_eq!(run("dispatch", limits)["launch"]["id"], "b");
 }
 
@@ -314,9 +365,12 @@ fn recovery_is_durable_bounded_and_duplicate_safe() {
     let tmp = tempfile::tempdir().unwrap();
     let run = |a, v| step(tmp.path(), a, v).unwrap();
     let pool = "pool/local-worker-swarm";
-    run("start", json!({"pool":pool,"slots":1,"tasks":[
-        {"id":"a","cwd":".","kind":"audit","task":"check","read_only":true}
-    ]}));
+    run(
+        "start",
+        json!({"pool":pool,"slots":1,"tasks":[
+            {"id":"a","cwd":".","kind":"audit","task":"check","read_only":true}
+        ]}),
+    );
     let limits = json!({"capacity":{(pool):1}});
     assert!(run("dispatch", json!({"capacity":{}}))["paused"] == true);
     run("resume", json!({}));
@@ -326,15 +380,197 @@ fn recovery_is_durable_bounded_and_duplicate_safe() {
     let retry = run("ended", failed.clone());
     assert_eq!(retry["ready"], json!(["a"]));
     assert!(retry["notice"].is_null());
-    assert_eq!(run("status",json!({}))["tasks"][0]["previous_worker"], "first");
+    assert_eq!(
+        run("status", json!({}))["tasks"][0]["previous_worker"],
+        "first"
+    );
     let second = run("dispatch", limits);
-    assert!(second["launch"]["task"].as_str().unwrap().contains("narrow"));
-    assert!(step(tmp.path(),"started",json!({"id":"a","worker":"first"})).is_err());
+    assert!(second["launch"]["task"]
+        .as_str()
+        .unwrap()
+        .contains("narrow"));
+    assert!(step(tmp.path(), "started", json!({"id":"a","worker":"first"})).is_err());
     run("started", json!({"id":"a","worker":"second"}));
     assert!(run("ended", failed)["notice"].is_null());
     let terminal = json!({"worker":"second","success":false,"confirmed":true});
     let q = run("ended", terminal.clone());
-    assert_eq!(q["notice"]["kind"],"failed");
-    assert_eq!(q["attention"],json!(["a"]));
-    assert!(run("ended",terminal)["notice"].is_null());
+    assert_eq!(q["notice"]["kind"], "failed");
+    assert_eq!(q["attention"], json!(["a"]));
+    assert!(run("ended", terminal)["notice"].is_null());
+}
+
+#[test]
+fn scope_is_independent_of_the_target_digest_and_partial_writes_need_review() {
+    for change in ["extra", "remove", "partial", "ok"] {
+        let dir = tempfile::tempdir().unwrap();
+        let go = |action, data| step(dir.path(), action, data).unwrap();
+        let file = dir.path().join("owned");
+        let other = dir.path().join("keep");
+        std::fs::write(&file, "initial").unwrap();
+        std::fs::write(&other, "preexisting").unwrap();
+        go(
+            "start",
+            json!({"pool":"pool/local-worker-swarm","slots":2,"tasks":[{
+                "id":"one","kind":"edit","task":"change owned","cwd":".","check":{"file":"owned",
+                    "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+            }]}),
+        );
+        go("claim", json!({"id":"one"}));
+        go("started", json!({"id":"one","worker":"worker"}));
+        std::fs::write(&file, if change == "partial" { "part" } else { "abc" }).unwrap();
+        match change {
+            "extra" => std::fs::write(dir.path().join("new"), "oops").unwrap(),
+            "remove" => std::fs::remove_file(other).unwrap(),
+            _ => {}
+        }
+        let q = go(
+            "ended",
+            json!({"worker":"worker","success":change!="partial"}),
+        );
+        assert_eq!(q["complete"], change == "ok", "{change}");
+        assert_eq!(q["ready"], json!([]));
+        if change != "ok" {
+            assert!(step(dir.path(), "verify", json!({"id":"one","evidence":"ok"})).is_err());
+            assert!(step(dir.path(), "retry", json!({"id":"one","evidence":"ok"})).is_err());
+        }
+    }
+}
+
+#[test]
+fn unknown_capacity_and_lost_receipts_stay_actionable() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = |action, data| step(dir.path(), action, data).unwrap();
+    let pool = "pool/local-worker-speed";
+    let q = go(
+        "start",
+        json!({"pool":pool,"slots":2,"tasks":[{"id":"one","cwd":".","task":"edit"},
+        {"id":"two","cwd":".","task":"edit two"}]}),
+    );
+    assert_eq!(q["dispatchable"], 1);
+    let q = go("dispatch", json!({}));
+    assert_eq!(q["capacity_state"], "unknown");
+    assert!(q["launch"].is_null());
+    go("resume", json!({}));
+    let q = go("dispatch", json!({"capacity":{(pool):2}}));
+    assert!(q["launch"]["attempt_id"].is_string());
+    go("pause", json!({}));
+    let q = go("resume", json!({}));
+    assert_eq!(q["reconcile"], json!(["one"]));
+    assert!(step(
+        dir.path(),
+        "unclaimed",
+        json!({"id":"one","attempt_id":"stale","evidence":"wrong launch"})
+    )
+    .is_err());
+    assert!(step(dir.path(), "dispatch", json!({"live_workers":[null]})).is_err());
+    assert!(step(
+        dir.path(),
+        "retry",
+        json!({"id":"one","evidence":"lost receipt"})
+    )
+    .is_err());
+    assert!(step(
+        dir.path(),
+        "started",
+        json!({"id":"one","worker":"late","attempt_id":"stale"})
+    )
+    .is_err());
+}
+
+#[test]
+fn advice_is_local_advisory_and_history_distinguishes_integration() {
+    let temp = tempfile::tempdir().unwrap();
+    let go = |action, data| step(temp.path(), action, data).unwrap();
+    let pool = "pool/local-worker-speed";
+    let mut batch = json!({"pool":pool,"slots":3,"tasks":[
+        {"id":"a","cwd":".","task":"private brief","read_only":true,"kind":"extract","check":{"equals":"exact"}},
+        {"id":"b","cwd":".","task":"private brief","read_only":true,"kind":"extract","check":{"equals":"exact"}}],
+        "solo_cost":1.0,"delegated_cost":0.8});
+    assert_eq!(go("advise", batch.clone())["recommendation"], "coordinator");
+    batch["delegated_cost"] = json!(0.4);
+    assert_eq!(go("advise", batch.clone())["recommendation"], "delegate");
+    go("start", batch);
+    assert!(step(temp.path(), "accept", json!({"evidence":"premature"})).is_err());
+    for id in ["a", "b"] {
+        go("claim", json!({"id":id}));
+        go("started", json!({"id":id,"worker":id}));
+        go(
+            "ended",
+            json!({"worker":id,"success":true,"output":"exact"}),
+        );
+    }
+    assert_eq!(go("status", json!({}))["integrated"], false);
+    assert_eq!(
+        go(
+            "accept",
+            json!({"evidence":"scope checked and project tests passed"})
+        )["integrated"],
+        true
+    );
+    let history = go("history", json!({}));
+    assert_eq!(history["runs"][0]["integrated"], true);
+    assert!(!history.to_string().contains("private brief"));
+    let file = temp.path().join(".cuttle/swarm/abc.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["project"] = json!("another");
+    std::fs::write(file, saved.to_string()).unwrap();
+    assert_eq!(go("history", json!({}))["runs"], json!([]));
+}
+
+#[test]
+fn missing_escalation_capacity_does_not_strand_an_independent_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = |action, data| step(dir.path(), action, data).unwrap();
+    let pool = "pool/local-worker-speed";
+    let capacity = json!({"capacity":{(pool):1}});
+    go(
+        "start",
+        json!({"pool":pool,"slots":1,"tasks":[
+            {"id":"a","cwd":".","task":"extract","read_only":true,"check":{"equals":"42"},"escalate_to":"pool/local-worker-intelligence"},
+            {"id":"b","cwd":".","task":"read","read_only":true}
+        ]}),
+    );
+    go("dispatch", capacity.clone());
+    go("started", json!({"id":"a","worker":"one"}));
+    go(
+        "ended",
+        json!({"worker":"one","success":true,"output":"wrong"}),
+    );
+    assert_eq!(go("dispatch", capacity)["launch"]["id"], "b");
+}
+
+#[test]
+fn advice_uses_matching_run_costs_and_keeps_failures_in_the_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = |action, data| step(dir.path(), action, data).unwrap();
+    let batch = json!({"pool":"pool/local-worker-speed","slots":2,"brain":"example/a",
+        "solo_cost":1,"delegated_cost":0.35,"tasks":(["a","b"].map(|id|
+            json!({"id":id,"cwd":".","task":"read","read_only":true,"check":{"equals":"42"}})))});
+    go("start", batch.clone());
+    for id in ["a", "b"] {
+        go("claim", json!({"id":id}));
+        go("started", json!({"id":id,"worker":id}));
+        go("ended", json!({"worker":id,"success":true,"output":"42"}));
+    }
+    go("accept", json!({"evidence":"validated both"}));
+    let ledger = dir.path().join(".cuttle/swarm");
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(ledger.join("abc.json")).unwrap()).unwrap();
+    let save = |integrated: bool, price: f64| {
+        for id in ["d", "e", "f"] {
+            let mut q = saved.clone();
+            if !integrated {
+                q["integration"] = Value::Null;
+                q["tasks"][0]["state"] = json!("failed");
+            }
+            std::fs::write(ledger.join(format!("{id}.json")), q.to_string()).unwrap();
+            std::fs::write(ledger.join(format!("{id}.usage.json")),json!({"run":id,"brain":"example/a","turns":3,"priced_turns":3,"estimated_cost":price}).to_string()).unwrap();
+        }
+    };
+    save(true, 0.85);
+    assert_eq!(go("advise", batch.clone())["recommendation"], "coordinator");
+    save(true, 0.35);
+    assert_eq!(go("advise", batch.clone())["recommendation"], "delegate");
+    save(false, 0.35);
+    assert_eq!(go("advise", batch)["recommendation"], "coordinator");
 }

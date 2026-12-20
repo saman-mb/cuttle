@@ -71,18 +71,27 @@ pub fn raw_gateway_master_key(site: &Site) -> Option<String> {
 
 /// Gateway master key, falling back to `"sk-local-gateway"` like OpenCode/Pi.
 pub fn gateway_master_key(site: &Site) -> String {
-    raw_gateway_master_key(site)
-        .or_else(|| crate::schema::resolve_master_key(None).ok().map(|key| key.key))
+    crate::schema::resolve_master_key(None).ok().map(|key| key.key)
+        .or_else(|| raw_gateway_master_key(site))
         .unwrap_or_else(|| "sk-local-gateway".to_string())
 }
 
 /// Probe `<base_url>/v1/models` with optional Bearer authentication.
 pub async fn verify_gateway(base_url: &str, api_key: Option<&str>) -> GatewayCheck {
+    probe_gateway(base_url, api_key, None).await
+}
+
+pub(crate) async fn verify_site_gateway(site: &Site) -> GatewayCheck {
+    probe_gateway(&gateway_base_url(site), None, Some(site)).await
+}
+
+async fn probe_gateway(base_url: &str, api_key: Option<&str>, site: Option<&Site>) -> GatewayCheck {
     let root = base_url.trim_end_matches('/');
     let root = root.strip_suffix("/v1").unwrap_or(root);
     let url = format!("{root}/v1/models");
     let client = match reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -95,7 +104,9 @@ pub async fn verify_gateway(base_url: &str, api_key: Option<&str>) -> GatewayChe
         }
     };
     let mut req = client.get(&url);
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+    if let Some(site) = site {
+        req = crate::credentials::gateway(req, site);
+    } else if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
     match req.send().await {
@@ -177,19 +188,10 @@ pub(crate) fn model_capabilities(site: &Site, name: &str) -> ModelCapabilities {
 pub(crate) fn write_atomic_text(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.tmp.{}.{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "config".into()),
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.persist(path)?;
     Ok(())
 }
 

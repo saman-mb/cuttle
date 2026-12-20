@@ -58,12 +58,12 @@ jobs:
           asset="cuttle-$ver-${{ matrix.target }}.tar.gz"
           tar -czf "dist/$asset" -C dist cuttle
           rm dist/cuttle
-          echo "ASSET=$asset" >> "$GITHUB_ENV"
-      - name: Upload binary to the release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "dist/$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Stage archive for validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/cuttle-*.tar.gz
+          if-no-files-found: error
 
   checksums:
     needs: build
@@ -72,21 +72,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
-      - name: Download the published archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p dist
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'cuttle-*.tar.gz' --dir dist
+      - name: Download the staged archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
       - name: Write and upload SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
+          set -euo pipefail
+          for platform in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            artifact="cuttle-${TAG#v}-$platform.tar.gz"
+            test -s "$artifact"
+            tar -tzf "$artifact" | grep -Fx cuttle
+          done
           sha256sum cuttle-*.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" cuttle-*.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Upload the bootstrap installer
         env:
@@ -94,3 +100,12 @@ jobs:
         run: |
           sh -n scripts/install.sh
           gh release upload "$TAG" scripts/install.sh --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Publish only a complete staged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi

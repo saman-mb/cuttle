@@ -525,7 +525,7 @@ async function postConfig(path, payload) {
     const resp = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, revision: state.settingsCfg?.revision }),
     });
     const body = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, body };

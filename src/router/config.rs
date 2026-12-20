@@ -415,6 +415,8 @@ fn base_config(site: &Site) -> Value {
                             "memory_gb": model_mem,
                             "family": family,
                             "gateway_url": gateway_url,
+                            "control_url": backend_map.and_then(|b| b.get("control_url")).and_then(YamlValue::as_str),
+                            "coordinator": crate::model_get::host_is_local_in_site(site, &h),
                             "api_key": api_key,
                             "exclusive_group": exclusive_group,
                             "supports_vision": p_vision,

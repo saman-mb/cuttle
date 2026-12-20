@@ -441,12 +441,13 @@ async fn completion(path: &Path, as_json: bool) -> Result<()> {
     let endpoint = format!("{}/chat/completions", crate::harness::gateway_v1_url(&site));
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()?;
-    let mut request=client.post(&endpoint).json(&json!({"model":"auto","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":64,"stream":false}));
-    if let Ok(key) = schema::resolve_master_key(Some(path)) {
-        request = request.bearer_auth(key.key);
-    }
+    let request = crate::credentials::gateway(client.post(&endpoint), &site).json(&json!({
+        "model": "auto", "messages": [{"role":"user","content":"Reply OK."}],
+        "max_tokens": 64, "stream": false
+    }));
     let response = request
         .send()
         .await
@@ -470,9 +471,7 @@ async fn completion(path: &Path, as_json: bool) -> Result<()> {
     let host = header("x-cuttle-host");
     let body: Value = response.json().await?;
     ensure!(
-        body.pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty()),
+        crate::model_get::probe_preview(&body, false).is_some(),
         "No text returned by {model}. Check its chat template and context."
     );
     if as_json {
@@ -503,5 +502,40 @@ pub async fn verify(cluster: Option<PathBuf>, as_json: bool) -> i32 {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use axum::{http::{HeaderMap, StatusCode}, routing::post, Json, Router};
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn verify_uses_distinct_router_and_gateway_credentials() {
+        let home = crate::daemon::master_key_tests::setup_env();
+        crate::daemon::master_key_tests::write_key_file(home.dir.path(), "gateway-test");
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let app = Router::new().route("/v1/chat/completions", post(|h: HeaderMap| async move {
+            if h.get("x-api-key").is_none_or(|v| v != "router-test")
+                || h.get("authorization").is_none_or(|v| v != "Bearer gateway-test") {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            Ok(([("x-served-model", "test-chat")], Json(json!({"choices":[{"message":{"content":"OK"}}]}))))
+        }));
+        tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+        let path = home.dir.path().join("cluster.yaml");
+        let write = |key| std::fs::write(&path, format!(
+            "version: 2\nname: fixture\ngateway:\n  port: {port}\n\
+hosts:\n  local:\n    os: linux\n    memory_gb: 16\n    backend:\n      ollama: {{gateway_url: 'http://127.0.0.1:1234/v1'}}\n\
+models:\n  test-chat:\n    memory_gb: 1\n    placements: [{{host: local, backend: ollama, model_id: test-chat}}]\n\
+routing:\n  api_key: {key}\n  tiers: {{normal: [test-chat]}}\n"
+        )).unwrap();
+        write("old");
+        let err = completion(&path, true).await.unwrap_err();
+        assert!(err.to_string().contains("401"), "{err:#}");
+        write("router-test");
+        completion(&path, true).await.unwrap();
     }
 }

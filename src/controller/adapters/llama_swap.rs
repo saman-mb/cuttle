@@ -91,16 +91,20 @@ impl Adapter for LlamaSwapAdapter {
             let Some(arr) = slots.as_array() else {
                 continue;
             };
-            let busy = arr
-                .iter()
-                .filter(|slot| {
-                    slot.get("task").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty())
-                        || slot
-                            .get("is_processing")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                })
-                .count() as u64;
+            // Missing or malformed slots cannot prove that a model is idle.
+            if arr.is_empty() {
+                continue;
+            }
+            let Some(busy) = arr.iter().try_fold(0u64, |n, slot| {
+                let tasks = slot.get("task").and_then(|t| t.as_array());
+                let processing = slot.get("is_processing").and_then(|v| v.as_bool());
+                if tasks.is_none() && processing.is_none() {
+                    return None;
+                }
+                Some(n + u64::from(processing == Some(true) || tasks.is_some_and(|t| !t.is_empty())))
+            }) else {
+                continue;
+            };
             total_busy += busy;
             models.push(json!({ "id": id, "active_requests": busy }));
         }

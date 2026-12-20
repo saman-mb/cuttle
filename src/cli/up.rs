@@ -11,7 +11,6 @@ use crate::daemon::{
 };
 use crate::doctor::{print_report, run_doctor};
 use crate::probe::{local_starter, probe};
-use crate::render::render_all;
 use crate::schema::load_and_validate;
 
 use super::harness::harness_sync;
@@ -150,6 +149,40 @@ pub(crate) async fn cmd_up(
     no_engines: bool,
     explicit: Option<PathBuf>,
 ) -> i32 {
+    run_stack(init, no_daemon, doctor, dry_run, no_engines, explicit, false).await
+}
+
+// Called under EditLock for real starts. Keep migrations in the candidate
+// until the full render succeeds, even if the source needed no migration.
+fn prepare_stack(path: &Path, dry_run: bool) -> anyhow::Result<crate::schema::Site> {
+    if dry_run {
+        return Ok(load_and_validate(path)?);
+    }
+    let original = std::fs::read_to_string(path)?;
+    let old: serde_yaml_ng::Value = serde_yaml_ng::from_str(&original)?;
+    let mut raw = old.clone();
+    crate::migration::migrate_local_value(&mut raw)?;
+    let site = crate::cluster_edit::checked_site(path, &raw, old != raw)?;
+    let out = crate::apply::rendered_dir(path);
+    crate::apply::publish(&site, &out, || {
+        if old != raw {
+            let text = crate::cluster_edit::edited_text(&original, &raw)?;
+            crate::cluster_edit::write_locked(path, &text, false)?;
+        }
+        Ok(())
+    })?;
+    Ok(site)
+}
+
+async fn run_stack(
+    init: bool,
+    no_daemon: bool,
+    doctor: bool,
+    dry_run: bool,
+    no_engines: bool,
+    explicit: Option<PathBuf>,
+    restart: bool,
+) -> i32 {
     let cluster_path = explicit
         .or_else(resolve_cluster_path)
         .unwrap_or_else(default_cluster_path);
@@ -199,13 +232,18 @@ pub(crate) async fn cmd_up(
         }
     }
 
-    if !dry_run {
-        if let Err(e)=crate::migration::migrate_local(&cluster_path) {
-            eprintln!("migration: {e}");
-            return 1;
+    let edit_lock = if dry_run {
+        None
+    } else {
+        match crate::cluster_edit::EditLock::acquire(&cluster_path) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("cannot prepare cluster: {e}");
+                return 1;
+            }
         }
-    }
-    let site = match load_and_validate(&cluster_path) {
+    };
+    let site = match prepare_stack(&cluster_path, dry_run) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -228,15 +266,7 @@ pub(crate) async fn cmd_up(
         return 0;
     }
 
-    let out = cluster_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("rendered");
-    if let Err(e) = render_all(&site, &out) {
-        eprintln!("error rendering: {e}");
-        return 1;
-    }
+    let out = crate::apply::rendered_dir(&cluster_path);
     match ensure_master_key(&cluster_path) {
         Ok(_) => (),
         Err(e) => {
@@ -257,6 +287,14 @@ pub(crate) async fn cmd_up(
     let daemon = Daemon::new(&cluster_path, Some(children), &out);
     println!("+ cuttled native stack: {}", names.join(", "));
 
+    if restart {
+        let stopped = daemon.stop_children();
+        if !stopped.unverifiable.is_empty() {
+            eprintln!("cannot verify service ownership: {}. Check cuttle status before retrying cuttle apply", stopped.unverifiable.join(", "));
+            return 1;
+        }
+    }
+    drop(edit_lock);
     let res = daemon.start_children(25.0);
     if let Some(err) = res.error {
         eprintln!("error: {err}");
@@ -342,6 +380,10 @@ pub(crate) async fn cmd_up(
             println!("\nwarning: stack is running, but some backends are unreachable; see above");
         }
     }
+    if restart && harness_sync(&site, false) != 0 {
+        eprintln!("stack restarted but client sync failed. Fix the reported errors and run cuttle harness sync");
+        return 1;
+    }
     0
 }
 pub(crate) async fn cmd_sweep(idle_minutes: Option<f64>, explicit: Option<PathBuf>) -> i32 {
@@ -398,6 +440,13 @@ pub(crate) async fn cmd_reload(explicit: Option<PathBuf>) -> i32 {
             return 1;
         }
     };
+    let site = match load_and_validate(&cluster) {
+        Ok(site) => site,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let mut ok = true;
     for (label, url) in [
         (
@@ -406,7 +455,13 @@ pub(crate) async fn cmd_reload(explicit: Option<PathBuf>) -> i32 {
         ),
         ("router", format!("http://127.0.0.1:{router_port}/reload")),
     ] {
-        match client.post(&url).timeout(Duration::from_secs(60)).send().await {
+        let request = client.post(&url).timeout(Duration::from_secs(60));
+        let request = if label == "router" {
+            crate::credentials::router(request, &site)
+        } else {
+            crate::credentials::controller(request, Some(&cluster))
+        };
+        match request.send().await {
             Ok(resp) if resp.status().is_success() => println!("{label}: reloaded"),
             Ok(resp) => {
                 eprintln!("{label}: HTTP {}", resp.status().as_u16());
@@ -429,19 +484,8 @@ pub(crate) async fn cmd_apply(explicit: Option<PathBuf>, no_daemon: bool) -> i32
         eprintln!("error: no cluster.yaml found — run `cuttle up --init`");
         return 1;
     };
-    if let Err(e)=crate::migration::migrate_local(&cluster) { eprintln!("migration: {e}"); return 1; }
-    let daemon = Daemon::new(&cluster, None, "rendered");
-    let _ = daemon.stop_children();
     println!("applying {}…", cluster.display());
-    let up_code = cmd_up(false, no_daemon, true, false, false, Some(cluster.clone())).await;
-    // Issue #69: after a stack restart, re-point detected harness configs
-    // to the gateway the stack now serves (user model choices untouched).
-    if up_code == 0 {
-        if let Ok(s) = load_and_validate(&cluster) {
-            let _ = harness_sync(&s, false);
-        }
-    }
-    up_code
+    run_stack(false, no_daemon, true, false, false, Some(cluster), true).await
 }
 fn print_no_engines() {
     eprintln!("Run `cuttle setup` to choose and install a model.");
@@ -457,6 +501,22 @@ fn print_no_engines() {
 #[cfg(test)]
 mod worker_upgrade_tests {
     use super::*;
+
+    #[test]
+    fn preflight_rejects_invalid_or_unrenderable_stack_before_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.yaml");
+        std::fs::write(&path, "models: {}\nrouting: {tiers: {normal: [missing]}}\n").unwrap();
+        assert!(prepare_stack(&path, false).is_err());
+        assert!(!dir.path().join("rendered").exists());
+
+        let source = include_str!("../../examples/ollama-only/cluster.yaml")
+            .replace("gateway:\n", "gateway:\n  local_only: true\n");
+        std::fs::write(&path, &source).unwrap();
+        std::fs::create_dir_all(dir.path().join("rendered/controller.json")).unwrap();
+        assert!(prepare_stack(&path, false).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    }
 
     #[test]
     fn only_restart_the_service_bound_to_the_upgraded_binary() {

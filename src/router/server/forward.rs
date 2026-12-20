@@ -8,6 +8,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+#[cfg(test)]
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::io::Write as _;
 
 use super::RouterService;
-use crate::router::scheduler::{ClusterScheduler, LeaseGuard, PlacementKey, ScheduleRequest};
+use crate::router::scheduler::{
+    ClusterScheduler, LeaseDecision, LeaseGuard, PlacementKey, ScheduleRequest,
+};
 use crate::router::telemetry::{StreamTracker, TelemetryStore};
 
 /// Issue #126: per-forward timeout budget. `request` is the overall
@@ -48,28 +51,27 @@ impl ForwardTimeouts {
     }
 }
 
-/// Issue #126: wait budget for the next upstream chunk: the idle window,
-/// clipped to whatever remains of the overall request budget. `None` means
-/// the overall budget is already exhausted.
-fn chunk_wait(timeouts: ForwardTimeouts, started: Instant) -> Option<Duration> {
+/// Every body read, including a slot rejection, shares the same deadline.
+/// Classify the timeout before waiting so the elapsed idle window cannot
+/// turn an idle timeout into an overall one.
+async fn read_chunk(
+    upstream: &mut reqwest::Response,
+    timeouts: ForwardTimeouts,
+    started: Instant,
+) -> Result<Option<Bytes>, &'static str> {
     let remaining = timeouts.request.saturating_sub(started.elapsed());
     if remaining.is_zero() {
-        None
-    } else {
-        Some(timeouts.idle.min(remaining))
+        return Err("upstream_request_timeout");
     }
-}
-
-/// Issue #126: phase label for an exhausted overall budget vs. a stalled
-/// chunk gap. When the clipped wait consumed the whole remaining budget the
-/// timeout is an overall request timeout; otherwise it is an idle timeout.
-fn timeout_phase(timeouts: ForwardTimeouts, started: Instant) -> &'static str {
-    let remaining = timeouts.request.saturating_sub(started.elapsed());
-    if remaining <= timeouts.idle {
+    let phase = if remaining <= timeouts.idle {
         "upstream_request_timeout"
     } else {
         "upstream_idle_timeout"
-    }
+    };
+    tokio::time::timeout(remaining.min(timeouts.idle), upstream.chunk())
+        .await
+        .map_err(|_| phase)?
+        .map_err(|_| "upstream_read_error")
 }
 
 /// Issue #126: same record shape and rotation guard as
@@ -188,8 +190,7 @@ pub(crate) fn canonical_model_name(requested: &str, echoed: &str) -> String {
 /// canonical requested name. Returns `None` — pass the bytes through
 /// unchanged — when the body is not JSON, has no string `model` field, or
 /// the field carries no '@' alias.
-fn rewrite_model_alias(bytes: &[u8], requested_model: &str) -> Option<Vec<u8>> {
-    let mut parsed: Value = serde_json::from_slice(bytes).ok()?;
+fn rewrite_model_alias(mut parsed: Value, requested_model: &str) -> Option<Vec<u8>> {
     let echoed = parsed.get("model")?.as_str()?;
     if !echoed.contains('@') {
         return None;
@@ -250,20 +251,21 @@ pub(crate) fn inject_cuttle_metadata(
 }
 
 pub(super) fn request_has_vision(body: &Value) -> bool {
-    let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) else {
-        return false;
+    let image = |p: &Value| {
+        matches!(
+            p["type"].as_str(),
+            Some("image_url" | "image" | "input_image")
+        )
     };
-    msgs.iter().any(|m| {
-        m.get("content")
-            .and_then(|c| c.as_array())
-            .is_some_and(|parts| {
-                parts.iter().any(|p| {
-                    matches!(
-                        p.get("type").and_then(|t| t.as_str()),
-                        Some("image_url" | "image" | "input_image")
-                    )
-                })
+    ["messages", "input"].iter().any(|key| {
+        body[*key].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                image(message)
+                    || message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(image))
             })
+        })
     })
 }
 
@@ -340,176 +342,154 @@ pub(super) fn apply_pool_thinking_controls(
     }
 }
 
+/// Each retry is a fresh admission under the same policy. Nothing after
+/// sending the response to the caller can enter this loop.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn forward_direct_local(
-    gateway_url: &str,
-    api_key: &str,
-    upstream_path: &str,
-    req_headers: &HeaderMap,
-    body: &Value,
-    canonical_model: &str,
+pub(super) async fn forward_scheduled(
     router: &RouterService,
-    extra_headers: Option<&[(&str, &str)]>,
-    mut tracker: Option<StreamTracker>,
-    slot_watch: Option<&SlotWatch>,
-    mut lease: Option<LeaseGuard>,
+    path: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    request: &ScheduleRequest,
+    mut reservation: (LeaseDecision, LeaseGuard),
+    worker: Option<String>,
+    tier: Option<String>,
 ) -> Response {
-    if !crate::render::host_is_local(gateway_url) {
-        return (StatusCode::BAD_REQUEST, "local engine required").into_response();
-    }
-    let mut gateway = gateway_url.to_string();
-    let mut key = api_key.to_string();
-    let mut body = body.clone();
-    // Issue #126 (merged with #131): the overall request budget bounds the
-    // entire backpressure loop — every (re)send, the bounded nap, and the
-    // final deferred stream — so a wedged upstream cannot pin the lease.
-    let timeouts = forward_timeouts(router).await;
     let started = Instant::now();
-    let log_path = router.decision_log_path.clone();
-    // Issue #131: hosts this request already saw exhausted or re-routed
-    // through; the tried set plus the retry cap bound the backpressure loop.
-    let mut tried_hosts: Vec<String> = slot_watch
-        .filter(|w| !w.node.is_empty())
-        .map(|w| vec![w.node.clone()])
-        .unwrap_or_default();
-    let mut attempts = 0usize;
-    let mut same_target_rechecks = 0usize;
+    let cfg = router.config.read().await.clone();
+    let timeouts = ForwardTimeouts::from_millis(
+        cfg.upstream_request_timeout_ms,
+        cfg.upstream_idle_timeout_ms,
+    );
+    let policy = ScheduleRequest {
+        explicit_model: Some(reservation.0.model.clone()),
+        ..request.clone()
+    };
+    let mut exhausted = Vec::new();
     loop {
-        let base = gateway.trim_end_matches('/');
-        let suffix = upstream_path.strip_prefix("/v1").unwrap_or(upstream_path);
-        let url = if base.ends_with("/v1") {
-            format!("{base}{suffix}")
+        let (decision, guard) = reservation;
+        let direct = tier.is_none()
+            && cfg.direct_local_proxy
+            && !decision.gateway_url.is_empty()
+            && matches!(path, "/v1/chat/completions" | "/v1/responses");
+        let watch = SlotWatch {
+            model: decision.model.clone(),
+            node: decision.host.clone(),
+            telemetry: Arc::clone(&router.telemetry),
+        };
+        let mut tracker = router.telemetry.begin_worker_stream(
+            decision.model.clone(),
+            decision.host.clone(),
+            tier.clone(),
+            worker.clone(),
+            Some((&decision.backend, decision.lease_id)),
+        );
+        tracker.set_session_key(policy.session_key.clone());
+        let etc = decision.etc_ms.to_string();
+        let queued = decision.queued_ms.to_string();
+        let mut extras = vec![
+            ("x-served-model", decision.model.as_str()),
+            ("x-cuttle-host", decision.host.as_str()),
+            ("x-cuttle-backend", decision.backend.as_str()),
+            ("x-cuttle-etc-ms", etc.as_str()),
+            ("x-cuttle-queued-ms", queued.as_str()),
+        ];
+        if !decision.pool.is_empty() {
+            extras.push(("x-cuttle-pool", &decision.pool));
+        }
+        if let Some(from) = decision.migrated_from.as_deref() {
+            extras.push(("x-cuttle-migrated-from", from));
+        }
+        let mut payload = body.clone();
+        apply_pool_thinking_controls(
+            &mut payload,
+            &decision.backend,
+            decision.thinking_budget,
+            decision.reasoning_effort.as_deref(),
+        );
+        if direct {
+            router.counters.lock().unwrap().direct_local += 1;
+            extras.push(("x-cuttle-direct", "true"));
+            payload["model"] = json!(decision.model_id);
         } else {
-            format!("{base}{upstream_path}")
+            payload["model"] = json!(RouterService::pinned_name(
+                &cfg,
+                &decision.model,
+                Some(&decision.host)
+            ));
+            inject_cuttle_metadata(&mut payload, path, &decision.host, Some(&decision.backend));
+            if path != "/v1/messages" && !decision.pool.is_empty() {
+                if let Some(meta) = payload.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.insert("cuttle_pool".into(), json!(decision.pool));
+                    meta.insert("cuttle_model".into(), json!(decision.model));
+                    meta.insert("cuttle_etc_ms".into(), json!(decision.etc_ms));
+                }
+            }
+        }
+        let response = send_attempt(
+            router,
+            path,
+            headers,
+            &payload,
+            &decision.model,
+            direct.then_some(&decision),
+            Some(&extras),
+            Some(tracker),
+            Some(&watch),
+            Some(guard),
+            timeouts,
+            started,
+        )
+        .await;
+        if response.extensions().get::<Exhausted>().is_none() {
+            return response;
+        }
+        exhausted.push((decision.model.clone(), decision.host));
+        if exhausted.len() >= MAX_ATTEMPTS {
+            return slot_exhausted_error(&decision.model, exhausted.len());
+        }
+        let mut snap = super::handlers::telemetry_snapshot(&router.telemetry);
+        snap.wedged.extend(exhausted.iter().cloned());
+        let Some(next) = router.scheduler.preview_admission(&policy, &snap) else {
+            return slot_exhausted_error(&decision.model, exhausted.len());
         };
-        let mut req = router
-            .proxy_client
-            .post(&url)
-            .header("Content-Type", "application/json");
-        if !key.is_empty() {
-            req = req.header("Authorization", format!("Bearer {key}"));
-        }
-        if let Some(accept) = req_headers.get("accept").and_then(|v| v.to_str().ok()) {
-            req = req.header("accept", accept);
-        }
-        if let Some(extras) = extra_headers {
-            for (k, v) in extras {
-                req = req.header(*k, *v);
-            }
-        }
-        // Issue #126: bound each (re)send by the remaining overall budget.
-        let remaining = timeouts.request.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            if let Some(l) = lease.as_ref() {
-                router.scheduler.record_placement_stall(&l.placement_key());
-            }
-            if let Some(t) = tracker.take() {
-                t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-            }
-            record_forward_failure(
-                &log_path,
-                canonical_model,
-                timeout_phase(timeouts, started),
-                "upstream did not answer within the overall request budget",
-            );
-            return timeout_response(
-                timeout_phase(timeouts, started),
-                "upstream did not answer within the overall request budget",
-            );
-        }
-        let mut sent = match tokio::time::timeout(remaining, req.json(&body).send()).await {
-            Ok(res) => res,
-            Err(_) => {
-                if let Some(l) = lease.as_ref() {
-                    router.scheduler.record_placement_stall(&l.placement_key());
+        let (host, backend) = if next.loaded {
+            (next.host, next.backend)
+        } else {
+            let remaining = timeouts.request.saturating_sub(started.elapsed());
+            match tokio::time::timeout(
+                remaining,
+                router.guard_explicit(&cfg, &next.model, Some(&next.host)),
+            )
+            .await
+            {
+                Ok(Ok(approval)) => (
+                    approval.host.unwrap_or(next.host),
+                    approval.backend.unwrap_or(next.backend),
+                ),
+                Ok(Err(refusal)) => return refusal,
+                Err(_) => {
+                    return timeout_response(
+                        "upstream_request_timeout",
+                        "retry preflight timed out",
+                    )
                 }
-                if let Some(t) = tracker.take() {
-                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-                }
-                record_forward_failure(
-                    &log_path,
-                    canonical_model,
-                    "upstream_request_timeout",
-                    "upstream did not answer within the overall request budget",
-                );
-                return timeout_response(
-                    "upstream_request_timeout",
-                    "upstream did not answer within the overall request budget",
-                );
             }
         };
-        match probe_slot_exhaustion(&mut sent, extra_headers).await {
-            SlotProbe::Defer => {
-                let fwd = ForwardCtx {
-                    requested_model: canonical_model,
-                    router,
-                    log_path: log_path.clone(),
-                    };
-                return stream_upstream_response_timed(
-                    sent,
-                    extra_headers,
-                    tracker.take(),
-                    slot_watch,
-                    Some(fwd),
-                    lease.take(),
-                    timeouts,
-                    started,
-                )
-                .await;
-            }
-            SlotProbe::Buffered(resp) => {
-                if let Some(t) = tracker.take() {
-                    t.finish(StatusCode::TOO_MANY_REQUESTS.as_u16());
-                }
-                return resp;
-            }
-            SlotProbe::Exhausted => {
-                if let Some(watch) = slot_watch {
-                    watch
-                        .telemetry
-                        .record_slot_exhausted(&watch.model, &watch.node);
-                }
-                attempts += 1;
-                if attempts > 1 + SLOT_BACKPRESSURE_MAX_RETRIES {
-                    break;
-                }
-                // Re-route first: a sibling placement with a verified free
-                // slot beats waiting on the exhausted engine.
-                if let Some((next_gateway, next_key)) = try_reroute_direct(
-                    router,
-                    canonical_model,
-                    &mut body,
-                    &mut lease,
-                    &mut tried_hosts,
-                ) {
-                    gateway = next_gateway;
-                    key = next_key;
-                    continue;
-                }
-                // No sibling capacity: one bounded same-target re-check.
-                if same_target_rechecks >= 1 {
-                    break;
-                }
-                same_target_rechecks += 1;
-                let remaining = timeouts.request.saturating_sub(started.elapsed());
-                let nap = (SLOT_BACKPRESSURE_BACKOFF * attempts as u32)
-                    .min(SLOT_BACKPRESSURE_WAIT_CAP)
-                    .min(remaining);
-                if nap.is_zero() {
-                    break;
-                }
-                tokio::time::sleep(nap).await;
-            }
-        }
+        let Some(approved) = router.scheduler.reserve_approved(
+            &policy,
+            &snap,
+            Some(&host),
+            Some(&backend),
+            decision.queued_ms,
+        ) else {
+            return slot_exhausted_error(&decision.model, exhausted.len());
+        };
+        reservation = approved;
     }
-    // Truly exhausted: definitive JSON error, not the raw upstream echo.
-    if let Some(t) = tracker.take() {
-        t.finish(StatusCode::SERVICE_UNAVAILABLE.as_u16());
-    }
-    drop(lease);
-    slot_exhausted_error(canonical_model, attempts)
 }
 
+/// Unscheduled passthrough cannot safely choose a different deployment.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_upstream(
     upstream_path: &str,
@@ -517,208 +497,124 @@ pub(crate) async fn forward_upstream(
     body: &Value,
     router: &RouterService,
     extra_headers: Option<&[(&str, &str)]>,
-    mut tracker: Option<StreamTracker>,
+    tracker: Option<StreamTracker>,
     slot_watch: Option<&SlotWatch>,
     lease: Option<LeaseGuard>,
 ) -> Response {
-    if !crate::render::host_is_local(&router.litellm_url) {
+    send_attempt(
+        router,
+        upstream_path,
+        req_headers,
+        body,
+        body["model"].as_str().unwrap_or(""),
+        None,
+        extra_headers,
+        tracker,
+        slot_watch,
+        lease,
+        forward_timeouts(router).await,
+        Instant::now(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_attempt(
+    router: &RouterService,
+    path: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    model: &str,
+    direct: Option<&LeaseDecision>,
+    extra_headers: Option<&[(&str, &str)]>,
+    tracker: Option<StreamTracker>,
+    slot_watch: Option<&SlotWatch>,
+    lease: Option<LeaseGuard>,
+    timeouts: ForwardTimeouts,
+    started: Instant,
+) -> Response {
+    let gateway = direct.map_or(router.litellm_url.as_str(), |d| d.gateway_url.as_str());
+    if !crate::render::host_is_local(gateway) {
+        if let Some(t) = tracker {
+            t.finish(400);
+        }
         return (StatusCode::BAD_REQUEST, "local gateway required").into_response();
     }
-    let url = format!("{}{}", router.litellm_url, upstream_path);
-    // Issue #33/#39: carry the client's requested model name (the body's
-    // value, which may hold a `@host` pin) for alias canonicalization, and
-    // the router for `forward_failed` records when the send fails.
-    let requested_model = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    // Issue #131: canonical name for the sibling lookup (any `@host` pin off).
-    let canonical_model = requested_model
-        .rsplit_once('@')
-        .map_or_else(|| requested_model.clone(), |(base, _)| base.to_string());
-    let mut body = body.clone();
-    // Issue #126 (merged with #131): the overall request budget bounds the
-    // entire backpressure loop — every (re)send, the bounded nap, and the
-    // final deferred stream — so a wedged upstream cannot pin the lease.
-    let timeouts = forward_timeouts(router).await;
-    let started = Instant::now();
-    let log_path = router.decision_log_path.clone();
-    // Issue #131: hosts already seen exhausted by this request, so the
-    // sibling walk never pings a placement twice.
-    let mut exhausted_hosts: Vec<String> = Vec::new();
-    if let Some((_, host)) = requested_model.rsplit_once('@') {
-        if !host.is_empty() {
-            exhausted_hosts.push(host.to_string());
+    let base = gateway.trim_end_matches('/');
+    let suffix = if base.ends_with("/v1") {
+        path.strip_prefix("/v1").unwrap_or(path)
+    } else {
+        path
+    };
+    let mut req = router.proxy_client.post(format!("{base}{suffix}"));
+    if let Some(d) = direct {
+        if !d.api_key.is_empty() {
+            req = req.bearer_auth(&d.api_key);
         }
-    }
-    if let Some(watch) = slot_watch {
-        if !watch.node.is_empty() && !exhausted_hosts.contains(&watch.node) {
-            exhausted_hosts.push(watch.node.clone());
-        }
-    }
-    let mut attempts = 0usize;
-    let mut same_target_rechecks = 0usize;
-    loop {
-        let mut req = router
-            .proxy_client
-            .post(&url)
-            .header("Content-Type", "application/json");
+    } else {
         for h in [
             "authorization",
             "x-api-key",
             "anthropic-version",
             "anthropic-beta",
-            "accept",
         ] {
-            if let Some(val) = req_headers.get(h).and_then(|v| v.to_str().ok()) {
+            if let Some(val) = headers.get(h) {
                 req = req.header(h, val);
             }
         }
-        if let Some(extras) = extra_headers {
-            for (k, v) in extras {
-                req = req.header(*k, *v);
-            }
-        }
-        // Issue #126: bound each (re)send by the remaining overall budget.
-        let remaining = timeouts.request.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            if let Some(l) = lease.as_ref() {
-                router.scheduler.record_placement_stall(&l.placement_key());
-            }
-            if let Some(t) = tracker.take() {
-                t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-            }
-            record_forward_failure(
-                &log_path,
-                &canonical_model,
-                timeout_phase(timeouts, started),
-                "upstream did not answer within the overall request budget",
-            );
-            return timeout_response(
-                timeout_phase(timeouts, started),
-                "upstream did not answer within the overall request budget",
-            );
-        }
-        let mut sent = match tokio::time::timeout(remaining, req.json(&body).send()).await {
-            Ok(res) => res,
-            Err(_) => {
-                if let Some(l) = lease.as_ref() {
-                    router.scheduler.record_placement_stall(&l.placement_key());
-                }
-                if let Some(t) = tracker.take() {
-                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-                }
-                record_forward_failure(
-                    &log_path,
-                    &canonical_model,
-                    "upstream_request_timeout",
-                    "upstream did not answer within the overall request budget",
-                );
-                return timeout_response(
-                    "upstream_request_timeout",
-                    "upstream did not answer within the overall request budget",
-                );
-            }
-        };
-        match probe_slot_exhaustion(&mut sent, extra_headers).await {
-            SlotProbe::Defer => {
-                let fwd = ForwardCtx {
-                    requested_model: &requested_model,
-                    router,
-                    log_path: log_path.clone(),
-                    };
-                return stream_upstream_response_timed(
-                    sent,
-                    extra_headers,
-                    tracker.take(),
-                    slot_watch,
-                    Some(fwd),
-                    lease,
-                    timeouts,
-                    started,
-                )
-                .await;
-            }
-            SlotProbe::Buffered(resp) => {
-                if let Some(t) = tracker.take() {
-                    t.finish(StatusCode::TOO_MANY_REQUESTS.as_u16());
-                }
-                return resp;
-            }
-            SlotProbe::Exhausted => {
-                if let Some(watch) = slot_watch {
-                    watch
-                        .telemetry
-                        .record_slot_exhausted(&watch.model, &watch.node);
-                }
-                attempts += 1;
-                if attempts > 1 + SLOT_BACKPRESSURE_MAX_RETRIES {
-                    break;
-                }
-                // Re-route first: re-pin the body model onto the least-loaded
-                // sibling host of the same model, when one is declared.
-                let mut rerouted = false;
-                if !canonical_model.is_empty() {
-                    let cfg = router.config.read().await.clone();
-                    if let Some(pin) =
-                        next_sibling_pin(&cfg, &router.telemetry, &canonical_model, &exhausted_hosts)
-                    {
-                        if let Some(hosts) = cfg.model_hosts.get(&canonical_model) {
-                            let host = match pin.strip_prefix(&format!("{canonical_model}@")) {
-                                Some(h) => h.to_string(),
-                                None => hosts.first().cloned().unwrap_or_default(),
-                            };
-                            if !host.is_empty() && !exhausted_hosts.contains(&host) {
-                                exhausted_hosts.push(host);
-                            }
-                        }
-                        body["model"] = json!(pin);
-                        rerouted = true;
-                    }
-                }
-                if rerouted {
-                    continue;
-                }
-                // No sibling capacity: one bounded same-target re-check.
-                if same_target_rechecks >= 1 {
-                    break;
-                }
-                same_target_rechecks += 1;
-                let remaining = timeouts.request.saturating_sub(started.elapsed());
-                let nap = (SLOT_BACKPRESSURE_BACKOFF * attempts as u32)
-                    .min(SLOT_BACKPRESSURE_WAIT_CAP)
-                    .min(remaining);
-                if nap.is_zero() {
-                    break;
-                }
-                tokio::time::sleep(nap).await;
-            }
-        }
     }
-    // Truly exhausted: definitive JSON error, not the raw upstream echo.
-    if let Some(t) = tracker.take() {
-        t.finish(StatusCode::SERVICE_UNAVAILABLE.as_u16());
+    if let Some(accept) = headers.get("accept") {
+        req = req.header("accept", accept);
     }
-    slot_exhausted_error(&canonical_model, attempts)
+    for (k, v) in extra_headers.unwrap_or_default() {
+        req = req.header(*k, *v);
+    }
+    let remaining = timeouts.request.saturating_sub(started.elapsed());
+    let sent = if remaining.is_zero() {
+        None
+    } else {
+        tokio::time::timeout(remaining, req.json(body).send())
+            .await
+            .ok()
+    };
+    let Some(sent) = sent else {
+        if let Some(l) = lease {
+            router.scheduler.record_placement_stall(&l.placement_key());
+        }
+        if let Some(t) = tracker {
+            t.finish(504);
+        }
+        let detail = "upstream did not answer within the overall request budget";
+        router.log_forward_failure(model, "upstream_request_timeout", detail);
+        return timeout_response("upstream_request_timeout", detail);
+    };
+    let fwd = ForwardCtx {
+        requested_model: model,
+        router,
+        log_path: router.decision_log_path.clone(),
+    };
+    stream_upstream_response_timed(
+        sent,
+        extra_headers,
+        tracker,
+        slot_watch,
+        Some(fwd),
+        lease,
+        timeouts,
+        started,
+    )
+    .await
 }
+
+const MAX_ATTEMPTS: usize = 3;
+const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 const SLOT_EXHAUSTED_MARKER: &str = "max_parallel_requests slots";
 const SLOT_EXHAUSTED_PEEK_LIMIT: usize = 64 * 1024;
 
-/// Legacy entry point (router-internal passthrough): forward with the
-/// default issue #126 budget.
-/// Issue #131: a slot-exhaustion 429 may be retried at most this many extra
-/// times (re-route to a sibling placement first; re-check the same target
-/// only once). The budget plus the sibling set bounds every backpressure
-/// loop — there is no unbounded wait path.
-const SLOT_BACKPRESSURE_MAX_RETRIES: usize = 2;
-/// Issue #131: linear backoff step for same-target re-checks, capped so the
-/// total added latency stays bounded (100ms + 200ms worst case).
-const SLOT_BACKPRESSURE_BACKOFF: Duration = Duration::from_millis(100);
-const SLOT_BACKPRESSURE_WAIT_CAP: Duration = Duration::from_millis(200);
+/// Private signal emitted only for a complete, buffered slot rejection.
+#[derive(Clone)]
+struct Exhausted;
 
-/// Issue #131: when every placement is slot-exhausted the client gets a
-/// definitive cuttle JSON error — never a raw upstream echo.
 fn slot_exhausted_error(model: &str, attempts: usize) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -763,134 +659,6 @@ fn buffered_upstream_response(
         }
     }
     resp
-}
-
-/// Issue #131: outcome of peeking a freshly-sent forward for a litellm
-/// slot-exhaustion 429. Only 429 non-SSE bodies are buffered; every other
-/// response defers untouched to `stream_upstream_response`.
-enum SlotProbe {
-    /// Not a slot-exhaustion 429: hand the response back untouched.
-    Defer,
-    /// 429 carrying the slot-exhaustion marker; the caller may re-route or
-    /// give up with the definitive error.
-    Exhausted,
-    /// 429 without the marker: a ready passthrough. Never blindly retried.
-    Buffered(Response),
-}
-
-async fn probe_slot_exhaustion(
-    sent: &mut Result<reqwest::Response, reqwest::Error>,
-    extra_headers: Option<&[(&str, &str)]>,
-) -> SlotProbe {
-    let Ok(resp) = sent.as_mut() else {
-        return SlotProbe::Defer;
-    };
-    if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return SlotProbe::Defer;
-    }
-    let is_sse = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-    if is_sse {
-        return SlotProbe::Defer;
-    }
-    let mut buf = Vec::new();
-    let mut capped = false;
-    while let Some(chunk) = resp.chunk().await.unwrap_or(None) {
-        buf.extend_from_slice(&chunk);
-        if buf.len() > SLOT_EXHAUSTED_PEEK_LIMIT {
-            capped = true;
-            break;
-        }
-    }
-    let headers = resp.headers().clone();
-    let hit = !capped
-        && buf
-            .windows(SLOT_EXHAUSTED_MARKER.len())
-            .any(|w| w.eq_ignore_ascii_case(SLOT_EXHAUSTED_MARKER.as_bytes()));
-    if hit {
-        return SlotProbe::Exhausted;
-    }
-    let status =
-        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
-    SlotProbe::Buffered(buffered_upstream_response(buf, status, &headers, extra_headers))
-}
-
-/// Issue #131: next litellm deployment pin for `model` — a declared sibling
-/// host that is neither exhausted nor already tried, least-loaded first and
-/// never a wedged placement. `None` when the model is single-host or every
-/// sibling has been tried for this request.
-fn next_sibling_pin(
-    cfg: &super::RouterConfig,
-    telemetry: &TelemetryStore,
-    model: &str,
-    exhausted_hosts: &[String],
-) -> Option<String> {
-    let hosts = cfg.model_hosts.get(model)?;
-    let active = telemetry.active_by_node();
-    let wedged = telemetry.wedged_set();
-    let mut candidates: Vec<(u64, &String)> = hosts
-        .iter()
-        .filter(|h| {
-            !exhausted_hosts.contains(h)
-                && !wedged.contains(&(model.to_string(), (*h).clone()))
-        })
-        .map(|h| (active.get(h.as_str()).copied().unwrap_or(0), h))
-        .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    let (_, host) = *candidates.first()?;
-    Some(RouterService::pinned_name(cfg, model, Some(host)))
-}
-
-/// Issue #131: re-route a direct local forward to a sibling placement. Asks
-/// the scheduler for the best candidate for `model` (its ETC score already
-/// accounts for the exhausted host's active leases), verifies the candidate
-/// still has a free slot via `reserve_approved`, and swaps in the new
-/// gateway, key and lease. Returns false when no sibling has capacity — the
-/// caller then falls back to a single bounded same-target re-check.
-fn try_reroute_direct(
-    router: &RouterService,
-    model: &str,
-    body: &mut Value,
-    lease: &mut Option<LeaseGuard>,
-    tried_hosts: &mut Vec<String>,
-) -> Option<(String, String)> {
-    if model.is_empty() {
-        return None;
-    }
-    let req = ScheduleRequest {
-        explicit_model: Some(model.to_string()),
-        ..Default::default()
-    };
-    let preview = router
-        .scheduler
-        .preview_pool(
-            &req,
-            &router.telemetry.measured_tps_map(),
-            &router.telemetry.wedged_set(),
-        )?;
-    if tried_hosts.contains(&preview.host) || preview.gateway_url.is_empty() {
-        return None;
-    }
-    if !crate::render::host_is_local(&preview.gateway_url) {
-        return None;
-    }
-    let snap = super::handlers::telemetry_snapshot(&router.telemetry);
-    let (decision, guard) = router
-        .scheduler
-        .reserve_approved(&req, &snap, Some(&preview.host), Some(&preview.backend), 0)?;
-    tried_hosts.push(decision.host.clone());
-    let served_model = if decision.model_id.is_empty() {
-        decision.model.clone()
-    } else {
-        decision.model_id.clone()
-    };
-    body["model"] = json!(served_model);
-    // Swapping the guard drops the old lease, freeing the exhausted slot.
-    *lease = Some(guard);
-    Some((decision.gateway_url, decision.api_key))
 }
 
 pub(crate) async fn stream_upstream_response(
@@ -959,157 +727,95 @@ pub(crate) async fn stream_upstream_response_timed(
         t.set_sse(is_sse);
         t.set_upstream_status(status.as_u16());
     }
-    // Issue #89/#131: litellm signals a wedged deployment with 429 plus a
-    // slot-exhaustion error body. Buffer that small JSON error, record the
-    // event, and answer with the definitive cuttle error (the forwarders
-    // already ran their bounded backpressure before reaching here — this is
-    // the give-up shape). A 429 without the marker still passes through
-    // unchanged: those are never blindly retried.
-    if status == StatusCode::TOO_MANY_REQUESTS && !is_sse {
+    if !is_sse && (fwd.is_some() || status == StatusCode::TOO_MANY_REQUESTS) {
         let mut buf = Vec::new();
-        let mut capped = false;
-        let mut stalled = false;
-        loop {
-            // Issue #126: even the small slot-exhaustion error body can
-            // stall; bound it with the same idle/overall budget.
-            let Some(wait) = chunk_wait(timeouts, started) else {
-                stalled = true;
-                break;
-            };
-            match tokio::time::timeout(wait, upstream.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    buf.extend_from_slice(&chunk);
-                    if buf.len() > SLOT_EXHAUSTED_PEEK_LIMIT {
-                        capped = true;
-                        break;
+        let mut parsed = None;
+        let failure = loop {
+            match read_chunk(&mut upstream, timeouts, started).await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_BUFFERED_BYTES {
+                        break Some("upstream_body_too_large");
                     }
+                    buf.extend_from_slice(&chunk);
                 }
-                Ok(Ok(None)) | Ok(Err(_)) => break,
-                Err(_) => {
-                    stalled = true;
-                    break;
+                Ok(None) => {
+                    // Some servers close a short JSON response cleanly without
+                    // declaring its length. It is still not a complete answer.
+                    parsed = serde_json::from_slice::<Value>(&buf).ok();
+                    let expects_json = upstream
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("json"))
+                        || buf.trim_ascii_start().starts_with(b"{");
+                    if status.is_success() && expects_json && parsed.is_none() {
+                        break Some("upstream_invalid_json");
+                    }
+                    break None;
+                }
+                Err(phase) => break Some(phase),
+            }
+        };
+        if let Some(phase) = failure {
+            let timeout = phase.ends_with("_timeout");
+            if timeout {
+                if let Some((sched, key)) = &lease_info {
+                    sched.record_placement_stall(key);
                 }
             }
-        }
-        if stalled {
-            if let Some((sched, key)) = &lease_info {
-                sched.record_placement_stall(key);
+            if let Some(t) = tracker {
+                t.finish(if timeout { 504 } else { 502 });
             }
-            if let Some(t) = tracker.take() {
-                t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-            }
-            let phase = timeout_phase(timeouts, started);
+            let detail = "upstream did not return a complete response";
             if let Some(fwd) = &fwd {
-                record_forward_failure(
-                    &fwd.log_path,
-                    fwd.requested_model,
-                    phase,
-                    "upstream stalled while returning a slot-exhaustion error",
-                );
+                fwd.router
+                    .log_forward_failure(fwd.requested_model, phase, detail);
             }
-            // The lease (if any) drops here and the slot is released.
-            return timeout_response(phase, "upstream stalled while answering");
+            if timeout {
+                return timeout_response(phase, detail);
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error":{"message":detail,"type":phase,"partial":!buf.is_empty()}})),
+            )
+                .into_response();
         }
-        let hit = !capped
+        if status.is_success() {
+            if let Some((sched, key)) = &lease_info {
+                sched.record_placement_progress(key, 1);
+            }
+            if let (Some(t), Some(value)) = (tracker.as_mut(), parsed.as_ref()) {
+                t.on_json_value(value);
+            }
+        }
+        if let Some(t) = tracker {
+            t.finish(status.as_u16());
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS
+            && buf.len() <= SLOT_EXHAUSTED_PEEK_LIMIT
             && buf
                 .windows(SLOT_EXHAUSTED_MARKER.len())
-                .any(|w| w.eq_ignore_ascii_case(SLOT_EXHAUSTED_MARKER.as_bytes()));
-        if hit {
+                .any(|w| w.eq_ignore_ascii_case(SLOT_EXHAUSTED_MARKER.as_bytes()))
+        {
             if let Some(watch) = slot_watch {
                 watch
                     .telemetry
                     .record_slot_exhausted(&watch.model, &watch.node);
             }
-            if let Some(t) = tracker.take() {
-                t.finish(StatusCode::SERVICE_UNAVAILABLE.as_u16());
-            }
-            let model = fwd.map(|f| f.requested_model).unwrap_or("");
-            return slot_exhausted_error(model, 1);
+            let mut response = slot_exhausted_error(fwd.map_or("", |f| f.requested_model), 1);
+            response.extensions_mut().insert(Exhausted);
+            return response;
         }
-        let headers = upstream.headers().clone();
-        return buffered_upstream_response(buf, status, &headers, extra_headers);
-    }
-    // Issue #33: buffer the non-streaming response so a deployment alias
-    // echoed in the `model` field can be rewritten to the canonical
-    // requested name. Content-Length is recomputed from the new bytes;
-    // bodies without an alias pass through unchanged.
-    if !is_sse {
-        if let Some(fwd) = &fwd {
-            let mut buf = Vec::new();
-            let mut stalled = false;
-            loop {
-                // Issue #126: a buffered upstream that stops mid-body (or
-                // never starts) must not pin the lease forever.
-                let Some(wait) = chunk_wait(timeouts, started) else {
-                    stalled = true;
-                    break;
-                };
-                match tokio::time::timeout(wait, upstream.chunk()).await {
-                    Ok(Ok(Some(chunk))) => buf.extend_from_slice(&chunk),
-                    Ok(Ok(None)) | Ok(Err(_)) => break,
-                    Err(_) => {
-                        stalled = true;
-                        break;
-                    }
-                }
-            }
-            if stalled {
-                if buf.is_empty() {
-                    if let Some((sched, key)) = &lease_info {
-                        sched.record_placement_stall(key);
-                    }
-                }
-                if let Some(t) = tracker.take() {
-                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-                }
-                let phase = timeout_phase(timeouts, started);
-                record_forward_failure(
-                    &fwd.log_path,
-                    fwd.requested_model,
-                    phase,
-                    "upstream stalled while returning a buffered response",
-                );
-                // The lease (if any) drops here and the slot is released.
-                return timeout_response(phase, "upstream stalled before completing the response");
-            }
-            if status.is_success() {
-                if let Some((sched, key)) = &lease_info {
-                    sched.record_placement_progress(key, 1);
-                }
-            }
-            if let Some(t) = tracker.take() {
-                t.finish(status.as_u16());
-            }
-            let rewritten = rewrite_model_alias(&buf, fwd.requested_model);
-            let body_len = rewritten.as_ref().map_or(buf.len(), |b| b.len());
-            let mut resp = Response::new(match rewritten {
-                Some(bytes) => Body::from(bytes),
-                None => Body::from(buf),
-            });
-            *resp.status_mut() = status;
-            for (k, v) in upstream.headers() {
-                let lower = k.as_str().to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "transfer-encoding" | "content-encoding" | "content-length"
-                ) {
-                    continue;
-                }
-                resp.headers_mut().append(k.clone(), v.clone());
-            }
-            if let Some(extras) = extra_headers {
-                for (k, v) in extras {
-                    if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-                        resp.headers_mut().insert(hn, hv);
-                    }
-                }
-            }
-            resp.headers_mut().insert(
-                HeaderName::from_static("content-length"),
-                HeaderValue::from(body_len),
-            );
-            return resp;
-        }
+        let bytes = fwd
+            .and_then(|f| rewrite_model_alias(parsed?, f.requested_model))
+            .unwrap_or(buf);
+        let len = bytes.len();
+        let mut response =
+            buffered_upstream_response(bytes, status, upstream.headers(), extra_headers);
+        response
+            .headers_mut()
+            .insert("content-length", HeaderValue::from(len));
+        return response;
     }
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream.headers() {
@@ -1129,165 +835,120 @@ pub(crate) async fn stream_upstream_response_timed(
             }
         }
     }
-    let status_u16 = status.as_u16();
-    // Issue #33: when a canonical name is known, SSE chunks are re-framed on
-    // newline boundaries so a `model` alias split across chunks still gets
-    // rewritten; the carry buffer stays empty (zero work) without one.
-    let requested_model = fwd.as_ref().map(|f| f.requested_model.to_string());
-    // Issue #126: the decision-log target and SSE flag travel with the
-    // stream so a mid-stream timeout can record the failure and emit a
-    // terminal error frame; the lease rides in the state and is released
-    // when the stream ends or is dropped.
-    let log_path = fwd.as_ref().map(|f| f.log_path.clone());
-    let stream = futures_util::stream::unfold(
-        (
-            upstream.bytes_stream(),
-            tracker,
-            status_u16,
-            Vec::new(),
-            requested_model,
-            lease,
-            lease_info,
-            false,
-            timeouts,
-            started,
-            log_path,
-            is_sse,
-            false,
-        ),
-        |(
-            mut inner,
-            mut trk,
-            st,
-            mut carry,
-            model,
-            lease,
-            lease_info,
-            mut saw_progress,
-            timeouts,
-            started,
-            log_path,
-            is_sse,
-            terminated,
-        )| async move {
-            // Issue #126: after a timeout frame the stream is done — the
-            // underlying upstream never yields again, so end instead of
-            // emitting a frame per poll.
-            if terminated {
-                return None;
-            }
-            // Issue #126: per-chunk idle timeout clipped to the remaining
-            // overall budget. On expiry, terminate the stream, drop the
-            // lease, and emit a terminal error frame.
-            let remaining = timeouts.request.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                if !saw_progress {
-                    if let Some((sched, key)) = &lease_info {
-                        sched.record_placement_stall(key);
-                    }
-                }
-                let phase = timeout_phase(timeouts, started);
-                if let Some(t) = trk.take() {
-                    t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-                }
-                if let Some(p) = &log_path {
-                    record_forward_failure(
-                        p,
-                        model.as_deref().unwrap_or(""),
-                        phase,
-                        "overall request budget exhausted while streaming",
-                    );
-                }
-                let tail: Result<Bytes, std::io::Error> =
-                    Ok(timeout_event(phase, model.as_deref(), is_sse).unwrap_or_default());
-                return Some((tail, (inner, trk, st, carry, model, None, lease_info, saw_progress, timeouts, started, log_path, is_sse, true)));
-            }
-            let wait = timeouts.idle.min(remaining);
-            let next = match tokio::time::timeout(wait, inner.next()).await {
-                Ok(item) => item,
-                Err(_) => {
-                    if !saw_progress {
-                        if let Some((sched, key)) = &lease_info {
-                            sched.record_placement_stall(key);
+    struct StreamState {
+        upstream: reqwest::Response,
+        tracker: Option<StreamTracker>,
+        lease: Option<LeaseGuard>,
+        model: Option<String>,
+        log_path: Option<PathBuf>,
+        carry: Vec<u8>,
+        saw_progress: bool,
+        terminated: bool,
+    }
+    let state = StreamState {
+        upstream,
+        tracker,
+        lease,
+        model: fwd.as_ref().map(|f| f.requested_model.to_owned()),
+        log_path: fwd.map(|f| f.log_path),
+        carry: Vec::new(),
+        saw_progress: false,
+        terminated: false,
+    };
+    let stream = futures_util::stream::unfold(state, move |mut s| async move {
+        if s.terminated {
+            return None;
+        }
+        let next = read_chunk(&mut s.upstream, timeouts, started).await;
+        let mut failed = None;
+        let mut output = None;
+        match next {
+            Ok(Some(bytes)) => {
+                if let Some(t) = s.tracker.as_mut() {
+                    t.on_chunk(&bytes);
+                    if !s.saw_progress && status.is_success() && t.saw_output() {
+                        s.saw_progress = true;
+                        if let Some(lease) = &s.lease {
+                            lease
+                                .scheduler_arc()
+                                .record_placement_progress(&lease.placement_key(), 1);
                         }
                     }
-                    let phase = timeout_phase(timeouts, started);
-                    if let Some(t) = trk.take() {
-                        t.finish(StatusCode::GATEWAY_TIMEOUT.as_u16());
-                    }
-                    if let Some(p) = &log_path {
-                        record_forward_failure(
-                            p,
-                            model.as_deref().unwrap_or(""),
-                            phase,
-                            "upstream yielded no chunk within the idle window",
-                        );
-                    }
-                    let tail: Result<Bytes, std::io::Error> =
-                        Ok(timeout_event(phase, model.as_deref(), is_sse).unwrap_or_default());
-                    // lease intentionally dropped here: slot released.
-                    return Some((tail, (inner, trk, st, carry, model, None, lease_info, saw_progress, timeouts, started, log_path, is_sse, true)));
+                    s.terminated = t.saw_done();
                 }
+                // Rewrite complete lines only. An alias can span transport chunks.
+                output = Some(if let Some(model) = s.model.as_deref() {
+                    s.carry.extend_from_slice(&bytes);
+                    if s.carry.len() > MAX_BUFFERED_BYTES {
+                        failed = Some("upstream_event_too_large");
+                    }
+                    let mut out = Vec::new();
+                    let mut start = 0;
+                    for (i, b) in s.carry.iter().enumerate() {
+                        if *b == b'\n' {
+                            out.extend_from_slice(&rewrite_sse_line(&s.carry[start..i], model));
+                            out.push(b'\n');
+                            start = i + 1;
+                        }
+                    }
+                    s.carry.drain(..start);
+                    Bytes::from(out)
+                } else {
+                    bytes
+                });
+            }
+            Ok(None) => {
+                s.terminated = true;
+                if let Some(model) = s.model.as_deref().filter(|_| !s.carry.is_empty()) {
+                    output = Some(Bytes::from(rewrite_sse_line(&s.carry, model)));
+                }
+            }
+            Err(phase) => failed = Some(phase),
+        }
+        if s.terminated
+            && is_sse
+            && status.is_success()
+            && s.tracker.as_mut().is_some_and(StreamTracker::interrupted)
+        {
+            failed = Some("upstream_incomplete");
+        }
+        if let Some(phase) = failed {
+            let timeout = phase.ends_with("_timeout");
+            if timeout && !s.saw_progress {
+                if let Some(lease) = &s.lease {
+                    lease
+                        .scheduler_arc()
+                        .record_placement_stall(&lease.placement_key());
+                }
+            }
+            if let Some(t) = s.tracker.take() {
+                t.finish(if timeout { 504 } else { 502 });
+            }
+            if let Some(path) = &s.log_path {
+                record_forward_failure(
+                    path,
+                    s.model.as_deref().unwrap_or(""),
+                    phase,
+                    "upstream stream interrupted",
+                );
+            }
+            s.terminated = true;
+            s.lease = None;
+            let tail = if timeout {
+                timeout_event(phase, s.model.as_deref(), is_sse)
+            } else {
+                Err(std::io::Error::other(phase))
             };
-            match next {
-                Some(Ok(bytes)) => {
-                    if !bytes.is_empty() && !saw_progress && (200..300).contains(&st) {
-                        saw_progress = true;
-                        if let Some((sched, key)) = &lease_info {
-                            sched.record_placement_progress(key, 1);
-                        }
-                    }
-                    if let Some(t) = trk.as_mut() {
-                        t.on_chunk(&bytes);
-                    }
-                    if trk.as_ref().is_some_and(|t| t.saw_done()) {
-                        if let Some(t) = trk.take() {
-                            t.finish(st);
-                        }
-                    }
-                    let out = match model.as_deref() {
-                        None => bytes,
-                        Some(m) => {
-                            carry.extend_from_slice(&bytes);
-                            let mut out = Vec::new();
-                            let mut start = 0usize;
-                            for (i, b) in carry.iter().enumerate() {
-                                if *b == b'\n' {
-                                    out.extend_from_slice(&rewrite_sse_line(&carry[start..i], m));
-                                    out.push(b'\n');
-                                    start = i + 1;
-                                }
-                            }
-                            carry.drain(..start);
-                            Bytes::from(out)
-                        }
-                    };
-                    Some((Ok::<_, std::io::Error>(out), (inner, trk, st, carry, model, lease, lease_info, saw_progress, timeouts, started, log_path, is_sse, terminated)))
-                }
-                Some(Err(e)) => {
-                    if let Some(t) = trk.take() {
-                        t.finish(StatusCode::BAD_GATEWAY.as_u16());
-                    }
-                    Some((Err(std::io::Error::other(e)), (inner, None, st, carry, model, lease, lease_info, saw_progress, timeouts, started, log_path, is_sse, terminated)))
-                }
-                None => {
-                    if let Some(t) = trk.take() {
-                        t.finish(st);
-                    }
-                    // Flush a trailing partial line (no final newline).
-                    if !carry.is_empty() {
-                        let tail = std::mem::take(&mut carry);
-                        let line = match model.as_deref() {
-                            Some(m) => rewrite_sse_line(&tail, m),
-                            None => tail,
-                        };
-                        return Some((Ok::<_, std::io::Error>(Bytes::from(line)), (inner, trk, st, carry, model, lease, lease_info, saw_progress, timeouts, started, log_path, is_sse, terminated)));
-                    }
-                    None
-                }
+            return Some((tail, s));
+        }
+        if s.terminated {
+            if let Some(t) = s.tracker.take() {
+                t.finish(status.as_u16());
             }
-        },
-    );
+            s.lease = None;
+        }
+        output.map(|bytes| (Ok(bytes), s))
+    });
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
@@ -1313,9 +974,9 @@ mod worker_reasoning_tests {
 #[cfg(test)]
 mod issue131_tests {
     //! Issue #131: a 429 slot-exhaustion is handled with bounded
-    //! backpressure — re-route to a free sibling placement, at most one
-    //! capped same-target re-check, and a definitive JSON error when every
-    //! path is exhausted. Non-slot-exhaustion 429s are never retried.
+    //! backpressure through a fresh lease on a policy-compatible placement.
+    //! Other rate limits pass through without a retry.
+
     use super::*;
     use axum::routing::post;
     use axum::Router;
@@ -1352,140 +1013,295 @@ mod issue131_tests {
         })
     }
 
+    async fn route_fixture(
+        direct: bool,
+        app: Router,
+        allowed: &[&str],
+        vision: bool,
+    ) -> (Arc<RouterService>, Response) {
+        let url = serve(app).await;
+        let mut b = placement("hostB", &url);
+        b["model_id"] = json!("m-native-b");
+        b["supports_vision"] = json!(false);
+        let mut router = RouterService::new(
+            json!({
+                "model_hosts": {"m": ["hostA", "hostB"]},
+                "direct_local_proxy":direct,
+                "placements":[placement("hostA", &url), b],
+                "pools":{"test":{"models":["m"],"hosts":{"m":allowed},"thinking_budget":128}},
+                "upstream_idle_timeout_ms":90,
+                "upstream_request_timeout_ms":300
+            }),
+            &url,
+            0,
+        );
+        router.telemetry = Arc::new(TelemetryStore::with_stats_path(None));
+        let router = Arc::new(router);
+        router.scheduler.update_cluster_state(&json!({"backends":{
+            "hostA/llama_cpp":{"host":"hostA","backend":"llama_cpp","models":[{"id":"m"}]},
+            "hostB/llama_cpp":{"host":"hostB","backend":"llama_cpp","models":[{"id":"m"}]}
+        }}));
+        let content = if vision {
+            json!([{"type":"image_url"}])
+        } else {
+            json!("hello")
+        };
+        let resp = super::super::handlers::handle_model_request(
+            super::super::handlers::AppState {
+                router: router.clone(),
+                site_path: None,
+            },
+            HeaderMap::new(),
+            json!({"model":"pool/test","messages":[{"role":"user","content":content}]}),
+            "/v1/chat/completions",
+            "hello".into(),
+        )
+        .await;
+        (router, resp)
+    }
+
+    #[tokio::test]
+    async fn reliability_both_transports_obey_route_and_track_actual_attempt() {
+        for direct in [true, false] {
+            for (hosts, vision, can_retry) in [
+                (vec!["hostA"], false, false),
+                (vec!["hostA", "hostB"], true, false),
+                (vec!["hostA", "hostB"], false, true),
+            ] {
+                let hits = Arc::new(AtomicUsize::new(0));
+                let count = hits.clone();
+                let app = Router::new().route(
+                    "/v1/chat/completions",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if headers["x-cuttle-host"] == "hostA" {
+                                return slot_exhausted();
+                            }
+                            assert_eq!(body["reasoning_budget"], 128);
+                            if direct {
+                                assert_eq!(body["model"], "m-native-b");
+                            } else {
+                                assert_eq!(body["model"], "m@hostB");
+                                assert_eq!(body["metadata"]["cuttle_host"], "hostB");
+                            }
+                            Json(json!({"model":"m","usage":{"completion_tokens":13}}))
+                                .into_response()
+                        }
+                    }),
+                );
+                let (router, response) = route_fixture(direct, app, &hosts, vision).await;
+                assert_eq!(
+                    router.scheduler.capacity_snapshot(&Default::default())["active_leases"],
+                    0
+                );
+                if can_retry {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(response.headers()["x-cuttle-host"], "hostB");
+                    let snap = router.telemetry.snapshot();
+                    assert_eq!(snap["total_tokens_served"], 13);
+                    let recent = snap["recent_requests"].as_array().unwrap();
+                    assert_eq!(recent.len(), 2);
+                    assert_ne!(recent[0]["lease_id"], recent[1]["lease_id"]);
+                    assert_eq!(recent[0]["backend"], "llama_cpp");
+                    assert!(recent
+                        .iter()
+                        .any(|v| v["node"] == "hostB" && v["status"] == 200));
+                    assert!(recent
+                        .iter()
+                        .any(|v| v["node"] == "hostA" && v["status"] == 429));
+                    assert_eq!(hits.load(Ordering::SeqCst), 2);
+                } else {
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(hits.load(Ordering::SeqCst), 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reliability_buffered_usage_read_failure_and_idle_timeout() {
+        for direct in [true, false] {
+            for status in [200, 502, 504] {
+                let app = Router::new().route(
+                    "/v1/chat/completions",
+                    post(move || async move {
+                        let stream = futures_util::stream::once(async move {
+                            if status == 504 {
+                                tokio::time::sleep(Duration::from_millis(550)).await;
+                            }
+                            Ok::<_, std::io::Error>(Bytes::from_static(
+                                br#"{"usage":{"completion_tokens":13}}"#,
+                            ))
+                        });
+                        let mut response = Response::new(Body::from_stream(stream));
+                        if status == 502 {
+                            response
+                                .headers_mut()
+                                .insert("content-length", HeaderValue::from_static("2000"));
+                        } else if status == 504 {
+                            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                        }
+                        response
+                    }),
+                );
+                let (router, response) = route_fixture(direct, app, &["hostA"], false).await;
+                assert_eq!(response.status(), status);
+                let snap = router.telemetry.snapshot();
+                assert_eq!(
+                    snap["total_tokens_served"],
+                    if status == 200 { 13 } else { 0 }
+                );
+                assert_eq!(snap["recent_requests"][0]["status"], status);
+                assert_eq!(snap["recent_requests"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn detects_images_in_responses_inputs() {
+        assert!(request_has_vision(
+            &json!({"input":[{"type":"input_image"}]})
+        ));
+        assert!(request_has_vision(
+            &json!({"input":[{"content":[{"type":"input_image"}]}]})
+        ));
+        assert!(!request_has_vision(&json!({"input":"text"})));
+    }
+
+    #[tokio::test]
+    async fn reliability_keepalive_does_not_mask_stalled_inference() {
+        for direct in [true, false] {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(|| async {
+                    let keepalive = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(Bytes::from_static(
+                            b": keepalive\n\ndata: {\"type\":\"ping\"}\n\n",
+                        ))
+                    });
+                    (
+                        [("content-type", "text/event-stream")],
+                        Body::from_stream(keepalive.chain(futures_util::stream::pending())),
+                    )
+                }),
+            );
+            let (router, response) = route_fixture(direct, app, &["hostA"], false).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("upstream_idle_timeout"));
+            assert_eq!(router.scheduler.breaker_snapshot()[0]["host"], "hostA");
+            assert_eq!(
+                router.telemetry.snapshot()["recent_requests"][0]["status"],
+                504
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reliability_retry_uses_original_deadline() {
+        for direct in [true, false] {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(|headers: HeaderMap| async move {
+                    tokio::time::sleep(Duration::from_millis(190)).await;
+                    if headers["x-cuttle-host"] == "hostA" {
+                        slot_exhausted()
+                    } else {
+                        Json(json!({"model":"m"})).into_response()
+                    }
+                }),
+            );
+            let (router, response) = route_fixture(direct, app, &["hostA", "hostB"], false).await;
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            let recent = &router.telemetry.snapshot()["recent_requests"];
+            assert_eq!(recent[0]["node"], "hostB");
+            assert_eq!(recent[1]["node"], "hostA");
+            assert_eq!(
+                router.scheduler.capacity_snapshot(&Default::default())["active_leases"],
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reliability_done_releases_stream_without_waiting_for_transport_close() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let done = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n"))
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    Body::from_stream(done.chain(futures_util::stream::pending())),
+                )
+            }),
+        );
+        let (router, response) = route_fixture(true, app, &["hostA"], false).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(bytes, "data: [DONE]\n\n");
+        assert_eq!(
+            router.telemetry.snapshot()["recent_requests"][0]["status"],
+            200
+        );
+        assert_eq!(
+            router.scheduler.capacity_snapshot(&Default::default())["active_leases"],
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn reliability_partial_stream_is_never_replayed() {
+        for direct in [true, false] {
+            for disconnect in [false, true] {
+                let hits = Arc::new(AtomicUsize::new(0));
+                let count = hits.clone();
+                let app =
+                    Router::new().route(
+                        "/v1/chat/completions",
+                        post(move || {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            async {
+                                ([("content-type","text/event-stream")],
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+                            }
+                        }),
+                    );
+                let (router, response) =
+                    route_fixture(direct, app, &["hostA", "hostB"], false).await;
+                assert_eq!(
+                    router.scheduler.capacity_snapshot(&Default::default())["active_leases"],
+                    1
+                );
+                if disconnect {
+                    drop(response);
+                } else {
+                    assert!(axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .is_err());
+                }
+                assert_eq!(hits.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    router.telemetry.snapshot()["recent_requests"][0]["status"],
+                    if disconnect { 499 } else { 502 }
+                );
+                assert_eq!(
+                    router.scheduler.capacity_snapshot(&Default::default())["active_leases"],
+                    0
+                );
+            }
+        }
+    }
+
     async fn body_json(resp: Response) -> Value {
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
-    }
-
-    #[tokio::test]
-    async fn direct_forward_reroutes_to_free_sibling_on_slot_exhaustion() {
-        let hits_a = Arc::new(AtomicUsize::new(0));
-        let hits_b = Arc::new(AtomicUsize::new(0));
-        let url_a = {
-            let c = Arc::clone(&hits_a);
-            serve(Router::new().route(
-                "/v1/chat/completions",
-                post(move || {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    async { slot_exhausted() }
-                }),
-            ))
-            .await
-        };
-        let url_b = {
-            let c = Arc::clone(&hits_b);
-            serve(Router::new().route(
-                "/v1/chat/completions",
-                post(move || {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        (
-                            StatusCode::OK,
-                            Json(json!({"model": "m", "choices": []})),
-                        )
-                            .into_response()
-                    }
-                }),
-            ))
-            .await
-        };
-        let router = RouterService::new(
-            json!({"placements": [placement("hostA", &url_a), placement("hostB", &url_b)]}),
-            "http://127.0.0.1:1/v1",
-            0,
-        );
-        // Hold a lease on hostA exactly as the pool path does, so the
-        // scheduler sees hostA saturated and hostB free.
-        let snap = super::super::handlers::telemetry_snapshot(&router.telemetry);
-        let req = ScheduleRequest {
-            explicit_model: Some("m".to_string()),
-            ..Default::default()
-        };
-        let lease = router
-            .scheduler
-            .reserve_approved(&req, &snap, Some("hostA"), None, 0)
-            .map(|(_, g)| g);
-        assert!(lease.is_some(), "test precondition: hostA lease");
-        let watch = SlotWatch {
-            model: "m".into(),
-            node: "hostA".into(),
-            telemetry: Arc::clone(&router.telemetry),
-        };
-        let body = json!({"model": "m", "messages": []});
-        let resp = forward_direct_local(
-            &url_a,
-            "",
-            "/v1/chat/completions",
-            &HeaderMap::new(),
-            &body,
-            "m",
-            &router,
-            None,
-            None,
-            Some(&watch),
-            lease,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(body_json(resp).await["model"], "m");
-        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
-        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn direct_forward_without_capacity_returns_definitive_error_bounded() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let url = {
-            let c = Arc::clone(&hits);
-            serve(Router::new().route(
-                "/v1/chat/completions",
-                post(move || {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    async { slot_exhausted() }
-                }),
-            ))
-            .await
-        };
-        let router = RouterService::new(
-            json!({"placements": [placement("hostA", &url)]}),
-            "http://127.0.0.1:1/v1",
-            0,
-        );
-        let watch = SlotWatch {
-            model: "m".into(),
-            node: "hostA".into(),
-            telemetry: Arc::clone(&router.telemetry),
-        };
-        let body = json!({"model": "m", "messages": []});
-        let resp = forward_direct_local(
-            &url,
-            "",
-            "/v1/chat/completions",
-            &HeaderMap::new(),
-            &body,
-            "m",
-            &router,
-            None,
-            None,
-            Some(&watch),
-            None,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
-            Some("2")
-        );
-        let parsed = body_json(resp).await;
-        assert_eq!(parsed["error"]["type"], "capacity_exhausted");
-        // Definitive cuttle error, never a raw upstream echo.
-        let text = parsed.to_string();
-        assert!(!text.contains("max_parallel_requests slots"));
-        // Bounded: one initial send plus one capped same-target re-check.
-        let n = hits.load(Ordering::SeqCst);
-        assert!((2..=3).contains(&n), "attempts must stay bounded, got {n}");
     }
 
     #[tokio::test]
@@ -1528,62 +1344,6 @@ mod issue131_tests {
     }
 
     #[tokio::test]
-    async fn upstream_forward_reroutes_to_sibling_host_pin() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let saw_pinned = Arc::new(AtomicUsize::new(0));
-        let url = {
-            let (h, p) = (Arc::clone(&hits), Arc::clone(&saw_pinned));
-            serve(Router::new().route(
-                "/v1/chat/completions",
-                post(move |Json(body): Json<Value>| {
-                    let (h, p) = (Arc::clone(&h), Arc::clone(&p));
-                    async move {
-                        h.fetch_add(1, Ordering::SeqCst);
-                        if body.get("model").and_then(|v| v.as_str()) == Some("m@hostB") {
-                            p.fetch_add(1, Ordering::SeqCst);
-                            (
-                                StatusCode::OK,
-                                Json(json!({"model": "m@hostB", "choices": []})),
-                            )
-                                .into_response()
-                        } else {
-                            slot_exhausted()
-                        }
-                    }
-                }),
-            ))
-            .await
-        };
-        let router = RouterService::new(
-            json!({"model_hosts": {"m": ["hostA", "hostB"]}}),
-            &url,
-            0,
-        );
-        let watch = SlotWatch {
-            model: "m".into(),
-            node: "hostA".into(),
-            telemetry: Arc::clone(&router.telemetry),
-        };
-        let body = json!({"model": "m", "messages": []});
-        let resp = forward_upstream(
-            "/v1/chat/completions",
-            &HeaderMap::new(),
-            &body,
-            &router,
-            None,
-            None,
-            Some(&watch),
-            None,
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        // Alias echo is canonicalized back to the requested name.
-        assert_eq!(body_json(resp).await["model"], "m");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(saw_pinned.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
     async fn upstream_forward_single_host_exhaustion_gives_definitive_error() {
         let hits = Arc::new(AtomicUsize::new(0));
         let url = {
@@ -1620,6 +1380,6 @@ mod issue131_tests {
         assert_eq!(parsed["error"]["type"], "capacity_exhausted");
         assert!(!parsed.to_string().contains("max_parallel_requests"));
         let n = hits.load(Ordering::SeqCst);
-        assert!((2..=3).contains(&n), "attempts must stay bounded, got {n}");
+        assert_eq!(n, 1);
     }
 }

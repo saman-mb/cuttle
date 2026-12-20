@@ -56,6 +56,8 @@ pub struct ActiveStream {
     pub id: u64,
     pub model: String,
     pub node: String,
+    pub backend: Option<String>,
+    pub lease_id: Option<u64>,
     pub tier: Option<String>,
     pub started_at: Instant,
     pub started_ts: f64,
@@ -105,6 +107,8 @@ pub struct RecentRequest {
     pub ts: f64,
     pub model: String,
     pub node: String,
+    pub backend: Option<String>,
+    pub lease_id: Option<u64>,
     pub tier: Option<String>,
     pub ttft_ms: Option<f64>,
     pub duration_ms: f64,
@@ -120,6 +124,7 @@ pub struct RecentRequest {
 pub struct NodeHistoricStats {
     pub requests: u64,
     pub total_completion_tokens: u64,
+    pub untimed_completion_tokens: u64,
     pub total_decode_secs: f64,
     pub max_tps: f64,
     pub max_tps_ts: f64,
@@ -138,8 +143,11 @@ pub struct NodeHistoricStats {
 
 impl NodeHistoricStats {
     pub fn avg_tps(&self) -> Option<f64> {
-        if self.total_decode_secs > 0.0 && self.total_completion_tokens > 0 {
-            Some((self.total_completion_tokens as f64) / self.total_decode_secs)
+        let timed = self
+            .total_completion_tokens
+            .saturating_sub(self.untimed_completion_tokens);
+        if self.total_decode_secs > 0.0 && timed > 0 {
+            Some((timed as f64) / self.total_decode_secs)
         } else {
             None
         }
@@ -184,9 +192,11 @@ impl NodeHistoricStats {
 
         let mut req_tps = None;
         if completion_tokens > 0 {
+            // Account for all successful work, including responses too fast
+            // to give a meaningful throughput sample.
+            self.total_completion_tokens += completion_tokens;
             if let Some(d_secs) = decode_secs.filter(|d| *d >= MIN_DECODE_SECS) {
                 let tps = (completion_tokens as f64) / d_secs;
-                self.total_completion_tokens += completion_tokens;
                 self.total_decode_secs += d_secs;
                 self.last_tps = Some(tps);
                 req_tps = Some(tps);
@@ -202,6 +212,8 @@ impl NodeHistoricStats {
                 while self.tps_history.len() > MAX_SPARKLINE_POINTS {
                     self.tps_history.pop_front();
                 }
+            } else {
+                self.untimed_completion_tokens += completion_tokens;
             }
         }
         req_tps
@@ -521,7 +533,7 @@ impl TelemetryStore {
         node: impl Into<String>,
         tier: Option<String>,
     ) -> StreamTracker {
-        self.begin_worker_stream(model, node, tier, None)
+        self.begin_worker_stream(model, node, tier, None, None)
     }
 
     pub(super) fn begin_worker_stream(
@@ -530,6 +542,7 @@ impl TelemetryStore {
         node: impl Into<String>,
         tier: Option<String>,
         worker: Option<String>,
+        placement: Option<(&str, u64)>,
     ) -> StreamTracker {
         let now = Instant::now();
         let ts = now_ts();
@@ -548,6 +561,8 @@ impl TelemetryStore {
             id,
             model: model_s,
             node: node_s,
+            backend: placement.map(|(backend, _)| backend.to_owned()),
+            lease_id: placement.map(|(_, id)| id),
             tier,
             started_at: now,
             started_ts: ts,
@@ -567,6 +582,9 @@ impl TelemetryStore {
             is_sse: None,
             upstream_status: 200,
             saw_done: false,
+            saw_output: false,
+            structured: false,
+            failed: false,
             finished: false,
             started_at: now,
             session_key: None,
@@ -629,10 +647,6 @@ impl TelemetryStore {
             if let Some(u) = usage {
                 if let Some(c) = u.completion_tokens {
                     st.completion_tokens = c;
-                    if c > 0 && st.first_token_at.is_none() {
-                        st.first_token_at = Some(now);
-                        st.phase = StreamPhase::Streaming;
-                    }
                 }
                 if let Some(p) = u.prompt_tokens {
                     st.prompt_tokens = Some(p);
@@ -750,6 +764,8 @@ impl TelemetryStore {
                 ts,
                 model: st.model,
                 node: st.node,
+                backend: st.backend,
+                lease_id: st.lease_id,
                 tier: st.tier,
                 ttft_ms: ttft_ms.map(round1),
                 duration_ms: round1(duration_ms),
@@ -803,6 +819,8 @@ impl TelemetryStore {
                 "id": st.id,
                 "model": st.model,
                 "node": st.node,
+                "backend": st.backend,
+                "lease_id": st.lease_id,
                 "tier": st.tier,
                 "phase": st.phase.as_str(),
                 "elapsed_ms": round1(now.duration_since(st.started_at).as_secs_f64() * 1000.0),
@@ -895,6 +913,8 @@ impl TelemetryStore {
                     "ts": r.ts,
                     "model": r.model,
                     "node": r.node,
+                    "backend": r.backend,
+                    "lease_id": r.lease_id,
                     "tier": r.tier,
                     "ttft_ms": r.ttft_ms,
                     "duration_ms": r.duration_ms,
@@ -923,6 +943,7 @@ impl TelemetryStore {
 
             let mut total_reqs = 0_u64;
             let mut total_comp_tokens = 0_u64;
+            let mut timed_tokens = 0_u64;
             let mut total_decode_secs = 0.0_f64;
             let mut total_prompt_tokens = 0_u64;
             let mut total_cached_tokens = 0_u64;
@@ -941,6 +962,9 @@ impl TelemetryStore {
                     let ns = &nmap[nkey];
                     total_reqs += ns.requests;
                     total_comp_tokens += ns.total_completion_tokens;
+                    timed_tokens += ns
+                        .total_completion_tokens
+                        .saturating_sub(ns.untimed_completion_tokens);
                     total_decode_secs += ns.total_decode_secs;
                     total_prompt_tokens += ns.total_prompt_tokens;
                     total_cached_tokens += ns.total_cached_tokens;
@@ -986,8 +1010,8 @@ impl TelemetryStore {
                 history = history.split_off(history.len() - MAX_SPARKLINE_POINTS);
             }
 
-            let avg_tps = if total_decode_secs > 0.0 && total_comp_tokens > 0 {
-                Some(round1(total_comp_tokens as f64 / total_decode_secs))
+            let avg_tps = if total_decode_secs > 0.0 && timed_tokens > 0 {
+                Some(round1(timed_tokens as f64 / total_decode_secs))
             } else {
                 None
             };
@@ -1127,6 +1151,9 @@ pub struct StreamTracker {
     is_sse: Option<bool>,
     upstream_status: u16,
     saw_done: bool,
+    saw_output: bool,
+    structured: bool,
+    failed: bool,
     finished: bool,
     started_at: Instant,
     session_key: Option<String>,
@@ -1147,6 +1174,15 @@ impl StreamTracker {
 
     pub fn saw_done(&self) -> bool {
         self.saw_done
+    }
+
+    pub(crate) fn saw_output(&self) -> bool {
+        self.saw_output
+    }
+
+    pub(crate) fn interrupted(&mut self) -> bool {
+        self.flush_line();
+        self.failed || (!self.saw_done && (self.structured || !self.saw_output))
     }
 
     pub fn on_chunk(&mut self, chunk: &[u8]) {
@@ -1196,8 +1232,20 @@ impl StreamTracker {
         let Ok(val) = serde_json::from_str::<Value>(payload) else {
             return;
         };
-
+        self.structured |= val.is_object();
+        let event = val["type"].as_str().unwrap_or("");
+        self.saw_done |= matches!(event, "message_stop" | "response.completed");
+        self.failed |= !val["error"].is_null()
+            || matches!(event, "error" | "response.failed" | "response.incomplete");
         let mut delta_tokens = 0_u64;
+        if val.as_str().is_some_and(|v| !v.is_empty())
+            || val["delta"].as_str().is_some_and(|v| !v.is_empty())
+            || ["text", "thinking", "partial_json"]
+                .iter()
+                .any(|k| val["delta"][*k].as_str().is_some_and(|v| !v.is_empty()))
+        {
+            delta_tokens = 1;
+        }
         if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
             if let Some(delta) = choice.get("delta") {
                 let text_chars = delta
@@ -1231,6 +1279,11 @@ impl StreamTracker {
             }
         }
         let usage = extract_usage(&val);
+        self.saw_output |= delta_tokens > 0
+            || usage
+                .as_ref()
+                .and_then(|u| u.completion_tokens)
+                .is_some_and(|n| n > 0);
         if delta_tokens > 0 || usage.is_some() {
             self.store.update_stream(self.id, delta_tokens, usage);
         }
@@ -1240,7 +1293,11 @@ impl StreamTracker {
         let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
             return;
         };
-        if let Some(usage) = extract_usage(&val) {
+        self.on_json_value(&val);
+    }
+
+    pub(crate) fn on_json_value(&mut self, val: &Value) {
+        if let Some(usage) = extract_usage(val) {
             self.store.update_stream(self.id, 0, Some(usage));
         }
     }
@@ -1249,17 +1306,21 @@ impl StreamTracker {
         self.finalize(status);
     }
 
-    fn finalize(&mut self, status: u16) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
+    fn flush_line(&mut self) {
         if !self.line_buf.is_empty() {
             let rem = std::mem::take(&mut self.line_buf);
             if let Ok(s) = std::str::from_utf8(&rem) {
                 self.process_sse_line(s);
             }
         }
+    }
+
+    fn finalize(&mut self, status: u16) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.flush_line();
         if !self.json_buf.is_empty() {
             let buf = std::mem::take(&mut self.json_buf);
             self.on_json_response(&buf);
@@ -1284,9 +1345,19 @@ impl Drop for StreamTracker {
 }
 
 fn extract_usage(val: &Value) -> Option<UsageCounts> {
-    let usage = val.get("usage")?.as_object()?;
-    let completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_u64());
-    let prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_u64());
+    let usage = val
+        .get("usage")
+        .or_else(|| val.pointer("/response/usage"))
+        .or_else(|| val.pointer("/message/usage"))?
+        .as_object()?;
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let prompt_tokens = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
     let cached_tokens = usage
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
@@ -1528,7 +1599,8 @@ mod tests {
     #[test]
     fn only_active_streams_carry_worker_identity() {
         let store = Arc::new(TelemetryStore::with_stats_path(None));
-        let mut tagged = store.begin_worker_stream("model", "node", None, Some("worker-x".into()));
+        let mut tagged =
+            store.begin_worker_stream("model", "node", None, Some("worker-x".into()), None);
         let _plain = store.begin_stream("model", "node", None);
         let active = &store.snapshot()["active_streams"];
         assert_eq!(active[0]["worker"], "worker-x");

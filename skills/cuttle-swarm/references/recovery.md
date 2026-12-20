@@ -3,8 +3,7 @@
 Keep the original pool, owned paths, slice base and worktree. Record attempt
 one at launch. Charge retries to the slice across supervisor wakeups.
 
-Use `cuttle harness recover EVENT --attempt N` for each decision. The command
-returns an action. The coordinator performs it through the native worker tool.
+For managed work, use the session queue section below. The queue owns dispatch and recovery. For the manual fallback only, use `cuttle harness recover EVENT --attempt N` for guidance on native worker actions.
 
 - Use `progress` while tools, generation, writes or tests advance. Let the
   worker continue. Check for long-running tests, queueing and prefill before
@@ -38,3 +37,9 @@ Use the registered queue actions when available. Inspect the terminal worker's d
 For a saved run, use `cuttle swarm status --run RUN_ID` from the original project. The inspect action includes private briefs and paths. Pause stops new dispatch only. After explicit permission to resume, recheck capacity and native jobs and resume through the client adapter. CLI state changes alone never launch workers. Never reset a run to bypass the attempt limit.
 
 When the user explicitly asks to continue in Speed or Intelligence, resolve the requested profile and inspect the saved run before resuming. Wait for active workers to finish and reconcile replacements. Use the queue adapter’s profile change on resume and confirm the returned pool before retrying any failed slices. If the adapter lacks this capability, report that limitation. Preserve verified work and prior attempts. A plain resume keeps the existing profile.
+
+## Launch receipts
+
+If status lists a task under `reconcile`, inspect the recorded attempt and pause dispatch. Confirm the exact attempt against authoritative native job records. When a launch succeeded, pass `{"id":"TASK","attempt_id":"ATTEMPT","worker":"WORKER"}` on standard input to `cuttle swarm started --run RUN_ID`. Only when the launch definitely never happened, pass `{"id":"TASK","attempt_id":"ATTEMPT","evidence":"REASON"}` to `cuttle swarm unclaimed --run RUN_ID`. Replace each placeholder with observed evidence. Missing or truncated status alone proves neither case. Keep ownership and report the blocker when uncertain.
+
+For a partial edit, preserve the files. Check the whole working directory against the original baseline. Restore it before retrying. If the automatic snapshot was unavailable, a manual decision requires `scope_reviewed` set to true after that review. Report coordinator repairs with `rescued` set to true. Never use either flag to bypass a failed independent check.

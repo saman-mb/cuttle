@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -8,13 +8,11 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
-use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use serde_yaml_ng::Value as YamlValue;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use tokio::sync::mpsc;
 
 use crate::schema::{load_site, Site};
 use crate::tui::state::{
@@ -324,57 +322,10 @@ pub struct BrowserCandidate {
     pub auto_pick: AutoPickDecision,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InstallPlan {
-    pub model_alias: String,
-    pub model_id: String,
-    pub target_host: String,
-    pub engine: String,
-    pub quant: String,
-    pub format: String,
-    pub dest_path: Option<PathBuf>,
-    pub download_bytes: u64,
-    pub disk_free_bytes: Option<u64>,
-    pub estimated_memory_gb: f64,
-    pub context: u64,
-    pub tiers: Vec<String>,
-    pub missing_engine: bool,
-    pub bandwidth_refused: bool,
-    pub cluster_path: Option<PathBuf>,
-    pub controller_port: u16,
-    pub router_port: u16,
-    pub gateway_key: Option<String>,
-    pub hub_plan: crate::model_get::InstallPlan,
-    pub hub_config: Option<crate::model_get::HubConfig>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DownloadProgress {
-    pub downloaded_bytes: u64,
-    pub total_bytes: u64,
-    pub bytes_per_sec: f64,
-    pub status: String,
-    pub phase_step: usize, // 0=download, 1=place/apply, 2=verify
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BrowserOutcome {
-    pub ok: bool,
-    pub model_alias: String,
-    pub target_host: String,
-    pub engine: String,
-    pub message: String,
-    /// True when rendered `litellm.yaml` changed and the supervised LiteLLM
-    /// child was not restarted (skipped — never stopped). Install is on disk;
-    /// the proxy route is not live yet.
-    pub litellm_pending: bool,
-    /// True when LiteLLM was stopped and failed to come back; proxy may be down.
-    pub litellm_restart_failed: bool,
-    pub verified: bool,
-    pub sample_reply: Option<String>,
-    pub measured_tps: Option<f64>,
-    pub backup_path: Option<PathBuf>,
-}
+pub use crate::model_get::install::{
+    execute_install_plan, InstallOutcome as BrowserOutcome, InstallProgress as DownloadProgress,
+    InstallRequest as InstallPlan,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserFocus {
@@ -1712,207 +1663,6 @@ pub fn parse_hf_hub_response(json: &JsonValue) -> Vec<CatalogModel> {
         .collect()
 }
 
-pub async fn execute_install_plan(
-    plan: InstallPlan,
-    client: &reqwest::Client,
-    progress_tx: mpsc::UnboundedSender<DownloadProgress>,
-) -> Result<BrowserOutcome> {
-    let cfg = plan.hub_config.clone().unwrap_or_default();
-    let hub_client = if plan.hub_config.is_some() {
-        crate::model_get::hub_http_client(&cfg).unwrap_or_else(|_| client.clone())
-    } else {
-        client.clone()
-    };
-    let cluster_path = plan
-        .cluster_path
-        .clone()
-        .ok_or_else(|| anyhow!("No cluster.yaml path available to save model placement"))?;
-    let site = load_site(&cluster_path).ok();
-
-    let mut inner = plan.hub_plan.clone();
-    if !matches!(inner.source, crate::model_get::ModelSource::Ollama { .. })
-        && (inner.files.is_empty() || inner.files.iter().any(|f| f.size_bytes == 0))
-        && !cfg.offline
-    {
-        if let Ok(details) =
-            crate::model_get::fetch_model_details(&hub_client, &cfg, &inner.model_id).await
-        {
-            if let Ok(resolved) = crate::model_get::resolved_from_summary(
-                &inner.model_id,
-                &details,
-                inner.quant.as_deref(),
-            ) {
-                let opts = crate::model_get::PlanOptions {
-                    target_host: Some(inner.target_host.clone()),
-                    engine: Some(inner.engine),
-                    model_name: Some(inner.model_name.clone()),
-                    context: Some(inner.context),
-                    tier: inner.tier.clone(),
-                };
-                if let Ok(rebuilt) =
-                    crate::model_get::build_install_plan(&cfg, &resolved, site.as_ref(), &opts)
-                {
-                    inner = rebuilt;
-                }
-            }
-        }
-    }
-
-    let _ = progress_tx.send(DownloadProgress {
-        downloaded_bytes: 0,
-        total_bytes: inner.download_bytes,
-        bytes_per_sec: 0.0,
-        status: format!("Checking engine {}...", inner.engine),
-        phase_step: 0,
-    });
-
-    let engine_outcome = crate::model_get::ensure_engine_installed(
-        &hub_client,
-        &cfg,
-        &inner,
-        site.as_ref(),
-    )
-    .await?;
-    let engine_binary = match &engine_outcome {
-        crate::model_get::EngineEnsureOutcome::Installed { path, .. } => Some(path.clone()),
-        crate::model_get::EngineEnsureOutcome::AlreadyPresent { path, .. } => path.clone(),
-        crate::model_get::EngineEnsureOutcome::GuidanceRequired { info } => {
-            return Err(anyhow!("{}", info.guidance));
-        }
-    };
-
-    let (mg_tx, mut mg_rx) = mpsc::unbounded_channel::<crate::model_get::DownloadProgress>();
-    let fwd_tx = progress_tx.clone();
-    let fwd = tokio::spawn(async move {
-        while let Some(p) = mg_rx.recv().await {
-            let _ = fwd_tx.send(DownloadProgress {
-                downloaded_bytes: p.downloaded_bytes,
-                total_bytes: p.total_bytes,
-                bytes_per_sec: p.bytes_per_sec,
-                status: format!(
-                    "{} ({}/{}) · {}",
-                    p.file, p.file_index, p.total_files, p.status
-                ),
-                phase_step: 0,
-            });
-        }
-    });
-
-    let dl =
-        crate::model_get::download_plan_weights(&hub_client, &cfg, &inner, Some(mg_tx)).await?;
-    let _ = fwd.await;
-
-    inner.estimated_memory_gb = dl.actual_memory_gb;
-    inner.context = dl.actual_context;
-
-    let _ = progress_tx.send(DownloadProgress {
-        downloaded_bytes: dl.total_bytes,
-        total_bytes: dl.total_bytes,
-        bytes_per_sec: 0.0,
-        status: "Auto-placing model & applying cluster.yaml...".into(),
-        phase_step: 1,
-    });
-
-    let ctrl_url = (plan.controller_port > 0 && crate::daemon::port_in_use(plan.controller_port))
-        .then(|| format!("http://127.0.0.1:{}", plan.controller_port));
-    let rtr_url = (plan.router_port > 0 && crate::daemon::port_in_use(plan.router_port))
-        .then(|| format!("http://127.0.0.1:{}", plan.router_port));
-
-    let apply_opts = crate::model_get::ApplyOptions {
-        // Render once, after every cluster.yaml write, so apply can see
-        // whether litellm.yaml actually changed.
-        render: false,
-        rendered_dir: None,
-        controller_url: ctrl_url.clone(),
-        router_url: rtr_url.clone(),
-        supervised_port: None,
-        engine_binary,
-        start_supervised_if_no_controller: false,
-        load_wait_ms: 15_000,
-    };
-
-    let placement =
-        crate::model_get::place_and_apply(&cfg, &inner, &dl, &cluster_path, &apply_opts).await?;
-
-    for extra_tier in plan.tiers.iter().skip(1) {
-        crate::cluster_edit::set_tier(&cluster_path, extra_tier, &inner.model_name, true)?;
-    }
-    let report = crate::apply::apply_rendered_cluster(&cluster_path).await?;
-
-    let _ = progress_tx.send(DownloadProgress {
-        downloaded_bytes: dl.total_bytes,
-        total_bytes: dl.total_bytes,
-        bytes_per_sec: 0.0,
-        status: "Loading model & running completion verify...".into(),
-        phase_step: 2,
-    });
-
-    let updated_site = crate::schema::load_and_validate(&cluster_path)?;
-    let verify = match crate::model_get::load_and_verify(
-        &hub_client,
-        &inner,
-        &placement,
-        &updated_site,
-        &apply_opts,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => crate::model_get::VerifyOutcome {
-            loaded: false,
-            completion_ok: false,
-            endpoint: rtr_url.unwrap_or_default(),
-            latency_ms: 0,
-            response_preview: None,
-            error: Some(e.to_string()),
-        },
-    };
-
-    let litellm_restart_failed = report.litellm_restart_failed;
-    let litellm_pending = report.litellm_changed
-        && !report.litellm_restarted
-        && !report.litellm_restart_failed;
-    let reloaded = placement.controller_reloaded
-        || placement.router_reloaded
-        || report.controller_reloaded
-        || report.router_reloaded
-        || report.litellm_restarted;
-    let message = if litellm_restart_failed {
-        format!(
-            "Placed {} but LiteLLM restart failed — proxy may be down; run `cuttle apply`",
-            inner.model_name
-        )
-    } else if litellm_pending {
-        format!(
-            "Placed {} but LiteLLM was not restarted — run `cuttle apply`",
-            inner.model_name
-        )
-    } else if verify.completion_ok {
-        format!("Placed, loaded, and verified {}", inner.model_name)
-    } else if reloaded {
-        format!(
-            "Placed & applied {} (verification skipped/offline)",
-            inner.model_name
-        )
-    } else {
-        format!("Downloaded & placed {} in cluster.yaml", inner.model_name)
-    };
-
-    Ok(BrowserOutcome {
-        ok: true,
-        model_alias: inner.model_name,
-        target_host: inner.target_host,
-        engine: inner.backend_key,
-        message,
-        litellm_pending,
-        litellm_restart_failed,
-        verified: verify.completion_ok,
-        sample_reply: verify.response_preview,
-        measured_tps: None,
-        backup_path: placement.change.backup,
-    })
-}
-
 pub fn render_browser_modal(state: &BrowserState, frame: &mut Frame, area: Rect, depth: ColorDepth) {
     let w = area.width.saturating_sub(4).clamp(44.min(area.width), 116);
     let h = area.height.saturating_sub(2).clamp(18.min(area.height), 36);
@@ -2553,14 +2303,14 @@ fn render_done_stage(
 ) {
     let tok = if !outcome.ok || outcome.litellm_restart_failed {
         Token::Magma
-    } else if outcome.litellm_pending {
+    } else if outcome.stages.activation == crate::model_get::install::Stage::Pending || outcome.litellm_pending {
         Token::Gold
     } else {
         Token::Chroma
     };
     let glyph = if !outcome.ok || outcome.litellm_restart_failed {
         "✕"
-    } else if outcome.litellm_pending {
+    } else if outcome.stages.activation == crate::model_get::install::Stage::Pending || outcome.litellm_pending {
         "!"
     } else {
         "✓"
@@ -2581,8 +2331,12 @@ fn render_done_stage(
             "  Verification: {}",
             if outcome.verified {
                 "completion check passed"
+            } else if outcome.stages.verification == crate::model_get::install::Stage::Failed {
+                "inference failed"
+            } else if outcome.stages.verification == crate::model_get::install::Stage::Offline {
+                "deferred while offline"
             } else {
-                "placement saved (live inference check offline/skipped)"
+                "not run"
             }
         )),
     ];

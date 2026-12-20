@@ -290,4 +290,113 @@ async fn dashboard_http_routes_serve_embedded_assets_and_validate() {
         .await
         .unwrap();
     assert_eq!(v_ok["ok"], true);
+    let url = format!("http://127.0.0.1:{port}/api/config");
+    let loaded: Value = c.get(&url).send().await.unwrap().json().await.unwrap();
+    assert!(loaded["revision"].as_str().is_some());
+    let updated = format!("# concurrent edit\n{yaml_text}");
+    std::fs::write(&target, &updated).unwrap();
+    for (suffix, mut payload) in [
+        ("", json!({"yaml": yaml_text})),
+        ("/policy", json!({"policy": {"idle_minutes": 60}})),
+    ] {
+        payload["revision"] = loaded["revision"].clone();
+        let res = c.post(format!("{url}{suffix}")).json(&payload).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), updated);
+    }
+}
+
+#[test]
+fn structured_edit_preserves_unrelated_yaml() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cluster.yaml");
+    let original = LLAMA_SITE.replace("name: fw", "# site\nname:   'fw'  # keep")
+        .replace("  tiers:", "  # unchanged\n  tiers:");
+    std::fs::write(&path, &original).unwrap();
+    cuttle::cluster_edit::update_yaml(&path, "adjust policy", |raw| {
+        raw["routing"]["policy"]["idle_minutes"] = 20.into();
+        Ok(())
+    }).unwrap();
+    let result = std::fs::read_to_string(&path).unwrap();
+    assert!(result.starts_with(&original), "{result}");
+}
+
+#[test]
+fn unwriteable_backup_aborts_in_place_save() {
+    // Keep the process-global backup override confined to this test.
+    const CHILD: &str = "TEST_CUTTLE_BACKUP_FAILURE";
+    if std::env::var_os(CHILD).is_none() {
+        let tmp = TempDir::new().unwrap();
+        let blocked = tmp.path().join("file");
+        std::fs::write(&blocked, "occupied").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unwriteable_backup_aborts_in_place_save"])
+            .env(CHILD, "1")
+            .env("CUTTLE_BACKUP_DIR", blocked)
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, LLAMA_SITE).unwrap();
+    let err = write_config(&path, &format!("{LLAMA_SITE}# edit\n")).unwrap_err();
+    assert!(err.to_string().contains("cannot back up"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), LLAMA_SITE);
+}
+
+#[tokio::test]
+async fn failed_render_keeps_dashboard_source_and_projections() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cluster.yaml");
+    std::fs::write(&path, LLAMA_SITE).unwrap();
+    let out = dir.path().join("rendered");
+    std::fs::create_dir_all(out.join("controller.json")).unwrap();
+    std::fs::write(out.join("litellm.yaml"), "last good").unwrap();
+    let dash = DashboardService::new("", "", "", Some(path.clone()));
+    let base = cuttle::cluster_edit::revision(LLAMA_SITE);
+    let draft = LLAMA_SITE.replace("name: fw", "name: next");
+    let err = dash.save_config(&draft, &base).await.unwrap_err();
+    assert!(err.to_string().contains("controller.json"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), LLAMA_SITE);
+    assert_eq!(std::fs::read_to_string(out.join("litellm.yaml")).unwrap(), "last good");
+}
+
+#[tokio::test]
+async fn dashboard_rotation_uses_prior_router_key_and_preserves_mounted_file() {
+    use axum::{http::HeaderMap, routing::post};
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("cluster.yaml");
+    let base = LLAMA_SITE.replace("routing:", "routing:\n  api_key: before");
+    std::fs::write(&path, &base).unwrap();
+    let mounted = temp.path().join("mounted.yaml");
+    std::fs::hard_link(&path, &mounted).unwrap();
+    let app = Router::new()
+        .route("/router/reload", post(|headers: HeaderMap| async move {
+            if headers.get("x-api-key").is_some_and(|v| v == "before")
+                && !headers.contains_key("authorization") {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        }))
+        .route("/controller/reload", post(|headers: HeaderMap| async move {
+            if headers.contains_key("x-api-key") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dash = DashboardService::new(
+        format!("{origin}/controller"), "", format!("{origin}/router"), Some(path.clone()),
+    );
+    let new = base.replace("before", "after");
+    let result = dash.save_config(&new, &cuttle::cluster_edit::revision(&base)).await.unwrap();
+    assert_eq!(result["reloads"]["router"]["status"], 200);
+    assert_eq!(result["reloads"]["controller"]["status"], 403);
+    assert_eq!(std::fs::read_to_string(mounted).unwrap(), new);
+    assert_eq!(std::fs::read_to_string(result["backup"].as_str().unwrap()).unwrap(), base);
 }

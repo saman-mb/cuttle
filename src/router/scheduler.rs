@@ -140,8 +140,8 @@ pub struct PoolSpec {
 }
 
 impl PoolSpec {
-    fn limit(&self, p: &PlacementSpec) -> u64 {
-        p.max_parallel.min(self.limits.get(&p.host).copied().unwrap_or(u64::MAX)).max(1)
+    fn host_limit(&self, host: &str) -> u64 {
+        self.limits.get(host).copied().unwrap_or(u64::MAX)
     }
 
     fn accepts(&self, p: &PlacementSpec) -> bool {
@@ -171,6 +171,8 @@ pub struct SessionKv {
 pub struct ScheduleRequest {
     pub pool: String,
     pub explicit_model: Option<String>,
+    /// A preflight approval binds all three dimensions for this admission.
+    pub approved: Option<PlacementKey>,
     pub session_key: Option<String>,
     pub need_tokens: u64,
     pub exclude_families: Vec<String>,
@@ -234,10 +236,25 @@ const LEASE_TTL_DEFAULT: Duration = Duration::from_secs(900);
 #[derive(Debug, Clone)]
 struct QueuedWaiter {
     id: u64,
-    priority: Priority,
+    request: ScheduleRequest,
+    wedged: HashSet<(String, String)>,
     session_kv_key: Option<PlacementKey>,
     enqueued_at: Instant,
     woken: Arc<Notify>,
+}
+
+struct WaiterGuard<'a> {
+    scheduler: &'a ClusterScheduler,
+    id: u64,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.scheduler.inner.lock().unwrap();
+        st.waiters.retain(|w| w.id != self.id);
+        // The cancelled future may already hold the notification for a free slot.
+        ClusterScheduler::wake_next_waiter_locked(&mut st, None);
+    }
 }
 
 struct SchedulerState {
@@ -300,7 +317,71 @@ impl Default for SchedulerState {
     }
 }
 
+struct PlacementSlots {
+    active: u64,
+    limit: u64,
+    free: u64,
+    healthy: bool,
+    blocked: bool,
+    breaker: BreakerState,
+}
+
 impl SchedulerState {
+    fn host_active(&self, host: &str) -> u64 {
+        self.active_leases
+            .values()
+            .filter(|l| l.key.1 == host)
+            .count() as u64
+    }
+
+    /// Physical limits stay on the placement. All pools share live leases,
+    /// but each request applies its own profile's aggregate host ceiling.
+    fn slots(
+        &self,
+        p: &PlacementSpec,
+        pool: Option<&PoolSpec>,
+        snap: &TelemetrySnapshot,
+    ) -> PlacementSlots {
+        let key = (p.model.clone(), p.host.clone(), p.backend.clone());
+        let active = self.active_leases.values().filter(|l| l.key == key).count() as u64;
+        let blocked = p.exclusive_group.is_some()
+            && self.active_leases.values().any(|l| {
+                l.key.1 == p.host
+                    && l.key.2 == p.backend
+                    && l.key.0 != p.model
+                    && self.placements.iter().any(|other| {
+                        other.host == p.host
+                            && other.backend == p.backend
+                            && other.model == l.key.0
+                            && other.exclusive_group == p.exclusive_group
+                    })
+            });
+        let breaker = ClusterScheduler::breaker_state(self, &key);
+        let healthy = self.healthy(self.backends.get(&(p.host.clone(), p.backend.clone())))
+            && !snap.wedged.contains(&(p.model.clone(), p.host.clone()))
+            && breaker != BreakerState::Open;
+        let host_limit = pool.map_or(u64::MAX, |pool| pool.host_limit(&p.host));
+        let mut limit = p.max_parallel.max(1).min(host_limit);
+        if breaker == BreakerState::HalfOpen {
+            limit = limit.min(1);
+        }
+        let free = if healthy && !blocked {
+            limit
+                .saturating_sub(active)
+                .min(host_limit.saturating_sub(self.host_active(&p.host)))
+        } else {
+            0
+        };
+        PlacementSlots {
+            active,
+            limit,
+            free,
+            healthy,
+            blocked,
+            breaker,
+        }
+    }
+
     // A full /state snapshot is authoritative. Before the first one, allow
     // cold placement through /ensure, but never assume a model is loaded.
     fn healthy(&self, backend: Option<&BackendLiveState>) -> bool {
@@ -690,33 +771,12 @@ impl ClusterScheduler {
         }
     }
 
-    fn withdraw_placement_leases_locked(st: &mut SchedulerState, key: &PlacementKey) -> usize {
-        let ids: Vec<u64> = st
-            .active_leases
-            .iter()
-            .filter(|(_, l)| &l.key == key)
-            .map(|(id, _)| *id)
-            .collect();
-        let count = ids.len();
-        for id in ids {
-            if st.active_leases.remove(&id).is_some() {
-                st.leases_released += 1;
-            }
-        }
-        if count > 0 {
-            for w in &st.waiters {
-                w.woken.notify_one();
-            }
-        }
-        count
-    }
-
-    fn evaluate_breakers_locked(st: &mut SchedulerState) -> usize {
+    fn evaluate_breakers_locked(st: &mut SchedulerState) {
         let active_keys: HashSet<PlacementKey> =
             st.active_leases.values().map(|l| l.key.clone()).collect();
         let now = Instant::now();
         let idle = st.breaker_idle_timeout;
-        let mut tripped = Vec::new();
+        let mut tripped = false;
         for (key, b) in &mut st.breakers {
             let stalled = active_keys.contains(key)
                 && b.admitted_without_progress > 0
@@ -725,23 +785,26 @@ impl ClusterScheduler {
             if stalled && (b.opened_at.is_none() || b.half_open_in_flight) {
                 b.opened_at = Some(now);
                 b.half_open_in_flight = false;
-                tripped.push(key.clone());
+                tripped = true;
             }
         }
-        let mut withdrawn = 0;
-        for key in tripped {
-            withdrawn += Self::withdraw_placement_leases_locked(st, &key);
+        if tripped {
+            for waiter in &st.waiters {
+                waiter.woken.notify_one();
+            }
         }
-        withdrawn
     }
 
-    /// Issue #129: record forward progress on a placement, closing its breaker
-    /// if it had tripped and waking waiters.
+    /// Only a half-open probe can close a tripped breaker. Other live
+    /// streams can keep serving while new admissions are blocked.
     pub fn record_placement_progress(&self, key: &PlacementKey, tokens: u64) {
         let mut st = self.inner.lock().unwrap();
         let b = st.breakers.entry(key.clone()).or_default();
         let was_tripped = b.opened_at.is_some();
         b.tokens_served = b.tokens_served.saturating_add(tokens.max(1));
+        if was_tripped && !b.half_open_in_flight {
+            return;
+        }
         b.admitted_without_progress = 0;
         b.zero_progress_since = None;
         b.opened_at = None;
@@ -753,15 +816,13 @@ impl ClusterScheduler {
         }
     }
 
-    /// Issue #129: immediately open a placement's breaker and withdraw its
-    /// leases when an upstream request stalls without serving progress.
+    /// The failing attempt releases its own lease through its guard.
     pub fn record_placement_stall(&self, key: &PlacementKey) {
         let mut st = self.inner.lock().unwrap();
         let b = st.breakers.entry(key.clone()).or_default();
         b.admitted_without_progress = b.admitted_without_progress.max(1);
         b.opened_at = Some(Instant::now());
         b.half_open_in_flight = false;
-        Self::withdraw_placement_leases_locked(&mut st, key);
         for w in &st.waiters {
             w.woken.notify_one();
         }
@@ -805,19 +866,31 @@ impl ClusterScheduler {
     /// Wake the highest-priority waiter, breaking ties by KV-warm match on a
     /// just-freed placement (when known), then FIFO.
     fn wake_next_waiter_locked(st: &mut SchedulerState, freed: Option<&PlacementKey>) {
-        if let Some((best_idx, _)) = st.waiters.iter().enumerate().max_by(|(_, a), (_, b)| {
-            a.priority
-                .cmp(&b.priority)
-                .then_with(|| {
-                    let a_warm = freed.is_some() && a.session_kv_key.as_ref() == freed;
-                    let b_warm = freed.is_some() && b.session_kv_key.as_ref() == freed;
-                    a_warm.cmp(&b_warm)
-                })
-                .then_with(|| b.enqueued_at.cmp(&a.enqueued_at))
-        }) {
-            if let Some(waiter) = st.waiters.remove(best_idx) {
-                waiter.woken.notify_one();
-            }
+        let next = st
+            .waiters
+            .iter()
+            .filter(|w| {
+                let snap = TelemetrySnapshot {
+                    wedged: w.wedged.clone(),
+                    ..Default::default()
+                };
+                Self::score_candidates(st, &w.request, &snap)
+                    .iter()
+                    .any(|(_, p, _, k, _)| *k < p.max_parallel)
+            })
+            .max_by(|a, b| {
+                a.request
+                    .priority
+                    .cmp(&b.request.priority)
+                    .then_with(|| {
+                        let a_warm = freed.is_some() && a.session_kv_key.as_ref() == freed;
+                        let b_warm = freed.is_some() && b.session_kv_key.as_ref() == freed;
+                        a_warm.cmp(&b_warm)
+                    })
+                    .then_with(|| b.enqueued_at.cmp(&a.enqueued_at))
+            });
+        if let Some(waiter) = next {
+            waiter.woken.notify_one();
         }
     }
 
@@ -869,22 +942,6 @@ impl ClusterScheduler {
             None
         };
 
-        let mut active_counts: HashMap<PlacementKey, u64> = HashMap::new();
-        let mut active_excl: HashMap<(String, String, String), HashSet<String>> = HashMap::new();
-        for lease in st.active_leases.values() {
-            *active_counts.entry(lease.key.clone()).or_insert(0) += 1;
-            if let Some(pspec) = st.placements.iter().find(|p| {
-                p.model == lease.key.0 && p.host == lease.key.1 && p.backend == lease.key.2
-            }) {
-                if let Some(grp) = pspec.exclusive_group.as_deref() {
-                    active_excl
-                        .entry((pspec.host.clone(), pspec.backend.clone(), grp.to_string()))
-                        .or_default()
-                        .insert(pspec.model.clone());
-                }
-            }
-        }
-
         let session_ttl = st.session_ttl;
         let prev_kv = req.session_key.as_deref().and_then(|sk| {
             st.session_kv
@@ -909,15 +966,13 @@ impl ClusterScheduler {
 
         let mut scored = Vec::new();
         for p in &st.placements {
-            if let Some(models) = pool_models {
-                if !models.accepts(p) {
-                    continue;
-                }
-            } else if let Some(exp) = req.explicit_model.as_deref() {
-                if p.model != exp {
-                    continue;
-                }
-            } else {
+            if (pool_models.is_none() && req.explicit_model.is_none())
+                || pool_models.is_some_and(|pool| !pool.accepts(p))
+                || req
+                    .explicit_model
+                    .as_ref()
+                    .is_some_and(|model| model != &p.model)
+            {
                 continue;
             }
             if p.context > 0 && req.need_tokens > p.context {
@@ -933,41 +988,28 @@ impl ClusterScheduler {
             {
                 continue;
             }
-            if snap.wedged.contains(&(p.model.clone(), p.host.clone())) {
+            if req.approved.as_ref().is_some_and(|(model, host, backend)| {
+                model != &p.model || host != &p.host || backend != &p.backend
+            }) {
                 continue;
             }
-            let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
-            if !st.healthy(b_state) {
-                continue;
-            }
-            if let Some(grp) = p.exclusive_group.as_deref() {
-                if let Some(active_models) =
-                    active_excl.get(&(p.host.clone(), p.backend.clone(), grp.to_string()))
-                {
-                    if active_models.iter().any(|m| m != &p.model) {
-                        continue;
-                    }
-                }
-            }
-
-            let key = (p.model.clone(), p.host.clone(), p.backend.clone());
-            let bstate = Self::breaker_state(st, &key);
-            if bstate == BreakerState::Open {
-                continue;
-            }
-            if bstate == BreakerState::HalfOpen
-                && (st.breakers.get(&key).is_some_and(|b| b.half_open_in_flight)
-                    || active_counts.get(&key).copied().unwrap_or(0) > 0)
+            let slots = st.slots(p, pool_models, snap);
+            if !slots.healthy
+                || slots.blocked
+                || (slots.breaker == BreakerState::HalfOpen && slots.active > 0)
             {
                 continue;
             }
+            let key = (p.model.clone(), p.host.clone(), p.backend.clone());
+            let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
+            let bstate = slots.breaker;
             let t_half_open = if bstate == BreakerState::HalfOpen {
                 HALF_OPEN_PENALTY_MS
             } else {
                 0.0
             };
-            let k = active_counts.get(&key).copied().unwrap_or(0);
-            let m = pool_models.map_or(p.max_parallel.max(1), |pool| pool.limit(p));
+            let k = slots.active;
+            let m = k + slots.free;
 
             let loaded = p.loaded_on(b_state);
             let t_load = if loaded { 0.0 } else { COLD_LOAD_PENALTY_MS };
@@ -1068,9 +1110,7 @@ impl ClusterScheduler {
             };
 
             let mut placement = p.clone();
-            if let Some(pool) = pool_models {
-                placement.max_parallel = pool.limit(p);
-            }
+            placement.max_parallel = m;
             scored.push((etc_h.round() as u64, placement, loaded, k, kv_hit));
         }
 
@@ -1089,7 +1129,7 @@ impl ClusterScheduler {
             }) {
                 let cur_etc = scored[cur_idx].0;
                 let cur_k = scored[cur_idx].3;
-                let cur_m = scored[cur_idx].1.max_parallel.max(1);
+                let cur_m = scored[cur_idx].1.max_parallel;
                 let in_cooldown = kv
                     .last_migrated_at
                     .is_some_and(|t| t.elapsed().as_secs() < st.migration_cooldown_s);
@@ -1116,7 +1156,7 @@ impl ClusterScheduler {
         let st = self.inner.lock().unwrap();
         Self::score_candidates(&st, req, snap)
             .into_iter()
-            .find(|(_, p, _, k, _)| host.is_none_or(|h| h == p.host) && *k < p.max_parallel.max(1))
+            .find(|(_, p, _, k, _)| host.is_none_or(|h| h == p.host) && *k < p.max_parallel)
             .map(|(_, p, _, _, _)| p.host)
     }
 
@@ -1168,7 +1208,7 @@ impl ClusterScheduler {
         let picked = if strict_capacity {
             scored
                 .into_iter()
-                .find(|(_, p, _, k, _)| *k < p.max_parallel.max(1))
+                .find(|(_, p, _, k, _)| *k < p.max_parallel)
         } else {
             scored.into_iter().next()
         };
@@ -1270,7 +1310,7 @@ impl ClusterScheduler {
             ..Default::default()
         };
         let mut st = self.inner.lock().unwrap();
-        self.try_acquire_locked(&mut st, req, &snap, false, 0).ok()
+        self.try_acquire_locked(&mut st, req, &snap, true, 0).ok()
     }
 
     pub async fn acquire_lease_queued(
@@ -1297,7 +1337,8 @@ impl ClusterScheduler {
                     st.queued_total += 1;
                     st.waiters.push_back(QueuedWaiter {
                         id: wid,
-                        priority: req.priority,
+                        request: req.clone(),
+                        wedged: snap.wedged.clone(),
                         session_kv_key,
                         enqueued_at: start,
                         woken: Arc::clone(&woken),
@@ -1308,49 +1349,31 @@ impl ClusterScheduler {
         };
 
         let (wid, woken) = notify;
-        let deadline = start + queue_timeout;
+        let _waiter = WaiterGuard {
+            scheduler: self,
+            id: wid,
+        };
         loop {
-            let now = Instant::now();
-            if now >= deadline {
-                let mut st = self.inner.lock().unwrap();
-                st.waiters.retain(|w| w.id != wid);
+            let remaining = queue_timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero()
+                || tokio::time::timeout(remaining, woken.notified())
+                    .await
+                    .is_err()
+            {
                 return Err(AcquireError::QueueTimeout);
             }
-            let remaining = deadline - now;
-            let _ = tokio::time::timeout(remaining, woken.notified()).await;
-
             let mut st = self.inner.lock().unwrap();
             let waited_ms = start.elapsed().as_millis() as u64;
             match self.try_acquire_locked(&mut st, req, snap, true, waited_ms) {
                 Ok(res) => {
-                    st.waiters.retain(|w| w.id != wid);
                     st.queue_wait_ms.push_back(waited_ms);
                     while st.queue_wait_ms.len() > 100 {
                         st.queue_wait_ms.pop_front();
                     }
                     return Ok(res);
                 }
-                Err(false) => {
-                    st.waiters.retain(|w| w.id != wid);
-                    return Err(AcquireError::NoEligiblePlacement);
-                }
-                Err(true) => {
-                    // Another waiter grabbed the slot; re-queue if not present.
-                    if !st.waiters.iter().any(|w| w.id == wid) {
-                        let session_kv_key = req
-                            .session_key
-                            .as_deref()
-                            .and_then(|sk| st.session_kv.get(sk))
-                            .map(|kv| kv.key.clone());
-                        st.waiters.push_back(QueuedWaiter {
-                            id: wid,
-                            priority: req.priority,
-                            session_kv_key,
-                            enqueued_at: start,
-                            woken: Arc::clone(&woken),
-                        });
-                    }
-                }
+                Err(false) => return Err(AcquireError::NoEligiblePlacement),
+                Err(true) => continue,
             }
         }
     }
@@ -1379,7 +1402,11 @@ impl ClusterScheduler {
     ) -> Option<LeaseDecision> {
         let st = self.inner.lock().unwrap();
         let scored = Self::score_candidates(&st, req, snap);
-        let (etc_ms, winner, loaded, active_before, kv_hit) = scored.into_iter().next()?;
+        let index = scored
+            .iter()
+            .position(|(_, p, _, k, _)| *k < p.max_parallel)
+            .unwrap_or(0);
+        let (etc_ms, winner, loaded, active_before, kv_hit) = scored.into_iter().nth(index)?;
         let (thinking_budget, reasoning_effort) = st
             .pools
             .get(&req.pool)
@@ -1435,10 +1462,6 @@ impl ClusterScheduler {
         // Issue #126: report honest counts — wedged leases past the TTL are
         // not real capacity consumers.
         Self::reap_stale_locked(&mut st);
-        let mut active_counts: HashMap<PlacementKey, u64> = HashMap::new();
-        for lease in st.active_leases.values() {
-            *active_counts.entry(lease.key.clone()).or_insert(0) += 1;
-        }
         let mut samples: Vec<u64> = st.queue_wait_ms.iter().copied().collect();
         samples.sort_unstable();
         let q_p50 = if samples.is_empty() {
@@ -1462,8 +1485,9 @@ impl ClusterScheduler {
         pool_names.sort();
         for name in pool_names {
             let pool = &st.pools[name];
-            let mut hardware_slots: u64 = 0;
-            let mut excl_max: HashMap<(String, String, String), u64> = HashMap::new();
+            // A group can run only one of its models. Count the best eligible
+            // option once, then apply each host ceiling across engines.
+            let mut engines = HashMap::<(&str, &str, Option<&str>, &str), (u64, u64)>::new();
             let mut pool_active: u64 = 0;
             let mut placements_json = Vec::new();
             for p in &st.placements {
@@ -1471,41 +1495,47 @@ impl ClusterScheduler {
                     continue;
                 }
                 let b_state = st.backends.get(&(p.host.clone(), p.backend.clone()));
-                let key = (p.model.clone(), p.host.clone(), p.backend.clone());
-                let bstate = Self::breaker_state(&st, &key);
-                let healthy = st.healthy(b_state)
-                    && !snap.wedged.contains(&(p.model.clone(), p.host.clone()))
-                    && bstate != BreakerState::Open;
-                let loaded = healthy && p.loaded_on(b_state);
-                let active = active_counts.get(&key).copied().unwrap_or(0);
-                pool_active += active;
-                let mp = pool.limit(p);
-                if healthy {
-                    if let Some(grp) = p.exclusive_group.as_deref() {
-                        let e = excl_max
-                            .entry((p.host.clone(), p.backend.clone(), grp.to_string()))
-                            .or_insert(0);
-                        *e = (*e).max(mp);
-                    } else {
-                        hardware_slots += mp;
-                    }
+                let slots = st.slots(p, Some(pool), snap);
+                let loaded = slots.healthy && p.loaded_on(b_state);
+                pool_active += slots.active;
+                if slots.healthy {
+                    let group = p.exclusive_group.as_deref();
+                    let model = if group.is_some() { "" } else { &p.model };
+                    let engine = engines
+                        .entry((&p.host, &p.backend, group, model))
+                        .or_default();
+                    engine.0 = engine.0.max(slots.limit);
+                    engine.1 = engine.1.max(slots.free);
                 }
                 placements_json.push(json!({
                     "model": p.model,
                     "host": p.host,
                     "backend": p.backend,
                     "loaded": loaded,
-                    "healthy": healthy,
-                    "circuit_breaker": bstate.as_str(),
-                    "active": active,
-                    "max_parallel": mp,
+                    "healthy": slots.healthy,
+                    "circuit_breaker": slots.breaker.as_str(),
+                    "active": slots.active,
+                    "max_parallel": slots.limit,
+                    "physical_max_parallel": p.max_parallel,
+                    "free_slots": slots.free,
                     "exclusive_group": p.exclusive_group,
                     "supports_vision": p.supports_vision,
                     "measured_tps": snap.measured_tps.get(&(p.model.clone(), p.host.clone())).copied(),
                     "prefill_tps": snap.measured_prefill_tps.get(&(p.model.clone(), p.host.clone())).copied(),
                 }));
             }
-            hardware_slots += excl_max.values().sum::<u64>();
+            let mut hosts = HashMap::<&str, (u64, u64)>::new();
+            for ((host, _, _, _), (limit, free)) in engines {
+                let sum = hosts.entry(host).or_default();
+                sum.0 += limit;
+                sum.1 += free;
+            }
+            let (mut hardware_slots, mut free_slots) = (0, 0);
+            for (host, (limit, free)) in hosts {
+                let ceiling = pool.host_limit(host);
+                hardware_slots += limit.min(ceiling);
+                free_slots += free.min(ceiling.saturating_sub(st.host_active(host)));
+            }
             let rec_workers = ((hardware_slots as f64) / duty).ceil() as u64;
             // Issue #132: never recommend more workers than physical slots.
             // The duty-cycle correction may inflate the raw count, but extra
@@ -1517,7 +1547,9 @@ impl ClusterScheduler {
                 json!({
                     "hardware_slots": hardware_slots,
                     "active_leases": pool_active,
-                    "queued_requests": st.waiters.len(),
+                    "occupied_slots": hardware_slots.saturating_sub(free_slots),
+                    "free_slots": free_slots,
+                    "queued_requests": st.waiters.iter().filter(|w| &w.request.pool == name).count(),
                     "queue_wait_p50_ms": q_p50,
                     "queue_wait_p95_ms": q_p95,
                     "observed_duty_cycle": (duty * 100.0).round() / 100.0,
@@ -2158,6 +2190,10 @@ mod tests {
             ..Default::default()
         };
         let (dec1, _g1) = sched.acquire_lease(&req1, &HashMap::new(), &HashSet::new()).unwrap();
+        let cap = sched.capacity_snapshot(&Default::default());
+        assert_eq!(cap["pools"]["local-coder"]["hardware_slots"], 2);
+        assert_eq!(cap["pools"]["local-coder"]["active_leases"], 1);
+        assert_eq!(cap["pools"]["local-coder"]["free_slots"], 1);
         // Second request excluding qwen4-35b cannot schedule inkling-2-mini on occupied exclusive_group!
         let req2 = ScheduleRequest {
             pool: "local-coder".into(),
@@ -2554,6 +2590,121 @@ fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
     }
 
     #[tokio::test]
+    async fn reliability_cancellation_removes_front_and_middle_waiters() {
+        let sched = solo_scheduler(json!({}));
+        let snap = TelemetrySnapshot::default();
+        let timeout = Duration::from_secs(2);
+        let (_, held) = sched
+            .acquire_lease_queued(&solo_request("held"), &snap, timeout)
+            .await
+            .unwrap();
+        let requests = ["first", "middle", "last"].map(solo_request);
+        let mut waiters = Vec::new();
+        for req in &requests {
+            let mut wait = Box::pin(sched.acquire_lease_queued(req, &snap, timeout));
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            waiters.push(wait);
+        }
+        assert_eq!(sched.queue_stats().0, 3);
+        drop(waiters.remove(1));
+        assert_eq!(sched.queue_stats().0, 2);
+        drop(held);
+        drop(waiters.remove(0)); // cancelled after notification, before admission
+        let mut last = waiters.pop().unwrap();
+        assert!(futures_util::poll!(&mut last).is_ready());
+        assert_eq!(sched.queue_stats().0, 0);
+        assert_eq!(sched.capacity_snapshot(&snap)["active_leases"], 0);
+    }
+
+    #[test]
+    fn reliability_stalled_sibling_keeps_live_leases() {
+        let sched = two_host_breaker_scheduler(json!({}));
+        let snap = TelemetrySnapshot::default();
+        let req = ScheduleRequest {
+            pool: "local-coder".into(),
+            ..Default::default()
+        };
+        let (_, live) = sched
+            .reserve_approved(&req, &snap, Some("a"), None, 0)
+            .unwrap();
+        let (_, stalled) = sched
+            .reserve_approved(&req, &snap, Some("a"), None, 0)
+            .unwrap();
+        sched.record_placement_stall(&stalled.placement_key());
+        drop(stalled);
+        sched.record_placement_progress(&live.placement_key(), 1);
+        assert_eq!(sched.capacity_snapshot(&snap)["active_leases"], 1);
+        assert!(sched
+            .reserve_approved(&req, &snap, Some("a"), None, 0)
+            .is_none());
+        drop(live);
+        assert_eq!(sched.capacity_snapshot(&snap)["active_leases"], 0);
+    }
+
+    #[test]
+    fn reliability_approval_pins_model_even_on_shared_engine() {
+        let cfg = json!({
+            "placements": (["a", "b"].map(|model| json!({
+                "host":"one", "model":model, "model_id":model, "family":"x",
+                "backend":"engine", "max_parallel":4, "memory_gb":1, "context":8192,
+                "exclusive_group":"shared"
+            }))),
+            "pools":{"workers":{"models":["a","b"]}}
+        });
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        let snap = TelemetrySnapshot::default();
+        let mut req = ScheduleRequest {
+            pool: "workers".into(),
+            approved: Some(("b".into(), "one".into(), "engine".into())),
+            ..Default::default()
+        };
+        let (chosen, guard) = sched
+            .reserve_approved(&req, &snap, Some("one"), Some("engine"), 0)
+            .unwrap();
+        assert_eq!(chosen.model, "b");
+        drop(guard);
+        req.explicit_model = Some("a".into());
+        assert!(sched
+            .reserve_approved(&req, &snap, Some("one"), Some("engine"), 0)
+            .is_none());
+    }
+
+    #[test]
+    fn reliability_host_limit_spans_engines_and_pools() {
+        let cfg = json!({
+            "placements": (["first", "second"].map(|backend| json!({
+                "host":"one", "model":"m", "model_id":"m", "family":"x",
+                "backend":backend, "max_parallel":4, "memory_gb":1, "context":8192
+            }))),
+            "pools":{"limited":{"models":["m"],"limits":{"one":1}}, "other":{"models":["m"]}}
+        });
+        let sched = Arc::new(ClusterScheduler::from_router_config(&cfg));
+        let snap = TelemetrySnapshot::default();
+        let req = ScheduleRequest {
+            pool: "limited".into(),
+            ..Default::default()
+        };
+        let other = ScheduleRequest {
+            pool: "other".into(),
+            ..Default::default()
+        };
+        let (_, held) = sched
+            .reserve_approved(&other, &snap, None, Some("first"), 0)
+            .unwrap();
+        let cap = sched.capacity_snapshot(&snap);
+        assert_eq!(cap["pools"]["limited"]["hardware_slots"], 1);
+        assert_eq!(cap["pools"]["limited"]["free_slots"], 0);
+        assert_eq!(cap["pools"]["other"]["free_slots"], 7);
+        assert!(sched
+            .reserve_approved(&req, &snap, None, Some("second"), 0)
+            .is_none());
+        drop(held);
+        assert!(sched
+            .reserve_approved(&req, &snap, None, Some("second"), 0)
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn stale_lease_past_ttl_is_reaped_and_slot_re_admitted() {
         let sched = solo_scheduler(json!({ "lease_ttl_ms": 60_000 }));
         let snap = TelemetrySnapshot::default();
@@ -2715,7 +2866,7 @@ fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
     }
 
     #[test]
-    fn admit_never_serve_trips_breaker_withdraws_leases_and_routes_to_sibling() {
+    fn admit_never_serve_trips_breaker_preserves_leases_and_routes_to_sibling() {
         let sched = two_host_breaker_scheduler(json!({
             "breaker_idle_timeout_ms": 30,
             "breaker_cooldown_ms": 5000
@@ -2736,7 +2887,7 @@ fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
         let cap = sched.capacity_snapshot(&Default::default());
         let placements = cap["pools"]["local-coder"]["placements"].as_array().unwrap();
         let pa = placements.iter().find(|p| p["host"] == "a").unwrap();
-        assert_eq!(pa["active"], 0);
+        assert_eq!(pa["active"], 1);
         assert_eq!(pa["healthy"], false);
         assert_eq!(pa["circuit_breaker"], "open");
         let breakers = cap["circuit_breakers"].as_array().unwrap();

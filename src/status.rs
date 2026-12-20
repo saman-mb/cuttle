@@ -335,7 +335,7 @@ pub fn build_local_status(
         .and_then(|v| v.get("hosts").and_then(|h| h.as_object()).cloned());
     let policy = policy_from_site(&site);
 
-    let wedged = fetch_wedged_blocking(gateway_port_from_site(&site)).unwrap_or_default();
+    let wedged = fetch_wedged_blocking(&site).unwrap_or_default();
 
     let coordinator = site_hosts
         .as_ref()
@@ -420,7 +420,7 @@ pub async fn build_controller_status(
                 .unwrap_or(DEFAULT_GATEWAY_PORT as u64) as u16
         });
     let wedged = match reqwest::Client::builder().no_proxy().build() {
-        Ok(client) => fetch_wedged_deployments(&client, wedged_port).await.unwrap_or_default(),
+        Ok(client) => fetch_wedged_deployments(&client, wedged_port, site.as_ref()).await.unwrap_or_default(),
         Err(_) => Vec::new(),
     };
 
@@ -653,10 +653,14 @@ fn wedged_from_telemetry(json: &Value) -> Vec<String> {
 pub(crate) async fn fetch_wedged_deployments(
     client: &reqwest::Client,
     port: u16,
+    site: Option<&Site>,
 ) -> Option<Vec<String>> {
     let url = format!("http://127.0.0.1:{port}/telemetry");
-    let resp = client
-        .get(&url)
+    let mut request = client.get(&url);
+    if let Some(site) = site {
+        request = crate::credentials::router(request, site);
+    }
+    let resp = request
         .timeout(Duration::from_secs(2))
         .send()
         .await
@@ -672,7 +676,9 @@ pub(crate) async fn fetch_wedged_deployments(
 /// inside a tokio runtime, and reqwest futures need one, so the probe runs
 /// on its own thread with a single-thread runtime. The 2-second request
 /// timeout bounds how long the join can wait.
-fn fetch_wedged_blocking(port: u16) -> Option<Vec<String>> {
+fn fetch_wedged_blocking(site: &Site) -> Option<Vec<String>> {
+    let port = gateway_port_from_site(site);
+    let site = site.clone();
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -684,7 +690,7 @@ fn fetch_wedged_blocking(port: u16) -> Option<Vec<String>> {
         let Ok(client) = reqwest::Client::builder().no_proxy().build() else {
             return None;
         };
-        rt.block_on(fetch_wedged_deployments(&client, port))
+        rt.block_on(fetch_wedged_deployments(&client, port, Some(&site)))
     })
     .join()
     .unwrap_or(None)
@@ -976,7 +982,7 @@ mod wedged_tests {
             l.local_addr().unwrap().port()
         };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        assert_eq!(fetch_wedged_deployments(&client, port).await, None);
+        assert_eq!(fetch_wedged_deployments(&client, port, None).await, None);
     }
 
     #[tokio::test]
@@ -998,7 +1004,7 @@ mod wedged_tests {
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         assert_eq!(
-            fetch_wedged_deployments(&client, port).await,
+            fetch_wedged_deployments(&client, port, None).await,
             Some(vec!["qwen4-35b@framework".to_string()])
         );
         server.await.unwrap();

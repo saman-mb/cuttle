@@ -124,7 +124,8 @@ Do not edit a committed `.gitignore` unless the user asks. If there is no
 
 Use the lookback window from now.
 
-- `.agents/runs/*.json` whose `updated_at` falls in the window. Use review
+- Use `cuttle swarm history` in this project for recent managed runs. Filter by `updated_ms`. Compare first-pass verification, rescues, retries, unresolved tasks, coordinator usage and integration. Missing telemetry is unknown. Avoid inferring actual provider charges from token counts. Deduplicate by run before combining with older records.
+- For older records, use `.agents/runs/*.json` whose `updated_at` falls in the window. Use review
   `defects[]`, runs whose `status` is `exhausted` or `blocked`, worker
   failures, a `last_served_model` that differs from the bound model, and
   `isolation.fallback_reason`.

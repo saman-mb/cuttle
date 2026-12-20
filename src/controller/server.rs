@@ -94,8 +94,13 @@ async fn handle_reload(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn handle_state(State(state): State<AppState>) -> impl IntoResponse {
-    (StatusCode::OK, Json(state.controller.state().await))
+#[derive(Deserialize)]
+struct StateQuery {
+    backend: Option<String>,
+}
+
+async fn handle_state(State(state): State<AppState>, Query(q): Query<StateQuery>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.controller.state_for(q.backend.as_deref()).await))
 }
 
 async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -405,7 +410,7 @@ async fn handle_downloads_submit(
     State(state): State<AppState>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let plan: crate::tui::browser::InstallPlan = match serde_json::from_slice(&body) {
+    let plan: crate::model_get::install::InstallRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -446,19 +451,7 @@ async fn handle_download_cancel(
 
 pub fn make_router(controller: Arc<Controller>, site_path: Option<PathBuf>) -> Router {
     let downloads = DownloadStore::new(crate::controller::downloads::default_executor());
-    // Issue #57: the controller binds 0.0.0.0 on the LAN. Mutating routes
-    // must carry the gateway master key; read-only routes stay open.
-    let token = site_path
-        .as_deref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|t| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&t).ok())
-        .and_then(|v| {
-            v.get("gateway")
-                .and_then(|g| g.get("master_key"))
-                .and_then(|k| k.as_str())
-                .map(ToString::to_string)
-        });
-    make_router_with_store(controller, site_path, downloads, token)
+    make_router_with_store(controller, site_path, downloads, None)
 }
 
 pub fn make_router_with_store(
@@ -467,6 +460,7 @@ pub fn make_router_with_store(
     downloads: Arc<DownloadStore>,
     master_key: Option<String>,
 ) -> Router {
+    let auth_site = site_path.clone();
     let state = AppState {
         controller,
         site_path,
@@ -495,13 +489,11 @@ pub fn make_router_with_store(
             get(handle_nodes_probe).post(handle_nodes_probe),
         )
         .with_state(state);
-    match master_key.filter(|t| !t.is_empty()) {
-        Some(token) => app.layer(middleware::from_fn(move |req, next| {
-            let token = token.clone();
-            async move { controller_auth(req, next, token).await }
-        })),
-        None => app,
-    }
+    app.layer(middleware::from_fn(move |req, next| {
+        let token = master_key.clone();
+        let site = auth_site.clone();
+        async move { controller_auth(req, next, token, site).await }
+    }))
 }
 
 /// Whether a controller request may proceed (issue #57).
@@ -518,42 +510,48 @@ fn controller_request_allowed(
     presented: Option<&str>,
     token: &str,
 ) -> bool {
-    let read_only = matches!(
+    let public = matches!(
         path,
-        "/" | "/healthz" | "/state" | "/status" | "/nodes/probe" | "/bootstrap.sh"
+        "/" | "/healthz" | "/state" | "/status" | "/bootstrap.sh" | "/node/join"
     ) || path.starts_with("/vitals")
         || (path == "/downloads" || path.starts_with("/downloads/"))
             && method == axum::http::Method::GET;
-    read_only || peer_is_loopback || presented == Some(token)
+    public || peer_is_loopback || (!token.is_empty() && presented == Some(token))
 }
 
 /// Gate mutating controller routes on the gateway master key (issue #57).
 async fn controller_auth(
     req: axum::extract::Request,
     next: axum::middleware::Next,
-    token: String,
+    token: Option<String>,
+    site: Option<PathBuf>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let path = req.uri().path().to_string();
     let peer_is_loopback = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip().is_loopback())
-        .unwrap_or(true);
+        .is_some_and(|ci| ci.0.ip().is_loopback());
     let presented = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    if controller_request_allowed(
-        &path,
-        req.method(),
-        peer_is_loopback,
-        presented,
-        &token,
-    ) {
+    if controller_request_allowed(&path, req.method(), peer_is_loopback, None, "") {
         return next.run(req).await;
+    }
+    // Resolve at the point of use so rotation takes effect without a restart.
+    // Missing configuration never grants an unknown or remote peer access.
+    if presented.is_some() {
+        let token = token.or_else(|| {
+            crate::schema::resolve_master_key(site.as_deref()).ok().map(|k| k.key)
+        });
+        if token.as_deref().is_some_and(|k| {
+            controller_request_allowed(&path, req.method(), false, presented, k)
+        }) {
+            return next.run(req).await;
+        }
     }
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
 }
@@ -599,7 +597,7 @@ pub async fn run_server(
         tokio::spawn(crate::devices::watch(path));
     }
     let app = make_router(controller, site_path);
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
@@ -613,7 +611,7 @@ mod auth_tests {
 
     #[test]
     fn read_only_routes_stay_open() {
-        for path in ["/healthz", "/state", "/status", "/nodes/probe", "/vitals", "/bootstrap.sh"] {
+        for path in ["/healthz", "/state", "/status", "/vitals", "/bootstrap.sh"] {
             assert!(
                 controller_request_allowed(path, &Method::GET, false, None, "sk"),
                 "{path}"
@@ -661,6 +659,10 @@ mod auth_tests {
 
     #[test]
     fn lan_peer_needs_the_master_key() {
+        // Probing enrolled nodes writes discovered inventory into cluster.yaml.
+        for method in [Method::GET, Method::POST] {
+            assert!(!controller_request_allowed("/nodes/probe", &method, false, None, "sk"));
+        }
         assert!(!controller_request_allowed(
             "/unload-all",
             &Method::POST,
@@ -693,5 +695,53 @@ mod auth_tests {
             None,
             "sk"
         ));
+    }
+}
+
+#[cfg(test)]
+mod server_auth_tests {
+    use super::*;
+    use crate::daemon::master_key_tests::{cluster_yaml, setup_env, write_key_file};
+
+    async fn start(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Serialize process-wide HOME/key fixtures.
+    async fn controller_auth_contract_for_missing_remote_and_local_peers() {
+        let env = setup_env();
+        let path = cluster_yaml(env.dir.path(), None);
+        let app = || make_router(Arc::new(Controller::new(json!({}))), Some(path.clone()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mutation = |base: &str| client.post(format!("{base}/unload-all"));
+        let unknown = start(app()).await;
+        assert_eq!(mutation(&unknown).send().await.unwrap().status(), 401);
+        assert_eq!(client.get(format!("{unknown}/healthz")).send().await.unwrap().status(), 200);
+        let remote = start(app().layer(axum::Extension(axum::extract::ConnectInfo(
+            "192.0.2.5:9876".parse::<std::net::SocketAddr>().unwrap(),
+        )))).await;
+        assert_eq!(mutation(&remote).bearer_auth("other").send().await.unwrap().status(), 401);
+        let join = client.post(format!("{remote}/node/join")).body("invalid").send().await.unwrap();
+        assert_eq!(join.status(), 400, "enrollment must reach its own validation");
+        cluster_yaml(env.dir.path(), Some("legacy"));
+        assert_eq!(mutation(&remote).bearer_auth("legacy").send().await.unwrap().status(), 200);
+        write_key_file(env.dir.path(), "private");
+        assert_eq!(mutation(&remote).bearer_auth("legacy").send().await.unwrap().status(), 401);
+        assert_eq!(mutation(&remote).bearer_auth("private").send().await.unwrap().status(), 200);
+        std::env::set_var("CUTTLE_MASTER_KEY", "environment");
+        assert_eq!(mutation(&remote).bearer_auth("environment").send().await.unwrap().status(), 200);
+        assert_eq!(mutation(&remote).bearer_auth("private").send().await.unwrap().status(), 401);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let local = app();
+        tokio::spawn(async move {
+            axum::serve(listener, local.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .await.unwrap()
+        });
+        assert_eq!(mutation(&url).send().await.unwrap().status(), 200);
     }
 }

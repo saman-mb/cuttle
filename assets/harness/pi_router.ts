@@ -22,6 +22,7 @@ import type { Api, Message, Model } from "@earendil-works/pi-ai";
 
 interface RouterConfig {
   router_url: string;
+  router_key?: string;
   default_model: string;
   context_window: number;
 }
@@ -86,7 +87,8 @@ async function askRouter(
   try {
     const res = await f(`${CONFIG.router_url.replace(/\/$/, "")}/route`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(CONFIG.router_key ? {"x-api-key":CONFIG.router_key} : {}) },
+      redirect: "error",
       body: JSON.stringify({ prompt, messages, has_tools: hasTools }),
     });
     if (!res.ok) return CONFIG.default_model;

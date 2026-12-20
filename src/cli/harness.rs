@@ -38,8 +38,8 @@ pub(crate) fn harness_sync(site: &crate::schema::Site, dry_run: bool) -> i32 {
         match res {
             Ok((actions, _backups)) => {
                 let after = std::fs::read(path).ok();
-                let drifted = if *name=="pi" && actions.iter().any(|a| a.starts_with("write ") && (a.ends_with("cuttle-swarm.ts") || a.ends_with(".md"))) {
-                    true
+                let drifted = if *name=="pi" {
+                    actions.iter().any(|a| a.starts_with("write ") || a.starts_with("update "))
                 } else if dry_run {
                     actions.iter().any(|a| a.starts_with("wrote") || a.starts_with("replace"))
                 } else {

@@ -2,17 +2,18 @@
 //! TUI will): read → mutate → validate → back up → atomic write, under an
 //! advisory lock so concurrent invocations cannot interleave. An invalid edit
 //! never touches the file.
-//!
-//! Note: the file is rewritten from the parsed value, so comments and anchors
-//! in a hand-authored cluster.yaml are not preserved.
+#[path = "cluster_edit_text.rs"]
+mod text;
 
-use anyhow::{anyhow, Result};
+pub(crate) use text::edited_text;
+
+use anyhow::{anyhow, ensure, Context, Result};
 use chrono::Local;
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Write;
 
 use crate::nodes;
 use crate::schema::{validate_site, Site};
@@ -135,8 +136,7 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| "cluster.yaml".into())
 }
 
-fn prune_backups(path: &Path) {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+fn prune_backups(path: &Path, dir: &Path, keep: usize) {
     let name = file_name(path);
     let prefix = format!("{name}.bak.");
     let Ok(entries) = fs::read_dir(dir) else {
@@ -152,12 +152,12 @@ fn prune_backups(path: &Path) {
         .collect();
     // Timestamped names sort chronologically.
     backups.sort();
-    for stale in backups.iter().rev().skip(KEEP_BACKUPS) {
+    for stale in backups.iter().rev().skip(keep) {
         let _ = fs::remove_file(stale);
     }
 }
 
-fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
+pub(crate) fn commit(path: &Path, raw: Value, summary: String) -> Result<Change> {
     commit_with_preflight(path, raw, summary, true)
 }
 
@@ -167,54 +167,93 @@ fn commit_with_preflight(
     summary: String,
     run_preflight: bool,
 ) -> Result<Change> {
-    let site = Site::from_value(path.to_path_buf(), raw.clone())?;
-    let errors = validate_site(&site);
-    if !errors.is_empty() {
-        return Err(anyhow!(
-            "refusing to write — the result would be invalid:\n  {}",
-            errors.join("\n  ")
-        ));
-    }
-    if run_preflight {
-        let preflight = crate::fit::preflight_check_site(&site, None);
-        if !preflight.ok {
-            return Err(anyhow!(
-                "refusing to write — pre-flight capacity check failed:\n  {}",
-                preflight.errors.join("\n  ")
-            ));
-        }
-    }
-
-    let text = serde_yaml_ng::to_string(&raw)?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = file_name(path);
-    let backup = if path.exists() {
-        // Preserve rapid edits with sub-millisecond timestamps.
-        let stamp = Local::now().format("%Y%m%d-%H%M%S%.9f");
-        let dest = dir.join(format!("{name}.bak.{stamp}"));
-        fs::copy(path, &dest).map_err(|e| {
-            anyhow!("cannot back up {}: {e} — refusing to write unprotected", path.display())
-        })?;
-        prune_backups(path);
-        Some(dest)
+    checked_site(path, &raw, run_preflight)?;
+    let text = if path.try_exists()? {
+        edited_text(&fs::read_to_string(path)?, &raw)?
     } else {
-        None
+        serde_yaml_ng::to_string(&raw)?
     };
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
-
+    let backup = write_locked(path, &text, false)?;
     Ok(Change {
         path: path.to_path_buf(),
         summary,
         backup,
         model_file_note: None,
     })
+}
+
+pub(crate) fn checked_site(path: &Path, raw: &Value, run_preflight: bool) -> Result<Site> {
+    let site = Site::from_value(path.to_path_buf(), raw.clone())?;
+    let errors = validate_site(&site);
+    ensure!(errors.is_empty(), "refusing to write — the result would be invalid:\n  {}", errors.join("\n  "));
+    if run_preflight {
+        let check = crate::fit::preflight_check_site(&site, None);
+        ensure!(check.ok, "refusing to write — pre-flight capacity check failed:\n  {}", check.errors.join("\n  "));
+    }
+    Ok(site)
+}
+
+pub fn revision(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+pub(crate) fn check_revision(current: &str, expected: &str) -> Result<()> {
+    ensure!(revision(current) == expected, "cluster changed, reload before saving this draft");
+    Ok(())
+}
+
+pub(crate) fn backup(path: &Path, data: &[u8], dashboard: bool) -> Result<PathBuf> {
+    let dir = if dashboard {
+        std::env::var_os("CUTTLE_BACKUP_DIR").filter(|s| !s.is_empty()).map(PathBuf::from)
+    } else { None }.unwrap_or_else(|| parent(path).to_owned());
+    fs::create_dir_all(&dir)?;
+    let prefix = format!("{}.bak.{}.", file_name(path), Local::now().format("%Y%m%d-%H%M%S%.9f"));
+    let mut saved = tempfile::Builder::new().prefix(&prefix).tempfile_in(&dir)?;
+    saved.write_all(data)?;
+    saved.as_file().sync_all()?;
+    ensure!(fs::read(saved.path())? == data, "backup verification failed");
+    let (_, dest) = saved.keep()?;
+    prune_backups(path, &dir, if dashboard { 10 } else { KEEP_BACKUPS });
+    Ok(dest)
+}
+
+pub(crate) fn parent(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Caller holds EditLock. The dashboard supports single-file Docker bind
+/// mounts, which require writing through the original inode.
+pub(crate) fn write_locked(path: &Path, text: &str, in_place: bool) -> Result<Option<PathBuf>> {
+    let original = if path.try_exists()? { Some(fs::read(path)?) } else { None };
+    let saved = original.as_deref()
+        .map(|data| backup(path, data, in_place))
+        .transpose()
+        .with_context(|| format!("cannot back up {} — refusing to write unprotected", path.display()))?;
+    if let (true, Some(previous), Some(backup)) = (in_place, &original, &saved) {
+        let mut file = fs::OpenOptions::new().write(true).open(path)?;
+        let replace = |file: &mut fs::File, bytes: &[u8]| -> std::io::Result<()> {
+            use std::io::Seek;
+            file.rewind()?;
+            file.write_all(bytes)?;
+            file.set_len(bytes.len() as u64)?;
+            file.sync_all()
+        };
+        if let Err(e) = replace(&mut file, text.as_bytes()) {
+            replace(&mut file, previous).with_context(|| format!(
+                "write failed ({e}) and restore failed, recover from {}", backup.display()))?;
+            return Err(e.into());
+        }
+    } else {
+        let mut staged = tempfile::NamedTempFile::new_in(parent(path))?;
+        if original.is_some() {
+            staged.as_file().set_permissions(fs::metadata(path)?.permissions())?;
+        }
+        staged.write_all(text.as_bytes())?;
+        staged.as_file().sync_all()?;
+        staged.persist(path)?;
+    }
+    Ok(saved)
 }
 
 /// Repeatable edits made after an asynchronous probe must see other writers' changes.
@@ -267,6 +306,30 @@ pub fn add_host(
 ) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
+    let gateway = add_host_to_value(&mut raw, name, os, memory_gb, ceiling_gb, backend, url, api_key, launcher, kind, command, port, readiness_path)?;
+    commit(
+        path,
+        raw,
+        format!("host {name} → {backend} at {gateway}"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_host_to_value(
+    raw: &mut Value,
+    name: &str,
+    os: &str,
+    memory_gb: f64,
+    ceiling_gb: Option<f64>,
+    backend: &str,
+    url: &str,
+    api_key: Option<&str>,
+    launcher: Option<&str>,
+    kind: Option<&str>,
+    command: Option<&str>,
+    port: Option<u64>,
+    readiness_path: Option<&str>,
+) -> Result<String> {
     let (gateway, control) = split_gateway_url(url);
     let root = raw
         .as_mapping_mut()
@@ -320,11 +383,7 @@ pub fn add_host(
         }
     }
 
-    commit(
-        path,
-        raw,
-        format!("host {name} → {backend} at {gateway}"),
-    )
+    Ok(gateway)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,18 +450,41 @@ pub fn add_model_with_quant(
 ) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
-    if !host_backend_exists(&raw, host, backend) {
+    let model_file_note = add_model_to_value(&mut raw, name, host, backend, model_id, memory_gb, context, model_file, embedding, quant)?;
+    let mut change = commit(
+        path,
+        raw,
+        format!("model {name} → {host}/{backend}:{model_id}"),
+    )?;
+    change.model_file_note = model_file_note;
+    Ok(change)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_model_to_value(
+    raw: &mut Value,
+    name: &str,
+    host: &str,
+    backend: &str,
+    model_id: &str,
+    memory_gb: Option<f64>,
+    context: Option<u64>,
+    model_file: Option<&str>,
+    embedding: bool,
+    quant: Option<&str>,
+) -> Result<Option<String>> {
+    if !host_backend_exists(raw, host, backend) {
         return Err(anyhow!(
             "unknown host/backend {host}/{backend} — add it first with `cuttle host add`"
         ));
     }
-    let exists = model_exists(&raw, name);
+    let exists = model_exists(raw, name);
 
     // model_file acceptance: local hosts must have the file on disk; remote
     // hosts get a note the CLI prints (existence is not verifiable from here).
     let mut model_file_note = None;
     if let Some(file) = model_file {
-        if crate::model_get::host_is_local_in_yaml(&raw, host) {
+        if crate::model_get::host_is_local_in_yaml(raw, host) {
             if !Path::new(file).exists() {
                 return Err(anyhow!(
                     "model {name}: model_file '{file}' does not exist on local host '{host}'"
@@ -504,13 +586,7 @@ pub fn add_model_with_quant(
         placements.push(Value::Mapping(placement));
     }
 
-    let mut change = commit(
-        path,
-        raw,
-        format!("model {name} → {host}/{backend}:{model_id}"),
-    )?;
-    change.model_file_note = model_file_note;
-    Ok(change)
+    Ok(model_file_note)
 }
 
 fn prune_model_from_lists(map: &mut Mapping, name: &str) {
@@ -563,7 +639,7 @@ fn prune_routing_refs(map: &mut Mapping, name: &str) {
 
 /// Remove the model `name` — its entry and all of its placements — from a
 /// parsed cluster.yaml tree, dropping routing references to it. Pure:
-/// callers commit the tree via `apply_yaml_value` (TUI) or `commit` (CLI).
+/// callers commit the tree after validating the entire edit.
 pub fn remove_model_from_value(raw: &mut Value, name: &str) -> Result<()> {
     let root = root_mapping(raw)?;
     let removed = root
@@ -681,13 +757,27 @@ pub fn remove_model(path: &Path, name: &str) -> Result<Change> {
 pub fn set_tier(path: &Path, tier: &str, model: &str, present: bool) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;
     let mut raw = read_raw(path)?;
+    set_tier_on_value(&mut raw, tier, model, present)?;
+    commit(
+        path,
+        raw,
+        format!(
+            "tier {tier} {} {model}",
+            if present { "includes" } else { "drops" }
+        ),
+    )
+}
+
+pub(crate) fn set_tier_on_value(
+    raw: &mut Value, tier: &str, model: &str, present: bool
+) -> Result<()> {
     if present {
-        if !model_exists(&raw, model) {
+        if !model_exists(raw, model) {
             return Err(anyhow!(
                 "model {model} is not configured — add it first with `cuttle model add`"
             ));
         }
-        if is_embedding(&raw, model) {
+        if is_embedding(raw, model) {
             return Err(anyhow!(
                 "{model} is an embedding model and cannot serve a chat tier"
             ));
@@ -703,14 +793,7 @@ pub fn set_tier(path: &Path, tier: &str, model: &str, present: bool) -> Result<C
     if present {
         members.push(Value::from(model));
     }
-    commit(
-        path,
-        raw,
-        format!(
-            "tier {tier} {} {model}",
-            if present { "includes" } else { "drops" }
-        ),
-    )
+    Ok(())
 }
 
 /// The three tier slots the author screen edits. The schema allows any tier
@@ -1018,10 +1101,11 @@ pub fn validate_yaml_value(path: &Path, raw: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Validate, back up, and atomically write a full `cluster.yaml` YAML tree under
-/// the advisory edit lock.
+/// Create a new cluster under the advisory lock. Existing drafts must use
+/// a revision check or a locked update.
 pub fn apply_yaml_value(path: &Path, raw: Value, summary: impl Into<String>) -> Result<Change> {
     let _lock = EditLock::acquire(path)?;
+    ensure!(!path.try_exists()?, "cluster changed, file already exists");
     commit(path, raw, summary.into())
 }
 

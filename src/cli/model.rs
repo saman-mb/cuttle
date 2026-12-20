@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::apply::apply_rendered_cluster;
 use crate::cluster_edit::{add_model_with_quant,remove_model,set_tier};
-use crate::daemon::{cluster_ports, default_cluster_path, port_in_use, resolve_cluster_path};
+use crate::daemon::{cluster_ports, default_cluster_path, resolve_cluster_path};
 use crate::fit::{
     day1_tps_priors, host_spec_from_site, rank_engines, recommend_placement,
     suggest_initial_tier, EngineSelectionRequest, MeasuredSample, ModelTpsPrior, TpsPriorStatus,
@@ -17,8 +16,8 @@ use crate::fit::{
 use crate::model_get::{
     build_install_plan, check_missing_engine_guidance, download_plan_weights,
     ensure_engine_installed, format_bytes, format_install_plan, hub_http_client,
-    init_minimal_cluster_for_plan, load_and_verify, place_and_apply, remote_model_get_argv,
-    resolve_model, run_remote_model_get, search_models, ApplyOptions, DownloadProgress,
+    remote_model_get_argv,
+    resolve_model, run_remote_model_get, search_models, DownloadProgress,
     DownloadStatus, EngineEnsureOutcome, HubConfig, PlanOptions, TargetEngine,
 };
 use crate::router::telemetry::{load_persisted_stats, PersistedStats};
@@ -37,10 +36,10 @@ pub(crate) enum Op {
 /// `cuttle model unload` can hand the controller the in-flight guard signal.
 /// Returns None when the router is unreachable or reports nothing live; the
 /// unload then proceeds without the guard, exactly as before.
-async fn router_inflight_query(router_port: u16) -> Option<String> {
+async fn router_inflight_query(router_port: u16, cluster: &std::path::Path) -> Option<String> {
     let client = reqwest::Client::builder().no_proxy().build().ok()?;
-    let resp = client
-        .get(format!("http://127.0.0.1:{router_port}/telemetry"))
+    let request = client.get(format!("http://127.0.0.1:{router_port}/telemetry"));
+    let resp = crate::credentials::router_at(request, Some(cluster))
         .timeout(Duration::from_secs(2))
         .send()
         .await
@@ -219,7 +218,7 @@ pub(crate) async fn cmd_model_op(
         }
         Op::Unload => {
             let mut q = format!("/unload?model={}", urlencoding::encode(name));
-            if let Some(inflight) = router_inflight_query(router_port).await {
+            if let Some(inflight) = router_inflight_query(router_port, &cluster).await {
                 q.push_str("&inflight=");
                 q.push_str(&urlencoding::encode(&inflight));
             }
@@ -235,7 +234,7 @@ pub(crate) async fn cmd_model_op(
             return 1;
         }
     };
-    match client.post(&url).timeout(Duration::from_secs(180)).send().await {
+    match crate::credentials::controller(client.post(&url), Some(&cluster)).timeout(Duration::from_secs(180)).send().await {
         Ok(resp) => {
             let status = resp.status();
             // Retry-After is delta-seconds per HTTP; the CLI reports budgets in ms.
@@ -699,7 +698,10 @@ pub(crate) async fn cmd_model_list(json_out: bool, explicit: Option<PathBuf>) ->
 
     // Surface live models & newly discovered backends found on enrolled agents.
     let mut empty_discovered_backends: Vec<(String, String, String)> = Vec::new();
-    if let Some(ref sync) = probe_sync {
+    if let Err(error) = &probe_sync {
+        eprintln!("warning: inventory refresh failed ({error}), listing configured models");
+    }
+    if let Ok(ref sync) = probe_sync {
         for db in &sync.discovered_backends {
             if db.models.is_empty() {
                 if !configured_backends.contains(&(db.host.clone(), db.backend.clone())) {
@@ -1021,7 +1023,13 @@ pub(crate) async fn cmd_model_get(
     let agent = if plan.target_host_is_local {
         None
     } else {
-        let enrolled = crate::nodes::load_enrolled_agents().remove(host);
+        let enrolled = match crate::nodes::load_enrolled_agents() {
+            Ok(mut agents) => agents.remove(host),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
         let configured = site
             .as_ref()
             .and_then(|s| s.get("hosts")?.get(host)?.get("agent_url")?.as_str());
@@ -1225,110 +1233,33 @@ pub(crate) async fn cmd_model_get(
         EngineEnsureOutcome::AlreadyPresent { path, .. } => path,
         EngineEnsureOutcome::GuidanceRequired { .. } => None,
     };
-    let apply_opts = ApplyOptions {
-        // Render once, after the cluster write, so apply can see whether
-        // litellm.yaml actually changed.
-        render: false,
-        rendered_dir: None,
-        controller_url: port_in_use(controller_port)
-            .then(|| format!("http://127.0.0.1:{controller_port}")),
-        router_url: port_in_use(router_port)
-            .then(|| format!("http://127.0.0.1:{router_port}")),
-        supervised_port: None,
-        engine_binary,
-        start_supervised_if_no_controller: true,
-        load_wait_ms: 90_000,
+    use crate::model_get::install::{finish_install, install_options, Verification};
+    let opts = install_options(controller_port, router_port, engine_binary, true);
+    let verification = if no_verify {
+        Verification::Skip
+    } else if agent.is_some() {
+        Verification::WorkerReceipt
+    } else {
+        Verification::Probe
     };
-
-    if site.is_none() && !cluster_path.exists() {
-        plan.estimated_memory_gb = download.actual_memory_gb;
-        plan.context = download.actual_context;
-        if let Err(e) = init_minimal_cluster_for_plan(&cfg, &plan, &cluster_path, &apply_opts) {
-            eprintln!("error initializing cluster: {e}");
-            return 1;
-        }
-    }
-
-    let placement = match place_and_apply(&cfg, &plan, &download, &cluster_path, &apply_opts).await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error placing model: {e}");
-            return 1;
-        }
-    };
-    println!("{}", placement.change.summary);
-    println!("wrote {}", placement.change.path.display());
-    match &placement.change.backup {
-        Some(backup) => println!("backup {}", backup.display()),
-        None => println!("backup none — this file did not exist yet"),
-    }
-    if placement.controller_reloaded {
-        println!("reloaded controller");
-    }
-    if placement.router_reloaded {
-        println!("reloaded router");
-    }
-    let report = match apply_rendered_cluster(&cluster_path).await {
-        Ok(report) => report,
-        Err(e) => {
-            eprintln!("error applying cluster: {e}");
-            println!("note: run `cuttle apply` so litellm picks up the new model route");
-            return 1;
-        }
-    };
-    if report.controller_reloaded && !placement.controller_reloaded {
-        println!("reloaded controller");
-    }
-    if report.router_reloaded && !placement.router_reloaded {
-        println!("reloaded router");
-    }
-    if report.litellm_restarted {
-        println!("restarted litellm");
-    } else if report.litellm_restart_failed {
-        eprintln!(
-            "error: litellm was stopped and failed to restart — proxy may be down; run `cuttle apply`"
-        );
-    } else if report.litellm_changed && crate::proc::owned("cuttle-litellm") {
-        println!("note: run `cuttle apply` so litellm picks up the new model route");
-    } else if report.litellm_changed {
-        println!("take effect with: cuttle apply");
-    }
-
-    if no_verify {
-        return 0;
-    }
-    if agent.is_some() {
-        println!("verified {} on {host}", plan.model_id);
-        return 0;
-    }
-
-    let updated_site = match load_and_validate(&cluster_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error reading updated cluster: {e}");
-            return 1;
-        }
-    };
-    match load_and_verify(&client, &plan, &placement, &updated_site, &apply_opts).await {
-        Ok(v) if v.completion_ok => {
-            let preview = v.response_preview.as_deref().unwrap_or("ok");
-            println!(
-                "verified: {} ({}ms) -> {:?}",
-                v.endpoint, v.latency_ms, preview
-            );
+    match finish_install(&cfg, &mut plan, &download, &cluster_path, &opts, &[], verification, None).await {
+        Ok(outcome) => {
+            if let Some(path) = outcome.backup_path {
+                println!("backup {}", path.display());
+            }
+            if !outcome.ok {
+                eprintln!("error: {}", outcome.message);
+                return 1;
+            }
+            println!("wrote {}", cluster_path.display());
+            println!("{}", outcome.message);
+            if let Some(preview) = outcome.sample_reply {
+                println!("verified: {preview:?}");
+            }
             0
         }
-        Ok(v) => {
-            eprintln!(
-                "verify failed ({}): {}",
-                v.endpoint,
-                v.error.unwrap_or_else(|| "unknown verification failure".into())
-            );
-            1
-        }
         Err(e) => {
-            eprintln!("verify failed: {e}");
+            eprintln!("error installing model: {e:#}");
             1
         }
     }

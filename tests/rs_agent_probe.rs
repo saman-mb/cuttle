@@ -291,6 +291,10 @@ async fn post_dial_back_probe_and_post_join_engine_appear_in_model_list() {
     let cluster = dir.path().join("cluster.yaml");
     std::fs::write(&cluster, cluster_yaml_with_ports(14000, ctl_port, 14001)).unwrap();
 
+    // The fixture has no socket metadata. Require credentials rather than
+    // relying on the production loopback exception for inventory writes.
+    std::fs::create_dir_all(dir.path().join(".cuttle")).unwrap();
+    std::fs::write(dir.path().join(".cuttle/master.key"), "fixture-master").unwrap();
     let cfg = build_config(Some(&cluster), None).unwrap();
     let controller = Arc::new(Controller::new(cfg));
     let app = make_router(controller, Some(cluster.clone()));
@@ -335,7 +339,7 @@ async fn post_dial_back_probe_and_post_join_engine_appear_in_model_list() {
     assert_eq!(join_resp.status(), reqwest::StatusCode::OK);
 
     // Agent credentials are persisted in mode-0600 ~/.cuttle/agents.json, NOT in cluster.yaml.
-    let agents = load_enrolled_agents();
+    let agents = load_enrolled_agents().unwrap();
     assert_eq!(
         agents.get("worker-late").map(|a| a.agent_token.as_str()),
         Some(agent_token)

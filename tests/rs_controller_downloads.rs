@@ -73,6 +73,7 @@ fn stub_plan() -> InstallPlan {
 
 fn stub_outcome() -> BrowserOutcome {
     BrowserOutcome {
+        stages: Default::default(),
         ok: true,
         model_alias: "stub-model".into(),
         target_host: "studio".into(),
@@ -98,7 +99,7 @@ async fn spawn_app(store: Arc<DownloadStore>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
     port
 }
@@ -114,7 +115,7 @@ async fn spawn_default_app() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
     port
 }
@@ -270,4 +271,31 @@ async fn failed_download_reports_error() {
         job["error"].as_str().unwrap().contains("engine missing"),
         "unexpected error: {job}"
     );
+}
+#[tokio::test]
+async fn failed_probe_preserves_placement_details_and_marks_job_failed() {
+    use cuttle::model_get::install::Stage;
+    let store = DownloadStore::new(Arc::new(|_, _| Box::pin(async {
+        let mut outcome = stub_outcome();
+        outcome.ok = false;
+        outcome.verified = false;
+        outcome.stages.placement = Stage::Passed;
+        outcome.stages.verification = Stage::Failed;
+        outcome.message = "invalid inference response".into();
+        Ok(outcome)
+    })));
+    let id = store.submit(stub_plan()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let job = store.get_json(&id).unwrap();
+            if job["status"] != "running" {
+                assert_eq!(job["status"], "failed");
+                assert_eq!(job["outcome"]["stages"]["placement"], "passed");
+                assert_eq!(job["outcome"]["stages"]["verification"], "failed");
+                assert_eq!(job["error"], "invalid inference response");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
 }

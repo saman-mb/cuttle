@@ -103,6 +103,9 @@ pub fn render_provider_block(site: &Site) -> String {
     let url = gateway_v1_url(site);
     let key = gateway_master_key(site);
     let auth = format!("Bearer {key}");
+    let router_header = crate::credentials::router_key(site)
+        .map(|key| format!(", \"x-api-key\" = {}", toml_escape(key)))
+        .unwrap_or_default();
     // The capability comments sit inside the table (after `name`, before
     // the endpoints) so an in-place replace rewrites them with the section
     // instead of stacking duplicates, while the header stays glued to the
@@ -116,7 +119,7 @@ pub fn render_provider_block(site: &Site) -> String {
         "base_url = {}\n\
          wire_api = \"responses\"\n\
          requires_openai_auth = false\n\
-         http_headers = {{ \"Authorization\" = {} }}",
+         http_headers = {{ \"Authorization\" = {}{router_header} }}",
         toml_escape(&url),
         toml_escape(&auth),
     ));
@@ -673,6 +676,17 @@ mod tests {
         ))
         .unwrap();
         Site::from_value("cluster.yaml", raw).unwrap()
+    }
+
+    #[test]
+    fn protected_gateway_headers_are_rendered_for_each_provider() {
+        let site = Site::from_value("cluster.yaml", serde_yaml_ng::from_str(
+            "name: test\nmodels: {}\nhosts: {}\nrouting: {api_key: router-test}\n",
+        ).unwrap()).unwrap();
+        assert!(render_provider_block(&site).contains("\"x-api-key\" = \"router-test\""));
+        assert_eq!(crate::render::render_opencode(&site)["provider"]["litellm"]["options"]["headers"]["x-api-key"], "router-test");
+        assert_eq!(crate::render::render_pi(&site)["providers"]["gateway"]["headers"]["x-api-key"], "router-test");
+        assert!(!render_provider_block(&site_with("  {}")).contains("x-api-key"));
     }
 
     // (d) The `auto` card for Codex is a TOML comment (the only harness

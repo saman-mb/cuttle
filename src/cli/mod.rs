@@ -1926,17 +1926,13 @@ async fn dispatch(cmd: Commands) -> i32 {
                 }
 
                 let port = crate::harness::gateway_port(&s);
-                let base = crate::harness::gateway_base_url(&s);
-                let key = crate::schema::resolve_master_key(Some(&s.path))
-                    .ok()
-                    .map(|k| k.key);
-                match crate::harness::verify_gateway(&base, key.as_deref()).await {
+                match crate::harness::verify_site_gateway(&s).await {
                     crate::harness::GatewayCheck::Ok { .. } => {
                         println!("verified  gateway :{port} answers (model: auto)");
                     }
                     crate::harness::GatewayCheck::AuthRejected { status, .. } => {
                         println!(
-                            "warning   gateway :{port} rejected the key (HTTP {status}) — check the master key (CUTTLE_MASTER_KEY, ~/.cuttle/master.key, or gateway.master_key in cluster.yaml)"
+                            "warning   gateway :{port} rejected the key (HTTP {status}) — check routing.api_key and the master key (CUTTLE_MASTER_KEY, ~/.cuttle/master.key, or gateway.master_key in cluster.yaml)"
                         );
                     }
                     crate::harness::GatewayCheck::HttpError { status, .. } => {
@@ -2044,11 +2040,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                 };
                 let pi_dir = crate::proc::home_dir().join(".pi").join("agent");
                 let pi_present = pi_dir.exists();
-                let pi_configured = pi_dir.join("cuttle-router.json").exists()
-                    && pi_dir
-                        .join("extensions")
-                        .join("cuttle-router.ts")
-                        .exists();
+                let pi_configured = crate::harness::pi::router_current(&s, &pi_dir);
                 let oc_present = crate::harness::opencode::detected();
                 let oc_configured = std::fs::read_to_string(
                     crate::harness::opencode::config_path(),
@@ -2069,7 +2061,7 @@ async fn dispatch(cmd: Commands) -> i32 {
                 println!(
                     "pi        {}",
                     if pi_configured {
-                        "configured"
+                        "gateway configured"
                     } else if pi_present {
                         "detected, not configured"
                     } else {

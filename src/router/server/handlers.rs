@@ -3,7 +3,6 @@
 //! `create_app`/`run_router`. Split out of `server.rs` (issue #63); pure
 //! move, behavior unchanged.
 
-use anyhow::Result;
 use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -14,16 +13,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
-
 use super::classify::{classify_prompt, conversation_need_tokens, estimate_tokens, message_text};
 use super::forward::{
-    apply_pool_thinking_controls, forward_direct_local, forward_upstream, inject_cuttle_metadata,
-    request_has_tools, request_has_vision, stream_upstream_response, SlotWatch,
+    forward_scheduled, forward_upstream, inject_cuttle_metadata, request_has_tools,
+    request_has_vision, stream_upstream_response, SlotWatch,
 };
 use super::sticky::{affinity_session_key, resolve_sticky_path, ClassifyHit};
-use super::{EnsureOutcome, RouterService};
-use crate::daemon::shutdown_signal;
+use super::RouterService;
 use crate::router::config::routing_config;
 use crate::router::scheduler::{AcquireError, Priority, ScheduleRequest, TelemetrySnapshot};
 use crate::router::telemetry::TelemetryStore;
@@ -340,7 +336,8 @@ pub(crate) async fn handle_model_request(
         let requires_vision = request_has_vision(&body);
         let has_tools = request_has_tools(&body, body_msgs);
         let snap = telemetry_snapshot(&st.router.telemetry);
-        let mut sched_req = ScheduleRequest {
+        let sched_req = ScheduleRequest {
+            approved: None,
             pool: pool.clone(),
             explicit_model: (!is_pool).then(|| model.clone()),
             session_key: aff_key.clone(),
@@ -352,31 +349,34 @@ pub(crate) async fn handle_model_request(
         };
         let queue_timeout =
             Duration::from_millis(st.router.config.read().await.queue_timeout_ms.max(1000));
-        // Issue #137: run the preflight/memory guard BEFORE lease admission.
-        // A preview picks the placement this request would get without
-        // touching a slot, so a guard refusal answers with zero
-        // acquire/release churn instead of pinning capacity it will not use.
-        // The preview uses the same scoring as acquisition; a placement that
-        // flips loaded/unloaded between preview and acquire (a /state refresh
-        // landing in between) is skipped as loaded, matching the guard's
-        // own "loaded placements need no /ensure" rule.
-        let preview = st.router.scheduler.preview_admission(&sched_req, &snap);
-        let mut guard_approved: Option<EnsureOutcome> = None;
-        if let Some(pv) = preview.as_ref().filter(|pv| !pv.loaded) {
+        // Guard the exact model before reserving, even if the pool has
+        // multiple models on the same engine. The policy survives retries.
+        let mut admission = sched_req.clone();
+        if let Some(pv) = st
+            .router
+            .scheduler
+            .preview_admission(&sched_req, &snap)
+            .filter(|p| !p.loaded)
+        {
             let cfg = st.router.config.read().await.clone();
-            match st
+            let approval = match st
                 .router
                 .guard_explicit(&cfg, &pv.model, Some(&pv.host))
                 .await
             {
-                Ok(approved) => guard_approved = Some(approved),
+                Ok(approved) => approved,
                 Err(refusal) => return refusal,
-            }
+            };
+            admission.approved = Some((
+                pv.model,
+                approval.host.unwrap_or(pv.host),
+                approval.backend.unwrap_or(pv.backend),
+            ));
         }
-        let (mut decision, mut lease_guard) = match st
+        let reservation = match st
             .router
             .scheduler
-            .acquire_lease_queued(&sched_req, &snap, queue_timeout)
+            .acquire_lease_queued(&admission, &snap, queue_timeout)
             .await
         {
             Ok(res) => res,
@@ -412,131 +412,17 @@ pub(crate) async fn handle_model_request(
                     .into_response();
             }
         };
-        // The guard already ran before the lease (issue #137); when it
-        // approved a different engine than the lease landed on, re-reserve
-        // exactly the approved placement.
-        if let Some(approved) = guard_approved {
-            let host = approved.host.as_deref().unwrap_or(&decision.host);
-            let backend = approved.backend.as_deref();
-            if host != decision.host || backend.is_some_and(|b| b != decision.backend) {
-                // preferred_host is a hint. Never send a request to the
-                // original engine after /ensure selected a different one.
-                drop(lease_guard);
-                sched_req.explicit_model = Some(decision.model.clone());
-                let Some(updated) = st.router.scheduler.reserve_approved(
-                    &sched_req,
-                    &snap,
-                    Some(host),
-                    backend,
-                    decision.queued_ms,
-                ) else {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({"error": {
-                            "type": "placement_unavailable",
-                            "message": format!("Worker {host} cannot serve {} right now. Retry when capacity is available.", decision.model)
-                        }})),
-                    )
-                        .into_response();
-                };
-                (decision, lease_guard) = updated;
-            }
-        }
-
-        let cfg_direct = st.router.config.read().await.direct_local_proxy;
-        let can_direct = cfg_direct
-            && !decision.gateway_url.is_empty()
-            && matches!(upstream_path, "/v1/chat/completions" | "/v1/responses");
-
-        let watch = SlotWatch {
-            model: decision.model.clone(),
-            node: decision.host.clone(),
-            telemetry: Arc::clone(&st.router.telemetry),
-        };
-        let mut tracker_inner = st.router.telemetry.begin_worker_stream(
-            decision.model.clone(),
-            decision.host.clone(),
-            None,
+        return forward_scheduled(
+            &st.router,
+            upstream_path,
+            &headers,
+            &body,
+            &sched_req,
+            reservation,
             worker,
-        );
-        tracker_inner.set_session_key(aff_key.clone());
-        let tracker = Some(tracker_inner);
-        let etc_str = decision.etc_ms.to_string();
-        let queued_str = decision.queued_ms.to_string();
-        let mut resp_headers: Vec<(&str, &str)> = vec![
-            ("x-served-model", decision.model.as_str()),
-            ("x-cuttle-host", decision.host.as_str()),
-            ("x-cuttle-backend", decision.backend.as_str()),
-            ("x-cuttle-etc-ms", etc_str.as_str()),
-            ("x-cuttle-queued-ms", queued_str.as_str()),
-        ];
-        if !decision.pool.is_empty() {
-            resp_headers.push(("x-cuttle-pool", decision.pool.as_str()));
-        }
-        if let Some(mf) = decision.migrated_from.as_deref() {
-            resp_headers.push(("x-cuttle-migrated-from", mf));
-        }
-
-        let resp = if can_direct {
-            st.router.counters.lock().unwrap().direct_local += 1;
-            resp_headers.push(("x-cuttle-direct", "true"));
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("model".into(), json!(decision.model_id));
-            }
-            apply_pool_thinking_controls(
-                &mut body,
-                &decision.backend,
-                decision.thinking_budget,
-                decision.reasoning_effort.as_deref(),
-            );
-            forward_direct_local(
-                &decision.gateway_url,
-                &decision.api_key,
-                upstream_path,
-                &headers,
-                &body,
-                &decision.model,
-                &st.router,
-                Some(&resp_headers),
-                tracker,
-                Some(&watch),
-                Some(lease_guard),
-            )
-            .await
-        } else {
-            let forwarded = {
-                let cfg = st.router.config.read().await;
-                RouterService::pinned_name(&cfg, &decision.model, Some(&decision.host))
-            };
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("model".into(), json!(forwarded));
-            }
-            inject_cuttle_metadata(
-                &mut body,
-                upstream_path,
-                &decision.host,
-                Some(&decision.backend),
-            );
-            if upstream_path != "/v1/messages" && !decision.pool.is_empty() {
-                if let Some(meta_obj) = body.get_mut("metadata").and_then(|v| v.as_object_mut()) {
-                    meta_obj.insert("cuttle_pool".into(), json!(decision.pool));
-                    meta_obj.insert("cuttle_model".into(), json!(decision.model));
-                    meta_obj.insert("cuttle_etc_ms".into(), json!(decision.etc_ms));
-                }
-            }
-            forward_upstream(
-                upstream_path,
-                &headers,
-                &body,
-                &st.router,
-                Some(&resp_headers),
-                tracker,
-                Some(&watch),
-                Some(lease_guard),
-            )
-            .await
-        };
-        return resp;
+            None,
+        )
+        .await;
     }
 
     if model != "auto" {
@@ -677,11 +563,7 @@ pub(crate) async fn handle_model_request(
         has_tools: request_has_tools(&body, body_msgs),
         ..Default::default()
     };
-    let Some((resolved, host, lease)) = st
-        .router
-        .reserve_auto(&tier, req)
-        .await
-    else {
+    let Some((resolved, host, lease)) = st.router.reserve_auto(&tier, req.clone()).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -693,13 +575,6 @@ pub(crate) async fn handle_model_request(
         )
             .into_response();
     };
-    let forwarded = {
-        let cfg = st.router.config.read().await;
-        RouterService::pinned_name(&cfg, &resolved, host.as_deref())
-    };
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("model".into(), json!(forwarded));
-    }
     st.router.log_decision_with_reason(
         &prompt,
         &tier,
@@ -708,6 +583,25 @@ pub(crate) async fn handle_model_request(
         &[],
         Some(&hit.reason),
     );
+    drop(ensure_guard);
+    if let Some(reservation) = lease {
+        return forward_scheduled(
+            &st.router,
+            upstream_path,
+            &headers,
+            &body,
+            &req,
+            reservation,
+            worker,
+            Some(tier),
+        )
+        .await;
+    }
+    let forwarded = {
+        let cfg = st.router.config.read().await;
+        RouterService::pinned_name(&cfg, &resolved, host.as_deref())
+    };
+    body["model"] = json!(forwarded);
     let node = match host {
         Some(h) => h,
         None => st.router.config.read().await.node_for(&resolved),
@@ -722,7 +616,6 @@ pub(crate) async fn handle_model_request(
             .telemetry
             .begin_stream(resolved.clone(), node.clone(), Some(tier)),
     );
-    drop(ensure_guard);
     let mut resp_headers: Vec<(&str, &str)> = vec![("x-served-model", &resolved)];
     if !node.is_empty() {
         resp_headers.push(("x-cuttle-host", node.as_str()));
@@ -736,7 +629,7 @@ pub(crate) async fn handle_model_request(
         Some(resp_headers.as_slice()),
         tracker,
         Some(&watch),
-        lease,
+        None,
     )
     .await
 }
@@ -915,7 +808,14 @@ async fn handle_coordinator_proxy(
     // (a) Enrolled agent: hop through its worker proxy with its token.
     let mut target = String::new();
     let mut agent_token: Option<String> = None;
-    if let Some(agent) = crate::nodes::load_enrolled_agents().get(host) {
+    let Ok(agents) = crate::nodes::load_enrolled_agents() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":{"type":"server_error","message":"Cannot read enrolled agents"}})),
+        )
+            .into_response();
+    };
+    if let Some(agent) = agents.get(host) {
         let base = agent.agent_url.trim_end_matches('/');
         target = format!("{base}/proxy/{host}/{backend}/{tail}");
         agent_token = Some(agent.agent_token.clone());
@@ -1029,34 +929,6 @@ pub fn create_app(
         .with_state(state);
     (app, router)
 }
-
-pub async fn run_router(
-    config: Value,
-    litellm_url: &str,
-    host: &str,
-    port: u16,
-    site_path: Option<PathBuf>,
-) -> Result<()> {
-    let (app, router) = create_app(config, litellm_url, port, site_path);
-    let sched_router = Arc::clone(&router);
-    tokio::spawn(async move {
-        loop {
-            let ctrl_url = sched_router.config.read().await.controller_url.clone();
-            sched_router
-                .scheduler
-                .refresh_from_controller(&sched_router.api_client, &ctrl_url)
-                .await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
-    let listener = TcpListener::bind(format!("{host}:{port}")).await?;
-    println!("cuttle router on {host}:{port} → {litellm_url}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    Ok(())
-}
-
 
 pub(super) fn provider_override(body:&Value)->bool{
     ["api_base","base_url","custom_llm_provider","api_key","fallbacks","model_list","litellm_params","deployment_id","router_settings","azure_endpoint","api_version","extra_body"].iter().any(|k|body.get(k).is_some())

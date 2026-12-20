@@ -17,7 +17,7 @@ use crate::controller::adapters::{
 use crate::proc;
 use crate::vitals::{
     aggregate_cluster_vitals, collect_local_vitals, collect_remote_vitals, mem_pressure_stressed,
-    unknown_memory_admission_block, vitals_cache_covers, vitals_config_fingerprint, NodeVitals,
+    unknown_memory_admission_block, vitals_cache_covers, NodeVitals,
 };
 
 mod lifecycle;
@@ -31,6 +31,7 @@ type SharedLock = Arc<Mutex<()>>;
 #[derive(Debug, Clone)]
 pub struct ControllerConfig {
     pub raw: Value,
+    generation: u64,
     pub models: Map<String, Value>,
     pub hosts: Map<String, Value>,
     pub idle_minutes: f64,
@@ -80,6 +81,7 @@ impl ControllerConfig {
             .unwrap_or(6000);
         let warm_standby = parse_warm_standby(raw.get("warm_standby").or(raw.get("standby")));
         Self {
+            generation: 0,
             raw,
             models,
             hosts,
@@ -213,7 +215,7 @@ fn probe_backoff_delay_s(fails: u32) -> f64 {
 
 /// Issue #142: per-backend probe backoff memory. While `now < next_probe_ts`
 /// the backend is not re-probed and its last-failed entry is re-served from
-/// `cached` (with a fresh `probed_at` stamp). A successful probe removes the
+/// `cached` with its original collection time. A successful probe removes the
 /// entry entirely.
 #[derive(Debug, Clone, Default)]
 struct ProbeBackoff {
@@ -735,14 +737,18 @@ impl Controller {
     pub async fn reload(&self, config: Value) {
         // Issue #135: vitals cached under a previous config generation are
         // stale — drop the cache whenever the generation actually changes.
-        let next_fp = vitals_config_fingerprint(&config);
         let mut guard = self.config.write().await;
-        let generation_changed = vitals_config_fingerprint(&guard.raw) != next_fp;
-        *guard = ControllerConfig::from_value(config);
-        drop(guard);
-        if generation_changed {
-            *self.vitals_cache.lock().await = None;
+        if guard.raw == config {
+            return;
         }
+        let mut next = ControllerConfig::from_value(config);
+        next.generation = guard.generation.wrapping_add(1);
+        *guard = next;
+        // A host/backend label can be reused for a different endpoint.
+        // Hold the config write lock until its old observations are gone.
+        self.probe_backoff.lock().await.clear();
+        self.host_health.lock().await.clear();
+        *self.vitals_cache.lock().await = None;
     }
 
     async fn model_lock(&self, model: &str) -> SharedLock {
@@ -837,6 +843,11 @@ impl Controller {
     }
 
     pub async fn state(&self) -> Value {
+        self.state_for(None).await
+    }
+
+    /// A single evaluator backend needs no unrelated probes, SSH, usage, or node health.
+    pub(super) async fn state_for(&self, target: Option<&str>) -> Value {
         let cfg = self.config_snapshot().await;
         let mut unique_backends: Vec<(String, Value)> = Vec::new();
         let mut seen = HashSet::new();
@@ -885,19 +896,23 @@ impl Controller {
             }
         }
 
+        if let Some(target) = target {
+            unique_backends.retain(|(key, _)| key == target);
+        }
+
         // #142: per-backend exponential backoff — a backend whose last probe
         // failed is not re-probed until its backoff window elapses. Inside the
-        // window the cached failure entry is re-served with a fresh `probed_at`
+        // window the cached failure entry retains its original `probed_at`
         // stamp instead of hitting the dead endpoint on every ~2s refresh.
         let mut skipped: Map<String, Value> = Map::new();
         {
+            let current = self.config.read().await;
             let bo = self.probe_backoff.lock().await;
             let now = now_ts();
             for (key, _) in &unique_backends {
                 let Some(b) = bo.get(key) else { continue };
-                if now < b.next_probe_ts {
-                    if let Some(mut cached) = b.cached.clone() {
-                        cached.insert("probed_at".into(), json!(now));
+                if now < b.next_probe_ts && current.generation == cfg.generation {
+                    if let Some(cached) = b.cached.clone() {
                         skipped.insert(key.clone(), Value::Object(cached));
                     }
                 }
@@ -1023,6 +1038,11 @@ impl Controller {
                                 entry.insert("hard_gb".into(), json!(round_gb(hard)));
                             }
                         }
+                        if adapter.backend_name() == "omlx" &&
+                            (act.raw["total_active_requests"].as_u64().is_none()
+                                || act.raw["model_memory_used"].as_u64().is_none()) {
+                            entry.insert("activity_error".into(), json!("incomplete activity report"));
+                        }
                         entry.insert("active_requests".into(), json!(act.active_requests));
                         entry.insert("pressure".into(), json!(act.pressure));
 
@@ -1066,7 +1086,7 @@ impl Controller {
                     }
                 }
 
-                if backend == "omlx" {
+                if target.is_none() && adapter.backend_name() == "omlx" {
                     // oMLX-only admin API: per-model token/TPS/cache usage figures.
                     // No cross-engine endpoint exists for these; other backends
                     // simply carry no usage_by_model.
@@ -1114,8 +1134,12 @@ impl Controller {
         // #142: refresh the per-backend backoff — a successful probe clears it,
         // a failed one extends the window exponentially.
         {
+            let current = self.config.read().await;
             let mut bo = self.probe_backoff.lock().await;
             for (k, v) in &results {
+                if current.generation != cfg.generation {
+                    break;
+                }
                 let ok = v.get("error").map(|e| e.is_null()).unwrap_or(false);
                 if ok {
                     bo.remove(k);
@@ -1135,6 +1159,10 @@ impl Controller {
             backends_map.insert(k, v);
         }
         strip_disproven_lan_privacy_hints(&mut backends_map);
+
+        if target.is_some() {
+            return json!({"ts":now_ts(), "headroom_gb":cfg.headroom_gb, "backends": backends_map});
+        }
 
         let mut models_out = Map::new();
         for (name, m) in &cfg.models {
@@ -1190,8 +1218,13 @@ impl Controller {
         // probed hosts, `down_since` (epoch) only while the host is down.
         let now = now_ts();
         let host_health_out = {
-            let mut health = self.host_health.lock().await;
-            derive_host_health(&backends_map, &mut health, now)
+            let current = self.config.read().await;
+            if current.generation == cfg.generation {
+                let mut health = self.host_health.lock().await;
+                derive_host_health(&backends_map, &mut health, now)
+            } else {
+                derive_host_health(&backends_map, &mut HashMap::new(), now)
+            }
         };
         for (host, hh) in &host_health_out {
             if let Some(Some(obj)) = nodes_out.get_mut(host).map(|v| v.as_object_mut()) {
@@ -1333,7 +1366,10 @@ impl Controller {
         for (h, v) in join_all(futs).await {
             out.insert(h, v);
         }
-        *self.vitals_cache.lock().await = Some((Instant::now(), out.clone()));
+        let current = self.config.read().await;
+        if current.generation == cfg.generation {
+            *self.vitals_cache.lock().await = Some((Instant::now(), out.clone()));
+        }
         out
     }
 

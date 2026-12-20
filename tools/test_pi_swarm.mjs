@@ -802,3 +802,77 @@ test("only answered or duplicate supervisor requests owned by this queue are fil
   assert.deepEqual((await f.hooks.context({messages},f.ctx)).messages,[live,other]);
   assert.equal(messages.length,4);
 });
+
+for (const outcome of ["error","aborted"]) {
+  test("a coordinator "+outcome+" cannot request a follow-up even with outstanding review",async t=>{
+    const f=fixture(t);
+    f.ctx.isIdle=()=>false;
+    await f.start();
+    f.done("1",true);
+    await f.call("status");
+    assert.equal(await f.hooks.agent_before_settle({outcome,entries:[]},f.ctx),undefined);
+    await f.hooks.agent_settled({aborted:false},f.ctx);
+    assert.deepEqual(f.mock.messages,[]);
+    assert.equal((await f.call("status")).paused,true);
+    f.done("2",true);
+    await f.call("status");
+    assert.equal(f.jobs.length,2);
+    assert.deepEqual(f.mock.messages,[]);
+  });
+}
+test("intercept changing no-op turns at a host boundary, even while dispatch is paused", async t=>{
+  const f=fixture(t);
+  let stops=0;
+  f.ctx.abort=()=>{stops++};
+  await f.start();
+  await f.call("pause");
+  const turn=(cmd,extra=[])=>f.hooks.turn_end({message:{stopReason:"toolUse",
+    content:[{type:"toolCall",name:"bash",arguments:{command:cmd}},...extra]}},f.ctx);
+  for(let i=1;i<=4;i++)await turn("echo wait"+i);
+  await turn("echo ok > artifact");
+  await turn("echo ok",[{type:"toolCall",name:"edit",arguments:{}}]);
+  for(let i=1;i<=4;i++)await turn("echo waiting"+i);
+  assert.equal(stops,0);
+  await turn("echo next");
+  assert.equal(stops,1);
+  const u=JSON.parse(readFileSync(f.live.replace(".live.",".usage."),"utf8"));
+  assert.equal(u.echo_turns,9);
+  assert.equal(u.tool_calls,12);
+  assert.equal(u.stops,1);
+  assert.equal((await f.call("status")).paused,true);
+  assert.deepEqual(f.mock.messages,[]);
+  assert.equal(await f.hooks.agent_before_settle({entries:[],outcome:"completed"},f.ctx),undefined);
+});
+test("coordinator guards never affect unrelated sessions",async t=>{
+  const f=fixture(t);
+  f.ctx.abort=()=>assert.fail("unrelated abort");
+  for(let i=0;i<10;i++)await f.hooks.turn_end({message:{stopReason:"toolUse",content:[
+    {type:"toolCall",name:"bash",arguments:{command:"echo waiting"}}]}},f.ctx);
+});
+
+for(const busy of [true,false]) {
+  test("automatic verification asks once for integration, busy="+busy, async t=>{
+    const f=fixture(t);
+    f.ctx.isIdle=()=>!busy;
+    await f.call("start",{pool:"pool/local-worker-speed",slots:1,tasks:[
+      {id:"a",cwd:".",task:"private task",read_only:true,check:{equals:"42"}}]});
+    const turn=()=>f.hooks.turn_end({message:{usage:{totalTokens:20,cost:{total:0.1}},
+      content:[{type:"text",text:"private content"}]}},f.ctx);
+    await turn();
+    f.done("1",true,"done","42");
+    f.done("1",true,"done","42");
+    const queue=await f.call("status");
+    assert.equal(queue.complete,true,JSON.stringify(queue));
+    const settled=await f.hooks.agent_before_settle({entries:[]},f.ctx);
+    assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+    await f.hooks.agent_settled({aborted:false},f.ctx);
+    assert.deepEqual([...f.mock.messages,...(settled?.entries || [])].map(m=>m.customType),["cuttle-ready"]);
+    await f.call("accept",{evidence:"integrated"});
+    await turn();
+    const usage=JSON.parse(readFileSync(f.live.replace(".live.",".usage."),"utf8"));
+    assert.equal(usage.wakes,1);
+    assert.equal(usage.tokens,20);
+    assert.equal(usage.estimated_cost,0.1);
+    assert.doesNotMatch(JSON.stringify(usage),/private/);
+  });
+}

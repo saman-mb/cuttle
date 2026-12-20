@@ -129,28 +129,27 @@ pub(crate) async fn sync_enrolled_nodes_via_controller_or_local(
     cluster: &Path,
     controller_port: u16,
     target_node: Option<&str>,
-) -> Option<ProbeSyncResult> {
-    if let Ok(client) = reqwest::Client::builder()
+) -> anyhow::Result<ProbeSyncResult> {
+    let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6))
-        .build()
-    {
-        let url = match target_node {
-            Some(n) => format!(
-                "http://127.0.0.1:{controller_port}/nodes/probe?node={}",
-                urlencoding::encode(n)
-            ),
-            None => format!("http://127.0.0.1:{controller_port}/nodes/probe"),
-        };
-        if let Ok(resp) = client.post(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(parsed) = resp.json::<ProbeSyncResult>().await {
-                    return Some(parsed);
-                }
-            }
-        }
+        .build()?;
+    let url = format!("http://127.0.0.1:{controller_port}/nodes/probe");
+    let mut request = crate::credentials::controller(client.post(url), Some(cluster));
+    if let Some(node) = target_node {
+        request = request.query(&[("node", node)]);
     }
-    probe_enrolled_nodes(cluster, target_node).await.ok()
+    match request.send().await {
+        Ok(resp) => {
+            anyhow::ensure!(resp.status().is_success(), "controller rejected node probe ({})", resp.status());
+            Ok(resp.json().await?)
+        }
+        // Only fall back when the controller could not be contacted. Never
+        // repeat a mutation after an auth rejection or an ambiguous timeout.
+        Err(err) if err.is_connect() && !err.is_timeout() => probe_enrolled_nodes(cluster, target_node).await,
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Join-time version handshake + binary bootstrap lines (issue #56), as pure
@@ -436,14 +435,11 @@ pub(crate) async fn cmd_node(cmd: NodeCmd) -> i32 {
         )
         .await
         {
-            Some(r) => r,
-            None => match probe_enrolled_nodes(&c, name.as_deref()).await {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
-                }
-            },
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
         };
         if json_out {
             if let Ok(text) = serde_json::to_string_pretty(&res) {

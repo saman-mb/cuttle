@@ -242,8 +242,8 @@ async fn deliver(cluster: &Path, name: &str, pending: &Pending) -> Result<()> {
     else {
         return Ok(());
     };
-    let Some(agent) = crate::nodes::load_enrolled_agents().remove(name) else {
-        return Ok(());
+    let Some(agent) = crate::nodes::load_enrolled_agents()?.remove(name) else {
+        anyhow::bail!("Missing worker credentials. Pair {name} again.");
     };
     ensure!(
         agent.agent_url.trim_end_matches('/') == url.trim_end_matches('/'),
@@ -316,6 +316,11 @@ async fn deliver(cluster: &Path, name: &str, pending: &Pending) -> Result<()> {
     .await?;
     let report = crate::apply::apply_rendered_cluster(cluster).await?;
     ensure!(
+        report.controller_reloaded && report.router_reloaded,
+        "Assignment saved but reload failed (controller {:?}, router {:?}). Run cuttle apply.",
+        report.controller_http_status, report.router_http_status
+    );
+    ensure!(
         !report.litellm_restart_failed,
         "Could not restart LiteLLM. Run cuttle apply."
     );
@@ -375,5 +380,59 @@ mod tests {
             .iter()
             .all(|c| *c == [2, 0, 0, 0, 171, 205]));
         assert!(super::packet("00:00:00:00:00:00").is_err());
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn reliability_restarted_delivery_uses_persisted_agent_credentials() {
+        let home = crate::daemon::master_key_tests::setup_env();
+        let cluster = home.dir.path().join("cluster.yaml");
+        std::fs::write(&cluster, r#"version: 2
+name: fixture
+hosts:
+  seed:
+    os: linux
+    memory_gb: 16
+    backend:
+      ollama: {gateway_url: "http://127.0.0.1:1/v1"}
+models:
+  chat:
+    memory_gb: 1
+    placements: [{host: seed, backend: ollama, model_id: chat}]
+routing:
+  tiers: {normal: [chat]}
+"#).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let agent = Router::new().route("/models/pull", post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+            tx.send((h, b)).await.unwrap();
+            Json(json!({"model":"fixture:1b","verified":true,"context":4096,"total_bytes":100}))
+        }));
+        tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
+        let body = json!({
+            "name":"test-worker","token":crate::nodes::issue_join_token(300).unwrap(),
+            "advertise_url":address,"agent_token":"agent-only",
+            "entry":{"os":"linux","memory_gb":32,"backend":{"ollama":{"gateway_url":"http://127.0.0.1:1/v1"}}}
+        });
+        let (code, response) = crate::nodes::handle_join(&cluster, &body, |_| async { true }).await;
+        assert_eq!(code, 200, "{response}");
+        drop(body);
+        // No in-memory state from enrollment. The assignment is withdrawn
+        // before publication so this exercises only the offline delivery path.
+        let pending = Pending { cluster:cluster.clone(), tag:"fixture:1b".to_owned() };
+        deliver(&cluster, "test-worker", &pending).await.unwrap();
+        let (headers, request) = rx.try_recv().unwrap();
+        assert_eq!(headers["x-cuttle-token"], "agent-only");
+        assert!(!headers.contains_key("authorization"));
+        assert!(!headers.contains_key("x-api-key"));
+        assert_eq!(request["node"], "test-worker");
+        assert_eq!(request["model"], "fixture:1b");
     }
 }

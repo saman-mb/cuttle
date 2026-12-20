@@ -321,6 +321,13 @@ fn author_discovery_tier_checkboxes_policy_steppers_and_yaml_diff_preview() {
             draft_value,
             summary,
         }) => {
+            let original = std::fs::read_to_string(&cluster_path).unwrap();
+            let newer = format!("# port changed externally\n{original}");
+            std::fs::write(&cluster_path, &newer).unwrap();
+            let err = execute_save_to_disk(&cluster_path, draft_value.clone(), &summary).unwrap_err();
+            assert!(err.to_string().contains("cluster changed"));
+            assert_eq!(std::fs::read_to_string(&cluster_path).unwrap(), newer);
+            std::fs::write(&cluster_path, &original).unwrap();
             let (written, backup, _) =
                 execute_save_to_disk(&cluster_path, draft_value, &summary).unwrap();
             assert!(backup.is_some(), "expected backup file before overwrite");
@@ -532,6 +539,7 @@ fn hf_browser_search_autopick_fallback_refusal_overrides_and_progress() {
     // Finish install -> Done verification status view
     if let Some(Modal::Browser(ref mut st)) = app.modal {
         st.finish_install(BrowserOutcome {
+            stages: Default::default(),
             ok: true,
             model_alias: "qwen3-coder-30b-a3b-instruct".into(),
             target_host: "fallback-node".into(),
@@ -646,6 +654,8 @@ routing:
 async fn browser_executes_download_autoplace_reload_and_verify() {
     let ensures = Arc::new(Mutex::new(Vec::<String>::new()));
     let ens_clone = ensures.clone();
+    let reloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reloads.clone();
     let payload_bytes = vec![b'G'; 64 * 1024];
     let dl_bytes = payload_bytes.clone();
 
@@ -657,7 +667,10 @@ async fn browser_executes_download_autoplace_reload_and_verify() {
                 async move { (StatusCode::OK, b) }
             }),
         )
-        .route("/reload", post(|| async { (StatusCode::OK, Json(json!({"ok": true}))) }))
+        .route("/reload", post(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { (StatusCode::OK, Json(json!({"ok": true}))) }
+        }))
         .route(
             "/ensure",
             post(move |Query(q): Query<HashMap<String, String>>| {
@@ -751,6 +764,7 @@ async fn browser_executes_download_autoplace_reload_and_verify() {
     assert!(saw_phases.contains(&1));
     assert!(saw_phases.contains(&2));
     assert_eq!(ensures.lock().unwrap().as_slice(), std::slice::from_ref(&alias));
+    assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 2);
 
     let site = load_and_validate(&cpath).unwrap();
     assert!(site.models_map().unwrap().contains_key(&alias));
@@ -935,6 +949,8 @@ async fn download_with_resume_uses_http_range_for_part_file() {
     let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
     let outcome = execute_install_plan(plan, &client, ptx).await.unwrap();
     assert!(outcome.ok);
+    assert_eq!(outcome.stages.verification, cuttle::model_get::install::Stage::Offline);
+    assert!(!outcome.verified);
     assert_eq!(std::fs::read(&dest).unwrap(), full);
     assert!(!part.exists());
     assert!(range_seen.lock().unwrap().iter().any(|h| h == "bytes=13-"));
@@ -1412,6 +1428,12 @@ hosts:
       omlx:
         gateway_url: http://127.0.0.1:{port}/v1
         control_url: http://127.0.0.1:{port}
+      llama_cpp:
+        kind: supervised
+        command: llama-server --model {{model_id}} --port {{port}}
+        port: {port}
+        gateway_url: http://127.0.0.1:{port}/v1
+        control_url: http://127.0.0.1:{port}
 models:
   seeded:
     memory_gb: 8
@@ -1457,7 +1479,7 @@ routing:
     let alias = plan.model_alias.clone();
     let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
     let outcome = execute_install_plan(plan, &client, ptx).await.unwrap();
-    assert!(outcome.ok);
+    assert!(outcome.ok, "{outcome:?}");
 
     let updated = load_and_validate(&cpath).unwrap();
     assert!(updated.models_map().unwrap().contains_key(&alias));

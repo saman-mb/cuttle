@@ -296,6 +296,7 @@ fn llama_swap_two_loaded_mock() -> Router {
                 ]}))
             }),
         )
+        .route("/upstream/{id}/slots", any(|| async { axum::Json(json!([{"task":[]}])) }))
         .route("/api/models/unload/{id}", any(|| async { axum::Json(json!({"ok": true})) }))
 }
 
@@ -805,4 +806,22 @@ async fn recovered_backend_clears_backoff_and_probes_every_pass() {
     let s = ctl.state().await;
     let health = s["nodes"]["h"]["health"].as_str().unwrap_or("");
     assert_eq!(health, "up");
+}
+
+#[tokio::test]
+async fn reliability_reload_reprobes_replaced_backend_without_falsifying_freshness() {
+    let failed = start_mock(Router::new()).await;
+    let repaired = start_mock(llama_swap_mock()).await;
+    let config = |url: &str| json!({"models":{"m":{"placements":[
+        {"host":"h","backend":"llama_swap","model_id":"m","control_url":url}
+    ]}}});
+    let ctl = Controller::new(config(&failed));
+    let first = ctl.state().await;
+    assert!(first["backends"]["h/llama_swap"]["error"].is_string());
+    let cached = ctl.state().await;
+    assert_eq!(first["backends"]["h/llama_swap"]["probed_at"], cached["backends"]["h/llama_swap"]["probed_at"]);
+    assert!(cached["ts"].as_f64().unwrap() >= first["ts"].as_f64().unwrap());
+    ctl.reload(config(&repaired)).await;
+    let next = ctl.state().await;
+    assert!(next["backends"]["h/llama_swap"]["error"].is_null(), "{next}");
 }

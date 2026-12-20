@@ -148,6 +148,10 @@ async fn llama_swap_unload_sweep_and_generic_ensure() {
         ("GET".into(), "/v1/models".into()),
         (StatusCode::OK, json!({"data": [{"id": "m"}]})),
     );
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/upstream/m/slots".into()),
+        (StatusCode::OK, json!([{"task":[]}])),
+    );
     let base = start_mock(st.clone()).await;
 
     let make = |backend: &str, manual: bool| {
@@ -250,6 +254,10 @@ async fn llama_swap_sweep_protects_first_seen_model_until_idle_window_elapses() 
             (StatusCode::OK, json!({"running": [{"model": "m", "state": "ready"}]})),
         );
     }
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/upstream/m/slots".into()),
+        (StatusCode::OK, json!([{"task":[]}])),
+    );
     let base = start_mock(st.clone()).await;
     let ctl = Controller::new(json!({
         "models": {
@@ -657,7 +665,7 @@ async fn supervised_ensure_busy_guard_unload_and_http_routes() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ctl_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -2156,6 +2164,10 @@ async fn unload_reaches_later_placement_when_first_is_not_loaded() {
             (StatusCode::OK, json!({"running": [{"model": "qwen4-35b", "state": "ready"}]})),
         );
     }
+    ls_st.lock().unwrap().routes.insert(
+        ("GET".into(), "/upstream/qwen4-35b/slots".into()),
+        (StatusCode::OK, json!([{"is_processing":false}])),
+    );
     let ls_base = start_mock(ls_st.clone()).await;
 
     let ctl = Controller::new(json!({
@@ -2344,7 +2356,7 @@ routing:
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -2406,6 +2418,10 @@ async fn start_loaded_llama_swap_mock() -> (Arc<Mutex<MockEngine>>, String) {
     st.lock().unwrap().routes.insert(
         ("GET".into(), "/v1/models".into()),
         (StatusCode::OK, json!({"data": [{"id": "m"}]})),
+    );
+    st.lock().unwrap().routes.insert(
+        ("GET".into(), "/upstream/m/slots".into()),
+        (StatusCode::OK, json!([{"task":[]}])),
     );
     let base = start_mock(st.clone()).await;
     (st, base)
@@ -3550,7 +3566,7 @@ async fn spawn_cancel_app(store: Arc<cuttle::controller::downloads::DownloadStor
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
     port
 }
@@ -3622,6 +3638,7 @@ async fn download_cancel_unknown_id_is_404() {
     let store = cuttle::controller::downloads::DownloadStore::new(Arc::new(
         |_plan, _tx| {
             Box::pin(async { Ok(cuttle::tui::browser::BrowserOutcome {
+                stages: Default::default(),
                 ok: true,
                 model_alias: "stub-model".into(),
                 target_host: "studio".into(),
@@ -3746,7 +3763,7 @@ routing:
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -3766,4 +3783,40 @@ routing:
     assert!(body.contains("unsupported platform"), "{body}");
     // Default coordinator comes from the request Host header.
     assert!(body.contains(&base), "{body}");
+}
+
+#[tokio::test]
+async fn reliability_idle_sweep_requires_positive_slot_evidence_even_for_aliases() {
+    for backend in ["llama_swap", "llama_swap_2"] {
+        let st = Arc::new(Mutex::new(MockEngine::default()));
+        st.lock().unwrap().routes.insert(
+            ("GET".into(), "/running".into()),
+            (StatusCode::OK, json!({"running":[{"model":"m","state":"ready"}]})),
+        );
+        let base = start_mock(st.clone()).await;
+        let ctl = Controller::new(json!({"models":{"m":{"placements":[
+            {"host":"h","backend":backend,"model_id":"m","control_url":base}
+        ]}}}));
+        for slots in [json!(null), json!({"invalid": true}), json!([]), json!([{}]), json!([{"is_processing":true}])] {
+            st.lock().unwrap().routes.insert(
+                ("GET".into(), "/upstream/m/slots".into()),
+                (if slots.is_null() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, slots),
+            );
+            ctl.sweep(Some(0.0)).await;
+            assert!(st.lock().unwrap().unloads.is_empty(), "{backend}");
+        }
+        st.lock().unwrap().routes.insert(
+            ("GET".into(), "/upstream/m/slots".into()),
+            (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+        );
+        assert_eq!(ctl.unload("m").await.0, 503);
+        ctl.unload_all().await;
+        assert!(st.lock().unwrap().unloads.is_empty(), "{backend}");
+        st.lock().unwrap().routes.insert(
+            ("GET".into(), "/upstream/m/slots".into()),
+            (StatusCode::OK, json!([{"task":[]}])),
+        );
+        ctl.sweep(Some(0.0)).await;
+        assert_eq!(st.lock().unwrap().unloads, vec!["m"], "{backend}");
+    }
 }

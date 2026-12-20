@@ -227,3 +227,14 @@ fn all_distributed_skills_and_references_are_portable() {
         }
     }
 }
+
+#[test]
+fn managed_queue_has_one_owner_and_a_job_acceptance_step() {
+    let body=include_str!("../skills/cuttle-swarm/SKILL.md");
+    for required in ["cuttle swarm advise","cuttle swarm accept","sole dispatcher","independent","original request"] {
+        assert!(body.contains(required), "missing {required}");
+    }
+    assert!(!body.contains("every 2–3 minutes"));
+    assert!(!body.contains("continuously saturated"));
+    assert!(include_str!("../skills/cuttle-dream/SKILL.md").contains("cuttle swarm history"));
+}

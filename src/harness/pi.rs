@@ -31,7 +31,6 @@ pub struct PiUninstallResult {
 }
 
 pub fn pi_config(site: &Site) -> Value {
-    let gateway = site.gateway_map();
     let routing = site.routing_map();
     let tiers = routing
         .and_then(|r| r.get(YamlValue::from("tiers")))
@@ -68,15 +67,7 @@ pub fn pi_config(site: &Site) -> Value {
         }
     }
 
-    let port = gateway
-        .and_then(|g| g.get(YamlValue::from("port")))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(4000);
-    let router_url = gateway
-        .and_then(|g| g.get(YamlValue::from("public_base")))
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("http://localhost:{port}"));
+    let router_url = pi_gateway_url(site).trim_end_matches("/v1").to_owned();
     let context_window = policy
         .and_then(|p| p.get(YamlValue::from("context_window")))
         .and_then(|v| v.as_i64())
@@ -84,6 +75,7 @@ pub fn pi_config(site: &Site) -> Value {
 
     json!({
         "router_url": router_url,
+        "router_key": crate::credentials::router_key(site),
         "default_model": default_model,
         "context_window": context_window,
     })
@@ -148,19 +140,36 @@ fn gateway_models(site: &Site) -> Vec<Value> {
                 .filter_map(|m| model_capabilities(site, m).context)
                 .min()
                 .unwrap_or(131_072);
+            let reasoning = pools[pool_name]["thinking_budget"] != 0
+                && pools[pool_name]["reasoning_effort"] != "none";
             let pool_id = format!("pool/{pool_name}");
             out.push(json!({
                 "id": pool_id,
                 "name": pool_id,
                 "contextWindow": min_cw,
-                "maxTokens": 32768,
+                "maxTokens": min_cw.min(32768),
                 "input": ["text", "image"],
-                "reasoning": true,
+                "reasoning": reasoning,
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             }));
         }
     }
     out
+}
+
+pub(crate) fn provider(site: &Site) -> Value {
+    let mut gateway = json!({
+        "name": "Local Gateway (LiteLLM)",
+        "baseUrl": pi_gateway_url(site),
+        "api": "openai-completions",
+        "apiKey": super::gateway_master_key(site),
+        "authHeader": true,
+        "models": gateway_models(site),
+    });
+    if let Some(key) = crate::credentials::router_key(site) {
+        gateway["headers"] = json!({"x-api-key":key});
+    }
+    gateway
 }
 
 fn merge_classifier(providers: &mut Map<String, Value>, classifier: &serde_yaml_ng::Mapping) {
@@ -294,6 +303,8 @@ fn worker_assets() -> impl Iterator<Item = (String, Vec<u8>)> {
                 .into_owned();
             (name.into_owned(), bytes)
         })
+        .chain(std::iter::once(("extensions/cuttle-swarm.ts".into(),
+            HarnessAssets::get("pi_swarm.ts").expect("embedded bridge").data.into_owned())))
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -302,7 +313,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn worker_changes(agent: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
-    if agent.join("agents").is_symlink() {
+    if agent.join("agents").is_symlink() || agent.join("extensions").is_symlink() {
         return Err(anyhow!("refusing symlinked agent directory"));
     }
     let mut changes = vec![];
@@ -317,7 +328,17 @@ fn worker_changes(agent: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
             if old == bytes {
                 continue;
             }
-            if receipt.projection.get(&name).and_then(Value::as_str) != Some(digest(&old).as_str())
+            // Older builds did not receipt the bridge. Only adopt exact
+            // shipped versions. A shared first line does not prove ownership.
+            let legacy_bridge = name == "extensions/cuttle-swarm.ts"
+                && receipt.projection.get(&name).is_none()
+                && matches!(digest(&old).as_str(),
+                    "59e29f7e3c7adaf87a5e24de24fc2305ae6f716124882dc7ee0d5f7f6aca74eb" |
+                    "60503656b3597386d7c9d9297469c80bb4e3f641a7f853e452aaebccab3ef572" |
+                    "d7e0276a9d5229c1ae643bf6472dfd5e8587ec6c13822edc87b1f816cf4f14e4" |
+                    "d22b1315688746e46c1670f38930262cb990ecb69162623b2e08f04225d93d4a" |
+                    "711d00b49004e88e719cf7cb5fb01145b024d321d4a1713db37c3e67f830bb2a");
+            if !legacy_bridge && receipt.projection.get(&name).and_then(Value::as_str) != Some(digest(&old).as_str())
             {
                 return Err(anyhow!("preserving customized worker {}", path.display()));
             }
@@ -325,6 +346,13 @@ fn worker_changes(agent: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         changes.push((path, bytes));
     }
     Ok(changes)
+}
+
+pub(crate) fn router_current(site:&Site,agent:&Path)->bool {
+    let Ok(bytes)=fs::read(agent.join("cuttle-router.json")) else { return false };
+    serde_json::from_slice::<Value>(&bytes).ok()==Some(pi_config(site))
+        && HarnessAssets::get("pi_router.ts").is_some_and(|asset|
+            fs::read(agent.join("extensions/cuttle-router.ts")).is_ok_and(|v| v==asset.data.as_ref()))
 }
 
 /// Static user configuration only. Project overrides and runtime reachability
@@ -352,7 +380,12 @@ pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
     }
     let models = read("models.json").unwrap_or_default();
     let gateway = &models["providers"]["gateway"];
-    if gateway["baseUrl"] != pi_gateway_url(site)
+    let expected=provider(site);
+    if gateway["models"] != expected["models"]
+        || gateway["apiKey"] != expected["apiKey"]
+        || gateway["authHeader"] != true
+        || gateway["headers"]["x-api-key"] != expected["headers"]["x-api-key"]
+        || gateway["baseUrl"] != pi_gateway_url(site)
         || gateway["api"] != "openai-completions"
         || !gateway["models"].as_array().is_some_and(|cards| {
             pools.iter().all(|id| cards.iter().any(|m| m["id"] == id.trim_start_matches("gateway/")))
@@ -360,6 +393,7 @@ pub fn local_worker_status(site: &Site, agent: &Path) -> &'static str {
     {
         return "check gateway and worker pools";
     }
+    if !router_current(site, agent) { return "repair: gateway adapter"; }
     if !matches!(worker_changes(agent),Ok(v) if v.is_empty()) {
         return "repair: local worker definitions";
     }
@@ -472,19 +506,10 @@ pub fn install_local_workers(
     for (file, bytes) in changes {
         result.actions.push(format!("write {}", file.display()));
         if !dry_run {
-            fs::create_dir_all(agent.join("agents"))?;
-            crate::harness::write_atomic_text(&file, std::str::from_utf8(&bytes)?)?;
-        }
-    }
-    let bridge = agent.join("extensions/cuttle-swarm.ts");
-    let template = HarnessAssets::get("pi_swarm.ts").context("missing swarm bridge")?;
-    if fs::read(&bridge).ok().as_deref() != Some(template.data.as_ref()) {
-        result.actions.push(format!("write {}", bridge.display()));
-        if !dry_run {
-            if let Some(backup) = backup_file(&bridge)? {
-                result.backups.push(backup.to_string_lossy().into_owned());
+            if file.ends_with("cuttle-swarm.ts") {
+                if let Some(backup)=backup_file(&file)? { result.backups.push(backup.display().to_string()); }
             }
-            fs::write(&bridge, template.data.as_ref())?;
+            crate::harness::write_atomic_text(&file, std::str::from_utf8(&bytes)?)?;
         }
     }
     result.actions.push(format!(
@@ -505,10 +530,7 @@ pub fn install_local_workers(
             let mut projection = Map::new();
             projection.insert("subagents".into(), settings["subagents"].clone());
             receipt::record_replaced(&mut r, &old, &projection);
-            fs::write(
-                &path,
-                format!("{}\n", serde_json::to_string_pretty(&settings)?),
-            )?;
+            super::write_atomic_text(&path, &format!("{}\n", serde_json::to_string_pretty(&settings)?))?;
             receipt::save_receipt(&path, &r)?;
         }
     }
@@ -548,79 +570,43 @@ pub fn install_pi(
         fs::create_dir_all(agent_dir.join("extensions"))?;
     }
 
-    let config = pi_config(site);
-    actions.push(format!("write {}", config_path.display()));
-    if !dry_run {
-        let mut s = serde_json::to_string_pretty(&config)?;
-        s.push('\n');
-        fs::write(&config_path, s)?;
-    }
-
-    let template_file = HarnessAssets::get("pi_router.ts")
-        .ok_or_else(|| anyhow!("embedded pi_router.ts asset missing"))?;
-    let template = std::str::from_utf8(template_file.data.as_ref())?;
-    actions.push(format!("write {}", extension_path.display()));
-    if !dry_run {
-        if let Some(b) = backup_file(&extension_path)? {
-            backups.push(b.to_string_lossy().into_owned());
-        }
-        fs::write(&extension_path, template)?;
-    }
-
-    let mut models_root = if models_path.exists() {
-        fs::read_to_string(&models_path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
-    } else {
-        Map::new()
-    };
-    let providers_val = models_root
-        .entry("providers")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !providers_val.is_object() {
-        *providers_val = Value::Object(Map::new());
-    }
-    let providers = providers_val.as_object_mut().unwrap();
-
-    let gw_key = super::gateway_master_key(site);
-    let gw_url = pi_gateway_url(site);
-    let gateway_entry = providers.entry("gateway").or_insert_with(|| {
-        json!({
-            "name": "Local Gateway (LiteLLM)",
-            "baseUrl": gw_url,
-            "api": "openai-completions",
-            "apiKey": gw_key,
-            "authHeader": true,
-            "models": [],
-        })
-    });
-    if let Some(g) = gateway_entry.as_object_mut() {
-        g.insert(
-            "baseUrl".into(),
-            json!(gw_url),
-        );
-        g.entry("api")
-            .or_insert_with(|| json!("openai-completions"));
-        g.insert("apiKey".into(), json!(gw_key));
-        g.entry("authHeader").or_insert_with(|| json!(true));
-        g.insert("models".into(), Value::Array(gateway_models(site)));
+    let config=format!("{}\n",serde_json::to_string_pretty(&pi_config(site))?);
+    let template_file=HarnessAssets::get("pi_router.ts").context("router template missing")?;
+    let template=std::str::from_utf8(&template_file.data)?;
+    let mut models_root: Map<String, Value> = if models_path.try_exists()? {
+        serde_json::from_slice(&fs::read(&models_path)?)?
+    } else {Map::new()};
+    let providers=models_root.entry("providers").or_insert_with(||json!({}))
+        .as_object_mut().context("invalid providers in models.json")?;
+    let g=providers.entry("gateway").or_insert_with(||json!({})).as_object_mut()
+        .context("invalid gateway provider")?;
+    let mut desired=provider(site);
+    let generated=desired.as_object_mut().unwrap();
+    let headers=generated.remove("headers");
+    if let Some(name)=g.get("name") {generated.insert("name".into(),name.clone());}
+    g.extend(std::mem::take(generated));
+    if headers.is_some() || g.contains_key("headers") {
+        let h=g.entry("headers").or_insert_with(||json!({})).as_object_mut().context("invalid gateway headers")?;
+        h.retain(|k,_|!k.eq_ignore_ascii_case("x-api-key"));
+        if let Some(key)=crate::credentials::router_key(site) {h.insert("x-api-key".into(),json!(key));}
+        if h.is_empty() {g.remove("headers");}
     }
     if let Some(cls) = site.get("classifier").and_then(|v| v.as_mapping()) {
         merge_classifier(providers, cls);
     }
 
-    actions.push(format!("write {}", models_path.display()));
-    if !dry_run {
-        if let Some(b) = backup_file(&models_path)? {
-            backups.push(b.to_string_lossy().into_owned());
+    let models=format!("{}\n",serde_json::to_string_pretty(&models_root)?);
+    for (file, content) in [(&config_path,config.as_str()),(&extension_path,template),(&models_path,&models)] {
+        if file.is_symlink() {return Err(anyhow!("refusing symlink {}",file.display()));}
+        if fs::read(file).is_ok_and(|old|old==content.as_bytes()) {continue;}
+        actions.push(format!("write {}",file.display()));
+        if !dry_run {
+            if file!=&config_path {
+                if let Some(b)=backup_file(file)? { backups.push(b.display().to_string()); }
+            }
+            super::write_atomic_text(file,content)?;
         }
-        let mut s = serde_json::to_string_pretty(&Value::Object(models_root))?;
-        s.push('\n');
-        fs::write(&models_path, s)?;
     }
-
     if set_default {
         let mut settings = if settings_path.exists() {
             fs::read_to_string(&settings_path)
@@ -670,7 +656,7 @@ pub fn install_pi(
                 }
                 let mut s = serde_json::to_string_pretty(&Value::Object(settings))?;
                 s.push('\n');
-                fs::write(&settings_path, s)?;
+                super::write_atomic_text(&settings_path, &s)?;
                 receipt::save_receipt(&settings_path, &replaced)?;
             }
         }
@@ -696,7 +682,7 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
     }
     let worker_receipt=receipt::load_receipt(&agent_dir.join("settings.json")).unwrap_or_default();
     for (name,_) in worker_assets(){
-        if agent_dir.join("agents").is_symlink() {break;}
+        if agent_dir.join("agents").is_symlink() || agent_dir.join("extensions").is_symlink() {break;}
         let path=agent_dir.join(&name);
         if let Ok(bytes)=fs::read(&path) {
             if worker_receipt.projection.get(&name).and_then(Value::as_str)==Some(digest(&bytes).as_str()) {
@@ -705,16 +691,6 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
             }else{
                 actions.push(format!("preserved modified {}",path.display()));
             }
-        }
-    }
-    let bridge = agent_dir.join("extensions/cuttle-swarm.ts");
-    if bridge.exists() {
-        let template = HarnessAssets::get("pi_swarm.ts").context("missing swarm bridge")?;
-        if fs::read(&bridge)? == template.data.as_ref() {
-            fs::remove_file(&bridge)?;
-            actions.push(format!("removed {}", bridge.display()));
-        } else {
-            actions.push(format!("preserved modified {}", bridge.display()));
         }
     }
     let targets = [
@@ -787,7 +763,7 @@ pub fn uninstall_pi(pi_agent_dir: Option<&Path>) -> Result<PiUninstallResult> {
                     }
                     let mut s = serde_json::to_string_pretty(&Value::Object(updated))?;
                     s.push('\n');
-                    fs::write(&settings_path, s)?;
+                    super::write_atomic_text(&settings_path, &s)?;
                     actions.push(format!(
                         "restored prior default model in {}",
                         settings_path.display()
@@ -1132,6 +1108,10 @@ mod local_workers_tests {
         fs::write(&config, original_config.to_string()).unwrap();
         let bridge = agent.join("extensions/cuttle-swarm.ts");
         assert!(!bridge.exists());
+        fs::write(&bridge, "// The existing pi-subagents runtime owns execution.\n// my edits").unwrap();
+        assert!(install_local_workers(&site, Some(agent), false).is_err());
+        assert!(fs::read_to_string(&bridge).unwrap().ends_with("my edits"));
+        fs::remove_file(&bridge).unwrap();
         for _ in 0..2 {
             install_local_workers(&site, Some(agent), false).unwrap();
             let installed: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
@@ -1144,8 +1124,15 @@ mod local_workers_tests {
         assert!(agent.join("agents/cuttle-stream.ts").is_file());
             assert_eq!(local_worker_status(&site, agent), "local pools configured");
         }
+        assert!(sync_pi(&site,agent,true).unwrap().actions.iter().all(|a| !a.starts_with("write ")));
+        fs::remove_file(&bridge).unwrap();
+        assert_ne!(local_worker_status(&site,agent), "local pools configured");
+        sync_pi(&site,agent,false).unwrap();
+        assert_eq!(local_worker_status(&site,agent), "local pools configured");
         let models = agent.join("models.json");
         let original = fs::read_to_string(&models).unwrap();
+        let actual: Value=serde_json::from_str(&original).unwrap();
+        assert_eq!(actual["providers"]["gateway"],crate::render::render_pi(&site)["providers"]["gateway"]);
         fs::write(&models, "{}").unwrap();
         assert_eq!(local_worker_status(&site, agent), "check gateway and worker pools");
         fs::write(&models, original).unwrap();
@@ -1172,7 +1159,7 @@ mod local_workers_tests {
     }
 }
 
-pub(super) const WORKER_GUIDANCE: &str = "For an authorized swarm use cuttle_swarm when registered. Inspect before resuming. Start with data={pool,slots,tasks:[{id,title,objective,cwd,task,after,read_only,kind,check,escalate_to}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
+pub(super) const WORKER_GUIDANCE: &str = "For an authorized swarm use cuttle_swarm when registered. Inspect before resuming. Start with data={pool,slots,solo_cost?,delegated_cost?,tasks:[{id,title,objective,cwd,task,target,after,read_only,kind,check,escalate_to}]}, using the resolved pool/local-worker ID and free slots. It calls pi-subagents once per ready task. Never duplicate launches. Use advise before start. Yield between exceptions. After integration and final checks use accept with evidence. Review terminal tasks via verify/retry/block with data={id,evidence}. For manual dispatch use Pi's native subagent tool directly. Reuse an existing list result. If discovery is necessary, call subagent with action=list once, without options.view. Do not guess Code Mode aliases or request a JSON view. Launch one worker per native call with async=true, context=fresh and model=gateway/<resolved pool>.";
 
 pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
     let agent = std::env::var_os("PI_CODING_AGENT_DIR")
@@ -1183,7 +1170,6 @@ pub(super) fn readiness_files(home: &Path, cwd: &Path) -> Vec<PathBuf> {
         "npm/node_modules/pi-subagents/package.json",
         "extensions/subagent/config.json",
         "extensions/cuttle-router.ts",
-        "extensions/cuttle-swarm.ts",
         "cuttle-router.json",
     ].map(|p| agent.join(p)).to_vec();
     for root in [agent, cwd.join(".pi")] {

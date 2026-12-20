@@ -21,7 +21,7 @@ use crate::assets::{DashboardStatic, DashboardTemplates};
 use crate::controller::adapters::adapter_for;
 use crate::daemon::shutdown_signal;
 use crate::dashboard::config::{
-    dump_config, parse_and_validate, read_config, write_config, ConfigError,
+    parse_and_validate, read_config, ConfigError,
 };
 use crate::proc;
 
@@ -35,7 +35,6 @@ struct SiteCache {
     models: Value,
     routing: Value,
     hosts: Value,
-    gateway_key: String,
 }
 
 pub struct DashboardService {
@@ -59,6 +58,7 @@ impl DashboardService {
     ) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("dashboard client");
         Self {
@@ -71,7 +71,6 @@ impl DashboardService {
                 models: json!({}),
                 routing: json!({}),
                 hosts: json!({}),
-                gateway_key: "sk-local-gateway".to_string(),
             }),
             last_state_ok: RwLock::new(None),
         }
@@ -93,14 +92,6 @@ impl DashboardService {
                 .and_then(|v| serde_json::to_value(v).ok())
                 .unwrap_or_else(|| json!({}))
         };
-        let key = cfg
-            .data
-            .get("gateway")
-            .and_then(|g| g.get("master_key"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("sk-local-gateway")
-            .to_string();
-
         let mut guard = self.cache.write().await;
         guard.models = to_json("models");
         if let Some(models) = guard.models.as_object_mut() {
@@ -112,7 +103,20 @@ impl DashboardService {
         }
         guard.routing = to_json("routing");
         guard.hosts = to_json("hosts");
-        guard.gateway_key = key;
+        if let Some(routing) = guard.routing.as_object_mut() {
+            routing.remove("api_key");
+        }
+    }
+
+    fn controller(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        crate::credentials::controller(request, self.site_path.as_deref())
+    }
+
+    fn router(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.site_path.as_deref().and_then(|p| crate::schema::load_site(p).ok()) {
+            Some(site) => crate::credentials::router(request, &site),
+            None => request,
+        }
     }
 
     pub async fn get_state(&self) -> Value {
@@ -127,11 +131,7 @@ impl DashboardService {
             "models": [],
         });
 
-        let gateway_key = self.cache.read().await.gateway_key.clone();
-
-        if let Ok(resp) = self
-            .client
-            .get(format!("{}/state", self.controller_url))
+        if let Ok(resp) = self.controller(self.client.get(format!("{}/state", self.controller_url)))
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -156,14 +156,14 @@ impl DashboardService {
                         );
                     }
                 }
+            } else {
+                state["controller"] = json!(format!("HTTP {}", resp.status().as_u16()));
             }
         } else if let Some(obj) = state.as_object_mut() {
             obj.insert("controller".into(), json!("unreachable"));
         }
 
-        if let Ok(resp) = self
-            .client
-            .get(format!("{}/healthz", self.router_url))
+        if let Ok(resp) = self.router(self.client.get(format!("{}/healthz", self.router_url)))
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -172,13 +172,12 @@ impl DashboardService {
                 if let Ok(r) = resp.json::<Value>().await {
                     state["router"] = r;
                 }
+            } else {
+                state["router"] = json!({ "error": format!("HTTP {}", resp.status().as_u16()) });
             }
         }
 
-        if let Ok(resp) = self
-            .client
-            .get(format!("{}/v1/models", self.litellm_url))
-            .header("Authorization", format!("Bearer {gateway_key}"))
+        if let Ok(resp) = self.controller(self.client.get(format!("{}/v1/models", self.litellm_url)))
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -216,9 +215,7 @@ impl DashboardService {
         match name {
             "unload" => {
                 let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("");
-                match self
-                    .client
-                    .post(format!("{}/unload", self.controller_url))
+                match self.controller(self.client.post(format!("{}/unload", self.controller_url)))
                     .query(&[("model", model)])
                     .timeout(Duration::from_secs(10))
                     .send()
@@ -239,9 +236,7 @@ impl DashboardService {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(6000);
                 let timeout_s = ((wait as f64 / 1000.0).max(10.0)) + 5.0;
-                match self
-                    .client
-                    .post(format!("{}/ensure", self.controller_url))
+                match self.controller(self.client.post(format!("{}/ensure", self.controller_url)))
                     .query(&[("model", model), ("wait_ms", &wait.to_string())])
                     .timeout(Duration::from_secs_f64(timeout_s))
                     .send()
@@ -260,9 +255,7 @@ impl DashboardService {
                     .get("idle_minutes")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
-                match self
-                    .client
-                    .post(format!("{}/sweep", self.controller_url))
+                match self.controller(self.client.post(format!("{}/sweep", self.controller_url)))
                     .query(&[("idle_minutes", &idle.to_string())])
                     .timeout(Duration::from_secs(30))
                     .send()
@@ -277,9 +270,7 @@ impl DashboardService {
                 }
             }
             "unload-all" => {
-                match self
-                    .client
-                    .post(format!("{}/unload-all", self.controller_url))
+                match self.controller(self.client.post(format!("{}/unload-all", self.controller_url)))
                     .timeout(Duration::from_secs(60))
                     .send()
                     .await
@@ -294,9 +285,7 @@ impl DashboardService {
             }
             "route-test" => {
                 let prompt = payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                match self
-                    .client
-                    .post(format!("{}/route", self.router_url))
+                match self.router(self.client.post(format!("{}/route", self.router_url)))
                     .json(&json!({ "prompt": prompt }))
                     .timeout(Duration::from_secs(15))
                     .send()
@@ -337,28 +326,28 @@ impl DashboardService {
         }
     }
 
-    fn reload_status(ok: bool) -> Value {
+    fn reload_status(ok: bool, status: Option<u16>) -> Value {
         if ok {
             json!({ "status": 200, "body": { "ok": true } })
+        } else if let Some(status) = status {
+            json!({ "status": status, "error": format!("HTTP {status}") })
         } else {
             json!({ "status": 0, "error": "unreachable" })
         }
     }
 
-    pub async fn save_config(&self, text: &str) -> Result<Value, ConfigError> {
+    pub async fn save_config(&self, text: &str, revision: &str) -> Result<Value, ConfigError> {
         let Some(site_path) = &self.site_path else {
             return Err(ConfigError(vec![
                 "dashboard started without --site; editing is unavailable".into(),
             ]));
         };
-        parse_and_validate(site_path, text)?;
-        let backup = write_config(site_path, text).map_err(|e| {
-            ConfigError(vec![format!("cannot write cluster.yaml: {e}")])
-        })?;
+        let (backup, published, previous) = crate::apply::save_draft(site_path, revision, text, true)
+            .map_err(|e| ConfigError(vec![format!("{e:#}")]))?;
         self.load_site_models().await;
-        let report = crate::apply::apply_rendered_cluster(site_path)
+        let report = published.activate(&previous, Some(&self.controller_url), Some(&self.router_url))
             .await
-            .map_err(|e| ConfigError(vec![format!("apply failed: {e}")]))?;
+            .map_err(|e| ConfigError(vec![format!("saved but apply failed: {e}. Run cuttle apply")]))?;
         Ok(json!({
             "ok": true,
             "backup": backup.map(|p| p.to_string_lossy().into_owned()),
@@ -367,8 +356,8 @@ impl DashboardService {
                 && !report.litellm_restart_failed,
             "litellm_restart_failed": report.litellm_restart_failed,
             "reloads": {
-                "controller": Self::reload_status(report.controller_reloaded),
-                "router": Self::reload_status(report.router_reloaded),
+                "controller": Self::reload_status(report.controller_reloaded, report.controller_http_status),
+                "router": Self::reload_status(report.router_reloaded, report.router_http_status),
             },
             "apply": {
                 "controller_reloaded": report.controller_reloaded,
@@ -380,7 +369,7 @@ impl DashboardService {
         }))
     }
 
-    pub async fn save_tiers(&self, tiers: &Value) -> Result<Value, ConfigError> {
+    pub async fn save_tiers(&self, tiers: &Value, revision: &str) -> Result<Value, ConfigError> {
         let Some(site_path) = &self.site_path else {
             return Err(ConfigError(vec!["dashboard started without --site".into()]));
         };
@@ -395,11 +384,12 @@ impl DashboardService {
                 r.insert(YamlValue::from("tiers"), tiers_yaml);
             }
         }
-        let dumped = dump_config(&cfg.data)?;
-        self.save_config(&dumped).await
+        let text = crate::cluster_edit::edited_text(&cfg.yaml, &cfg.data)
+            .map_err(|e| ConfigError(vec![e.to_string()]))?;
+        self.save_config(&text, revision).await
     }
 
-    pub async fn save_policy(&self, policy: &Value) -> Result<Value, ConfigError> {
+    pub async fn save_policy(&self, policy: &Value, revision: &str) -> Result<Value, ConfigError> {
         let Some(site_path) = &self.site_path else {
             return Err(ConfigError(vec!["dashboard started without --site".into()]));
         };
@@ -431,8 +421,9 @@ impl DashboardService {
                 }
             }
         }
-        let dumped = dump_config(&cfg.data)?;
-        self.save_config(&dumped).await
+        let text = crate::cluster_edit::edited_text(&cfg.yaml, &cfg.data)
+            .map_err(|e| ConfigError(vec![e.to_string()]))?;
+        self.save_config(&text, revision).await
     }
 
     pub async fn available_models(&self) -> Result<Value, ConfigError> {
@@ -505,6 +496,10 @@ impl DashboardService {
     }
 
     pub async fn save_model(&self, payload: &Value) -> Result<Value, ConfigError> {
+        self.save_model_draft(payload, None).await
+    }
+
+    async fn save_model_draft(&self, payload: &Value, expected: Option<&str>) -> Result<Value, ConfigError> {
         let Some(site_path) = &self.site_path else {
             return Err(ConfigError(vec!["dashboard started without --site".into()]));
         };
@@ -520,6 +515,8 @@ impl DashboardService {
         }
 
         let mut cfg = read_config(site_path)?;
+        let base = crate::cluster_edit::revision(&cfg.yaml);
+        let revision = expected.unwrap_or(&base);
         if cfg
             .data
             .get("models")
@@ -658,8 +655,9 @@ impl DashboardService {
             }
         }
 
-        let dumped = dump_config(&cfg.data)?;
-        self.save_config(&dumped).await
+        let text = crate::cluster_edit::edited_text(&cfg.yaml, &cfg.data)
+            .map_err(|e| ConfigError(vec![e.to_string()]))?;
+        self.save_config(&text, revision).await
     }
 }
 
@@ -755,6 +753,7 @@ async fn handle_api_config(State(dash): State<Arc<DashboardService>>) -> impl In
                 Json(json!({
                     "path": cfg.path.to_string_lossy(),
                     "yaml": cfg.yaml,
+                    "revision": crate::cluster_edit::revision(&cfg.yaml),
                     "data": data_json,
                 })),
             )
@@ -766,8 +765,14 @@ async fn handle_api_config(State(dash): State<Arc<DashboardService>>) -> impl In
 fn map_save_res(res: Result<Value, ConfigError>) -> (StatusCode, Json<Value>) {
     match res {
         Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) if e.0.iter().any(|s| s.starts_with("cluster changed")) =>
+            (StatusCode::CONFLICT, Json(json!({ "errors": e.0 }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "errors": e.0 }))),
     }
+}
+
+fn draft_revision(body: &Value) -> &str {
+    body.get("revision").and_then(Value::as_str).unwrap_or_default()
 }
 
 async fn handle_api_config_save(
@@ -775,7 +780,7 @@ async fn handle_api_config_save(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let yaml_text = body.get("yaml").and_then(|v| v.as_str()).unwrap_or("");
-    map_save_res(dash.save_config(yaml_text).await)
+    map_save_res(dash.save_config(yaml_text, draft_revision(&body)).await)
 }
 
 async fn handle_api_tiers(
@@ -783,7 +788,7 @@ async fn handle_api_tiers(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let tiers = body.get("tiers").cloned().unwrap_or_else(|| json!({}));
-    map_save_res(dash.save_tiers(&tiers).await)
+    map_save_res(dash.save_tiers(&tiers, draft_revision(&body)).await)
 }
 
 async fn handle_api_policy(
@@ -791,7 +796,7 @@ async fn handle_api_policy(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let policy = body.get("policy").cloned().unwrap_or_else(|| json!({}));
-    map_save_res(dash.save_policy(&policy).await)
+    map_save_res(dash.save_policy(&policy, draft_revision(&body)).await)
 }
 
 async fn handle_api_config_validate(
@@ -821,7 +826,7 @@ async fn handle_api_add_model(
     State(dash): State<Arc<DashboardService>>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    map_save_res(dash.save_model(&body).await)
+    map_save_res(dash.save_model_draft(&body, Some(draft_revision(&body))).await)
 }
 
 pub fn create_app(

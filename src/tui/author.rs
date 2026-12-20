@@ -17,7 +17,7 @@ use std::time::Duration;
 use crate::cluster_edit::set_host_memory_from_value;
 use crate::cluster_edit::{
     add_backend_from_value, add_pool_model_from_value, add_tier_model_from_value,
-    apply_yaml_value, create_host_from_value, create_pool_from_value, delete_backend_from_value,
+    create_host_from_value, create_pool_from_value, delete_backend_from_value,
     delete_host_from_value, delete_pool_from_value, ghost_model_names,
     move_tier_model_from_value, prune_placement_from_value, remove_model_from_value,
     remove_pool_model_from_value, remove_tier_model_from_value, remove_warm_standby_model_from_value,
@@ -180,12 +180,18 @@ pub struct AuthorApplyOutcome {
     pub litellm_restart_failed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorDraft {
+    pub revision: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum AuthorCommand {
     RefreshDiscovery,
     SaveAndApply {
         cluster_path: PathBuf,
-        draft_value: YamlValue,
+        draft_value: AuthorDraft,
         summary: String,
     },
     Close,
@@ -1752,7 +1758,8 @@ impl AuthorState {
     }
 
     pub fn draft_yaml(&self) -> String {
-        serde_yaml_ng::to_string(&self.draft_value).unwrap_or_default()
+        crate::cluster_edit::edited_text(&self.original_yaml, &self.draft_value)
+            .unwrap_or_else(|_| serde_yaml_ng::to_string(&self.draft_value).unwrap_or_default())
     }
 
     pub fn has_pending_changes(&self) -> bool {
@@ -1846,7 +1853,10 @@ impl AuthorState {
                     self.save_error = None;
                     Some(AuthorCommand::SaveAndApply {
                         cluster_path: path,
-                        draft_value: self.draft_value.clone(),
+                        draft_value: AuthorDraft {
+                            revision: crate::cluster_edit::revision(&self.original_yaml),
+                            text: self.draft_yaml(),
+                        },
                         summary: "tui authoring update".to_string(),
                     })
                 }
@@ -2719,11 +2729,13 @@ pub async fn discover_untracked_models(
 
 pub fn execute_save_to_disk(
     cluster_path: &Path,
-    draft_value: YamlValue,
+    draft_value: AuthorDraft,
     summary: &str,
 ) -> Result<(PathBuf, Option<PathBuf>, String)> {
-    let change = apply_yaml_value(cluster_path, draft_value, summary)?;
-    Ok((change.path, change.backup, change.summary))
+    let (backup, _, _) = crate::apply::save_draft(
+        cluster_path, &draft_value.revision, &draft_value.text, false,
+    )?;
+    Ok((cluster_path.to_owned(), backup, summary.to_owned()))
 }
 
 pub async fn reload_cluster_services(

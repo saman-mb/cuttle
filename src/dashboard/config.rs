@@ -1,4 +1,4 @@
-use chrono::Local;
+use crate::cluster_edit::{self, EditLock};
 use serde_yaml_ng::Value as YamlValue;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,53 +56,16 @@ pub fn dump_config(data: &YamlValue) -> Result<String, ConfigError> {
 }
 
 pub fn backup_config(path: impl AsRef<Path>) -> Option<PathBuf> {
-    let p = path.as_ref();
-    if !p.exists() {
-        return None;
-    }
-    let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let folder = std::env::var("CUTTLE_BACKUP_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            p.parent()
-                .filter(|par| !par.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf()
-        });
-    let _ = fs::create_dir_all(&folder);
-    let base_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("cluster.yaml");
-    let backup = folder.join(format!("{base_name}.bak.{stamp}"));
-    let _ = fs::copy(p, &backup);
-
-    let prefix = format!("{base_name}.bak.");
-    if let Ok(entries) = fs::read_dir(&folder) {
-        let mut backups: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|bp| {
-                bp.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix))
-            })
-            .collect();
-        backups.sort();
-        if backups.len() > 10 {
-            for old in &backups[..backups.len() - 10] {
-                let _ = fs::remove_file(old);
-            }
-        }
-    }
-    Some(backup)
+    let path = path.as_ref();
+    let _lock = EditLock::acquire(path).ok()?;
+    cluster_edit::backup(path, &fs::read(path).ok()?, true).ok()
 }
 
 pub fn write_config(path: impl AsRef<Path>, text: &str) -> std::io::Result<Option<PathBuf>> {
-    let p = path.as_ref();
-    let backup = backup_config(p);
-    // Write in place: atomic rename over a Docker bind-mounted file fails with EBUSY.
-    fs::write(p, text)?;
-    Ok(backup)
+    let path = path.as_ref();
+    let _lock = EditLock::acquire(path).map_err(std::io::Error::other)?;
+    parse_and_validate(path, text).map_err(std::io::Error::other)?;
+    cluster_edit::write_locked(path, text, true).map_err(std::io::Error::other)
 }
 
 pub fn structure_changed(old: &YamlValue, new: &YamlValue) -> bool {

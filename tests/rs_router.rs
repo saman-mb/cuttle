@@ -53,11 +53,24 @@ fn router_config_fixture(dec_url: &str, dec_model: &str) -> Value {
 }
 
 fn make_router(dec_url: &str, dec_model: &str) -> RouterService {
+    let mut config = router_config_fixture(dec_url, dec_model);
+    if !dec_url.is_empty() {
+        config["controller_url"] = json!(dec_url.trim_end_matches("/v1"));
+        config["placements"] = json!([{"model":dec_model,"model_id":dec_model,
+            "host":"local","backend":"test","gateway_url":dec_url}]);
+    }
     RouterService::new(
-        router_config_fixture(dec_url, dec_model),
+        config,
         "http://127.0.0.1:4001",
         4000,
     )
+}
+
+async fn resident_decider() -> Json<Value> {
+    Json(json!({"backends":{"local/test":{
+        "probed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64(),
+        "models":[{"id":"decider"}]
+    }}}))
 }
 
 async fn start_decider<F, Fut>(handler: F) -> String
@@ -65,7 +78,7 @@ where
     F: Fn(HeaderMap, Value) -> Fut + Send + Sync + Clone + 'static,
     Fut: std::future::Future<Output = Value> + Send + 'static,
 {
-    let app = Router::new().route(
+    let app = Router::new().route("/state", axum::routing::get(resident_decider)).route(
         "/v1/chat/completions",
         post(move |headers: HeaderMap, Json(body): Json<Value>| {
             let h = handler.clone();
@@ -113,10 +126,7 @@ async fn heuristic_classification_and_health_state() {
     let r_dead = make_router("http://127.0.0.1:1/v1", "decider");
     let (tier, _) = r_dead.classify("say hi").await;
     assert_eq!(tier, "trivial");
-    assert_eq!(
-        r_dead.health().await["decisioning"],
-        "down (heuristic fallback)"
-    );
+    assert_eq!(r_dead.health().await["decisioning_last"], "heuristic");
 }
 
 #[tokio::test]
@@ -253,7 +263,7 @@ async fn structured_decisioning_handles_fenced_json_and_auto_recovers_via_models
     let fc = Arc::clone(&fail_classify);
     let mr = Arc::clone(&models_ready);
 
-    let app = Router::new()
+    let app = Router::new().route("/state", axum::routing::get(resident_decider))
         .route(
             "/v1/chat/completions",
             post(move |Json(body): Json<Value>| {
@@ -1211,72 +1221,14 @@ async fn decisioning_skips_when_classifier_would_evict_serving_model_and_calls_w
     .await;
 
     let classifier_loaded = Arc::new(AtomicBool::new(false));
-    let cl_flag = classifier_loaded.clone();
-    let app = Router::new().route(
-        "/state",
-        axum::routing::get(move || {
-            let loaded = cl_flag.load(Ordering::SeqCst);
-            async move {
-                let models_arr = if loaded {
-                    json!([{"id": "GLM-4.7-Flash-4bit", "size_gb": 16.5}])
-                } else {
-                    json!([{"id": "GLM-5.3-Flash-oQ4e-mtp", "size_gb": 181.0}])
-                };
-                (
-                    StatusCode::OK,
-                    Json(json!({
-                        "headroom_gb": 8.0,
-                        "models": {
-                            "glm-4.7-flash": {
-                                "memory_gb": 16.5,
-                                "placements": [{
-                                    "host": "studio",
-                                    "backend": "omlx",
-                                    "model_id": "GLM-4.7-Flash-4bit",
-                                    "gateway_url": "http://127.0.0.1:19876/v1",
-                                    "control_url": "http://127.0.0.1:19876"
-                                }]
-                            }
-                        },
-                        "backends": {
-                            "studio/omlx": {
-                                "used_gb": if loaded { 16.5 } else { 181.0 },
-                                "soft_gb": 201.0,
-                                "max_gb": 256.0,
-                                "active_requests": 0,
-                                "models": models_arr
-                            }
-                        }
-                    })),
-                )
-            }
-        }),
-    );
-    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ctl_port = ctl_listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let _ = axum::serve(ctl_listener, app).await;
-    });
-
-    // Point router controller_url at mock controller and decisioning_url at mock decider;
-    // align gateway_url authority by overriding controller_url + matching authority.
     let mut cfg = router_config_fixture(&dec_url, "GLM-4.7-Flash-4bit");
-    cfg["controller_url"] = json!(format!("http://127.0.0.1:{ctl_port}"));
-
-    // Wait: dec_url authority is ephemeral port; register that authority on mock state via dec_url.
-    let dec_auth = dec_url
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap()
-        .to_string();
+    cfg["placements"] = json!([{"host":"studio","backend":"omlx","model":"glm-4.7-flash",
+        "model_id":"GLM-4.7-Flash-4bit","gateway_url":dec_url,"memory_gb":16.5}]);
     let cl_flag2 = classifier_loaded.clone();
-    let dec_auth2 = dec_auth.clone();
     let app2 = Router::new().route(
         "/state",
         axum::routing::get(move || {
             let loaded = cl_flag2.load(Ordering::SeqCst);
-            let da = dec_auth2.clone();
             async move {
                 let models_arr = if loaded {
                     json!([{"id": "GLM-4.7-Flash-4bit", "size_gb": 16.5}])
@@ -1294,13 +1246,12 @@ async fn decisioning_skips_when_classifier_would_evict_serving_model_and_calls_w
                                     "host": "studio",
                                     "backend": "omlx",
                                     "model_id": "GLM-4.7-Flash-4bit",
-                                    "gateway_url": format!("http://{da}/v1"),
-                                    "control_url": format!("http://{da}")
                                 }]
                             }
                         },
                         "backends": {
                             "studio/omlx": {
+                                "probed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64(),
                                 "used_gb": if loaded { 16.5 } else { 181.0 },
                                 "soft_gb": 201.0,
                                 "max_gb": 256.0,

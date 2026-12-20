@@ -6,6 +6,7 @@ pub mod cli;
 pub mod cluster_edit;
 pub mod migration;
 pub mod controller;
+pub(crate) mod credentials;
 pub mod daemon;
 pub mod dashboard;
 pub mod devices;

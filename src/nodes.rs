@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
@@ -142,54 +142,58 @@ fn read_cluster(path: &Path) -> Result<Value> {
 pub fn apply_node(cluster_path: impl AsRef<Path>, name: &str, entry: &JsonValue) -> Result<()> {
     let path = cluster_path.as_ref();
     cluster_edit::update_yaml(path, &format!("node {name} enrolled"), |data| {
-        let hosts = data
-            .as_mapping_mut()
-            .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?
-            .entry(Value::from("hosts"))
-            .or_insert_with(|| Value::Mapping(Mapping::new()))
-            .as_mapping_mut()
-            .ok_or_else(|| anyhow!("hosts must be a mapping"))?;
-        let host = hosts
-            .entry(Value::from(name))
-            .or_insert_with(|| Value::Mapping(Mapping::new()))
-            .as_mapping_mut()
-            .ok_or_else(|| anyhow!("hosts.{name} must be a mapping"))?;
-        let incoming: Mapping = serde_json::from_value(entry.clone())?;
-        if let (Some(old), Some(new)) = (
-            host.get("agent_url")
-                .and_then(Value::as_str)
-                .and_then(url_host),
-            incoming
-                .get("agent_url")
-                .and_then(Value::as_str)
-                .and_then(url_host),
-        ) {
-            if old != new {
-                refresh_worker_urls(host, &old, &new);
-            }
-        }
-        for (key, val) in incoming {
-            match key.as_str() {
-                Some("agent_url") => {
-                    host.insert(key, val);
-                }
-                Some("backend" | "labels") if host.contains_key(&key) => {
-                    if let (Some(existing), Some(new)) =
-                        (host[&key].as_mapping_mut(), val.as_mapping())
-                    {
-                        for (k, v) in new {
-                            existing.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                    }
-                }
-                _ => {
-                    host.entry(key).or_insert(val);
-                }
-            }
-        }
-        Ok(())
+        merge_node(data, name, entry)
     })
     .map_err(|e| anyhow!("failed to update {}: {e}", path.display()))
+}
+
+fn merge_node(data: &mut Value, name: &str, entry: &JsonValue) -> Result<()> {
+    let hosts = data
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("cluster.yaml must be a mapping"))?
+        .entry(Value::from("hosts"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()))
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("hosts must be a mapping"))?;
+    let host = hosts
+        .entry(Value::from(name))
+        .or_insert_with(|| Value::Mapping(Mapping::new()))
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("hosts.{name} must be a mapping"))?;
+    let incoming: Mapping = serde_json::from_value(entry.clone())?;
+    if let (Some(old), Some(new)) = (
+        host.get("agent_url")
+            .and_then(Value::as_str)
+            .and_then(url_host),
+        incoming
+            .get("agent_url")
+            .and_then(Value::as_str)
+            .and_then(url_host),
+    ) {
+        if old != new {
+            refresh_worker_urls(host, &old, &new);
+        }
+    }
+    for (key, val) in incoming {
+        match key.as_str() {
+            Some("agent_url") => {
+                host.insert(key, val);
+            }
+            Some("backend" | "labels") if host.contains_key(&key) => {
+                if let (Some(existing), Some(new)) =
+                    (host[&key].as_mapping_mut(), val.as_mapping())
+                {
+                    for (k, v) in new {
+                        existing.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            _ => {
+                host.entry(key).or_insert(val);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Only migrate endpoints that followed the old worker IP. Keep custom
@@ -303,6 +307,7 @@ pub fn slice_for_node(site: &Site, name: &str) -> Option<JsonValue> {
 pub fn remove_node(cluster_path: impl AsRef<Path>, name: &str) -> Result<()> {
     let path = cluster_path.as_ref();
     let mut data = read_cluster(path)?;
+    let original = data.clone();
 
     let hosts_snapshot = data
         .get("hosts")
@@ -371,9 +376,13 @@ pub fn remove_node(cluster_path: impl AsRef<Path>, name: &str) -> Result<()> {
         }
     }
 
-    cluster_edit::apply_yaml_value(path, data, format!("node {name} removed"))?;
+    cluster_edit::update_yaml(path, "remove node", |current| {
+        anyhow::ensure!(*current == original, "cluster changed, retry");
+        *current = data;
+        Ok(())
+    })?;
     load_and_validate(path)?;
-    let _ = remove_enrolled_agent(name);
+    remove_enrolled_agent(name)?;
     Ok(())
 }
 
@@ -505,55 +514,86 @@ pub fn agents_registry_path() -> PathBuf {
     proc::home_dir().join(".cuttle").join("agents.json")
 }
 
-#[cfg(unix)]
-fn set_private_mode(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+type Registry = BTreeMap<String, EnrolledAgent>;
+
+pub fn load_enrolled_agents() -> Result<Registry> {
+    let path = agents_registry_path();
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::new()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("corrupt agent registry at {}. Repair it before pairing", path.display()))
 }
 
-#[cfg(not(unix))]
-fn set_private_mode(_path: &Path) {}
+fn lock_registry() -> Result<cluster_edit::EditLock> {
+    let path = agents_registry_path();
+    fs::create_dir_all(cluster_edit::parent(&path))?;
+    cluster_edit::EditLock::acquire(&path)
+}
 
-pub fn load_enrolled_agents() -> BTreeMap<String, EnrolledAgent> {
-    fs::read_to_string(agents_registry_path())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+fn save_registry(agents: &Registry) -> Result<()> {
+    let path = agents_registry_path();
+    // NamedTempFile is private from creation. Publish only fully synced bytes.
+    let mut staged = tempfile::NamedTempFile::new_in(cluster_edit::parent(&path))?;
+    serde_json::to_writer_pretty(&mut staged, agents)?;
+    staged.as_file().sync_all()?;
+    staged.persist(&path).with_context(|| format!("cannot save {}", path.display()))?;
+    Ok(())
+}
+
+fn agent_record(agent_url: &str, agent_token: &str) -> EnrolledAgent {
+    EnrolledAgent {
+        agent_url: agent_url.trim_end_matches('/').to_string(),
+        agent_token: agent_token.to_string(),
+    }
 }
 
 pub fn record_enrolled_agent(name: &str, agent_url: &str, agent_token: &str) -> Result<()> {
-    let path = agents_registry_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut map = load_enrolled_agents();
-    map.insert(
-        name.to_string(),
-        EnrolledAgent {
-            agent_url: agent_url.trim_end_matches('/').to_string(),
-            agent_token: agent_token.to_string(),
-        },
-    );
-    fs::write(&path, serde_json::to_string_pretty(&map)?)?;
-    set_private_mode(&path);
-    Ok(())
+    let _lock = lock_registry()?;
+    let mut agents = load_enrolled_agents()?;
+    agents.insert(name.into(), agent_record(agent_url, agent_token));
+    save_registry(&agents)
 }
 
 pub fn remove_enrolled_agent(name: &str) -> Result<()> {
-    let path = agents_registry_path();
-    if !path.exists() {
-        return Ok(());
-    }
-    let mut map = load_enrolled_agents();
-    if map.remove(name).is_some() {
-        fs::write(&path, serde_json::to_string_pretty(&map)?)?;
-        set_private_mode(&path);
+    let _lock = lock_registry()?;
+    let mut agents = load_enrolled_agents()?;
+    if agents.remove(name).is_some() {
+        save_registry(&agents)?;
     }
     Ok(())
 }
 
-/// Host part of an advertised agent URL, so engine backends enrolled from a
-/// remote node point at that node rather than at the coordinator's loopback.
+/// Keep both locks through publication and any rollback. No network operations
+/// run here, and a failed re-pair leaves the original agent credentials intact.
+fn commit_enrollment(
+    path: &Path,
+    name: &str,
+    entry: &JsonValue,
+    agent: EnrolledAgent,
+    save: impl FnOnce(&Registry) -> Result<()>,
+) -> Result<Site> {
+    let _site = cluster_edit::EditLock::acquire(path)?;
+    let _registry = lock_registry()?;
+    let mut agents = load_enrolled_agents()?;
+    agents.insert(name.into(), agent);
+    let original = fs::read_to_string(path)?;
+    let mut data = serde_yaml_ng::from_str(&original)?;
+    merge_node(&mut data, name, entry)?;
+    let site = Site::from_value(path, data.clone())?;
+    let change = cluster_edit::commit(path, data, format!("node {name} enrolled"))?;
+    if let Err(error) = save(&agents) {
+        cluster_edit::write_locked(path, &original, false).with_context(|| {
+            format!("agent registry write failed ({error}) and rollback failed. Restore {} from {} and pair again",
+                path.display(), change.backup.as_deref().unwrap_or(path).display())
+        })?;
+        return Err(error).context("agent registry write failed. Enrollment was rolled back");
+    }
+    Ok(site)
+}
+
 fn url_host(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -807,22 +847,12 @@ where
     let mut host_entry = JsonValue::Object(host_entry);
     crate::fit::merge_hardware(&mut host_entry, &merged_fp);
     let cpath = cluster_path.as_ref();
-    if let Err(e) = apply_node(cpath, name, &host_entry) {
-        return (
-            500,
-            json!({ "error": format!("failed to write node into config: {e}") }),
-        );
-    }
-    let site = match load_and_validate(cpath) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                500,
-                json!({ "error": format!("failed to write node into config: {e}") }),
-            )
-        }
+    let site = match commit_enrollment(
+        cpath, name, &host_entry, agent_record(advertise, agent_token), save_registry,
+    ) {
+        Ok(site) => site,
+        Err(e) => return (500, json!({"error": format!("enrollment failed: {e:#}")})),
     };
-    let _ = record_enrolled_agent(name, advertise, agent_token);
     let slice = slice_for_node(&site, name);
     // Issue #56 remainder: worker-side model warm-up signal. The worker pulls
     // each expected model it is missing onto its own disk (see
@@ -916,7 +946,7 @@ where
     let path = cluster_path.as_ref();
     let data = read_cluster(path)?;
 
-    let agents = load_enrolled_agents();
+    let agents = load_enrolled_agents()?;
     let mut targets: Vec<(String, String, String)> = Vec::new();
     let mut seen_nodes: HashSet<String> = HashSet::new();
 
@@ -1276,6 +1306,50 @@ routing:
         );
     }
 
+    #[test]
+    fn reliability_concurrent_enrollments_preserve_both_config_and_registry() {
+        let home = crate::daemon::master_key_tests::setup_env();
+        let cluster = home.dir.path().join("cluster.yaml");
+        std::fs::write(&cluster, VALID_CLUSTER).unwrap();
+        let cluster = cluster.as_path();
+        std::thread::scope(|scope| {
+            for name in ["first", "second"] {
+                scope.spawn(move || {
+                    let url = format!("http://{name}.invalid");
+                    let entry = json!({"agent_url":url, "memory_gb":8, "os":"linux", "backend":{}});
+                    super::commit_enrollment(
+                        cluster, name, &entry, super::agent_record(&url, "private"), super::save_registry,
+                    ).unwrap();
+                });
+            }
+        });
+        let agents = super::load_enrolled_agents().unwrap();
+        let yaml = super::read_cluster(cluster).unwrap();
+        for name in ["first", "second"] {
+            assert_eq!(yaml["hosts"][name]["agent_url"], agents[name].agent_url);
+        }
+    }
+
+    #[test]
+    fn reliability_failed_registry_publish_rolls_back_repair_and_preserves_credentials() {
+        use std::fs;
+        let home = crate::daemon::master_key_tests::setup_env();
+        let path = home.dir.path().join("cluster.yaml");
+        fs::write(&path, VALID_CLUSTER).unwrap();
+        super::record_enrolled_agent("seed", "http://original.invalid", "previous").unwrap();
+        let err = super::commit_enrollment(
+            &path, "seed", &json!({"agent_url":"http://new.invalid"}),
+            super::agent_record("http://new.invalid", "new"),
+            |_| {
+                assert_ne!(fs::read_to_string(&path).unwrap(), VALID_CLUSTER);
+                anyhow::bail!("disk full")
+            },
+        ).unwrap_err();
+        assert!(err.to_string().contains("rolled back"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), VALID_CLUSTER);
+        assert_eq!(super::load_enrolled_agents().unwrap()["seed"].agent_token, "previous");
+    }
+
     #[tokio::test]
     async fn inventory_join_fills_missing_fields_without_replacing_host_settings() {
         let home = crate::daemon::master_key_tests::setup_env();
@@ -1363,5 +1437,34 @@ routing:
         let backend = &data["hosts"]["seed"]["backend"]["ollama"];
         assert_eq!(backend["gateway_url"], "http://10.0.0.3:11434/v1");
         assert_eq!(backend["control_url"], "https://10.0.0.15:1234");
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn reliability_corrupt_registry_is_preserved_and_concurrent_updates_survive() {
+        let _env = crate::daemon::master_key_tests::setup_env();
+        let path = agents_registry_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "partial").unwrap();
+        assert!(record_enrolled_agent("node", "http://example.invalid", "secret").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "partial");
+        fs::remove_file(&path).unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..12 {
+                scope.spawn(move || record_enrolled_agent(&format!("node-{i}"), "http://example.invalid", "secret").unwrap());
+            }
+        });
+        let agents = load_enrolled_agents().unwrap();
+        assert_eq!(agents.len(), 12);
+        assert_eq!(agents["node-8"].agent_token, "secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 }

@@ -61,17 +61,19 @@ pub async fn resolve(path: &Path, context: &str) -> Result<String> {
         "supply the swarm objective with --context"
     );
     let port = crate::daemon::cluster_ports(Some(path)).0;
-    let answer = reqwest::Client::builder()
+    let site = load_and_validate(path)?;
+    let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(16))
-        .build()?
-        .post(format!("http://127.0.0.1:{port}/route"))
-        .json(&json!({"swarm_context":context}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
+        .build()?;
+    let answer =
+        crate::credentials::router(client.post(format!("http://127.0.0.1:{port}/route")), &site)
+            .json(&json!({"swarm_context":context}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
     let mode = answer["worker_mode"]
         .as_str()
         .context("router did not resolve a swarm profile")?;
@@ -108,16 +110,20 @@ pub fn explicit_worker(path: &Path, name: &str) -> Result<String> {
 
 pub async fn capacity(path: &Path) -> Result<String> {
     let port = crate::daemon::cluster_ports(Some(path)).0;
-    let cap = reqwest::Client::builder()
+    let site = load_and_validate(path)?;
+    let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(3))
-        .build()?
-        .get(format!("http://127.0.0.1:{port}/capacity"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
+        .build()?;
+    let cap = crate::credentials::router(
+        client.get(format!("http://127.0.0.1:{port}/capacity")),
+        &site,
+    )
+    .send()
+    .await?
+    .error_for_status()?
+    .json::<Value>()
+    .await?;
     let mut slots = json!({});
     for (name, pool) in cap["pools"].as_object().context("router has no pools")? {
         let id = format!("pool/{name}");
@@ -219,8 +225,7 @@ fn compile_defaults(raw: &Value, cfg: &mut Value) -> Result<()> {
         for (profile, target) in [("speed", speed), ("intelligence", deep)] {
             for role in ["worker", "fast", "coder", "review"] {
                 let key = format!("local-{role}");
-                let mut pool = target["pools"][&key].clone();
-                pool["limits"] = routing["modes"][profile]["limits"].clone();
+                let pool = target["pools"][&key].clone();
                 if profile == "speed" {
                     cfg["pools"][&key] = pool.clone();
                 }
@@ -249,17 +254,13 @@ fn compile_defaults(raw: &Value, cfg: &mut Value) -> Result<()> {
         .as_array_mut()
         .context("missing placements")?;
     for (host, n) in limits.as_object().into_iter().flatten() {
-        let limit = n
-            .as_u64()
+        n.as_u64()
             .filter(|n| *n > 0)
             .context("invalid concurrency")?;
         ensure!(
             placements.iter().any(|p| p["host"] == *host),
             "unknown host {host}"
         );
-        for p in placements.iter_mut().filter(|p| p["host"] == *host) {
-            p["max_parallel"] = json!(p["max_parallel"].as_u64().unwrap_or(1).min(limit));
-        }
     }
     let hosts = &profile["hosts"];
     ensure!(
@@ -337,6 +338,7 @@ fn compile_defaults(raw: &Value, cfg: &mut Value) -> Result<()> {
     cfg["pools"]["local-worker"] = json!({"models":all});
     for pool in ["local-worker", "local-fast", "local-coder", "local-review"] {
         cfg["pools"][pool]["hosts"] = hosts.clone();
+        cfg["pools"][pool]["limits"] = limits.clone();
     }
     cfg["active_mode"] = json!(mode);
     Ok(())
@@ -473,8 +475,7 @@ async fn activate(
         .no_proxy()
         .timeout(std::time::Duration::from_secs(8))
         .build()?;
-    let cap = client
-        .get(format!("{url}/capacity"))
+    let cap = crate::credentials::router(client.get(format!("{url}/capacity")), site)
         .send()
         .await?
         .error_for_status()?
@@ -497,8 +498,7 @@ async fn activate(
     };
     commit(site, next)?;
     let reload = || async {
-        let r = client
-            .post(format!("{url}/reload"))
+        let r = crate::credentials::router(client.post(format!("{url}/reload")), site)
             .send()
             .await?
             .error_for_status()?
@@ -551,26 +551,41 @@ fn sweep_prompt(i: usize) -> String {
     prompt
 }
 
-/// Issue #130: pure capacity decision. `measured` is the largest concurrency
-/// whose realistic-session batch completed fully inside the deadline;
-/// `advertised` is the router's `hardware_slots` figure. Returns the verdict
-/// text and whether the cluster holds its advertised limit — honest capacity
-/// exits 0, oversubscription exits non-zero. No I/O, no clock.
-pub(crate) fn capacity_verdict(measured: usize, advertised: usize) -> (String, bool) {
-    if measured >= advertised {
-        (
-            format!(
-                "measured sustainable concurrency {measured} holds the advertised {advertised} slots for realistic sessions"
-            ),
-            true,
-        )
+struct SweepVerdict {
+    maximum_tested: usize,
+    sustained: usize,
+    failed: Vec<usize>,
+    complete: bool,
+    message: String,
+    passed: bool,
+}
+
+fn capacity_verdict(probes: &[(usize, bool)], advertised: usize) -> SweepVerdict {
+    let maximum_tested = probes.iter().map(|(n, _)| *n).max().unwrap_or(0);
+    let sustained = sustainable_concurrency(probes);
+    let failed: Vec<_> = probes
+        .iter()
+        .filter_map(|(n, ok)| (!ok).then_some(*n))
+        .collect();
+    let complete = (1..=advertised).all(|n| probes.iter().any(|(tested, _)| *tested == n));
+    let passed = !probes.is_empty() && failed.is_empty();
+    let result = if complete && passed {
+        format!("workload holds the advertised {advertised} slots")
+    } else if complete && sustained < advertised {
+        format!("measured shortfall against {advertised} advertised slots")
+    } else if passed {
+        format!("sustained at least {sustained} concurrent requests, full capacity unverified")
     } else {
-        (
-            format!(
-                "WARNING: measured sustainable concurrency {measured} is below the advertised {advertised} slots for realistic sessions; treat {measured} as the honest limit"
-            ),
-            false,
-        )
+        "inconsistent or incomplete sweep, full capacity unverified".into()
+    };
+    let message = format!("Maximum tested {maximum_tested}, highest sustained {sustained}, failed levels {failed:?}. {result}");
+    SweepVerdict {
+        maximum_tested,
+        sustained,
+        failed,
+        complete,
+        message,
+        passed,
     }
 }
 
@@ -620,8 +635,7 @@ pub async fn bench(
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let url = format!("http://127.0.0.1:{port}");
-    let capacity = client
-        .get(format!("{url}/capacity"))
+    let capacity = crate::credentials::router(client.get(format!("{url}/capacity")), &site)
         .send()
         .await?
         .error_for_status()?
@@ -650,12 +664,11 @@ pub async fn bench(
     };
     let max = workers.min(slots as usize);
     ensure!(max > 0, "no available local capacity");
-    let key = crate::schema::resolve_master_key(Some(path))?.key;
     let mut best = 0.;
     let mut batches = Vec::new();
     let mut target = 0;
     let mut probes = Vec::new();
-    for n in (1..=max).filter(|i| *i == 1 || i % 2 == 0 || *i == max) {
+    for n in 1..=max {
         let start = std::time::Instant::now();
         // Issue #130: realistic ~10K-token session, bounded by a hard deadline
         // so a wedged generation cannot inflate the measurement.
@@ -664,7 +677,7 @@ pub async fn bench(
             async {
                 let mut jobs = tokio::task::JoinSet::new();
                 for i in 0..n {
-                    let req=client.post(format!("{url}/v1/chat/completions")).bearer_auth(&key).json(&json!({"model":name,"temperature":0,"max_tokens":512,"messages":[{"role":"user","content":sweep_prompt(i)}]}));
+                    let req = crate::credentials::gateway(client.post(format!("{url}/v1/chat/completions")), &site).json(&json!({"model":name,"temperature":0,"max_tokens":512,"messages":[{"role":"user","content":sweep_prompt(i)}]}));
                     jobs.spawn(async move {
                         let v = req
                             .send()
@@ -729,20 +742,23 @@ pub async fn bench(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let measured = sustainable_concurrency(&probes);
-    let result = json!({"mode":mode.as_deref().unwrap_or(&active),"target":name,"suggested_workers":target,"sustainable_concurrency":measured,"advertised_slots":slots,"batches":batches,"placements":capacity["pools"][pool]["placements"]});
+    let verdict = capacity_verdict(&probes, slots as usize);
+    let result = json!({
+        "mode": mode.as_deref().unwrap_or(&active), "target": name,
+        "suggested_workers": target, "sustainable_concurrency": verdict.sustained,
+        "maximum_tested": verdict.maximum_tested, "failed_levels": verdict.failed,
+        "full_sweep": verdict.complete, "advertised_slots": slots,
+        "batches": batches, "placements": capacity["pools"][pool]["placements"]
+    });
     std::fs::write(
         dir.join(format!("{stamp}.json")),
         serde_json::to_vec_pretty(&result)?,
     )?;
-    ensure!(target > 0, "no successful batch");
-    println!("Suggested concurrency for this workload: {target}");
-    // Issue #130: report measured sustainable concurrency against the
-    // advertised slots; oversubscription warns and exits non-zero (the CLI
-    // maps any error to exit 1).
-    let (verdict, honest) = capacity_verdict(measured, slots as usize);
-    println!("{verdict}");
-    ensure!(honest, "{verdict}");
+    if target > 0 {
+        println!("Suggested concurrency for throughput on this workload: {target}");
+    }
+    ensure!(verdict.passed, "{}", verdict.message);
+    println!("{}", verdict.message);
     Ok(())
 }
 #[cfg(test)]
@@ -755,7 +771,8 @@ mod tests {
         let mut raw =
             json!({"routing":{"active_mode":"speed","modes":{"speed":{"limits":{"one":2}}}}});
         compile(&raw, &mut cfg).unwrap();
-        assert_eq!(cfg["placements"][0]["max_parallel"], 2);
+        assert_eq!(cfg["placements"][0]["max_parallel"], 4);
+        assert_eq!(cfg["pools"]["local-worker"]["limits"]["one"], 2);
         assert_eq!(
             cfg["pools"]["local-worker"]["models"],
             json!(["a", "b", "c"])
@@ -816,17 +833,42 @@ mod tests {
     // values only. The live sweep stays opt-in behind `cuttle bench` and is
     // never exercised from unit tests.
     #[test]
-    fn capacity_verdict_reports_honest_and_oversubscribed_limits() {
-        let (text, ok) = capacity_verdict(8, 8);
-        assert!(ok, "{text}");
-        assert!(text.contains('8') && !text.contains("WARNING"), "{text}");
-        let (text, ok) = capacity_verdict(3, 8);
-        assert!(!ok, "{text}");
-        assert!(text.contains("WARNING") && text.contains('3') && text.contains('8'), "{text}");
-        let (text, ok) = capacity_verdict(12, 8);
-        assert!(ok && text.contains("12"), "{text}");
-        let (text, ok) = capacity_verdict(0, 1);
-        assert!(!ok && text.contains("WARNING"), "{text}");
+    fn capacity_verdict_distinguishes_partial_sweeps_and_measured_failures() {
+        for (probes, advertised, ok, phrase) in [
+            (vec![(1, true), (2, true)], 8, true, "at least 2"),
+            (vec![(1, true), (2, false)], 8, false, "failed levels [2]"),
+            (vec![(1, true), (2, true)], 2, true, "holds"),
+            (vec![(1, true), (2, false)], 2, false, "shortfall"),
+            (vec![(1, false), (2, true)], 2, false, "failed levels [1]"),
+        ] {
+            let verdict = capacity_verdict(&probes, advertised);
+            assert_eq!(verdict.passed, ok);
+            assert_eq!(verdict.maximum_tested, 2);
+            assert!(verdict.message.contains(phrase), "{}", verdict.message);
+        }
+    }
+
+    #[test]
+    fn reliability_manual_pool_is_independent_of_default_limits() {
+        for mode in ["auto", "speed", "intelligence"] {
+            let raw = json!({"routing":{"active_mode":mode,"modes":{
+                "speed":{"limits":{"one":1,"two":1}},
+                "intelligence":{"limits":{"one":2}},
+                "swarm":{"models":["a"]}
+            }}});
+            let mut cfg = json!({"pools":{"local-coder":{"models":["a"]}},"placements":[
+                {"host":"one","model":"a","max_parallel":4,"context":2048,"model_id":"m","memory_gb":1,"backend":"first","family":"a"},
+                {"host":"two","model":"a","max_parallel":4,"context":2048,"model_id":"m","memory_gb":1,"backend":"first","family":"a"}
+            ]});
+            compile(&raw, &mut cfg).unwrap();
+            let sched = crate::router::ClusterScheduler::from_router_config(&cfg);
+            let cap = sched.capacity_snapshot(&Default::default());
+            assert_eq!(cap["pools"]["local-worker-swarm"]["hardware_slots"], 8);
+            assert_eq!(
+                cap["pools"]["local-worker"]["hardware_slots"],
+                if mode == "intelligence" { 6 } else { 2 }
+            );
+        }
     }
 
     #[test]

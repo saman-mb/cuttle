@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::controller::adapters::{adapter_for, get_json, BackendModel};
+use crate::controller::adapters::BackendModel;
 use crate::proc;
 use crate::vitals::NodeVitals;
 
@@ -20,6 +20,25 @@ use super::{
     litellm_restart_env, host_ram_memory_signal, now_ts, parse_ts, supervised_name,
     LITELLM_CHILD_NAME, PRESSURE_PREEMPT_SOFT_RATIO, WedgedRecoveryLimits,
 };
+
+#[derive(PartialEq)]
+enum Activity {
+    Busy,
+    Idle,
+    Unknown,
+}
+
+fn model_activity(activity: Option<&super::BackendActivity>, id: &str) -> Activity {
+    let count = activity
+        .and_then(|a| a.raw.get("models")?.as_array())
+        .and_then(|models| models.iter().find(|model| model["id"] == id))
+        .and_then(|model| model["active_requests"].as_u64());
+    match count {
+        Some(0) => Activity::Idle,
+        Some(_) => Activity::Busy,
+        None => Activity::Unknown,
+    }
+}
 
 impl Controller {
     pub async fn unload(&self, model: &str) -> (u16, Value) {
@@ -95,7 +114,7 @@ impl Controller {
                 continue;
             }
 
-            let adapter = adapter_for(backend);
+            let adapter = self.adapter_for(p);
             if !adapter.capabilities().supports_unload {
                 skipped.push(json!({ "host": host, "backend": backend, "reason": "unsupported" }));
                 continue;
@@ -129,6 +148,14 @@ impl Controller {
                 }
             }
             match adapter.activity(&self.client, base).await {
+                Ok(ref act) if !force && adapter.backend_name() == "llama_swap"
+                    && model_activity(act.as_ref(), model_id) == Activity::Unknown =>
+                {
+                    errors.push(json!({
+                        "host": host, "backend": backend, "error": "cannot verify idle slots"
+                    }));
+                    continue;
+                }
                 Ok(Some(act)) => {
                     let per_model = act
                         .raw
@@ -264,19 +291,14 @@ impl Controller {
                 if is_supervised(p) {
                     continue;
                 }
-                let adapter = adapter_for(backend);
+                let adapter = self.adapter_for(p);
                 if !adapter.capabilities().supports_unload {
                     continue;
                 }
 
-                if backend == "llama_swap" {
-                    // #101: fetch activity once per (backend, base) so the
-                    // per-model loop can skip models with live requests.
-                    // An engine that cannot report degrades to empty busy_ids;
-                    // empty does NOT mean safe — first-seen protection below
-                    // still guards models with no touch history.
+                if adapter.backend_name() == "llama_swap" {
+                    // Slots may be unavailable for just one of several models.
                     let act = adapter.activity(&self.client, base).await.ok().flatten();
-                    let busy_ids = act.as_ref().map(active_model_ids).unwrap_or_default();
                     match adapter.models(&self.client, base).await {
                         Ok(ms) => {
                             let idle_secs = (idle.max(0.0)) * 60.0;
@@ -297,7 +319,7 @@ impl Controller {
                                 );
                                 // Backend activity also covers clients bypassing the router.
                                 // Give a just-finished request a full idle window.
-                                if busy_ids.iter().any(|b| b == &m.id) {
+                                if model_activity(act.as_ref(), &m.id) != Activity::Idle {
                                     self.last_touched.lock().await.insert(key, Instant::now());
                                     continue;
                                 }
@@ -420,7 +442,12 @@ impl Controller {
                     }
                 }
 
-                if !busy_ids.is_empty() {
+                // Pressure preemption above has separate, explicit evidence.
+                // An idle sweep must not infer zero from a missing activity report.
+                if !busy_ids.is_empty() || act.as_ref().is_none_or(|a| {
+                    a.active_requests > 0 || (adapter.backend_name() == "omlx"
+                        && a.raw["total_active_requests"].as_u64().is_none())
+                }) {
                     continue;
                 }
                 match adapter.models(&self.client, base).await {
@@ -542,14 +569,13 @@ impl Controller {
                 if p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false) || is_supervised(p) {
                     continue;
                 }
-                let backend = p.get("backend").and_then(|v| v.as_str()).unwrap_or("");
                 let base = p.get("control_url").and_then(|v| v.as_str()).unwrap_or("");
                 let model_id = p.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
                 let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
                 if base.is_empty() || model_id.is_empty() {
                     continue;
                 }
-                let adapter = adapter_for(backend);
+                let adapter = self.adapter_for(p);
                 if let Ok(ms) = adapter.models(&self.client, base).await {
                     if ms.iter().any(|m| m.id == model_id && m.loaded) {
                         loaded_anywhere = true;
@@ -607,8 +633,8 @@ impl Controller {
         };
         let (router_port, _, _) = crate::daemon::cluster_ports(Some(&cluster));
         let url = format!("http://127.0.0.1:{router_port}/telemetry");
-        self.wedged_recovery(
-            &url,
+        self.recover_from_telemetry(
+            crate::credentials::router_at(self.client.get(&url), Some(&cluster)),
             &decision_path(),
             WedgedRecoveryLimits::default(),
         )
@@ -635,9 +661,23 @@ impl Controller {
         decision_log_path: &Path,
         limits: WedgedRecoveryLimits,
     ) -> Vec<Value> {
-        // Short timeout, tolerate unreachable: a dead router must not wedge the sweep.
-        let Ok(snap) = get_json(&self.client, telemetry_url, Duration::from_millis(1500)).await
-        else {
+        self.recover_from_telemetry(self.client.get(telemetry_url), decision_log_path, limits).await
+    }
+
+    async fn recover_from_telemetry(
+        &self,
+        request: reqwest::RequestBuilder,
+        decision_log_path: &Path,
+        limits: WedgedRecoveryLimits,
+    ) -> Vec<Value> {
+        // A failed telemetry request must not trigger recovery.
+        let Ok(response) = request.timeout(Duration::from_millis(1500)).send().await else {
+            return Vec::new();
+        };
+        if !response.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(snap) = response.json::<Value>().await else {
             return Vec::new();
         };
         let observed: Vec<String> = snap
@@ -783,7 +823,7 @@ impl Controller {
                     continue;
                 }
 
-                let adapter = adapter_for(backend);
+                let adapter = self.adapter_for(p);
                 if !adapter.capabilities().supports_unload {
                     continue;
                 }
@@ -841,6 +881,10 @@ impl Controller {
                             "model": name,
                             "reason": if m.pinned { "pinned" } else { "default" },
                         }));
+                        continue;
+                    }
+                    if adapter.backend_name() == "llama_swap" && !active.contains_key(&m.id) {
+                        skipped.push(json!({"id":m.id, "model":name, "reason":"unknown activity"}));
                         continue;
                     }
                     let active_reqs = active.get(&m.id).copied().unwrap_or(0);

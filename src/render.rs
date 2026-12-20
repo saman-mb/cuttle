@@ -1071,14 +1071,13 @@ fn declared_context(site: &Site, name: &str) -> Option<u64> {
 }
 
 pub fn render_opencode(site: &Site) -> JsonValue {
-    let gateway = site.gateway_map();
-    let key = gateway
-        .and_then(|g| opt_yaml_str(g, "master_key"))
-        .unwrap_or_else(|| "sk-local-gateway".to_string());
-    let port = gateway
-        .and_then(|g| g.get(YamlValue::from("port")))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(4000);
+    let mut options = json!({
+        "baseURL": crate::harness::gateway_v1_url(site),
+        "apiKey": crate::harness::gateway_master_key(site),
+    });
+    if let Some(key) = crate::credentials::router_key(site) {
+        options["headers"] = json!({"x-api-key": key});
+    }
 
     let mut models = Map::new();
     if let Some(site_models) = site.models_map() {
@@ -1156,10 +1155,7 @@ pub fn render_opencode(site: &Site) -> JsonValue {
             "litellm": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "LiteLLM Gateway",
-                "options": {
-                    "baseURL": format!("http://127.0.0.1:{port}/v1"),
-                    "apiKey": key,
-                },
+                "options": options,
                 "models": JsonValue::Object(models),
             }
         }
@@ -1167,72 +1163,7 @@ pub fn render_opencode(site: &Site) -> JsonValue {
 }
 
 pub fn render_pi(site: &Site) -> JsonValue {
-    let gateway = site.gateway_map();
-    let key = gateway
-        .and_then(|g| opt_yaml_str(g, "master_key"))
-        .unwrap_or_else(|| "sk-local-gateway".to_string());
-
-    let mut models = Vec::new();
-    if let Some(site_models) = site.models_map() {
-        for (k, _) in site_models {
-            let Some(name) = k.as_str() else { continue };
-            let context = declared_context(site, name).unwrap_or(1_048_576);
-            models.push(json!({
-                "id": name,
-                "name": name,
-                "contextWindow": context,
-                "maxTokens": 32768,
-                "input": ["text", "image"],
-                "reasoning": true,
-                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            }));
-        }
-    }
-
-    let rcfg = crate::router::routing_config(site);
-    if let Some(pools) = rcfg.get("pools").and_then(|v| v.as_object()) {
-        let mut names: Vec<&String> = pools.keys().collect();
-        names.sort();
-        for pool_name in names {
-            let members = pools[pool_name]
-                .get("models")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let min_cw = members
-                .iter()
-                .filter_map(|m| m.as_str())
-                .filter_map(|m| declared_context(site, m))
-                .min()
-                .unwrap_or(131_072);
-            let tb = pools[pool_name].get("thinking_budget").and_then(|v| v.as_u64());
-            let re = pools[pool_name].get("reasoning_effort").and_then(|v| v.as_str());
-            let reasoning = !(tb == Some(0) || re == Some("none"));
-            let pool_id = format!("pool/{pool_name}");
-            models.push(json!({
-                "id": pool_id,
-                "name": pool_id,
-                "contextWindow": min_cw,
-                "maxTokens": 32768,
-                "input": ["text", "image"],
-                "reasoning": reasoning,
-                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            }));
-        }
-    }
-
-    json!({
-        "providers": {
-            "gateway": {
-                "name": "Local Gateway (LiteLLM)",
-                "baseUrl": "http://localhost:4000/v1",
-                "api": "openai-completions",
-                "apiKey": key,
-                "authHeader": true,
-                "models": models,
-            }
-        }
-    })
+    json!({"providers":{"gateway":crate::harness::pi::provider(site)}})
 }
 
 /// #34 decision preamble for llama-swap.<host>.yaml: the live config is owned

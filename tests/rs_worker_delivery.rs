@@ -207,6 +207,22 @@ async fn enrolled_worker_verifies_before_coordinator_places_model() {
 
     // Queue a delivery for a separate cluster and simulate a reconnect.
     let pending_cluster = tmp.path().join("pending.yaml");
+    // A verified download is still pending until both services activate it.
+    let can_reload = Arc::new(AtomicBool::new(false));
+    let available = can_reload.clone();
+    let router = serve(Router::new().route("/reload", post(move || async move {
+        if available.load(Ordering::SeqCst) {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }))).await;
+    let controller = serve(Router::new().route("/reload", post(|| async { StatusCode::OK }))).await;
+    let port = |url: &str| url.rsplit_once(':').unwrap().1.parse::<u16>().unwrap();
+    let mut pending = config.clone();
+    pending["gateway"]["port"] = json!(port(&router));
+    pending["gateway"]["controller_port"] = json!(port(&controller));
+    let before = pending.to_string();
     std::fs::write(&pending_cluster, &before).unwrap();
     let queued = Command::new(env!("CARGO_BIN_EXE_cuttle"))
         .args([
@@ -237,6 +253,10 @@ async fn enrolled_worker_verifies_before_coordinator_places_model() {
     assert_eq!(devices()["worker"]["pending"]["tag"], "qwen3:4b");
     assert_eq!(std::fs::read_to_string(&pending_cluster).unwrap(), before);
     ready.store(true, Ordering::SeqCst);
+    let err = cuttle::devices::reconcile(&pending_cluster).await.unwrap_err();
+    assert!(err.to_string().contains("reload failed"), "{err}");
+    assert_eq!(devices()["worker"]["pending"]["tag"], "qwen3:4b");
+    can_reload.store(true, Ordering::SeqCst);
     cuttle::devices::reconcile(&pending_cluster).await.unwrap();
     let saved = cuttle::schema::load_and_validate(&pending_cluster).unwrap();
     assert!(saved

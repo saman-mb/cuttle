@@ -7,6 +7,7 @@ mod apply;
 mod disk_scan;
 mod download;
 mod hub;
+pub mod install;
 mod join;
 mod plan;
 mod quant;

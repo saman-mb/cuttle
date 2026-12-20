@@ -34,15 +34,9 @@ impl DoctorRow {
 }
 
 async fn check_status(
-    client: &reqwest::Client,
-    url: &str,
-    auth_bearer: Option<&str>,
+    request: reqwest::RequestBuilder,
 ) -> (bool, String) {
-    let mut req = client.get(url).timeout(Duration::from_secs(2));
-    if let Some(key) = auth_bearer {
-        req = req.header("Authorization", format!("Bearer {key}"));
-    }
-    match req.send().await {
+    match request.timeout(Duration::from_secs(2)).send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let bytes = resp.bytes().await.map(|b| b.len()).unwrap_or(0);
@@ -103,7 +97,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     let mut ok = false;
     let mut detail = String::new();
     for url in candidates(&format!("http://127.0.0.1:{port}/v1/models")) {
-        let (s, d) = check_status(&client, &url, Some(&key)).await;
+        let (s, d) = check_status(crate::credentials::router(client.get(&url).bearer_auth(&key), site)).await;
         ok = s;
         detail = d;
         if ok {
@@ -116,7 +110,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     // zero in-flight must not hide behind a green gateway. Router
     // unreachable → no row at all; the `gateway :{port}` row above already
     // reports the outage (same semantics as the served-context rows).
-    if let Some(wedged) = crate::status::fetch_wedged_deployments(&client, port as u16).await {
+    if let Some(wedged) = crate::status::fetch_wedged_deployments(&client, port as u16, Some(site)).await {
         rows.push(wedged_row(&wedged));
     }
 
@@ -154,7 +148,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                 let mut b_ok = false;
                 let mut b_detail = String::new();
                 for base in candidates(url.trim_end_matches('/')) {
-                    let (s, d) = check_status(&client, &format!("{base}{suffix}"), None).await;
+                    let (s, d) = check_status(client.get(format!("{base}{suffix}"))).await;
                     b_ok = s;
                     b_detail = d;
                     if b_ok {
@@ -914,7 +908,10 @@ where
     F: Fn(String, String) -> Fut + Copy,
     Fut: std::future::Future<Output = Option<serde_json::Value>>,
 {
-    let agents = crate::nodes::load_enrolled_agents();
+    let agents = match crate::nodes::load_enrolled_agents() {
+        Ok(agents) => agents,
+        Err(e) => return vec![DoctorRow::new("agent registry", false, e.to_string())],
+    };
     if agents.is_empty() {
         return Vec::new();
     }

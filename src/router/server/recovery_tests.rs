@@ -189,6 +189,7 @@ async fn native_choice_is_validated_and_drives_workers() {
         Json(json!({"answers":[{"name":"tier","choice":"heavy","confidence":0.95}]}))
     }))).await;
     let cfg = json!({"decision_method":"decisions","decisioning_url":format!("{endpoint}/v1"),
+        "placements":[{"host":"local","backend":"test","model":"small","model_id":"small","gateway_url":endpoint}],
         "decisioning_model":"small","tier_order":["normal","heavy"],"criteria":{"normal":"routine","heavy":"difficult"},
         "tiers":{"normal":["small"],"heavy":["large"]}});
     let r = RouterService::new(cfg, "http://localhost", 0);

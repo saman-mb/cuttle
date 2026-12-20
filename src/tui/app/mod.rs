@@ -28,7 +28,7 @@ use crate::daemon::{cluster_ports, load_env_file, resolve_cluster_path};
 use crate::schema::load_and_validate;
 use crate::tui::admin;
 use crate::tui::author::{
-    self, discover_untracked_models, execute_save_to_disk, AuthorApplyOutcome, AuthorCommand,
+    self, discover_untracked_models, AuthorApplyOutcome, AuthorCommand,
     AuthorFocus, AuthorStage, AuthorState, DiscoveredModel,
 };
 use crate::tui::browser::{
@@ -90,7 +90,7 @@ pub enum AppAction {
     DiscoverModels,
     AuthorSaveApply {
         cluster_path: PathBuf,
-        draft_value: serde_yaml_ng::Value,
+        draft_value: author::AuthorDraft,
         summary: String,
     },
     BrowserSearch(String),
@@ -1635,9 +1635,9 @@ pub fn resolve_console_target_with(
     Err("this machine is not part of a cluster.\nrun `cuttle join <code>` with a code from `cuttle node add` on the coordinator,\nor `cuttle up --init` to start a cluster here.".to_string())
 }
 
-async fn fetch_telemetry(client: &reqwest::Client, host: &str, router_port: u16) -> Value {
-    match client
-        .get(format!("{}/telemetry", api_base(host, router_port)))
+async fn fetch_telemetry(client: &reqwest::Client, host: &str, router_port: u16, path: Option<&Path>) -> Value {
+    let request = client.get(format!("{}/telemetry", api_base(host, router_port)));
+    match crate::credentials::router_at(request, path)
         .timeout(Duration::from_millis(1500))
         .send()
         .await
@@ -1648,28 +1648,15 @@ async fn fetch_telemetry(client: &reqwest::Client, host: &str, router_port: u16)
 }
 
 pub fn resolve_gateway_key(cluster: Option<&Path>) -> Option<String> {
-    for env_key in ["CUTTLE_MASTER_KEY", "LITELLM_MASTER_KEY"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    if let Ok(key) = crate::schema::resolve_master_key(cluster) {
+        return Some(key.key);
+    }
+    if let Ok(key) = std::env::var("LITELLM_MASTER_KEY") {
+        if !key.trim().is_empty() {
+            return Some(key.trim().to_owned());
         }
     }
     let path = cluster?;
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text) {
-            if let Some(mk) = doc
-                .get("gateway")
-                .and_then(|g| g.get("master_key"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(mk.to_string());
-            }
-        }
-    }
     if let Some(dir) = path.parent() {
         let env_map = load_env_file(dir.join(".env"));
         if let Some(mk) = env_map
@@ -1690,6 +1677,18 @@ pub async fn run_bench_request(
     router_port: u16,
     api_key: Option<&str>,
     model: &str,
+) -> BenchResult {
+    run_bench_with_site(client, host, controller_port, router_port, api_key, model, None).await
+}
+
+async fn run_bench_with_site(
+    client: &reqwest::Client,
+    host: &str,
+    controller_port: u16,
+    router_port: u16,
+    api_key: Option<&str>,
+    model: &str,
+    path: Option<&Path>,
 ) -> BenchResult {
     let time_str = Local::now().format("%H:%M:%S").to_string();
     if controller_port > 0 {
@@ -1726,8 +1725,7 @@ pub async fn run_bench_request(
 
     let url = format!("{}/v1/chat/completions", api_base(host, router_port));
     let start = Instant::now();
-    let mut req = client
-        .post(&url)
+    let mut req = crate::credentials::router_at(client.post(&url), path)
         .timeout(Duration::from_secs(75))
         .json(&json!({
             "model": model,
@@ -1866,10 +1864,10 @@ async fn run_route_test(
     host: &str,
     router_port: u16,
     prompt: &str,
+    path: Option<&Path>,
 ) -> Result<RouteTestResult, String> {
     let url = format!("{}/route", api_base(host, router_port));
-    let resp = client
-        .post(&url)
+    let resp = crate::credentials::router_at(client.post(&url), path)
         .timeout(Duration::from_secs(12))
         .json(&json!({ "prompt": prompt }))
         .send()
@@ -1962,7 +1960,7 @@ async fn poll_controller_download(
                 }
                 match job.get("status").and_then(|s| s.as_str()) {
                     Some("done") | Some("failed") => {
-                        let result = if job.get("status").and_then(|s| s.as_str()) == Some("done") {
+                        let result = if job.get("outcome").is_some_and(|o| !o.is_null()) {
                             job.get("outcome")
                                 .filter(|o| !o.is_null())
                                 .and_then(|o| serde_json::from_value(o.clone()).ok())
@@ -2239,11 +2237,11 @@ async fn run_action(
         }
         AppAction::Bench(model) => {
             let result =
-                run_bench_request(client, &host, controller_port, router_port, api_key, &model).await;
+                run_bench_with_site(client, &host, controller_port, router_port, api_key, &model, cluster_path).await;
             AppEvent::BenchDone { work_id, result }
         }
         AppAction::RouteTest(prompt) => {
-            let result = run_route_test(client, &host, router_port, &prompt).await;
+            let result = run_route_test(client, &host, router_port, &prompt, cluster_path).await;
             AppEvent::RouteTestDone { work_id, result }
         }
         AppAction::OpenGateway => {
@@ -2304,9 +2302,12 @@ async fn run_action(
             draft_value,
             summary,
         } => {
-            let res = match execute_save_to_disk(&cluster_path, draft_value, &summary) {
-                Ok((path, backup, summary)) => {
-                    match crate::apply::apply_rendered_cluster(&cluster_path).await {
+            let res = match crate::apply::save_draft(
+                &cluster_path, &draft_value.revision, &draft_value.text, false,
+            ) {
+                Ok((backup, published, previous)) => {
+                    let path = cluster_path;
+                    match published.activate_local(&previous).await {
                         Ok(report) => Ok(AuthorApplyOutcome {
                             path,
                             backup,
@@ -2623,7 +2624,7 @@ pub async fn run_top_with_options(
     app.worker = target.worker;
     app.coordinator_label = target.coordinator_label.clone();
 
-    let client = reqwest::Client::builder().no_proxy().build()?;
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
     if target.worker {
         let (ctl, _) = fetch_state(
             &client,
@@ -2666,6 +2667,7 @@ pub async fn run_top_with_options(
     let c_init = client.clone();
     let lp_init = log_path.clone();
     let host_1 = host.clone();
+    let telemetry_path = target.cluster_path.clone();
     tokio::spawn(async move {
         let (ctl, health) = fetch_state(&c_init, &host_1, controller_port, router_port, !worker).await;
         let decisions = read_recent_decisions(&lp_init, 30);
@@ -2677,7 +2679,7 @@ pub async fn run_top_with_options(
             })
             .await;
         if !worker {
-            let tel = fetch_telemetry(&c_init, &host_1, router_port).await;
+            let tel = fetch_telemetry(&c_init, &host_1, router_port, telemetry_path.as_deref()).await;
             let _ = tx_init.send(AppEvent::TelemetryResult(tel)).await;
         }
     });
@@ -2743,9 +2745,10 @@ pub async fn run_top_with_options(
                         let tx_t = tx.clone();
                         let c_t = client.clone();
                         let host_3 = host.clone();
+                        let telemetry_path = target.cluster_path.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let tel = fetch_telemetry(&c_t, &host_3, router_port).await;
+                            let tel = fetch_telemetry(&c_t, &host_3, router_port, telemetry_path.as_deref()).await;
                             let _ = tx_t.send(AppEvent::TelemetryResult(tel)).await;
                         });
                     }
@@ -2775,9 +2778,10 @@ pub async fn run_top_with_options(
                         let tx_r = tx.clone();
                         let c_r = client.clone();
                         let lp_r = log_path.clone();
-    let host_4 = host.clone();
+                        let host_4 = host.clone();
+                        let telemetry_path = target.cluster_path.clone();
                         tokio::spawn(async move {
-                            let tel = fetch_telemetry(&c_r, &host_4, router_port).await;
+                            let tel = fetch_telemetry(&c_r, &host_4, router_port, telemetry_path.as_deref()).await;
                             let _ = tx_r.send(AppEvent::TelemetryResult(tel)).await;
                             let (ctl, health) = fetch_state(&c_r, &host_4, controller_port, router_port, !worker).await;
                             let decisions = read_recent_decisions(&lp_r, 30);
@@ -2880,7 +2884,7 @@ pub async fn run_top_with_options(
                                 } else if !control_reloaded {
                                     app.set_toast(
                                         ToastLevel::Warn,
-                                        "saved on disk; control plane did not reload",
+                                        "saved on disk, reload failed. Run cuttle apply",
                                     );
                                 } else {
                                     app.set_toast(
@@ -2941,9 +2945,9 @@ pub async fn run_top_with_options(
                         match result {
                             Ok(outcome) => {
                                 app.push_event(outcome.message.clone());
-                                let level = if outcome.litellm_restart_failed {
+                                let level = if !outcome.ok || outcome.litellm_restart_failed {
                                     ToastLevel::Err
-                                } else if outcome.litellm_pending {
+                                } else if outcome.litellm_pending || outcome.stages.activation == crate::model_get::install::Stage::Pending {
                                     ToastLevel::Warn
                                 } else {
                                     ToastLevel::Ok
@@ -2967,6 +2971,7 @@ pub async fn run_top_with_options(
                                 app.set_toast(ToastLevel::Err, "model install failed");
                                 if let Some(Modal::Browser(state)) = &mut app.modal {
                                     state.finish_install(BrowserOutcome {
+                                        stages: Default::default(),
                                         ok: false,
                                         model_alias: String::new(),
                                         target_host: state.current_host().host,
@@ -3084,7 +3089,7 @@ pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
             return Ok(1);
         }
     };
-    let client = reqwest::Client::builder().no_proxy().build()?;
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
     let (ctl, health) = fetch_state(
         &client,
         &target.host,
@@ -3120,12 +3125,15 @@ pub async fn print_plain(coordinator: Option<&str>) -> Result<i32> {
         );
     }
     let cap_url = format!("http://{}:{}/capacity", target.host, target.router_port);
-    if let Ok(resp) = client
-        .get(&cap_url)
+    let path = if target.worker { None } else { target.cluster_path.as_deref() };
+    if let Ok(resp) = crate::credentials::router_at(client.get(&cap_url), path)
         .timeout(std::time::Duration::from_secs(2))
         .send()
         .await
     {
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            anyhow::bail!("router capacity authentication failed (HTTP {})", resp.status());
+        }
         if let Ok(cap) = resp.json::<Value>().await {
             for line in format_capacity_lines(&cap) {
                 println!("{line}");

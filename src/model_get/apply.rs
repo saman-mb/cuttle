@@ -9,13 +9,12 @@ use std::path::Path;
 use reqwest::StatusCode;
 use std::time::{Duration, Instant};
 
-use crate::cluster_edit::{add_host, add_model_with_quant, set_tier};
+use crate::cluster_edit::{self, EditLock};
 use crate::controller::adapters::{adapter_for, ensure_v1, strip_v1};
 use crate::proc;
-use crate::render::render_all;
 use crate::schema::{load_and_validate, validate_site, Site};
 
-use super::hub::{build_http_client, local_client};
+use super::hub::build_http_client;
 use super::plan::detect_existing_llama_server;
 use super::types::*;
 
@@ -100,7 +99,25 @@ pub async fn place_and_apply(
     cluster_path: &Path,
     opts: &ApplyOptions,
 ) -> Result<PlacementOutcome> {
-    let site = load_and_validate(cluster_path)?;
+    place_with_tiers(cfg, plan, download, cluster_path, opts, &[]).await
+}
+
+pub(super) async fn place_with_tiers(
+    cfg: &HubConfig,
+    plan: &InstallPlan,
+    download: &DownloadOutcome,
+    cluster_path: &Path,
+    opts: &ApplyOptions,
+    extra_tiers: &[String],
+) -> Result<PlacementOutcome> {
+    fs::create_dir_all(cluster_edit::parent(cluster_path))?;
+    let lock = EditLock::acquire(cluster_path)?;
+    let site = if cluster_path.try_exists()? {
+        load_and_validate(cluster_path)?
+    } else {
+        starter_site(cfg, plan, cluster_path, opts)?
+    };
+    let mut raw = site.raw.clone();
     let mut host_backend_added = false;
 
     if site
@@ -141,8 +158,8 @@ pub async fn place_and_apply(
                 .unwrap_or_else(|| pick_free_local_port(&site));
             let cmd = build_supervised_llama_cmd(&bin);
             let url = format!("http://127.0.0.1:{port}");
-            add_host(
-                cluster_path,
+            cluster_edit::add_host_to_value(
+                &mut raw,
                 &plan.target_host,
                 os,
                 host_mem,
@@ -158,8 +175,8 @@ pub async fn place_and_apply(
             )?;
             host_backend_added = true;
         } else if plan.engine == TargetEngine::Ollama && plan.target_host_is_local {
-            add_host(
-                cluster_path,
+            cluster_edit::add_host_to_value(
+                &mut raw,
                 &plan.target_host,
                 os,
                 host_mem,
@@ -211,8 +228,8 @@ pub async fn place_and_apply(
         ),
     };
 
-    let change = add_model_with_quant(
-        cluster_path,
+    let model_file_note = cluster_edit::add_model_to_value(
+        &mut raw,
         &plan.model_name,
         &plan.target_host,
         &plan.backend_key,
@@ -236,33 +253,52 @@ pub async fn place_and_apply(
                 .and_then(|r| r.get("tiers")?.get(tier)?.as_sequence())
                 .is_some_and(|members| members.iter().any(|m| m.as_str() == Some(&plan.model_name)));
             if !already_member {
-                set_tier(cluster_path, tier, &plan.model_name, true)?;
+                cluster_edit::set_tier_on_value(&mut raw, tier, &plan.model_name, true)?;
                 tier_added = Some(tier.to_string());
             }
         }
         if placeholder {
-            crate::cluster_edit::remove_model(cluster_path, "replace-me")?;
+            cluster_edit::remove_model_from_value(&mut raw, "replace-me")?;
         }
     }
 
-    let updated_site = load_and_validate(cluster_path)?;
-    let rendered_files = if opts.render {
-        let out_dir = opts.rendered_dir.clone().unwrap_or_else(|| {
-            cluster_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("rendered")
-        });
-        render_all(&updated_site, &out_dir)?
+    for tier in extra_tiers {
+        cluster_edit::set_tier_on_value(&mut raw, tier, &plan.model_name, true)?;
+    }
+    let candidate = cluster_edit::checked_site(cluster_path, &raw, true)?;
+    let text = if cluster_path.try_exists()? {
+        cluster_edit::edited_text(&fs::read_to_string(cluster_path)?, &raw)?
     } else {
-        Vec::new()
+        serde_yaml_ng::to_string(&raw)?
     };
+    let commit = || cluster_edit::write_locked(cluster_path, &text, false);
+    let (backup, published) = if opts.render {
+        let out = opts.rendered_dir.clone().unwrap_or_else(|| crate::apply::rendered_dir(cluster_path));
+        let (backup, published) = crate::apply::publish(&candidate, &out, commit)?;
+        (backup, Some(published))
+    } else {
+        (commit()?, None)
+    };
+    drop(lock);
 
-    let client = local_client()?;
-    let controller_reloaded = reload_endpoint(&client, opts.controller_url.as_deref()).await;
-    let router_reloaded = reload_endpoint(&client, opts.router_url.as_deref()).await;
-
+    let change = cluster_edit::Change {
+        path: cluster_path.to_owned(),
+        summary: format!("model {} → {}/{}:{placement_model_id}", plan.model_name, plan.target_host, plan.backend_key),
+        backup,
+        model_file_note,
+    };
+    let (activation, rendered_files) = if let Some(published) = published {
+        let report = published.activate(
+            &site, opts.controller_url.as_deref(), opts.router_url.as_deref(),
+        ).await.context("placement saved, activation failed. Run cuttle apply")?;
+        (Some(report), published.files)
+    } else {
+        (None, Vec::new())
+    };
+    let controller_reloaded = activation.as_ref().is_some_and(|r| r.controller_reloaded);
+    let router_reloaded = activation.as_ref().is_some_and(|r| r.router_reloaded);
     Ok(PlacementOutcome {
+        activation,
         change,
         host_backend_added,
         tier_added,
@@ -273,19 +309,6 @@ pub async fn place_and_apply(
         memory_gb: real_memory_gb,
         context: real_context,
     })
-}
-
-async fn reload_endpoint(client: &Client, url: Option<&str>) -> bool {
-    let Some(base) = url else {
-        return false;
-    };
-    let reload_url = format!("{}/reload", base.trim_end_matches('/'));
-    client
-        .post(&reload_url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success())
 }
 
 /// Initialize a minimal valid `cluster.yaml` when starting from zero (`cuttle model get`
@@ -303,6 +326,17 @@ pub fn init_minimal_cluster_for_plan(
         fs::create_dir_all(parent)?;
     }
 
+    let site = starter_site(cfg, plan, cluster_path, opts)?;
+    cluster_edit::apply_yaml_value(cluster_path, site.raw, "initialise cluster")?;
+    Ok(())
+}
+
+fn starter_site(
+    cfg: &HubConfig,
+    plan: &InstallPlan,
+    cluster_path: &Path,
+    opts: &ApplyOptions,
+) -> Result<Site> {
     let os = crate::probe::detect_os();
     let chip = crate::probe::detect_chip();
     let detected = plan.host_memory_gb.unwrap_or_else(crate::probe::detect_memory_gb);
@@ -443,9 +477,7 @@ pub fn init_minimal_cluster_for_plan(
     if !errs.is_empty() {
         bail!("generated starter cluster is invalid: {}", errs.join("; "));
     }
-    let text = serde_yaml_ng::to_string(&yaml_val)?;
-    fs::write(cluster_path, text)?;
-    Ok(())
+    Ok(site)
 }
 
 /// Trigger model loading (via controller `/ensure` or backend adapter/supervised spawn)
@@ -491,8 +523,7 @@ pub async fn load_and_verify(
             urlencoding::encode(&plan.model_name),
             opts.load_wait_ms
         );
-        let resp = client
-            .post(&ensure_url)
+        let resp = crate::credentials::controller(client.post(&ensure_url), Some(&site.path))
             .timeout(Duration::from_millis(opts.load_wait_ms.saturating_add(10_000)))
             .send()
             .await
@@ -503,8 +534,7 @@ pub async fn load_and_verify(
         let deadline = Instant::now() + Duration::from_millis(opts.load_wait_ms);
         while status == StatusCode::ACCEPTED && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            let poll = client
-                .post(&ensure_url)
+            let poll = crate::credentials::controller(client.post(&ensure_url), Some(&site.path))
                 .timeout(Duration::from_secs(15))
                 .send()
                 .await;
@@ -703,40 +733,19 @@ pub(crate) async fn verify_inference(
                     });
                 }
             };
-            let preview = if is_embedding {
-                json_body
-                    .get("data")
-                    .and_then(|v| v.as_array())
-                    .filter(|a| !a.is_empty())
-                    .map(|a| format!("{} embedding vector(s)", a.len()))
-            } else {
-                json_body
-                    .get("choices")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|c| {
-                        c.get("message")
-                            .and_then(|m| m.get("content"))
-                            .and_then(|v| v.as_str())
-                            .or_else(|| c.get("text").and_then(|v| v.as_str()))
-                    })
-                    .map(|s| s.trim().to_string())
-            };
-            let ok = if is_embedding {
-                preview.is_some()
-            } else {
-                json_body
-                    .get("choices")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| !a.is_empty())
-            };
+            let preview = probe_preview(&json_body, is_embedding);
+            let ok = preview.is_some();
             Ok(VerifyOutcome {
                 loaded: loaded || ok,
                 completion_ok: ok,
                 endpoint,
                 latency_ms,
                 response_preview: preview,
-                error: (!ok).then(|| "completion response contained no choices".to_string()),
+                error: (!ok).then(|| if is_embedding {
+                    "probe returned no valid non-empty embedding vector".to_owned()
+                } else {
+                    "probe returned no usable chat text".to_owned()
+                }),
             })
         }
         Err(err) => Ok(VerifyOutcome {
@@ -750,8 +759,38 @@ pub(crate) async fn verify_inference(
     }
 }
 
+/// Require a usable result for the single smoke input, even on HTTP 200.
+pub(crate) fn probe_preview(body: &Value, embedding: bool) -> Option<String> {
+    if embedding {
+        let vector = body.pointer("/data/0/embedding")?.as_array()?;
+        (!vector.is_empty() && vector.iter().all(|n| n.as_f64().is_some_and(f64::is_finite)))
+            .then(|| format!("embedding ({} dimensions)", vector.len()))
+    } else {
+        let text = body.pointer("/choices/0/message/content")?.as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+}
+
 /// Build an HTTP client tuned for Hugging Face / Ollama / backend requests in `model_get`.
 pub fn hub_http_client(cfg: &HubConfig) -> Result<Client> {
     build_http_client(&cfg.hf_api_base)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_checks_require_usable_text_or_a_numeric_vector() {
+        for body in [json!({"choices":[{}]}), json!({"choices":[{"message":{"content":" "}}]}),
+            json!({"choices":[{"text":"legacy"}]})] {
+            assert_eq!(probe_preview(&body, false), None);
+        }
+        assert_eq!(probe_preview(&json!({"choices":[{"message":{"content":" OK "}}]}), false).as_deref(), Some("OK"));
+        for vector in [json!([]), json!(null), json!(["1"]), json!([1, null])] {
+            assert_eq!(probe_preview(&json!({"data":[{"embedding":vector}]}), true), None);
+        }
+        assert!(probe_preview(&json!({"data":[{"embedding":[0, -0.25, 1]}]}), true).is_some());
+    }
+}
