@@ -60,7 +60,7 @@ For Pi with the `pi-subagents` extension, enable worker profiles on the
 cluster first. Check the extension is installed and enabled in Pi.
 Cuttle does not install third-party packages.
 
-[Skill installation](skills.md) keeps the four common skills in the shared
+[Skill installation](skills.md) keeps the common skills in the shared
 directory. Only `cuttle-swarm` belongs in the Pi agent's skills directory.
 For a custom Pi home set `PI_CODING_AGENT_DIR` consistently for the installer,
 Pi and readiness checks. The one-off `--pi-agent-dir` flag only overrides the
@@ -85,12 +85,22 @@ role-specific models and additional restrictions before dispatch.
 The parent still sees worker results. Choose a local parent too if the
 entire conversation must stay on the machine.
 
-Start a new Pi session in the target project. Use the installed swarm
-skill with the task objective. For an explicit test, run
-`cuttle mode resolve --context "$objective"` once and give each fresh
-`worker` the returned pool prefixed with `gateway/`, for example
-`gateway/pool/local-worker-speed`. Use the subagent tool, one call per
-worker. Do not use `cuttle/auto` as the worker ID.
+Start a new Pi session in the target project. An ordinary invocation asks
+Cuttle to decide whether workers are worth using. Small or unmeasured jobs
+stay with the coordinator. To run a deliberate trial, put `force-delegate`
+first after the skill name in a fresh, idle prompt.
+
+```text
+/skill:cuttle-swarm Update the examples in each package and check them.
+/skill:cuttle-swarm force-delegate Use the Swarm profile to update the examples in each package and check them.
+```
+
+The override applies only to that request. It bypasses the value decision
+and keeps routing, capacity, readiness, scope and acceptance checks. A
+profile choice alone never forces dispatch. Do not send the override as a
+tool parameter or quote it inside a task. Read the
+[measurement requirements](../swarm-profile.md#when-to-delegate) before
+enabling automatic launches.
 
 Status checks user settings and registered model cards only. Verify a
 fresh worker can return the contents of a disposable file using a tool.
@@ -103,14 +113,20 @@ only if it still matches what Cuttle wrote.
 
 ### Worker discovery and readiness
 
-For a new run, use `cuttle_swarm` with action `prepare` and data such as
-`{"objective":"Update the supplied labels","access":"write"}`. Add `profile`
-for an explicit choice. It resolves the objective, checks live capacity
-and reuses a scoped readiness receipt. On a miss it calls native workers
-with fresh context in temporary directories. A reader must return a hidden
-value. For write access an editor must change an existing file exactly.
-The adapter checks the selected pool and discards the fixtures. If you
-need new files, verify a creation-capable worker separately.
+For a new batch, `cuttle_swarm` action `start` checks value, readiness and
+dispatch in one call. Supply the objective and tasks and optionally a
+profile. `advise` evaluates a proposed batch without launching workers.
+`prepare` accepts the same batch and stops after readiness. In an explicit
+trial it also accepts just the objective, access and optional profile.
+On a negative decision, finish directly and skip all worker calls.
+
+The adapter derives the coordinator, thinking level and required access
+from the session and tasks. It checks live capacity and reuses a scoped
+readiness receipt. On a miss it calls native workers with fresh context in
+temporary directories. A reader must return a hidden value. For write access
+an editor must change an existing file exactly. The adapter checks the
+selected pool and discards the fixtures. If you need new files, verify a
+creation-capable worker separately.
 
 For manual checks use `--client pi` with the active Pi and pi-subagents versions in the
 [readiness identity](README.md#swarm-probe-reuse). The adapter also tracks
@@ -118,23 +134,25 @@ the installed extension manifest, user and project settings, models, worker
 and reviewer definitions, and routing configuration. After updating, start a
 fresh session so the loaded tools match the installation.
 
-Only the manual probe path needs direct subagent tool calls. If capabilities are unknown, request
-`{"action":"list"}` once. Reuse the result for the session. Avoid guessing
-scripting tool names and optional output formats. The adapter returns this
-guidance on both cache hits and misses.
+The managed queue owns local worker launches, including probes. Native
+status and discovery remain available. Do not launch separate replacements.
 
 ## Recovering a swarm
 
 Installing with `--local-workers` adds a queue adapter named `cuttle_swarm`. It uses the existing pi-subagents v1 event bus. Reload extensions and skills in an idle session before using it. Use one queue per session. The parent retains its provider. Each independent native child receives fresh context and a gateway-qualified local pool. Check the project's model scope, permissions and runtime timeout before dispatch. The adapter never changes runtime deadlines.
 
-After authorization, call the tool with action `start` and data such as the following, substituting the resolved pool, available slot count and existing directories.
+Use `start` with existing directories for independent writers. For example,
 
 ```json
-{"pool":"pool/local-worker-speed","slots":1,"tasks":[
-  {"id":"edit","title":"Parser fix","objective":"Handle empty input","cwd":"./work","task":"Implement the assigned change and run the scoped test"},
-  {"id":"review","title":"Review parser","objective":"Verify empty input handling","cwd":"./work","task":"Check the result against the acceptance criteria","after":["edit"],"read_only":true}
+{"objective":"Correct the two package examples","profile":"speed","tasks":[
+  {"id":"first","kind":"edit","title":"First example","objective":"Example parses","cwd":"./first","target":"example.json","task":"Remove the trailing comma after the last field."},
+  {"id":"second","kind":"edit","title":"Second example","objective":"Example parses","cwd":"./second","target":"example.json","task":"Quote the first object key."}
 ]}
 ```
+
+These tiny edits are normally cheaper to do directly. Use the explicit
+trial prefix to test the worker path. Inspect the diffs and parse both
+files independently before verification.
 
 Each task has an exclusive working directory unless all overlapping jobs are read-only. A successful child moves to review. Use `verify`, `retry` or `block` with data containing its id and evidence. A retry can supply a revised task. Review the native worker output and actual changes before deciding. A single continuation per actionable revision reminds the parent about unfinished work. Runtime safety rules still apply. Escape pauses new dispatch. Use native controls to stop running jobs.
 

@@ -510,3 +510,18 @@ fn stale_binary_is_false_when_binary_mtime_is_unknown() {
         "a missing binary must not be reported as stale"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn reconnect_macos_executable_embeds_local_network_purpose() {
+    let output = std::process::Command::new("otool")
+        .args(["-l", env!("CARGO_BIN_EXE_cuttle")])
+        .output().unwrap();
+    assert!(output.status.success());
+    let metadata = String::from_utf8(output.stdout).unwrap();
+    assert!(metadata.contains("sectname __info_plist"));
+    assert!(metadata.contains("cmd LC_UUID"));
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_cuttle")).unwrap();
+    let key = b"<key>NSLocalNetworkUsageDescription</key>";
+    assert!(binary.windows(key.len()).any(|s| s == key));
+}

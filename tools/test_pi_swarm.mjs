@@ -3,14 +3,14 @@ import guardWorker from "../assets/harness/agents/cuttle-guard.ts";
 // Run after cargo build --bin cuttle. Use a disposable HOME and the real queue.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { writeFileSync, existsSync, mkdtempSync, realpathSync, rmSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EventEmitter } from "node:events";
 import install from "../assets/harness/pi_swarm.ts";
 
 process.env.PATH = resolve(process.env.CARGO_TARGET_DIR || "target", "debug") + ":" + process.env.PATH;
-function fixture(t,readiness) {
+function fixture(t,readiness,force=true) {
   const home=process.env.HOME;
   const cwd = process.env.HOME = mkdtempSync(join(tmpdir(), "swarm-"));
   const live=join(cwd,".cuttle","swarm","example.live.json");
@@ -27,18 +27,20 @@ function fixture(t,readiness) {
   const mock = {runs:[], down:false, messages:[], capacity:{"pool/local-worker-speed":8,"pool/local-worker":8}};
   mock.journal=[];
   install({appendEntry:(type,data)=>mock.journal.push({type,data}),sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
-    events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity,readiness);
+    events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity,readiness ?? (()=>JSON.stringify({cached:true})));
   bus.on("subagents:rpc:v1:request", ({method,params,requestId})=>{
     if (method==="spawn") jobs.push(params);
     bus.emit("subagents:rpc:v1:reply:"+requestId, mock.down ? {success:false,error:{message:"gateway unavailable"}} :
       {success:true,data:{details:{runId:String(jobs.length)},asyncSnapshot:{runs:mock.runs}}});
   });
+  // Queue lifecycle tests use an explicit operator trial. Decision tests opt out.
+  if(force) hooks.input?.({source:"interactive",text:"/skill:cuttle-swarm force-delegate trial"},ctx);
   const execute=(action,data)=>tool.execute("id",{action,data},undefined,undefined,ctx);
   const call=async(action,data)=>(await execute(action,data)).details;
   const start=()=>call("start",{pool:"pool/local-worker-speed",slots:1,tasks:["a","b","c"].map(id=>{
     mkdirSync(join(cwd,id));return {id,cwd:join(cwd,id),task:"edit "+id};
   })});
-  return {jobs,hooks,ctx,call,execute,start,mock,bus,live,readLive:()=>JSON.parse(readFileSync(live,"utf8")),
+  return {jobs,hooks,ctx,call,execute,start,mock,bus,live,tool,readLive:()=>JSON.parse(readFileSync(live,"utf8")),
     done:(id,success,summary,output)=>bus.emit("subagent:async-complete",{id,success,summary,results:[{output}]})};
 }
 test("private live snapshot follows the coordinator across model changes, reload and resume",async t=>{
@@ -214,9 +216,9 @@ test("missing Swarm capacity cannot fall back to the parent model",async t=>{
   const {call,jobs,mock}=fixture(t);
   writeFileSync(join(process.env.HOME,"file.txt"),"line");
   mock.capacity={};
-  const q=await call("start",{pool:"pool/local-worker-swarm",slots:5,
-    tasks:[{id:"a",cwd:".",kind:"edit",target:"file.txt",task:"Edit one line"}]});
-  assert.equal(q.paused,true);
+  await assert.rejects(call("start",{pool:"pool/local-worker-swarm",slots:5,
+    tasks:[{id:"a",cwd:".",kind:"edit",target:"file.txt",task:"Edit one line"}]}),/capacity/i);
+  assert.ok(!existsSync(join(process.env.HOME,".cuttle","swarm","example.json")));
   assert.equal(jobs.length,0);
 });
 
@@ -254,6 +256,29 @@ function workerHooks(t) {
   return {ctx,hook:hooks.turn_end,turn:(bad,toolName="read")=>hooks.turn_end({
     message:{content:[]},toolResults:[{toolName,isError:bad}]},ctx)};
 }
+test("single-edit workers drop file tools only after a successful edit turn",()=>{
+  const edit={toolName:"edit",isError:false};
+  const read={toolName:"read",isError:false};
+  const failure={toolName:"edit",isError:true};
+  for(const [pool,tools,results,expected] of [
+    ["speed",["read","edit"],[edit],[[]]],
+    ["swarm",["edit","read","contact_supervisor"],[read,edit],[[]]],
+    ["intelligence",["read","edit","contact_supervisor"],[edit],[[]]],
+    ["intelligence",["read","edit"],[read],[]],
+    ["swarm",["read","edit"],[failure],[]],
+    ["swarm",["read","edit"],[edit,failure],[]],
+    ["swarm",["read","edit","write"],[edit],[]],
+    ["speed",["read","edit","bash"],[edit],[]]
+  ]){
+    const hooks={},sets=[];
+    guardWorker({on:(k,f)=>hooks[k]=f,getActiveTools:()=>tools,setActiveTools:list=>sets.push(list)});
+    const ctx={model:{provider:"gateway",id:"pool/local-worker-"+pool}};
+    const event={message:{content:[]},toolResults:results};
+    hooks.turn_end(event,{...ctx,model:{...ctx.model,provider:"other"}});
+    hooks.turn_end(event,ctx);
+    assert.deepEqual(sets,expected);
+  }
+});
 test("worker stops alternating failures but respects a successful recovery",t=>{
   const {ctx,turn}=workerHooks(t);
   turn(true);turn(true);turn(false);
@@ -994,7 +1019,7 @@ test("an idle slot blocked by overlapping writes explains the lower parallelism"
   assert.equal(JSON.parse(later.content[0].text).parallelism,undefined);
 });
 
-function preflightFixture(t) {
+function preflightFixture(t,force=true) {
   const calls=[],probes=[];
   let cached=false;
   const pool="pool/local-worker-speed";
@@ -1006,7 +1031,7 @@ function preflightFixture(t) {
       cached=true;
     }
     return JSON.stringify({cached,token:"private-token"});
-  });
+  },force);
   f.bus.on("subagents:rpc:v1:request",({method,params:args})=>{
     if(method!=="spawn" || !args.cwd.includes("cuttle-probe-")) return;
     assert.equal(args.model,"gateway/"+pool);
@@ -1018,7 +1043,7 @@ function preflightFixture(t) {
     assert.ok(before && !args.task.includes(before));
     let output=before;
     if(args.agent==="cuttle-edit") {
-      writeFileSync(path,"ready\n");
+      writeFileSync(path,before.replace(/^state=[-a-f0-9]+$/,"state=ready")+"\n");
       output="DONE";
     }
     const event={id:String(f.jobs.length),cwd:args.cwd,success:true,results:[{model:args.model+":off",output}]};
@@ -1034,6 +1059,10 @@ test("prepare resolves once, verifies both tools and returns a reusable compact 
   const data={objective:"Update labels",access:"write"};
   const ready=await f.call("prepare",data);
   assert.equal(ready.pool,f.pool);
+  assert.match(f.probes[1].task,/exactly state=ready/);
+  assert.match(f.tool.parameters.properties.data.description,/equals.*read.only/i);
+  assert.match(f.tool.parameters.properties.data.description,/writes.*sha256.*trusted reference/i);
+  assert.match(f.tool.parameters.properties.data.description,/omit check.*behavior/i);
   assert.equal(ready.slots,8);
   assert.equal(ready.cached,false);
   assert.deepEqual(f.calls[0],["mode","resolve","--context","Update labels"]);
@@ -1045,11 +1074,34 @@ test("prepare resolves once, verifies both tools and returns a reusable compact 
   assert.equal(f.probes.length,2);
   assert.equal(f.jobs.length,2);
 });
+test("the exact-answer worker has no conflicting completion marker",()=>{
+  const role=readFileSync(new URL("../assets/harness/agents/cuttle-extract.md",import.meta.url),"utf8");
+  assert.doesNotMatch(role,/\bDONE\b/i);
+  assert.match(role,/only the requested value/i);
+});
+test("prepare requests bare probe results and still rejects a decorated answer",async t=>{
+  const f=preflightFixture(t);
+  f.mock.probe=(_args,event)=>{
+    event.results[0].output+="\n\n```acceptance-report\n{}\n```";
+  };
+  await assert.rejects(f.call("prepare",{profile:"speed",access:"write"}),error=>{
+    assert.match(error.message,/Read probe failed.*extra text/);
+    assert.doesNotMatch(error.message,/acceptance-report|[a-f0-9]{8}-[a-f0-9]{4}/);
+    return true;
+  });
+  assert.ok(f.calls.every(a=>a[2]!=="record"));
+  f.mock.probe=undefined;
+  assert.equal((await f.call("prepare",{profile:"speed",access:"write"})).ready,true);
+  assert.deepEqual(f.probes.map(p=>p.agent),["cuttle-extract","cuttle-extract","cuttle-edit"]);
+  assert.ok(f.probes.every(p=>p.acceptance?.level==="none" && p.acceptance.reason));
+});
 test("prepare never records a wrong model, failed write, tool-free answer or interrupted probe",async t=>{
-  for (const fault of ["model","write","no-tool","interrupt"]) {
+  for (const fault of ["model","write","extra-newline","trailing-marker","no-tool","interrupt"]) {
     const f=preflightFixture(t);
     f.mock.probe=(args,r)=>{
       if(fault==="write" && args.agent==="cuttle-edit") writeFileSync(join(args.cwd,"probe.txt"),"wrong");
+      if(fault==="extra-newline" && args.agent==="cuttle-edit") writeFileSync(join(args.cwd,"probe.txt"),"state=ready\n\n");
+      if(fault==="trailing-marker") r.results[0].output+="\nDONE";
       if(fault==="model") r.results[0].model="other";
       if(fault==="no-tool") r.results[0].output="unknown";
       if(fault==="interrupt") r.success=false;
@@ -1094,4 +1146,108 @@ test("rechecking an edit indefinitely stops on every profile, changing results r
     for(let i=0;i<3;i++)assert.equal(read(),false);
     assert.equal(read(),true);
   }
+});
+
+function decisionBatch(f) {
+  return {pool:f.pool,slots:3,access:"read",profile:"speed",
+    tasks:["a","b"].map(id=>({id,cwd:".",kind:"extract",task:"Read an independent answer.",
+      read_only:true,check:{equals:"answer"}}))};
+}
+function benchmark(f,cost=0.6) {
+  mkdirSync(join(f.ctx.cwd,".cuttle"),{recursive:true});
+  writeFileSync(join(f.ctx.cwd,".cuttle/swarm-baselines.json"),JSON.stringify([{
+    project:realpathSync(f.ctx.cwd),brain:"cloud/primary",pool:f.pool,kind:"extract",total:2,unit:"usd",
+    pairs:[0.2,0.3,cost].map(delegated=>({solo:1,delegated,accepted:true}))
+  }]));
+}
+test("no evidence means solo before routing, probes, direct dispatch or ledger creation",async t=>{
+  const f=preflightFixture(t,false);
+  const data={...decisionBatch(f),solo_cost:500,delegated_cost:1,should_delegate:true,force_delegate:true};
+  for(const event of [
+    {source:"interactive",text:"/skill:cuttle-swarm run a swarm with speed"},
+    {source:"interactive",text:"don't force-delegate this"},
+    {source:"extension",text:"/skill:cuttle-swarm force-delegate it"},
+    {source:"rpc",text:"force-delegate",streamingBehavior:"followUp"},
+  ]){
+    f.hooks.input?.(event,f.ctx);
+    for(const action of ["prepare","start"]) {
+      const result=await f.call(action,data);
+      assert.equal(result.should_delegate,false);
+      assert.equal(result.started,false);
+    }
+  }
+  assert.equal((await f.call("prepare",{access:"write",profile:"swarm"})).ready,false);
+  const direct=input=>f.hooks.tool_call({toolName:"subagent",input},f.ctx);
+  for(const input of [{agent:"cuttle-edit"},{tasks:[{model:"gateway/pool/local-worker-speed"}]},
+      {chain:[{action:"cuttle-audit"}]}]) assert.equal((await direct(input))?.block,true);
+  assert.equal(await direct({action:"status"}),undefined);
+  assert.equal(await direct({agent:"other"}),undefined);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.jobs.length,0);
+  assert.ok(!existsSync(join(f.ctx.cwd,".cuttle","swarm")));
+});
+test("managed startup rechecks live width, actual brain and measured margin before any probe",async t=>{
+  const f=preflightFixture(t,false);
+  const data=decisionBatch(f);
+  benchmark(f,0.78);
+  assert.equal((await f.call("prepare",data)).ready,false);
+  benchmark(f);
+  assert.equal((await f.call("advise",data)).should_delegate,true);
+  f.mock.capacity[f.pool]=1;
+  assert.equal((await f.call("start",data)).started,false);
+  f.mock.capacity[f.pool]=8;
+  f.ctx.model.id="other";
+  assert.equal((await f.call("start",{...data,brain:"cloud/primary"})).started,false);
+  f.ctx.model.id="primary";
+  assert.equal(f.jobs.length,0);
+  const ready=await f.call("prepare",data);
+  assert.equal(ready.ready,true);
+  assert.equal(f.probes.length,1);
+  benchmark(f,0.9);
+  assert.equal((await f.call("start",data)).started,false);
+  assert.ok(!existsSync(f.live));
+  benchmark(f);
+  const result=await f.call("start",data);
+  assert.equal(result.tasks.filter(t=>t.state==="running").length,2);
+  assert.equal(f.jobs.length,3);
+});
+test("only a fresh explicit trial can bypass the value test, never task validation",async t=>{
+  const f=preflightFixture(t,false);
+  const data=decisionBatch(f);
+  const input=text=>f.hooks.input({source:"rpc",text},f.ctx);
+  input("/skill:cuttle-swarm force-delegate trial");
+  input("check this other thing");
+  assert.equal((await f.call("start",data)).started,false);
+  input("force-delegate trial");
+  await assert.rejects(f.call("start",{...data,tasks:[]}),/empty swarm/);
+  assert.equal(f.jobs.length,0);
+  assert.equal((await f.call("start",data)).tasks.length,2);
+});
+
+test("forced advice previews a trial without probing, and expires on settle",async t=>{
+  const f=preflightFixture(t,true);
+  const plan=decisionBatch(f);
+  const advice=await f.call("advise",plan);
+  assert.equal(advice.forced,true);
+  assert.equal(advice.should_delegate,true);
+  assert.equal(advice.started,false);
+  assert.equal(advice.ready,false);
+  assert.equal(advice.estimated_savings_fraction,null);
+  assert.equal(f.probes.length,0);
+  assert.ok(!existsSync(f.live));
+  f.hooks.agent_settled({},f.ctx);
+  assert.equal((await f.call("start",plan)).started,false);
+  assert.equal(f.jobs.length,0);
+});
+test("actual writes require a write probe, even when a forced caller claims read access",async t=>{
+  const f=preflightFixture(t,true);
+  const plan=decisionBatch(f);
+  plan.tasks=[{id:"writer",cwd:".",task:"update the example"}];
+  f.mock.probe=(_args,event)=>{
+    if(_args.agent==="cuttle-edit") event.success=false;
+  };
+  await assert.rejects(f.call("start",plan),/Write probe failed/);
+  assert.deepEqual(f.probes.map(p=>p.agent),["cuttle-extract","cuttle-edit"]);
+  assert.equal(f.jobs.length,2);
+  assert.ok(!existsSync(f.live));
 });

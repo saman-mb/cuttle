@@ -396,6 +396,7 @@ fn render_header(app: &CuttleApp, sp: &Spotlight, frame: &mut Frame, area: Rect)
     let (pill, tok) = match sp.phase.as_deref() {
         Some("streaming") => (" ● STREAMING ", Token::Chroma),
         Some("prefill") => (" ◐ PREFILL ", Token::Gold),
+        _ if app.view.summary.down > 0 => (" ● DEGRADED · cuttle doctor ", Token::Gold),
         _ => (" ● READY ", Token::Biolume),
     };
     let pill_style = if sp.phase.is_some() && pulse_on {

@@ -50,8 +50,6 @@ record sources and dates when adding rows.
 - oMLX may require per-model `trust_remote_code: true` for some checkpoints.
 - LM Studio's packaged runtime is measurably slower on Strix Halo than an
   upstream Vulkan build.
-- macOS launchd jobs can be blocked from the LAN by Local Network privacy;
-  Docker Desktop containers are not. cuttle detects this signature (launchd
-  context + LAN peer failing before ARP) and names the remedy: enable cuttle
-  in System Settings → Privacy & Security → Local Network, then
-  `cuttle down && cuttle up`. `cuttle netcheck` and `cuttle status` surface it.
+- A macOS login agent can lose LAN access after a binary replacement even
+  when the same command works from a terminal. See
+  [checking the background service](install.md#checking-the-background-service).

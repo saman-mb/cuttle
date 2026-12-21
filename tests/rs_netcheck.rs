@@ -358,3 +358,70 @@ routing:
     assert_eq!(results[0]["label"], Value::String("primary/omlx".into()));
     drop(listener);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_cli_compares_the_controller_with_a_successful_local_check() {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new()
+        .route("/state", get(move || async move {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+            Json(json!({"ts":now, "backends":{"peer/omlx":{
+                "control_url":format!("http://127.0.0.1:{port}"), "probed_at":now,
+                "error":"tcp connect error: No route to host (os error 65)"
+            }}}))
+        }))
+        .fallback(|| async { Json(json!({"models":[], "data":[]})) });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cluster.yaml");
+    std::fs::write(&path, format!(r#"version: 2
+gateway:
+  port: {port}
+  controller_port: {port}
+hosts:
+  peer:
+    os: macos
+    memory_gb: 64
+    backend:
+      omlx:
+        control_url: http://127.0.0.1:{port}
+        gateway_url: http://127.0.0.1:{port}/v1
+models:
+  small:
+    memory_gb: 1
+    placements:
+      - host: peer
+        backend: omlx
+        model_id: small
+routing:
+  tiers:
+    normal: [small]
+"#)).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(cuttle_bin()).args(args).arg("--json")
+            .env("HOME", tmp.path()).current_dir(tmp.path()).output().unwrap();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stderr))
+        });
+        (out.status.success(), body)
+    };
+    let (ok, direct) = run(&["netcheck", &format!("127.0.0.1:{port}")]);
+    assert!(ok && direct["ok"] == true);
+    let (ok, net) = run(&["netcheck", "--cluster", path.to_str().unwrap()]);
+    assert!(!ok && net["ok"] == false, "{net}");
+    assert_eq!(net["results"][0]["ok"], true);
+    assert_eq!(net["results"][1]["verdict"], "controller_mismatch");
+    assert_eq!(net["results"][1]["label"], "peer/omlx controller");
+    let (ok, report) = run(&["doctor", path.to_str().unwrap()]);
+    assert!(!ok && report["all_ok"] == false);
+    let rows = report["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["name"]=="peer/omlx" && r["ok"]==true));
+    let row = rows.iter().find(|r| r["name"]=="peer/omlx controller").unwrap();
+    assert_eq!(row["ok"], false);
+    assert!(row["fix"].as_str().is_some_and(|s| s.contains("cuttle netcheck")));
+    server.abort();
+}

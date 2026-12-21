@@ -173,8 +173,8 @@ pub(crate) fn now_ts() -> f64 {
 }
 
 /// Persisted per-host health memory: when the host was last healthy and,
-/// while down, when the up→down transition happened. Survives across
-/// `state()` calls so `down_since` is stable while a host stays down.
+/// while down, the last good probe or the first observed cold failure.
+/// The latter is an internal timer, not a known up→down transition.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostHealthState {
     pub last_ok_ts: Option<f64>,
@@ -194,7 +194,7 @@ pub struct HostHealth {
 /// Host is up while a probe succeeded within this window; degraded until
 /// `HEALTH_DOWN_AFTER_S` of wall clock has passed since the last *successful*
 /// probe (issue #142 — stamp age alone would let failing-but-stamping probes
-/// hold a host degraded forever); down beyond that, or beyond the stamp age
+/// hold a host degraded forever). Start the clock on the first failure
 /// when no success was ever observed.
 pub(crate) const HEALTH_UP_WINDOW_S: f64 = 30.0;
 const HEALTH_DOWN_AFTER_S: f64 = 300.0;
@@ -204,7 +204,7 @@ const HEALTH_DOWN_AFTER_S: f64 = 300.0;
 /// is re-probed at that cadence forever. The base delay doubles per
 /// consecutive failure, capped so a recovered backend is picked up promptly.
 const PROBE_BACKOFF_BASE_S: f64 = 4.0;
-const PROBE_BACKOFF_MAX_S: f64 = 60.0;
+pub(crate) const PROBE_BACKOFF_MAX_S: f64 = 60.0;
 
 /// Backoff delay for the given number of consecutive failed probes:
 /// `BASE * 2^(fails - 1)`, capped at `PROBE_BACKOFF_MAX_S`.
@@ -259,68 +259,55 @@ const PRESSURE_PREEMPT_SOFT_RATIO: f64 = 0.85;
 /// Derive per-host health from the fresh `backends` payload (#92 `probed_at`
 /// stamps + `error` markers) and persist down-transition memory in `health`.
 /// Hosts with no backend probe entries get no health — absence of signal is
-/// not a verdict. Mutates `health` in place (last_ok on up, down_since on the
-/// first down) and returns one entry per probed host. Issue #142: the
-/// degraded→down transition is capped by wall clock since the last
-/// *successful* probe, so failing probes that keep stamping `probed_at` can
-/// never hold a host degraded indefinitely.
+/// not a verdict. Start the outage clock at the last success or, for a host
+/// that has never been up, the first observed failure. Issue #142: fresh
+/// failure timestamps must never hold a host degraded indefinitely.
 pub fn derive_host_health(
     backends: &Map<String, Value>,
     health: &mut HashMap<String, HostHealthState>,
     now: f64,
 ) -> HashMap<String, HostHealth> {
-    let mut newest_probed: HashMap<&str, f64> = HashMap::new();
-    let mut any_ok: HashSet<&str> = HashSet::new();
+    // Keep the timestamps separate. A failed sibling must never refresh a
+    // successful probe, and retrying a cold host must not restart its grace period.
+    let mut probes: HashMap<&str, (f64, Option<f64>)> = HashMap::new();
     for entry in backends.values() {
-        let Some(host) = entry.get("host").and_then(|v| v.as_str()) else {
+        let (Some(host), Some(ts)) = (
+            entry.get("host").and_then(Value::as_str),
+            entry.get("probed_at").and_then(Value::as_f64),
+        ) else {
             continue;
         };
-        if let Some(p) = entry.get("probed_at").and_then(|v| v.as_f64()) {
-            let slot = newest_probed.entry(host).or_insert(p);
-            *slot = (*slot).max(p);
-        }
-        if entry.get("error").map(|v| v.is_null()).unwrap_or(false) {
-            any_ok.insert(host);
+        let (first, success) = probes.entry(host).or_insert((ts, None));
+        *first = first.min(ts);
+        if entry.get("error").is_some_and(Value::is_null) {
+            *success = Some(success.map_or(ts, |prev| prev.max(ts)));
         }
     }
 
     let mut out = HashMap::new();
-    for (host, newest_ts) in newest_probed {
-        let age = now - newest_ts;
+    for (host, (first, success)) in probes {
         let st = health.entry(host.to_string()).or_default();
-        let hh = if any_ok.contains(host) && age <= HEALTH_UP_WINDOW_S {
-            st.last_ok_ts = Some(newest_ts);
+        if let Some(ok) = success {
+            st.last_ok_ts = Some(st.last_ok_ts.map_or(ok, |prev| prev.max(ok)));
+        }
+        let up = success.is_some_and(|ok| now - ok <= HEALTH_UP_WINDOW_S);
+        let state = if up {
             st.down_since_ts = None;
-            HostHealth {
-                state: "up".to_string(),
-                down_since: None,
-            }
+            "up"
         } else {
-            // #142: bound degraded by wall clock since the last successful
-            // ok, not by probe-stamp freshness — failing probes keep stamping
-            // `probed_at` and would otherwise hold the host degraded forever.
-            // With no success ever observed, stamp age is the only signal.
-            let down = match st.last_ok_ts {
-                Some(last_ok) => now - last_ok > HEALTH_DOWN_AFTER_S,
-                None => age > HEALTH_DOWN_AFTER_S,
-            };
-            if down {
-                // Up→down transition: down_since is the last known-good instant.
-                if st.down_since_ts.is_none() {
-                    st.down_since_ts = st.last_ok_ts;
-                }
-                HostHealth {
-                    state: "down".to_string(),
-                    down_since: st.down_since_ts,
-                }
+            let since = st.last_ok_ts.unwrap_or_else(|| *st.down_since_ts.get_or_insert(first));
+            if now - since > HEALTH_DOWN_AFTER_S {
+                st.down_since_ts = Some(since);
+                "down"
             } else {
-                HostHealth {
-                    state: "degraded".to_string(),
-                    down_since: None,
-                }
+                "degraded"
             }
         };
-        out.insert(host.to_string(), hh);
+        out.insert(host.to_string(), HostHealth {
+            state: state.to_string(),
+            // A cold outage has no last known-good timestamp to publish.
+            down_since: if state == "down" { st.last_ok_ts } else { None },
+        });
     }
     out
 }
@@ -859,11 +846,11 @@ impl Controller {
     }
 
     pub async fn state(&self) -> Value {
-        self.state_for(None).await
+        self.state_for(None, false).await
     }
 
-    /// A single evaluator backend needs no unrelated probes, SSH, usage, or node health.
-    pub(super) async fn state_for(&self, target: Option<&str>) -> Value {
+    /// Evaluator and network checks need no SSH, usage, or host health collection.
+    pub(super) async fn state_for(&self, target: Option<&str>, backends_only: bool) -> Value {
         let cfg = self.config_snapshot().await;
         let mut unique_backends: Vec<(String, Value)> = Vec::new();
         let mut seen = HashSet::new();
@@ -1105,7 +1092,7 @@ impl Controller {
                     }
                 }
 
-                if target.is_none() && adapter.backend_name() == "omlx" {
+                if !backends_only && target.is_none() && adapter.backend_name() == "omlx" {
                     // oMLX-only admin API: per-model token/TPS/cache usage figures.
                     // No cross-engine endpoint exists for these; other backends
                     // simply carry no usage_by_model.
@@ -1179,7 +1166,7 @@ impl Controller {
         }
         strip_disproven_lan_privacy_hints(&mut backends_map);
 
-        if target.is_some() {
+        if backends_only || target.is_some() {
             return json!({"ts":now_ts(), "headroom_gb":cfg.headroom_gb, "backends": backends_map});
         }
 

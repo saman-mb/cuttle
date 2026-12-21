@@ -42,4 +42,9 @@ When the user explicitly asks to continue in Speed or Intelligence, resolve the 
 
 If status lists a task under `reconcile`, inspect the recorded attempt and pause dispatch. Confirm the exact attempt against authoritative native job records. When a launch succeeded, pass `{"id":"TASK","attempt_id":"ATTEMPT","worker":"WORKER"}` on standard input to `cuttle swarm started --run RUN_ID`. Only when the launch definitely never happened, pass `{"id":"TASK","attempt_id":"ATTEMPT","evidence":"REASON"}` to `cuttle swarm unclaimed --run RUN_ID`. Replace each placeholder with observed evidence. Missing or truncated status alone proves neither case. Keep ownership and report the blocker when uncertain.
 
+If several file checks fail together, check the reference against the original
+request before changing anything. If the reference is wrong, preserve the correct files,
+block the affected tasks with evidence and report the invalid check. Do not
+undo correct work to retry it, edit queue records or claim acceptance.
+
 For a partial edit, preserve the files. Check the whole working directory against the original baseline. Restore it before retrying. If the automatic snapshot was unavailable, a manual decision requires `scope_reviewed` set to true after that review. Report coordinator repairs with `rescued` set to true. Never use either flag to bypass a failed independent check.

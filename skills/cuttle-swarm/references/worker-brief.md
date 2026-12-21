@@ -1,29 +1,38 @@
-# Worker Brief Template (Doer)
+# Worker briefs
 
-Give every local Doer subagent this exact structure. Workers cannot see your conversation history.
+Workers start without the coordinator's conversation. Give each worker only
+the objective, its permitted scope, the relevant inputs and a stopping rule.
+Choose a brief that fits the worker's actual capabilities.
 
-```text
-GOAL: <one sentence: exact change to make>
+## One-file edits
 
-WORKTREE & OWNED FILES:
-- WORKTREE: <absolute path to this slice's worktree, or "shared cwd">
-- OWNED FILES (edit ONLY these paths):
-  - <path/to/file>
-  - <path/to/test_file>
+Name the file relative to the assigned directory. Identify the exact section
+or function and any similar text that must stay unchanged. Keep checks with
+the coordinator. When no authoritative reference file exists, review the
+actual diff and run a scoped behavior check. Never predict a file digest.
 
-INSTRUCTIONS:
-- For an implementation task, make the requested edits in the assigned worktree. A plan alone is incomplete. If editing is impossible, return ESCALATE with the precise blocker.
-- For long tasks, save each working increment and report the next unfinished item. Keep existing partial changes. Verify the final diff and actual command exit status before claiming success.
-- <exact files/symbols/lines to modify and what to implement>
-- Reuse existing helpers; do not duplicate logic or touch unrelated files.
-- Begin editing promptly; do not run repo-wide surveys or full test suites.
-- Never `sleep` or poll waiting on another branch or merge — if a prerequisite is missing or you are blocked, stop immediately and report `ESCALATE: <exact blocker>`.
+> In `settings.ini`, change `limit` from 3 to 5 in the `[preview]` section.
+> Leave `[export]` and every other byte unchanged. Match the section header
+> and setting together. Apply one edit and stop. Reply DONE or give the
+> specific blocker if the match is missing or ambiguous.
 
-VERIFY:
-- Run ONLY: `<scoped test/check command for this slice>`
+The coordinator checks the resulting bytes, scope and behavior. Avoid asking
+an editor to run commands, reread the result, reproduce the file, commit or
+review its own work. Assign multi-step tasks to a worker equipped for them.
 
-HANDOFF & ESCALATE:
-- If WORKTREE is a path: commit ONLY your OWNED FILES on your slice branch and report the commit SHA, changed files, and verify output.
-- If WORKTREE is "shared cwd": do not commit; report changed files and verify output.
-- If blocked by missing context, a contradictory requirement, or repeated test failure, stop immediately and report `ESCALATE: <exact blocker>`.
-```
+## Read-only evidence
+
+Name the source, range and exact question. Specify a short answer format and
+what to report if evidence is missing. Keep expected answers private.
+Do not request edits or commands outside the worker's permissions.
+
+## Implementation and tests
+
+- Name the assigned workspace and allowed files. Give the interface,
+  constraints, expected behavior and relevant examples.
+- Ask for actual changes and a short handoff with any remaining blockers.
+  Use existing helpers and avoid unrelated changes.
+- Assign a scoped check only if the worker can run it. Otherwise the
+  coordinator runs it. Follow project rules for integration and commits.
+- Stop on a missing prerequisite or repeated failure. Preserve partial work
+  and explain what remains. Do not wait for other workers or delegate again.

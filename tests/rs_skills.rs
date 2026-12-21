@@ -235,6 +235,27 @@ fn managed_queue_has_one_owner_and_a_job_acceptance_step() {
         assert!(body.contains(required), "missing {required}");
     }
     assert!(!body.contains("every 2–3 minutes"));
+    assert!(body.contains("force-delegate"));
+    assert!(body.contains("should_delegate") && body.contains("before readiness"));
+    assert!(body.contains("no probes") && body.contains("complete the request directly"));
+    assert!(!body.contains("Skip this extra step when the user explicitly requested delegation"));
+    assert!(body.contains("exact answers for read-only tasks"));
+    assert!(body.contains("expected final file digest"));
+    assert!(body.contains("trusted reference") && body.contains("omit the file check"));
+    let recovery = include_str!("../skills/cuttle-swarm/references/recovery.md");
+    assert!(recovery.contains("preserve the correct files") && recovery.contains("block the affected tasks"));
+    let brief = include_str!("../skills/cuttle-swarm/references/worker-brief.md");
+    assert!(brief.contains("one edit") && brief.contains("coordinator checks"));
+    assert!(!brief.contains("If WORKTREE is a path: commit"));
     assert!(!body.contains("continuously saturated"));
     assert!(include_str!("../skills/cuttle-dream/SKILL.md").contains("cuttle swarm history"));
+}
+
+#[test]
+fn reconnect_troubleshooting_preserves_enrollment_and_verifies_capacity() {
+    let asset = cuttle::assets::SkillsAssets::get("cuttle-troubleshoot/SKILL.md").unwrap();
+    let text = String::from_utf8_lossy(&asset.data);
+    for expected in ["controller probe", "cuttle netcheck --json", "cuttle mode capacity", "cuttle daemon install", "per-slot context"] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
 }

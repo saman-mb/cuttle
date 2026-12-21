@@ -313,6 +313,28 @@ pub fn hosts_from_state(
         .collect()
 }
 
+/// Inspect the local controller from the same cluster, without following
+/// redirects or inheriting a proxy. Diagnostics still work before startup.
+pub(crate) async fn local_controller_state(cluster: &Path, backends_only: bool) -> Option<Value> {
+    let (_, port, _) = crate::daemon::cluster_ports(Some(cluster));
+    let timeout = Duration::from_secs(if backends_only { 5 } else { 15 });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .ok()?;
+    let mut req = client.get(format!("http://127.0.0.1:{port}/state"));
+    if backends_only {
+        req = req.query(&[("backends_only", true)]);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json().await.ok()
+}
+
 pub fn build_local_status(
     cluster: &Path,
     ctl_state: Option<Value>,

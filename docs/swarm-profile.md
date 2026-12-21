@@ -2,6 +2,72 @@
 
 Use Swarm for short independent tasks with a cheap, independent way to check the result. Keep design, integration and difficult reviews on an ordinary profile. Auto continues to choose Speed or Intelligence. Swarm requires an explicit selection for each run.
 
+## When to delegate
+
+A skill invocation or profile choice asks for an evaluation. Small jobs,
+serial jobs and jobs without independent checks belong with the coordinator.
+A managed client can evaluate the proposed batch during start. The CLI
+equivalent is `cuttle swarm advise` with the start JSON on standard input.
+It performs no inference and reserves no slots. Only `should_delegate: true`
+permits an automatic launch. A declined start returns `started: false` and
+creates no queue. A running queue can still be inspected, recovered and
+resumed. Its tasks are already in progress.
+
+For a deliberate trial, put `force-delegate` first in the skill request.
+A direct operator of the low-level CLI can supply the boolean
+`force_delegate: true` in the start JSON. This bypasses the cost and
+parallelism decision. Workspaces, dependencies, checks, capacity and
+existing run ownership still apply. The CLI manages a ledger only.
+The installed client launches workers.
+
+### Matched evidence
+
+By default there are no measured savings. To qualify a repeated workload,
+compare complete runs with and without workers using identical inputs,
+coordinator, thinking level, access, tools and acceptance criteria. Include
+planning, probes, verification, retries, repairs and integration. Use at
+least three different representative pairs. Mark a pair accepted only if
+both sides passed the same independent checks. Keep unsuccessful pairs.
+
+Store reviewed results privately in `~/.cuttle/swarm-baselines.json`, outside
+the project. The following synthetic example illustrates the format only.
+
+```json
+[{
+  "project": "/projects/example",
+  "brain": "provider/coordinator",
+  "thinking": "high",
+  "pool": "pool/local-worker-speed",
+  "kind": "edit",
+  "total": 6,
+  "unit": "usd",
+  "pairs": [
+    {"solo": 1.00, "delegated": 0.58, "accepted": true},
+    {"solo": 0.96, "delegated": 0.61, "accepted": true},
+    {"solo": 1.03, "delegated": 0.55, "accepted": true}
+  ]
+}]
+```
+
+Use an absolute, canonical project directory, the actual coordinator and
+reasoning setting, resolved pool, task kind and batch size. Use `usd` for
+full coordinator charges or `uncached_tokens` for fresh input, cache writes
+and output. Token savings alone do not establish billing savings. Use one
+record per combination. Never copy example prices or let a worker generate
+them. Remove or repeat measurements after changes to the workload, models,
+rates, tools or cluster. The file is a private operator input and cannot
+prove the samples are representative.
+
+The most expensive delegated run must cost at most 70% of the cheapest
+solo run. Missing, ambiguous or rejected evidence keeps the job solo.
+Optional CLI `solo_cost` and `delegated_cost` in USD can only tighten a
+measured USD comparison. At least two tasks must be independently ready
+and each must have a check or review objective. With three or more recent
+comparable runs, a first-pass rate below 80% blocks automatic delegation.
+Unaccepted runs count against that rate. Known queue costs can raise the
+USD estimate, never lower it. These are conservative operating rules,
+not guarantees for a different job.
+
 ## Configure the pool
 
 Add a sibling of the existing profiles in the cluster file. The names below are synthetic. Replace them with configured local model aliases and hosts. Start with conservative measured limits. A host limit can only lower its placement capacity.
@@ -65,7 +131,7 @@ The following synthetic task checks a known fixture. Its expected value stays in
 python3 tools/swarm_bench.py ./trial --count 250 --seed 401 --slots 4
 ```
 
-Use a new directory outside the source checkout. Start the parent in that directory and pass the contents of `start.json` to its queue. Keep the seed and oracle out of worker context. Emit one JSON line per attempt with `id`, boolean `success` and the exact `output`. Keep failed attempts for first-pass reporting. The scorer uses the last receipt per task and independently checks the file list and bytes without executing generated files.
+Use a new directory outside the source checkout. Start an explicit `force-delegate` trial in that directory and pass the contents of `start.json` to its queue. Keep the seed and oracle out of worker context. Emit one JSON line per attempt with `id`, boolean `success` and the exact `output`. Keep failed attempts for first-pass reporting. The scorer uses the last receipt per task and independently checks the file list and bytes without executing generated files.
 
 ```sh
 python3 tools/swarm_bench.py ./trial --receipts ./receipts.jsonl --seconds 120

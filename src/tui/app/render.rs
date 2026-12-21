@@ -165,8 +165,20 @@ impl CuttleApp {
         if matches!(self.active_mode.as_str(), "speed" | "intelligence" | "auto") {
             left_spans.push(Span::raw(format!("[{}] ", self.active_mode)));
         }
-            left_spans.push(Span::raw("  "));
-        left_spans.extend(self.ribbon.render_spans(d));
+        left_spans.push(Span::raw("  "));
+        let down = self.view.summary.down;
+        let degraded = down > 0 && self.ribbon.active_label().is_none();
+        if degraded {
+            let label = if down == 1 { "backend" } else { "backends" };
+            left_spans.push(Span::styled(
+                format!("● degraded · {down} {label} down · cuttle doctor"),
+                Style::default()
+                    .fg(color_or_reset(Token::Gold, d))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            left_spans.extend(self.ribbon.render_spans(d));
+        }
 
         let t = &self.view.telemetry;
         let spark_tail = &t.cluster_tps_history[t.cluster_tps_history.len().saturating_sub(10)..];
@@ -222,14 +234,17 @@ impl CuttleApp {
             Style::default().fg(dec_color).add_modifier(Modifier::BOLD),
         ));
         let right_line = Line::from(right_spans);
+        let left_line = Line::from(left_spans);
+        // Reserve space for the remedy before optional telemetry on narrow screens.
+        let min_left = if degraded { area.width.min(left_line.width() as u16 + 1) } else { 20 };
 
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(20), Constraint::Length(right_line.width() as u16 + 1)])
+            .constraints([Constraint::Min(min_left), Constraint::Length(right_line.width() as u16 + 1)])
             .split(area);
 
         frame.render_widget(
-            Paragraph::new(Line::from(left_spans))
+            Paragraph::new(left_line)
                 .style(Style::default().bg(color_or_reset(Token::Abyss, d))),
             cols[0],
         );

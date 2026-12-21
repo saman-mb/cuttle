@@ -133,6 +133,13 @@ impl Spec {
     }
 }
 impl Check {
+    fn failure(&self) -> &'static str {
+        match self {
+            Self::Answer { .. } => "independent check failed",
+            Self::File { .. } => "independent check failed. Compare the file and trusted reference against the original request. If the reference is wrong, preserve correct work and block the task. Do not rewrite files to satisfy a bad digest.",
+        }
+    }
+
     fn passed(&self, cwd: &std::path::Path, output: Option<&str>) -> bool {
         match self {
             Self::Answer { equals } => output.is_some_and(|s| s.trim() == equals.trim()),
@@ -285,7 +292,7 @@ impl Task {
             self.evidence = "independent check passed".into();
         } else {
             self.evidence = if success {
-                "independent check failed"
+                check.failure()
             } else {
                 "worker failed"
             }
@@ -725,15 +732,12 @@ impl Queue {
                                 !t.evidence.trim().is_empty(),
                                 "verify requires non-empty evidence"
                             );
-                            ensure!(
-                                t.spec.check.is_none()
-                                    || t.spec
-                                        .check
-                                        .as_ref()
-                                        .is_some_and(|check| check
-                                            .passed(&t.spec.cwd, data["output"].as_str())),
-                                "independent check failed"
-                            );
+                            if let Some(check) = &t.spec.check {
+                                ensure!(
+                                    check.passed(&t.spec.cwd, data["output"].as_str()),
+                                    "{}", check.failure()
+                                );
+                            }
                             if let Some(target) = &t.spec.target {
                                 let path = t.spec.cwd.join(target);
                                 ensure!(
@@ -794,7 +798,17 @@ impl Args {
         } else {
             serde_json::from_reader(std::io::stdin().lock())?
         };
-        if action == "start" {
+        // Re-evaluate the actual batch before any lock, ledger or reservation.
+        // A previous recommendation is not authorization for a changed batch.
+        let start = if action == "start" {
+            let q = Queue::new(&data, project.clone())?;
+            if data["force_delegate"] != true {
+                let runs = advice::history(&dir, &project)?;
+                let decision = advice::advise(&q, &data, &runs)?;
+                if decision["should_delegate"] != true {
+                    return Ok(decision);
+                }
+            }
             fs::create_dir_all(&dir)?;
             ensure!(
                 !dir.is_symlink() && !path.is_symlink(),
@@ -805,18 +819,21 @@ impl Args {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
             }
-        }
+            Some(q)
+        } else {
+            None
+        };
         let _guard = if read {
             None
         } else {
             Some(crate::cluster_edit::EditLock::acquire(&path)?)
         };
-        let mut q = if action == "start" {
+        let mut q = if let Some(q) = start {
             ensure!(
                 !path.try_exists()?,
                 "run exists, inspect it before resuming"
             );
-            Queue::new(&data, project.clone())?
+            q
         } else {
             serde_json::from_slice::<Queue>(&fs::read(&path)?)?
         };
@@ -1037,6 +1054,33 @@ mod tests {
             assert_eq!(q.metrics()["first_pass"], 0);
             assert_eq!(q.paused, stopped);
         }
+    }
+
+    #[test]
+    fn wrong_reference_preserves_work_and_blocks_verification() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let file = cwd.join("item");
+        fs::write(&file, "old").unwrap();
+        let mut q = Queue::new(&json!({
+            "pool":"pool/local-worker-speed","slots":1,"tasks":[{
+                "id":"test","task":"edit","kind":"edit","cwd":cwd,
+                "check":{"file":"item","sha256":hex::encode(Sha256::digest(b"bad reference"))}
+            }]
+        }), cwd).unwrap();
+        q.update("claim", &json!({"id":"test"})).unwrap();
+        q.update("started", &json!({"id":"test","worker":"w"})).unwrap();
+        fs::write(&file, "valid change").unwrap();
+        q.update("ended", &json!({"worker":"w","success":true})).unwrap();
+        assert_eq!(q.tasks[0].state, "failed");
+        assert!(q.tasks[0].evidence.contains("reference"));
+        let err = q.update("verify", &json!({"id":"test","evidence":"reviewed",
+            "scope_reviewed":true,"rescued":true})).unwrap_err();
+        assert!(err.to_string().contains("reference"));
+        assert_eq!(q.tasks[0].state, "failed");
+        assert!(q.update("accept", &json!({"evidence":"done"})).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "valid change");
     }
 
     // #136 bullet 1: verify is evidence-gated.

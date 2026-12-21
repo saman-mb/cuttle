@@ -86,7 +86,7 @@ jobs:
           fi
           last_tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
           if [ -n "$last_tag" ]; then
-            changed=$(git diff --name-only "$last_tag..HEAD" -- src/ Cargo.toml Cargo.lock assets/ skills/ scripts/install.sh)
+            changed=$(git diff --name-only "$last_tag..HEAD" -- src/ build.rs Cargo.toml Cargo.lock assets/ skills/ scripts/install.sh)
             if [ -z "$changed" ]; then
               echo "No build-affecting changes since $last_tag; skipping release."
               exit 0

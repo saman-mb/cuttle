@@ -188,6 +188,7 @@ pub enum VerdictKind {
     TailscaleDown,
     DnsFailure,
     LocalNetworkPrivacy,
+    ControllerMismatch,
 }
 
 /// Single diagnostic result with a named cause and at most one concrete fix.
@@ -242,28 +243,70 @@ pub fn lan_privacy_hint(control_url: &str, err: &str, launchd_managed: bool) -> 
     if !is_private_lan_ip(ip) || ip.is_loopback() || is_tailscale_ip(ip) {
         return None;
     }
+    connection_failure(err).then(|| format!("possible macOS Local Network Privacy block. {LAN_FIX}"))
+}
+
+const LAN_FIX: &str = "Check Cuttle in System Settings → Privacy & Security → Local Network. If already allowed, verify the service binary's signing identity. When idle, run `cuttle down && cuttle daemon install`, then `cuttle netcheck`.";
+
+fn connection_failure(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    // TCP RST (`Connection refused`) proves LAN packets reached the host, so it
-    // is never a macOS Local Network Privacy block.
-    if e.contains("connection refused") || e.contains("refused") {
+    // An HTTP response (even a 408/504), a TLS exchange or a TCP reset
+    // contradicts a blocked connection. Check these before matching "timeout".
+    if ["refused", "connection reset", "certificate", "tls", "http "]
+        .iter()
+        .any(|s| e.contains(s))
+    {
+        return false;
+    }
+    [
+        "error sending request", "timed out", "timeout", "unreachable", "host is down",
+        "no route", "operation not permitted", "permission denied", "connect error",
+    ]
+    .iter()
+    .any(|s| e.contains(s))
+}
+
+/// Compare successful direct probes with one bounded snapshot. The controller
+/// may cache a failure for one backoff interval, including while a peer boots.
+pub(crate) async fn controller_mismatches(site: &Site, reachable: &[ParsedTarget]) -> Vec<NetcheckResult> {
+    if reachable.is_empty() {
+        return Vec::new();
+    }
+    let Some(state) = crate::status::local_controller_state(&site.path, true).await else {
+        return Vec::new();
+    };
+    let now = crate::controller::runtime::now_ts();
+    reachable.iter().filter_map(|t| controller_mismatch(&state, t, now)).collect()
+}
+
+fn controller_mismatch(state: &serde_json::Value, target: &ParsedTarget, now: f64) -> Option<NetcheckResult> {
+    let entry = &state["backends"][&target.label];
+    let endpoint = parse_target(entry["control_url"].as_str()?, None, None).ok()?;
+    let age = now - entry["probed_at"].as_f64()?;
+    if !endpoint.host.eq_ignore_ascii_case(&target.host) || endpoint.port != target.port
+        || entry["capabilities"]["supervise"] == true
+        || !(0.0..=crate::controller::runtime::PROBE_BACKOFF_MAX_S).contains(&age)
+        || !connection_failure(entry["error"].as_str()?)
+    {
         return None;
     }
-    let connect_level = e.contains("error sending request")
-        || e.contains("timed out")
-        || e.contains("timeout")
-        || e.contains("unreachable")
-        || e.contains("host is down")
-        || e.contains("no route")
-        || e.contains("operation not permitted")
-        || e.contains("permission denied")
-        || e.contains("connect error");
-    if !connect_level {
-        return None;
-    }
-    Some(
-        "possible macOS Local Network Privacy block: enable cuttle in System Settings \u{2192} Privacy & Security \u{2192} Local Network, then `cuttle down && cuttle up`"
-            .to_string(),
-    )
+    let privacy = entry["hint"].as_str().is_some_and(|s| s.contains("Local Network"));
+    let (verdict, fix) = if privacy {
+        (VerdictKind::LocalNetworkPrivacy, LAN_FIX)
+    } else {
+        (VerdictKind::ControllerMismatch, "Check the background service's network access and firewall rules. Retry `cuttle netcheck` after the next probe.")
+    };
+    Some(NetcheckResult {
+        label: format!("{} controller", target.label),
+        target: target.host.clone(),
+        resolved_ip: None,
+        port: Some(target.port),
+        ok: false,
+        verdict,
+        cause: "terminal reachable, controller probe failed".into(),
+        detail: format!("Terminal connected to {}:{}. The controller's last connection failed {age:.0}s ago. It retries automatically.", target.host, target.port),
+        fix: Some(fix.into()),
+    })
 }
 
 /// Returns true if `ip` is in the Tailscale CGNAT (`100.64.0.0/10`) or ULA (`fd7a:115c:a1e0::/48`) range.
@@ -593,15 +636,12 @@ pub fn classify_probe(
                     port: Some(port),
                     ok: false,
                     verdict: VerdictKind::LocalNetworkPrivacy,
-                    cause: "macOS Local Network Privacy blocking the daemon".to_string(),
+                    cause: "possible macOS Local Network Privacy block for the daemon".to_string(),
                     detail: format!(
                         "target {ip_str} is on the local LAN, but this launchd-managed cuttle daemon cannot reach it ({}); the same probe from a terminal typically works",
                         tcp.short_desc()
                     ),
-                    fix: Some(
-                        "Enable cuttle in System Settings \u{2192} Privacy & Security \u{2192} Local Network (add the cuttle binary if missing), then restart with `cuttle down && cuttle up`."
-                            .to_string(),
-                    ),
+                    fix: Some(LAN_FIX.into()),
                 };
             }
 
@@ -1479,7 +1519,8 @@ mod tests {
         let fix = res.fix.as_deref().unwrap();
         assert!(fix.contains("Privacy & Security"), "fix must name the settings pane: {fix}");
         assert!(fix.contains("Local Network"), "fix must name the permission: {fix}");
-        assert!(fix.contains("cuttle down && cuttle up"), "fix must name the restart: {fix}");
+        assert!(fix.contains("cuttle down && cuttle daemon install"), "test the service context: {fix}");
+        assert!(fix.contains("signing identity") && fix.contains("cuttle netcheck"));
     }
 
     #[test]
@@ -1537,6 +1578,43 @@ mod tests {
                 lan_privacy_hint("http://10.0.0.50:1235", os_err, true).is_some(),
                 "expected privacy hint for: {os_err}"
             );
+        }
+    }
+
+    #[test]
+    fn reconnect_controller_mismatch_requires_fresh_matching_transport_evidence() {
+        let target = parse_target("http://192.168.1.22:9001", None, Some("peer/engine".into())).unwrap();
+        let entry = serde_json::json!({
+            "control_url":"http://192.168.1.22:9001", "probed_at":980.0,
+            "error":"tcp connect error: No route to host", "hint":"possible macOS Local Network Privacy block"
+        });
+        let check = |backend| {
+            let state = serde_json::json!({"ts":1000.0,"backends":{"peer/engine":backend}});
+            controller_mismatch(&state, &target, 1000.0)
+        };
+        let row = check(entry.clone()).unwrap();
+        assert_eq!(row.verdict, VerdictKind::LocalNetworkPrivacy);
+        assert!(row.fix.unwrap().contains("Local Network"));
+        for (key, value) in [
+            ("control_url", serde_json::json!("http://192.168.1.22:9002")),
+            ("control_url", serde_json::json!("http://192.168.1.23:9001")),
+            ("error", serde_json::Value::Null),
+            ("error", serde_json::json!("HTTP 401 Unauthorized")),
+            ("error", serde_json::json!("HTTP 500 Internal Server Error")),
+            ("error", serde_json::json!("HTTP 504 Gateway Timeout")),
+            ("error", serde_json::json!("HTTP status server error (504 Gateway Timeout) for url (http://192.168.1.22:9001)")),
+            ("error", serde_json::json!("HTTP status client error (408 Request Timeout)")),
+            ("error", serde_json::json!("error sending request: TLS certificate problem")),
+            ("error", serde_json::json!("error sending request for url (http://192.168.1.22:9001): connection reset by peer")),
+            ("error", serde_json::json!("tcp connect error: Connection refused")),
+            ("probed_at", serde_json::json!(100.0)),
+            ("probed_at", serde_json::json!(1100.0)),
+            ("probed_at", serde_json::Value::Null),
+            ("capabilities", serde_json::json!({"supervise":true})),
+        ] {
+            let mut other = entry.clone();
+            other[key] = value;
+            assert!(check(other.clone()).is_none(), "{other}");
         }
     }
 

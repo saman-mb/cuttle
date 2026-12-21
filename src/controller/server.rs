@@ -97,10 +97,13 @@ async fn handle_reload(State(state): State<AppState>) -> impl IntoResponse {
 #[derive(Deserialize)]
 struct StateQuery {
     backend: Option<String>,
+    #[serde(default)]
+    backends_only: bool,
 }
 
 async fn handle_state(State(state): State<AppState>, Query(q): Query<StateQuery>) -> impl IntoResponse {
-    (StatusCode::OK, Json(state.controller.state_for(q.backend.as_deref()).await))
+    let snapshot = state.controller.state_for(q.backend.as_deref(), q.backends_only).await;
+    (StatusCode::OK, Json(snapshot))
 }
 
 async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {

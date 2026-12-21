@@ -30,6 +30,22 @@ A queued pull needs a running coordinator and a reachable Ollama worker.
 Run `cuttle node probe` after engine changes. Use `cuttle verify --json`
 to identify who actually served the request.
 
+If a paired computer is intentionally offline, leave it paired. Check
+`cuttle mode capacity` for the remaining slots. When it returns, allow up
+to a minute for the next controller probe. Compare `cuttle netcheck --json`
+without a target, `cuttle doctor` and `cuttle status --json` on the
+coordinator. A direct connection or an online agent alone cannot establish
+that the controller can reach the engine.
+
+If the terminal connects but the controller probe still fails, check the
+background service's network permissions and executable identity, especially
+after an upgrade. Follow the reported remedy. Preserve enrollment and let
+active work finish before restarting any service. For an existing coordinator
+login service, `cuttle down` followed by `cuttle daemon install` tests a
+service startup. Recheck the controller's backend error, host health and
+`cuttle mode capacity`. An unavailable controller or missing probe leaves
+service access unverified.
+
 ## Symptoms → action
 
 - **`cuttle up` says no inference engine detected.** Install one
@@ -46,10 +62,12 @@ to identify who actually served the request.
   or `cuttle model list` — enrolled nodes are re-probed automatically
   (including non-default/odd ports). Ensure the worker agent is running via
   `cuttle agent service status`.
-- **`doctor` reports an engine context smaller than declared.** The model will
-  reject real prompts. Unload it (`cuttle model unload <name>`), raise the
-  engine's context to match the placement, then `cuttle model load <name>`.
-  This is the cause of a model that "loads, then fails, then reloads".
+- **`doctor` reports an engine context smaller than declared.** Compare the
+  per-slot context of the loaded model with its placement. Check for a shared
+  allocation, parallel slots and inherited launch flags. A cold model leaves
+  its actual limit unverified. Set a conservative per-request limit or, if
+  memory allows, resize the engine when idle. Validate the change and repeat
+  `cuttle doctor` with the model serving. Recheck the client's advertised limit.
 - **`409 busy`.** Live requests hold the model or the memory. Retry later, or
   route to another model. Report it — do not work around it.
 - **A model will not fit.** The placement's `memory_gb` exceeds the host's

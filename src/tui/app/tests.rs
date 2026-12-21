@@ -141,6 +141,29 @@ mod poll_age_tests {
     }
 
     #[test]
+    fn reconnect_dashboard_reports_down_backends_and_clears_after_recovery() {
+        let mut app = CuttleApp::new("example", true);
+        let mut state = json!({"ts":now_epoch_secs(), "backends": {
+            "peer/engine":{"host":"peer", "backend":"engine", "error":"No route to host"},
+            "local/idle":{"host":"local", "backend":"idle", "error":"asleep", "capabilities":{"supervise":true}}
+        }});
+        app.apply_poll(state.clone(), json!({}), vec![]);
+        for width in [80, 150] {
+            let text = render_text(&mut app, width, 32);
+            let header = text.lines().next().unwrap();
+            assert!(header.contains("degraded") && header.contains("cuttle doctor"), "{header}");
+            assert!(!header.contains("ready"));
+        }
+        app.metrics_mode = true;
+        assert!(render_text(&mut app, 140, 36).contains("DEGRADED"));
+        state["backends"]["peer/engine"]["error"] = Value::Null;
+        app.apply_poll(state, json!({}), vec![]);
+        assert!(render_text(&mut app, 140, 36).contains("READY"));
+        app.metrics_mode = false;
+        assert!(render_text(&mut app, 150, 32).lines().next().unwrap().contains("ready"));
+    }
+
+    #[test]
     fn fresh_snapshot_renders_age_line_without_degraded_marker() {
         let mut app = CuttleApp::new("t", true);
         let now = now_epoch_secs();

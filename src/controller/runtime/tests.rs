@@ -825,3 +825,60 @@ async fn reliability_reload_reprobes_replaced_backend_without_falsifying_freshne
     let next = ctl.state().await;
     assert!(next["backends"]["h/llama_swap"]["error"].is_null(), "{next}");
 }
+
+#[test]
+fn reconnect_never_seen_host_ages_out_and_recovers() {
+    let mut health = HashMap::new();
+    let probe = |at, error: Option<&str>| Map::from_iter([(
+        "peer/engine".into(),
+        json!({"host":"peer", "probed_at":at, "error":error}),
+    )]);
+    for now in [100.0, 240.0, 400.0, 401.0, 600.0] {
+        let state = derive_host_health(&probe(now, Some("no route")), &mut health, now);
+        let expected = if now <= 400.0 { "degraded" } else { "down" };
+        assert_eq!(state["peer"].state, expected, "at {now}");
+        assert_eq!(health["peer"].last_ok_ts, None);
+        assert_eq!(state["peer"].down_since, None);
+    }
+    let recovered = derive_host_health(&probe(601.0, None), &mut health, 601.0);
+    assert_eq!(recovered["peer"].state, "up");
+    assert_eq!(health["peer"].down_since_ts, None);
+    let lost = derive_host_health(&probe(603.0, Some("offline")), &mut health, 603.0);
+    assert_eq!(lost["peer"].state, "degraded");
+    let down = derive_host_health(&probe(902.0, Some("offline")), &mut health, 902.0);
+    assert_eq!(down["peer"].down_since, Some(601.0));
+}
+
+#[test]
+fn reconnect_failed_sibling_cannot_refresh_a_stale_success() {
+    let mut health = HashMap::new();
+    let mut backends = Map::from_iter([
+        ("peer/one".into(), json!({"host":"peer","probed_at":100.0,"error":null})),
+        ("peer/two".into(), json!({"host":"peer","probed_at":110.0,"error":"no route"})),
+    ]);
+    assert_eq!(derive_host_health(&backends, &mut health, 110.0)["peer"].state, "up");
+    assert_eq!(health["peer"].last_ok_ts, Some(100.0));
+    for (now, expected) in [(141.0, "degraded"), (401.0, "down")] {
+        backends.get_mut("peer/two").unwrap()["probed_at"] = json!(now);
+        assert_eq!(derive_host_health(&backends, &mut health, now)["peer"].state, expected);
+    }
+    backends.get_mut("peer/one").unwrap()["probed_at"] = json!(402.0);
+    assert_eq!(derive_host_health(&backends, &mut health, 402.0)["peer"].state, "up");
+}
+
+#[tokio::test]
+async fn reconnect_diagnostics_probe_all_engines_without_host_vitals_or_ssh() {
+    let engine = start_mock(llama_swap_mock()).await;
+    let ctl = Arc::new(Controller::new(json!({"models":{"m":{"placements":[
+        {"host":"a","backend":"llama_swap","model_id":"m","control_url":engine},
+        {"host":"b","backend":"llama_swap","model_id":"m","control_url":engine}
+    ]}}})));
+    let base = start_mock(crate::controller::make_router(ctl.clone(), None)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let state: Value = client.get(format!("{base}/state?backends_only=true"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(state["backends"].as_object().unwrap().len(), 2);
+    assert!(state.get("nodes").is_none());
+    assert!(ctl.vitals_cache.lock().await.is_none());
+    assert!(ctl.host_health.lock().await.is_empty());
+}

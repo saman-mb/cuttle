@@ -3,7 +3,14 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
-fn step(home: &std::path::Path, action: &str, data: Value) -> Result<Value, String> {
+// Lifecycle fixtures deliberately exercise the queue regardless of projected cost.
+fn step(home: &std::path::Path, action: &str, mut data: Value) -> Result<Value, String> {
+    if action == "start" {
+        data["force_delegate"] = json!(true);
+    }
+    request(home, action, data)
+}
+fn request(home: &std::path::Path, action: &str, data: Value) -> Result<Value, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cuttle"))
         .args(["swarm", action, "--run", "abc"])
         .env("HOME", home)
@@ -482,7 +489,8 @@ fn advice_is_local_advisory_and_history_distinguishes_integration() {
     let temp = tempfile::tempdir().unwrap();
     let go = |action, data| step(temp.path(), action, data).unwrap();
     let pool = "pool/local-worker-speed";
-    let mut batch = json!({"pool":pool,"slots":3,"tasks":[
+    calibrate(temp.path(), json!([measurements(temp.path(), &[0.4; 3])]));
+    let mut batch = json!({"pool":pool,"slots":3,"brain":"example/a","tasks":[
         {"id":"a","cwd":".","task":"private brief","read_only":true,"kind":"extract","check":{"equals":"exact"}},
         {"id":"b","cwd":".","task":"private brief","read_only":true,"kind":"extract","check":{"equals":"exact"}}],
         "solo_cost":1.0,"delegated_cost":0.8});
@@ -543,6 +551,9 @@ fn missing_escalation_capacity_does_not_strand_an_independent_task() {
 fn advice_uses_matching_run_costs_and_keeps_failures_in_the_sample() {
     let dir = tempfile::tempdir().unwrap();
     let go = |action, data| step(dir.path(), action, data).unwrap();
+    let mut measured = measurements(dir.path(), &[0.35; 3]);
+    measured["kind"] = json!("general");
+    calibrate(dir.path(), json!([measured]));
     let batch = json!({"pool":"pool/local-worker-speed","slots":2,"brain":"example/a",
         "solo_cost":1,"delegated_cost":0.35,"tasks":(["a","b"].map(|id|
             json!({"id":id,"cwd":".","task":"read","read_only":true,"check":{"equals":"42"}})))});
@@ -573,4 +584,128 @@ fn advice_uses_matching_run_costs_and_keeps_failures_in_the_sample() {
     assert_eq!(go("advise", batch.clone())["recommendation"], "delegate");
     save(false, 0.35);
     assert_eq!(go("advise", batch)["recommendation"], "coordinator");
+}
+
+fn priced_batch() -> Value {
+    json!({"pool":"pool/local-worker-speed","brain":"example/a","slots":2,
+        "tasks":(["a","b"].map(|id|json!({"id":id,"cwd":".","task":"read",
+            "kind":"extract","read_only":true,"check":{"equals":"42"}})))})
+}
+
+fn measurements(home: &std::path::Path, costs: &[f64]) -> Value {
+    json!({"project":home.canonicalize().unwrap(),"brain":"example/a","pool":"pool/local-worker-speed",
+        "kind":"extract","total":2,"unit":"usd","pairs":costs.iter().map(|cost|
+            json!({"solo":1.0,"delegated":cost,"accepted":true})).collect::<Vec<_>>()})
+}
+
+fn calibrate(home: &std::path::Path, rows: Value) {
+    std::fs::create_dir_all(home.join(".cuttle")).unwrap();
+    std::fs::write(home.join(".cuttle/swarm-baselines.json"), rows.to_string()).unwrap();
+}
+
+#[test]
+fn swarm_start_rechecks_local_evidence_before_creating_a_ledger() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let call = |action, data| request(dir, action, data).unwrap();
+    let mut batch = priced_batch();
+    batch["solo_cost"] = json!(100);
+    batch["delegated_cost"] = json!(0.01);
+    batch["should_delegate"] = json!(true);
+    batch["force_delegate"] = json!("true");
+    let denied = |data| {
+        let result = call("start", data);
+        assert_eq!(result["started"], false, "{result}");
+        assert_eq!(result["should_delegate"], false);
+        assert!(!dir.join(".cuttle/swarm").exists());
+    };
+    denied(batch.clone());
+    let good = measurements(dir, &[0.68, 0.69, 0.70]);
+    calibrate(dir, json!([good]));
+    let advice = call("advise", batch.clone());
+    assert_eq!(advice["should_delegate"], true, "{advice}");
+    assert_eq!(advice["matched_pairs"], 3);
+    for costs in [&[0.1, 0.2][..], &[0.2, 0.1, 0.701], &[0.0, 0.2, 0.3]] {
+        calibrate(dir, json!([measurements(dir, costs)]));
+        denied(batch.clone());
+    }
+    let mut rejected = good.clone();
+    rejected["pairs"][1]["accepted"] = json!(false);
+    calibrate(dir, json!([rejected]));
+    denied(batch.clone());
+    calibrate(dir, json!([good]));
+    for (key, value) in [("brain", json!("other")), ("thinking", json!("high")),
+                         ("slots", json!(1)), ("pool", json!("pool/local-worker-intelligence"))] {
+        let mut changed = batch.clone();
+        changed[key] = value;
+        denied(changed);
+    }
+    let mut serial = batch.clone();
+    serial["tasks"][1]["after"] = json!(["a"]);
+    denied(serial);
+    let mut unchecked = batch.clone();
+    unchecked["tasks"][0]["check"] = Value::Null;
+    denied(unchecked);
+    let mut overlapping = batch.clone();
+    let mut writes = good.clone();
+    writes["kind"] = json!("edit");
+    calibrate(dir, json!([good, writes]));
+    std::fs::write(dir.join("a"), "original").unwrap();
+    std::fs::write(dir.join("b"), "original").unwrap();
+    overlapping["tasks"] = json!(["a","b"].map(|id|json!({"id":id,"cwd":".","task":"write",
+        "kind":"edit","target":id,"objective":"test the change"})));
+    denied(overlapping);
+    let started = call("start", priced_batch());
+    assert_eq!(started["dispatchable"], 2);
+    assert!(dir.join(".cuttle/swarm/abc.json").is_file());
+}
+
+#[test]
+fn unavailable_or_ambiguous_baselines_never_authorize_automatic_work() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let go = || request(dir, "advise", priced_batch()).unwrap();
+    let good = measurements(dir, &[0.2, 0.3, 0.4]);
+    for (k, v) in [("kind",json!("audit")), ("project",json!("/other")), ("total",json!(3)),
+                   ("unit",json!("unknown")), ("brain",json!("different"))] {
+        let mut wrong = good.clone();
+        wrong[k] = v;
+        calibrate(dir, json!([wrong]));
+        assert_eq!(go()["should_delegate"], false);
+    }
+    calibrate(dir, json!([good,good]));
+    assert_eq!(go()["should_delegate"], false);
+    std::fs::write(dir.join(".cuttle/swarm-baselines.json"), "[").unwrap();
+    assert_eq!(go()["should_delegate"], false);
+    let mut manual = priced_batch();
+    manual["force_delegate"] = json!(true);
+    assert_eq!(request(dir, "start", manual).unwrap()["dispatchable"], 2);
+}
+
+#[test]
+fn unit_and_quote_mismatches_cannot_improve_the_measured_savings() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let go = |batch| request(dir, "advise", batch).unwrap();
+    let mut estimate = priced_batch();
+    estimate["solo_cost"] = json!(1000);
+    estimate["delegated_cost"] = json!(0.01);
+    let mut sample = measurements(dir, &[0.2, 0.3, 0.8]);
+    calibrate(dir, json!([sample]));
+    assert_eq!(go(estimate.clone())["should_delegate"], false);
+    sample["pairs"][2]["delegated"] = json!(0.7);
+    calibrate(dir, json!([sample]));
+    estimate["delegated_cost"] = json!(0);
+    assert_eq!(go(estimate.clone())["should_delegate"], false);
+    sample["unit"] = json!("uncached_tokens");
+    for pair in sample["pairs"].as_array_mut().unwrap() {
+        pair["solo"] = json!(1000);
+        pair["delegated"] = json!(700);
+    }
+    calibrate(dir, json!([sample]));
+    let advice = go(priced_batch());
+    assert_eq!(advice["should_delegate"], true);
+    assert_eq!(advice["unit"], "uncached_tokens");
+    estimate["delegated_cost"] = json!(0.01);
+    assert_eq!(go(estimate)["should_delegate"], false);
 }

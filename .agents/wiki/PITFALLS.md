@@ -135,7 +135,11 @@ suspect this first. Evidence: commit `c0c0ad2` (outlast `getfqdn` startup block)
 failure.** Rule: correlate across traces before declaring a node down; probe
 error causes were being swallowed into false "unreachable" hints. Evidence:
 commits `9f039c0` (false 499 telemetry), `9c48e6b` (false unreachable/privacy
-hints, Closes #106).
+hints, Closes #106). Compare `cuttle netcheck` without a target against the
+controller probe and pool capacity after a clean service-manager start.
+Terminal-launched children can mask login-service permission failures.
+On 2026-12-21 the terminal reached a peer that the restarted controller
+could only reach after signing the same build with a stable identity.
 
 **[cluster/config] Check for stale drafts before committing a change.**
 Exercise competing edits, backup failure and a rejected render. A stale
@@ -170,13 +174,22 @@ tools. Changing results can be progress. On 2026-12-20 a looping worker had
 already made the correct edit. Only recover it with independent proof of
 the intended change and scope. A stop alone proves neither.
 
+**[swarm/verification] Check the reference before retrying a batch.**
+On 2026-12-21 a coordinator simulated six edits incorrectly, then rejected
+six correct results. Use a file digest only from an independent, trusted
+reference. Otherwise review the changes and test behavior. Preserve correct
+work when a shared check fails and keep the failure visible.
+
 **[swarm/readiness] Exercise the tools the job actually requires.**
 Seed an existing disposable file for an edit probe. Check the exact change,
 scope and actual worker route. Probe file creation separately when required.
 Test from a clean project, then repeat with a valid receipt. A parent can
 spend more turns on readiness than on the whole batch. In the 2026-12-20
 trial a worker tried to create a file with an edit-only tool and repeatedly
-failed before the coordinator changed roles.
+failed before the coordinator changed roles. On 2026-12-21 a worker returned
+the right challenge value plus a client-generated report. Disable extra
+reports for exact probes and keep the challenge check strict. Avoid generic
+completion markers in the exact-answer worker's own instructions too.
 
 **[swarm/task-fit] Check what the worker must infer before dispatch.**
 Keep discovery and test design with the coordinator when the interface is
@@ -223,6 +236,8 @@ the per-slot allocation. Prefer live slot sizes, use the launch flags as an
 estimate and check both sides of the admission boundary. Repeat after idle
 unload, a fresh start and a settings change. On 2026-12-20 a profile offered
 the full allocation to each worker. An unload erased a smaller measurement.
+On 2026-12-21 the parallel flag came from a shared launch macro. Test
+nested macros, overrides and an unresolved value before trusting a cold check.
 Bound worker inputs and summarize large files. In run
 `20261213-0200-h-bundle`, repeated reads exhausted the available context.
 
@@ -234,7 +249,13 @@ starting files, acceptance checks, model, reasoning settings and tool access.
 Include unsuccessful attempts. Only compare savings for equivalent accepted
 work. In the 2026-12-20 trials the first trace missed later turns and a
 prepared batch skipped the cost of splitting the job. A retest with a
-different coordinator established recovery only.
+different coordinator established recovery only. In the next day's matched
+short-edit trial, every delegated profile used more coordinator tokens than
+solo. Compare complete sessions even when every output is correct.
+Test a negative decision before readiness and again at launch. A profile
+choice alone must never authorize even a disposable worker. In the same
+trial, leaving a supervisor tool after a successful edit led a worker to
+call it repeatedly. End one-file edits with a text-only turn.
 
 **[models/precision] Keep precision visible and engine IDs stable.**
 Check the weight metadata for each placement before grouping models under

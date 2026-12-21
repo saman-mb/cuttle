@@ -74,20 +74,7 @@ pub(crate) async fn cmd_status(
     }
 
     if let Some(cluster) = explicit.or_else(resolve_cluster_path) {
-        let (_, controller_port, _) = cluster_ports(Some(&cluster));
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("status client");
-        let ctl = match client
-            .get(format!("http://127.0.0.1:{controller_port}/state"))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
-            _ => None,
-        };
+        let ctl = crate::status::local_controller_state(&cluster, false).await;
         let snap = match crate::status::build_local_status(&cluster, ctl) {
             Ok(snap) => snap,
             Err(err) => {
@@ -370,9 +357,9 @@ pub(crate) async fn cmd_netcheck(
     json_out: bool,
 ) -> i32 {
     let timeout = Duration::from_millis(timeout_ms.max(100));
-    let targets = if let Some(raw) = target {
+    let (targets, site) = if let Some(raw) = target {
         match netcheck::parse_target(&raw, port, None) {
-            Ok(t) => vec![t],
+            Ok(t) => (vec![t], None),
             Err(e) => {
                 eprintln!("error: {e}");
                 return 1;
@@ -386,13 +373,22 @@ pub(crate) async fn cmd_netcheck(
                 return 1;
             }
         };
-        netcheck::targets_from_site(&site)
+        (netcheck::targets_from_site(&site), Some(site))
     } else {
         let site = resolve_cluster_path().and_then(|p| load_site(&p).ok());
-        netcheck::discover_default_targets(site.as_ref())
+        (netcheck::discover_default_targets(site.as_ref()), site)
     };
 
-    let report = netcheck::run_netcheck(&targets, timeout).await;
+    let mut report = netcheck::run_netcheck(&targets, timeout).await;
+    if let Some(site) = site {
+        let reachable = targets.iter().zip(&report.results)
+            .filter(|(_, r)| r.ok)
+            .map(|(t, _)| t.clone())
+            .collect::<Vec<_>>();
+        let mismatches = netcheck::controller_mismatches(&site, &reachable).await;
+        report.ok &= mismatches.is_empty();
+        report.results.extend(mismatches);
+    }
     if json_out {
         if let Ok(text) = serde_json::to_string_pretty(&report) {
             println!("{text}");

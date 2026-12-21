@@ -2,7 +2,7 @@
 
 ## Fast path for a swarm
 
-If the session queue offers preparation, run it once with the objective, access level and requested profile. On success use its verified pool and capacity directly. Keep failed checks visible and resolve the cause. For a manual check, follow the steps below.
+Use this checklist only after a positive value decision, an explicit forced trial or a separate request to diagnose the installation. A solo decision needs no readiness check. A managed start that verifies readiness covers the probes below. Otherwise use the queue's preparation once with the proposed batch and requested profile. Resolve failed checks before dispatch.
 
 From the project root, check `cuttle status --json` and `cuttle top --plain`. Resolve the objective once using `cuttle mode resolve --context "$objective"`. Reuse its exact pool, confirm available slots and stop if unhealthy. Check that the active client can enforce local worker routing.
 

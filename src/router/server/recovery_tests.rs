@@ -118,6 +118,8 @@ async fn automatic_and_explicit_requests_follow_worker_health_across_refreshes()
             .scheduler
             .refresh_from_controller(&router.api_client, &ctl)
             .await;
+        let capacity = router.scheduler.capacity_snapshot(&Default::default());
+        assert_eq!(capacity["pools"]["home"]["hardware_slots"], 1);
         let alias = if host == "a" { "mid" } else { "mid@b" };
         assert_target(chat(&router, "auto").await, host, alias).await;
         assert_target(chat(&router, "mid").await, host, &format!("mid-{host}")).await;
@@ -130,6 +132,9 @@ async fn automatic_and_explicit_requests_follow_worker_health_across_refreshes()
         .scheduler
         .refresh_from_controller(&router.api_client, &ctl)
         .await;
+    let capacity = router.scheduler.capacity_snapshot(&Default::default());
+    assert_eq!(capacity["pools"]["home"]["hardware_slots"], 2);
+    assert_eq!(capacity["pools"]["home"]["free_slots"], 1);
     assert_target(chat(&router, "auto").await, "b", "mid@b").await;
     assert_target(chat(&router, "mid").await, "b", "mid-b").await;
     *state.lock().unwrap() = json!({"backends":{}});

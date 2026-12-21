@@ -118,6 +118,7 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
     // all concurrently after the loop (see llama_swap_drift_rows_all).
     #[allow(clippy::type_complexity)]
     let mut llama_swap_probes: Vec<(String, String, Vec<(String, Option<u64>)>)> = Vec::new();
+    let mut reachable = Vec::new();
 
     if let Some(hosts) = site.hosts_map() {
         for (h_key, h_val) in hosts {
@@ -152,6 +153,9 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
                     b_ok = s;
                     b_detail = d;
                     if b_ok {
+                        if let Ok(target) = crate::netcheck::parse_target(&base, None, Some(format!("{host}/{backend}"))) {
+                            reachable.push(target);
+                        }
                         break;
                     }
                 }
@@ -184,6 +188,12 @@ pub async fn run_doctor(site: &Site) -> (Vec<DoctorRow>, bool) {
         }
     }
 
+    for mismatch in crate::netcheck::controller_mismatches(site, &reachable).await {
+        let mut row = DoctorRow::new(mismatch.label, false, mismatch.detail);
+        row.fix = mismatch.fix;
+        row.consequence = Some("The controller cannot offer this backend to workers.".into());
+        rows.push(row);
+    }
     rows.extend(llama_swap_drift_rows_all(&llama_swap_probes, ssh_read_file).await);
     rows.extend(endpoint_rows(site, &client).await);
     for c in crate::cache_guard::enforce_engine_cache_caps(site, false).await {
@@ -659,6 +669,39 @@ async fn served_context_rows(
 /// may override it with an optional `config_path` key.
 const LLAMA_SWAP_DEFAULT_CONFIG_PATH: &str = "~/.config/llama-swap/config.yaml";
 
+/// Resolve static llama-swap macros for diagnostics only. Never execute the
+/// command, expand environment variables or print its potentially secret text.
+/// Bound both recursion and growth even for cyclic or branching references.
+fn swap_config_context(doc: &YamlValue, model: &YamlValue) -> Option<u64> {
+    let mut cmd = model.get("cmd")?.as_str()?.to_owned();
+    for _ in 0..64 {
+        let Some(start) = cmd.find("${") else {
+            return context_from_cmdline(&cmd);
+        };
+        let end = start + 2 + cmd[start + 2..].find('}')?;
+        let name = &cmd[start + 2..end];
+        let replacement = match name {
+            "PORT" | "MODEL_ID" => "_runtime_".to_string(),
+            _ if name.starts_with("env.") => return None,
+            _ => {
+                let value = model.get("macros").and_then(|m| m.get(name))
+                    .or_else(|| doc.get("macros")?.get(name))?;
+                match value {
+                    YamlValue::String(s) => s.to_owned(),
+                    YamlValue::Number(n) => n.to_string(),
+                    YamlValue::Bool(b) => b.to_string(),
+                    _ => return None,
+                }
+            }
+        };
+        if cmd.len() + replacement.len() > 65_536 {
+            return None;
+        }
+        cmd.replace_range(start..=end, &replacement);
+    }
+    None
+}
+
 /// Issue #109: one row per host llama_swap backend comparing the live
 /// llama-swap config against cluster.yaml. `expectations` are the
 /// (model_id, declared context) pairs cluster.yaml places on the host; the
@@ -711,24 +754,21 @@ fn compare_llama_swap_config(
 
     let mut missing: Vec<&str> = Vec::new();
     let mut mismatched: Vec<String> = Vec::new();
+    let mut unverified = Vec::new();
     for (model_id, declared) in expectations {
         let Some(entry) = models.get(YamlValue::from(model_id.as_str())) else {
             missing.push(model_id);
             continue;
         };
-        // Fail closed: a live `-c` we cannot parse skips the context check
-        // rather than raising a false drift row.
         let Some(declared) = declared else { continue };
-        let cmd = entry
-            .get(YamlValue::from("cmd"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if let Some(live_ctx) = context_from_cmdline(cmd) {
-            if live_ctx != *declared {
-                mismatched.push(format!(
-                    "{model_id}: cluster.yaml {declared} vs live {live_ctx}"
-                ));
-            }
+        let Some(live_ctx) = swap_config_context(&doc, entry) else {
+            unverified.push(model_id.as_str());
+            continue;
+        };
+        if live_ctx != *declared {
+            mismatched.push(format!(
+                "{model_id}: cluster.yaml {declared} vs configured {live_ctx} per slot"
+            ));
         }
     }
 
@@ -750,6 +790,12 @@ fn compare_llama_swap_config(
             ),
             ..DoctorRow::new(name, false, mismatched.join("; "))
         };
+    }
+    if !unverified.is_empty() {
+        return DoctorRow::new(name, true, format!(
+            "Models present. Context unverified for {}. Check live slots when loaded.",
+            unverified.join(", ")
+        ));
     }
     DoctorRow::new(
         name,
@@ -1452,6 +1498,47 @@ models:
   kev-9b:
     cmd: "llama-server -m /models/kev-9b.gguf"
 "#;
+
+    #[test]
+    fn swap_config_uses_shared_flags_and_model_specific_overrides() {
+        let config = r#"
+macros:
+  count: 4
+  base: 'runner --port ${PORT} --parallel ${count} -c 4096'
+  wrapper: '${base} --quiet'
+models:
+  small:
+    cmd: '${wrapper} --ctx-size 16384'
+  medium:
+    macros:
+      variant: '--parallel=2'
+    cmd: '${wrapper} ${variant} --ctx-size=16384'
+  large:
+    macros:
+      count: 2
+    cmd: 'runner --parallel=${count} -c 65536'
+"#;
+        let declared = [
+            ("small".to_string(), Some(4096)),
+            ("medium".to_string(), Some(8192)),
+            ("large".to_string(), Some(32768)),
+        ];
+        let row = compare_llama_swap_config("peer", "config.yaml", &declared, Ok(config));
+        assert!(row.ok, "{row:?}");
+        let wrong = [("small".to_string(), Some(16384))];
+        let row = compare_llama_swap_config("peer", "config.yaml", &wrong, Ok(config));
+        assert!(!row.ok && row.detail.contains("4096"), "{row:?}");
+    }
+
+    #[test]
+    fn swap_config_never_claims_unresolved_parallelism_matches() {
+        for value in ["${loop}", "${env.SLOTS}", "${missing}", "${loop}${loop}"] {
+            let config = format!("macros:\n  loop: '{value}'\nmodels:\n  sample:\n    cmd: 'server ${{loop}} -c 8192'\n");
+            let declared = [("sample".to_string(), Some(2048))];
+            let row = compare_llama_swap_config("peer", "config.yaml", &declared, Ok(&config));
+            assert!(row.ok && row.detail.contains("unverified"), "{row:?}");
+        }
+    }
 
     #[test]
     fn matching_live_config_is_an_ok_row() {
