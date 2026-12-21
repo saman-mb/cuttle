@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 type Session = { id: string, cwd: string };
 type Task = { id: string, state: string, worker?: string, previous_worker?: string };
@@ -166,10 +166,27 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   // Only the current operator prompt, before skill expansion, can request
   // a trial. A tool argument, earlier message or quoted example cannot.
   let forceSession:string | undefined;
+  const hasMeasurements=()=>existsSync(join(homedir(),".cuttle","swarm-baselines.json"));
+  const hasLedger=(s:Session)=>existsSync(join(homedir(),".cuttle","swarm",s.id+".json"));
   pi.on("input",(event:any,ctx:any)=>{
-    forceSession=["interactive","rpc"].includes(event.source) && !event.streamingBehavior &&
-      /^(?:\/skill:cuttle-swarm\s+)?force-delegate(?:\s|$)/.test(event.text?.trim() ?? "")
-      ? session(ctx).id : undefined;
+    forceSession=undefined;
+    if (!["interactive","rpc"].includes(event.source) || event.streamingBehavior) return;
+    const text=event.text ?? "";
+    const s=session(ctx);
+    if (/^(?:\/skill:cuttle-swarm\s+)?force-delegate(?:\s|$)/.test(text.trim())) {
+      forceSession=s.id;
+      return;
+    }
+    // With no evidence a fresh invocation cannot qualify. Avoid expanding
+    // the full skill, planning a batch and calling the coordinator a second time.
+    const prefix="/skill:cuttle-swarm ";
+    if (!text.startsWith(prefix) || !text.slice(prefix.length).trim() ||
+        active || hasLedger(s) || hasMeasurements()) return;
+    const cmd=pi.getCommands?.()?.find((c:any)=>c.name==="skill:cuttle-swarm");
+    const info=cmd?.sourceInfo;
+    if (cmd?.source!=="skill" || info?.scope!=="user" || !info.path ||
+        !existsSync(join(dirname(info.path),".cuttle-installed"))) return;
+    return {action:"transform",text:"[Cuttle selected solo. No matched measurements. Complete the request directly, respect project rules and verify the result. Skip delegation, cluster checks and worker setup.]\n\n"+text.slice(prefix.length)};
   });
   const reply=(details:any)=>({content:[{type:"text",text:JSON.stringify(details)}],details});
   const solo=(advice:any={})=>reply({recommendation:"coordinator",reason:"No matching benchmark for this batch",
@@ -177,11 +194,11 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     next:"Complete the request directly. Do not retry, probe or delegate."});
 
   async function preflight(s:Session,action:string,data:any,ctx:any,signal?:AbortSignal) {
-    if (action!=="advise" && (active || existsSync(join(homedir(),".cuttle","swarm",s.id+".json"))))
+    if (action!=="advise" && (active || hasLedger(s)))
       throw new Error("Inspect the existing session queue before resuming.");
     const forced=forceSession===s.id;
     if (!forced && (!Array.isArray(data?.tasks) || data.tasks.length<2 ||
-        !existsSync(join(homedir(),".cuttle","swarm-baselines.json"))))
+        !hasMeasurements()))
       return solo();
     const {profile="auto",objective,tasks}=data ?? {};
     const access=Array.isArray(tasks) && tasks.length
@@ -651,7 +668,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     if (!lifecycle && !spawning) return;
     await pending;
     const s=session(ctx);
-    if (active?.id!==s.id && !existsSync(join(homedir(),".cuttle","swarm",s.id+".json"))) {
+    if (active?.id!==s.id && !hasLedger(s)) {
       if (spawning) return {block:true,reason:"Use cuttle_swarm for local workers. Respect a solo decision and complete the task directly."};
       return;
     }

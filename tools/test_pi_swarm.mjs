@@ -26,7 +26,7 @@ function fixture(t,readiness,force=true) {
   let tool;
   const mock = {runs:[], down:false, messages:[], capacity:{"pool/local-worker-speed":8,"pool/local-worker":8}};
   mock.journal=[];
-  install({appendEntry:(type,data)=>mock.journal.push({type,data}),sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
+  install({getCommands:()=>mock.commands,appendEntry:(type,data)=>mock.journal.push({type,data}),sendMessage:m=>mock.messages.push(m),registerTool:def=>{tool=def},on:(k,f)=>{hooks[k]=f},
     events:{on:(k,f)=>{bus.on(k,f);return ()=>bus.off(k,f)},emit:bus.emit.bind(bus)}},()=>mock.capacity,readiness ?? (()=>JSON.stringify({cached:true})));
   bus.on("subagents:rpc:v1:request", ({method,params,requestId})=>{
     if (method==="spawn") jobs.push(params);
@@ -1250,4 +1250,38 @@ test("actual writes require a write probe, even when a forced caller claims read
   assert.deepEqual(f.probes.map(p=>p.agent),["cuttle-extract","cuttle-edit"]);
   assert.equal(f.jobs.length,2);
   assert.ok(!existsSync(f.live));
+});
+
+test("an unmeasured new request skips skill expansion without changing the assignment",async t=>{
+  const f=preflightFixture(t,false);
+  const dir=join(f.ctx.cwd,"skills","cuttle-swarm");
+  const assignment="Use Speed if appropriate.\nKeep  two spaces and x = 2.";
+  const ask=(text="/skill:cuttle-swarm "+assignment,source="interactive")=>
+    f.hooks.input({source,text},f.ctx);
+  assert.equal(ask(),undefined);
+  f.mock.commands=[{name:"skill:cuttle-swarm",source:"skill",sourceInfo:{scope:"user",path:join(dir,"SKILL.md")}}];
+  mkdirSync(dir,{recursive:true});
+  assert.equal(ask(),undefined);
+  writeFileSync(join(dir,".cuttle-installed"),"managed");
+  for(const source of ["interactive","rpc"]){
+    const result=ask(undefined,source);
+    assert.equal(result.action,"transform");
+    assert.ok(result.text.endsWith(assignment));
+    assert.doesNotMatch(result.text,/^\/skill:|force-delegate/);
+    assert.match(result.text,/directly/i);
+  }
+  for(const other of ["/skill:cuttle-swarm force-delegate trial","/skill:cuttle-swarm","/skill:cuttle-swarm-extra hi","hello"])
+    assert.equal(ask(other),undefined);
+  assert.equal(ask(undefined,"extension"),undefined);
+  f.mock.commands[0].sourceInfo.scope="project";
+  assert.equal(ask(),undefined);
+  f.mock.commands[0].sourceInfo.scope="user";
+  benchmark(f);
+  assert.equal(ask(),undefined);
+  rmSync(join(f.ctx.cwd,".cuttle/swarm-baselines.json"));
+  mkdirSync(join(f.ctx.cwd,".cuttle/swarm"));
+  writeFileSync(join(f.ctx.cwd,".cuttle/swarm/example.json"),"{}");
+  assert.equal(ask(),undefined);
+  assert.equal(f.jobs.length,0);
+  assert.equal(f.calls.length,0);
 });

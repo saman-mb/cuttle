@@ -87,7 +87,12 @@ entire conversation must stay on the machine.
 
 Start a new Pi session in the target project. An ordinary invocation asks
 Cuttle to decide whether workers are worth using. Small or unmeasured jobs
-stay with the coordinator. To run a deliberate trial, put `force-delegate`
+stay with the coordinator. With no local measurement file, the adapter
+passes a new request directly to the coordinator with a short solo notice
+before expanding the installed skill. This shortcut leaves existing queues
+and project skill overrides alone.
+
+To run a deliberate trial, put `force-delegate`
 first after the skill name in a fresh, idle prompt.
 
 ```text
