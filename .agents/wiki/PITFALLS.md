@@ -98,6 +98,9 @@ and final acceptance separately. In two 2026-12-20 trials all target and
 companion files matched but one task still lacked verification. A late
 acceptance after a failed attempt is a recovery even if no human edited it.
 In a 2026-12-19 fixture a correct target digest hid an unrelated edit.
+In another trial all behavior checks passed despite an unauthorized change
+inside the target file. Compare the diff to the original request independently
+of the worker brief. The coordinator can introduce an error during planning.
 
 ## Cluster & gateway behavior (cuttle as a product)
 

@@ -6,6 +6,8 @@ Choose a brief that fits the worker's actual capabilities.
 
 ## One-file edits
 
+Quote the applicable edit and preservation constraints from the original
+request. Keep sensitive information and expected answers private.
 Name the file relative to the assigned directory. Identify the exact section
 or function and any similar text that must stay unchanged. Keep checks with
 the coordinator. When no authoritative reference file exists, review the
@@ -16,7 +18,8 @@ actual diff and run a scoped behavior check. Never predict a file digest.
 > and setting together. Apply one edit and stop. Reply DONE or give the
 > specific blocker if the match is missing or ambiguous.
 
-The coordinator checks the resulting bytes, scope and behavior. Avoid asking
+The coordinator checks the resulting bytes, scope and behavior against the
+original request. A brief may itself contain a mistake. Avoid asking
 an editor to run commands, reread the result, reproduce the file, commit or
 review its own work. Assign multi-step tasks to a worker equipped for them.
 

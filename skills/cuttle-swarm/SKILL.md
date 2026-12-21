@@ -17,8 +17,10 @@ Own the original request, decisions, integration and acceptance. Respect project
 
 Submit the objective, requested profile and ordered tasks to the installed queue. Auto selects Speed or Intelligence. Use Swarm only on request. The queue checks [readiness](references/readiness.md) and live capacity. Bind workers to the resolved local pool. Never substitute a model or a remote fallback.
 
+Copy the relevant wording of the original request into each brief, including the allowed change and what must stay unchanged. Avoid substituting a different edit with equivalent behavior.
+
 Give each task an ID, short title, objective, existing isolated directory, narrow [brief](references/worker-brief.md), stopping condition and independent check. Declare prerequisites first. Overlapping writers serialize. Swarm edits and tests require one relative target. Keep checks private. Use exact answers for read-only tasks. Use an expected final file digest only from a trusted reference supplied independently. Otherwise omit the file check and test actual behavior.
 
 Use the queue as **sole dispatcher**. End the turn while workers run. Let it monitor, retry, refill and notify you. Never poll, replace workers manually or emulate workers in shell sessions. If managed execution is unavailable, retain the work. Follow [recovery](references/recovery.md) for failures and existing runs. Reconcile before resuming.
 
-Check diffs, scope and behavior independently. Record coordinator repairs as rescues. Integrate under project rules and run combined acceptance checks. Only then record `cuttle swarm accept --run RUN_ID` with evidence or its managed equivalent. Report results, interventions and unresolved work.
+Compare each actual diff against the original request before verification. Check preservation constraints separately from behavior. Resolve or report any mismatch. Record coordinator repairs as rescues. Integrate under project rules and run combined acceptance checks. Only then record `cuttle swarm accept --run RUN_ID` with evidence or its managed equivalent. Report results, interventions and unresolved work.

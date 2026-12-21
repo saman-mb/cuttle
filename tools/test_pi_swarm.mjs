@@ -940,6 +940,20 @@ test("one review per worker batch, no automatic continuation after a handled not
   assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
 });
 
+test("write review checks the original scope even when the worker reports success",async t=>{
+  const f=fixture(t);
+  await f.call("start",{pool:"pool/local-worker-speed",slots:1,tasks:[
+    {id:"job",cwd:".",task:"update one setting"}]});
+  f.done("1",true,"done","all checks passed");
+  const body=JSON.parse((await f.execute("inspect")).content[0].text);
+  assert.equal(body.tasks[0].state,"review");
+  assert.equal(f.mock.messages[0].customType,"cuttle-review");
+  for (const text of [body.review,f.mock.messages[0].content]) {
+    assert.match(text,/diff.*original request/i);
+    assert.match(text,/unchanged/);
+  }
+});
+
 test("mixed automatic and manual verification drains review, clears preview after verify",async t=>{
   const f=fixture(t);
   await f.call("start",{pool:"pool/local-worker-speed",slots:2,tasks:[

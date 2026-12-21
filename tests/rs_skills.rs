@@ -236,6 +236,7 @@ fn managed_queue_has_one_owner_and_a_job_acceptance_step() {
     }
     assert!(!body.contains("every 2–3 minutes"));
     assert!(body.contains("force-delegate"));
+    assert!(body.contains("must stay unchanged") && body.contains("diff against the original request"));
     assert!(body.contains("should_delegate") && body.contains("before readiness"));
     assert!(body.contains("no probes") && body.contains("complete the request directly"));
     assert!(!body.contains("Skip this extra step when the user explicitly requested delegation"));
