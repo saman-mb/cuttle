@@ -268,6 +268,13 @@ before handoff. Treat a missing fingerprint as unknown quality. A repeated
 completion must never replace the original handoff. Compare runs using
 independent checks on the initial files as well as the integrated result.
 
+**[swarm/coordination] Measure the work orders and review messages too.**
+During a 50-task run, repeating each brief exhausted a single response
+before dispatch. Use shared fields for repeated work. A group review
+must retain per-task evidence and reject duplicate IDs without partially
+updating the ledger. Exercise both review paths and compare complete
+sessions, including the initial prompt, verification and repairs.
+
 **[models/precision] Keep precision visible and engine IDs stable.**
 Check the weight metadata for each placement before grouping models under
 one alias. Give independently routed precisions separate aliases and update

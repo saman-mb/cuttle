@@ -216,7 +216,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     const brain=identifier(ctx.model?.provider) && identifier(ctx.model?.id) ?
       ctx.model.provider+"/"+ctx.model.id : undefined;
     // Never pass through model-supplied force flags, prices or coordinator identity.
-    const batch={tasks,pool,slots,brain,thinking:pi.getThinkingLevel?.(),force_delegate:forced};
+    const batch={tasks,defaults:data.defaults,pool,slots,brain,thinking:pi.getThinkingLevel?.(),force_delegate:forced};
     if (!forced || tasks!==undefined || action!=="prepare") {
       const advice=command(s,"advise",batch);
       if (forced && action==="advise")
@@ -683,7 +683,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
     description:"Start evaluates value before readiness and dispatch. If should_delegate is false finish directly without workers or probes. Only a user request prefixed force-delegate overrides the value check. Never bypass the queue. Give each task a short title and one-sentence objective for the live view. Keep secrets out of both. Swarm edits and tests require one target file. For edits copy the exact allowed change and preservation constraints into the brief. Request one edit and a short reply. Mark rescued:true when the Brain supplies the solution. Status is read-only. Inspect shows unresolved work and untrusted output previews. Omit data.id for the current run or use a task ID for one task including completed work. End your turn while workers run. The queue notifies you. Inspect before resume. When the user explicitly requests Speed or Intelligence on resume, pass the resolved pool in data.pool. Without it resume retains the saved profile. Review each result, verify with test evidence or retry a terminal task once. Pause stops new dispatch. Always use the queue for recovery, including while paused. Never interrupt a quiet worker based on elapsed time.",
     parameters:{type:"object",required:["action"],additionalProperties:false,properties:{
       action:{type:"string",enum:actions},
-      data:{type:"object",description:"start: {objective,profile?:auto|speed|intelligence|swarm,pool?:resolvedPool,slots?:number,tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. equals is for read-only answers only. For writes use {file,sha256} only with a trusted reference supplied independently. Otherwise omit check, review the diff and test behavior before verify. Never generate a speculative digest by simulating the edit. advise uses the same batch without launching. prepare checks readiness for an approved batch or explicit trial with {objective,access:read|write,profile?}. start checks readiness itself. Use separate working directories for independent writers. accept: {evidence} after integration and original acceptance checks. resume: {pool?} to change the profile of an idle run. verify/retry/block: {id,evidence,scope_reviewed?:boolean,rescued?:boolean,task?:updated retry brief}."}
+      data:{type:"object",description:"start: {objective,profile?:auto|speed|intelligence|swarm,pool?:resolvedPool,slots?:number,defaults?:{task?:string,kind?:string,target?:string},tasks:[{id,title?:string,objective?:string,cwd,task,target?:relativeFile,after?:string[],read_only?:boolean,kind?:extract|audit|edit|test|implement|review,check?:{equals:string}|{file:string,sha256:string},escalate_to?:string}]}, dependencies first. For repeated work put the common brief, kind and target in defaults once and keep each id and cwd explicit. equals is for read-only answers only. For writes use {file,sha256} only with a trusted reference supplied independently. Otherwise omit check, review the diff and test behavior before verify. Never generate a speculative digest by simulating the edit. advise uses the same batch without launching. prepare checks readiness for an approved batch or explicit trial with {objective,access:read|write,profile?}. start checks readiness itself. Use separate working directories for independent writers. accept: {evidence} after integration and original acceptance checks. resume: {pool?} to change the profile of an idle run. verify/retry/block: {id,evidence,scope_reviewed?:boolean,rescued?:boolean,task?:updated retry brief}. For multiple reviews use one verify with {results:[{id,evidence,rescued?:boolean,scope_reviewed?:boolean}]} and distinct task IDs. All results must pass."}
     }},
     async execute(_id:string,params:any,signal:any,_update:any,ctx:any) {
       const s = session(ctx);
@@ -764,7 +764,10 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
           // An echoed run ID selects this session only. Prefer an exact task ID.
           const task=id===undefined ? undefined : result.tasks.find((t:Task)=>t.id===id);
           if (!task && id!==undefined && id!==result.run) throw new Error("Unknown task ID");
-          const tasks=task ? [task] : result.tasks.filter((t:Task)=>t.state!=="verified");
+          // The original work order remains available by ID. A batch review
+          // needs the output and ownership, not repeated instructions and hashes.
+          const tasks=task ? [task] : result.tasks.filter((t:Task)=>t.state!=="verified")
+            .map(({task,baseline,handoff,attempt_id,started_ms,ended_ms,...summary}:any)=>summary);
           const review=tasks.some((t:Task)=>!t.read_only && ["review","failed"].includes(t.state)) ? scopePrompt : undefined;
           return {content:[{type:"text",text:JSON.stringify({...result,tasks,review})}],details:result};
         }

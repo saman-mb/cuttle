@@ -374,7 +374,25 @@ impl Queue {
             "expected resolved worker pool"
         );
         let slots = data["slots"].as_u64().context("missing capacity")? as usize;
-        let specs: Vec<Spec> = serde_json::from_value(data["tasks"].clone())?;
+        let mut entries = data["tasks"].clone();
+        if let Some(defaults) = data.get("defaults") {
+            let defaults = defaults.as_object().context("expected shared task fields")?;
+            for (key, value) in defaults {
+                ensure!(
+                    matches!(key.as_str(), "task" | "kind" | "target")
+                        && value.as_str().is_some_and(|s| !s.trim().is_empty()),
+                    "defaults may only contain a nonempty task, kind or target"
+                );
+            }
+            for entry in entries.as_array_mut().context("expected a task list")? {
+                let fields = entry.as_object_mut().context("expected a task object")?;
+                for (key, value) in defaults {
+                    let selected = fields.entry(key).or_insert_with(|| value.clone());
+                    ensure!(selected.is_string(), "invalid override for {key}");
+                }
+            }
+        }
+        let specs: Vec<Spec> = serde_json::from_value(entries)?;
         ensure!(slots > 0 && !specs.is_empty(), "empty swarm");
         let mut tasks = vec![];
         let mut ids = HashSet::new();
@@ -879,6 +897,20 @@ impl Args {
             match action {
                 "start" => (),
                 "dispatch" => (launch, capacity_state) = q.dispatch(&data["capacity"])?,
+                "verify" if data.get("results").is_some() => {
+                    // Apply each usual check under one lock. Nothing is written
+                    // until all rows pass, including a duplicate-ID check.
+                    ensure!(data.as_object().is_some_and(|m| m.len() == 1), "supply only results");
+                    let rows = data["results"].as_array().context("expected verification results")?;
+                    ensure!(!rows.is_empty() && rows.len() <= q.tasks.len(), "invalid verification count");
+                    let mut seen = HashSet::new();
+                    for row in rows {
+                        let id = field(row, "id")?;
+                        ensure!(seen.insert(id), "duplicate verification for {id}");
+                        ensure!(row.get("results").is_none(), "nested results are invalid");
+                        q.update("verify", row).with_context(|| format!("verify {id}"))?;
+                    }
+                }
                 _ => q.update(action, &data)?,
             }
             if action == "start" || before != q.revision {

@@ -1299,3 +1299,33 @@ test("an unmeasured new request skips skill expansion without changing the assig
   assert.equal(f.jobs.length,0);
   assert.equal(f.calls.length,0);
 });
+
+test("shared briefs and grouped evidence retain per-task review and integration",async t=>{
+  const f=fixture(t);
+  for(const id of ["one","two"]) {
+    mkdirSync(join(f.ctx.cwd,id));
+    writeFileSync(join(f.ctx.cwd,id,"item"),"old");
+  }
+  await f.call("start",{profile:"speed",pool:"pool/local-worker-speed",slots:2,
+    defaults:{kind:"edit",target:"item",task:"Apply the requested edit once"},
+    tasks:[{id:"one",cwd:"one"},{id:"two",cwd:"two"}]});
+  assert.deepEqual(f.jobs.map(j=>j.task),Array(2).fill('Only writable file: "item". Apply the requested edit once'));
+  for(const [n,id] of ["one","two"].entries()) {
+    writeFileSync(join(f.ctx.cwd,id,"item"),"updated");
+    f.done(String(n+1),true,"done","completed");
+  }
+  const all=JSON.parse((await f.execute("inspect")).content[0].text);
+  assert.equal(all.tasks.length,2);
+  assert.equal(all.tasks[0].target,"item");
+  assert.equal(all.tasks[0].worker_output,"completed");
+  assert.doesNotMatch(JSON.stringify(all),/Apply the requested edit once|baseline|handoff|attempt_id/);
+  const detail=JSON.parse((await f.execute("inspect",{id:"one"})).content[0].text);
+  assert.equal(detail.tasks[0].task,"Apply the requested edit once");
+  const proof=["one","two"].map(id=>({id,evidence:id+" independently checked"}));
+  await assert.rejects(f.call("verify",{results:[proof[0],proof[0]]}));
+  assert.equal((await f.call("status")).metrics.verified,0);
+  const q=await f.call("verify",{results:proof});
+  assert.equal(q.metrics.verified,2);
+  assert.equal(q.integrated,false);
+  assert.equal((await f.call("accept",{evidence:"combined tests passed"})).integrated,true);
+});

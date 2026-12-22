@@ -744,3 +744,106 @@ fn first_pass_credit_requires_an_unchanged_worker_handoff() {
     assert_eq!(report["tasks"][2]["rescued"], true);
     assert!(!report.to_string().contains("worker contribution"));
 }
+
+#[test]
+fn repeated_briefs_still_validate_individual_targets_and_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["one", "two"] {
+        std::fs::create_dir(temp.path().join(name)).unwrap();
+        std::fs::write(temp.path().join(name).join("item"), "initial").unwrap();
+    }
+    let plan = json!({
+        "pool":"pool/local-worker-swarm","slots":2,
+        "defaults":{"task":"Read the local instructions and edit item","kind":"edit","target":"item"},
+        "tasks":[{"id":"first","cwd":"one"},{"id":"second","cwd":"two","task":"Different brief"}]
+    });
+    let advised = request(temp.path(), "advise", plan.clone()).unwrap();
+    assert_eq!(advised["should_delegate"], false);
+    assert!(!temp.path().join(".cuttle/swarm/abc.json").exists());
+    for invalid in [
+        json!({"id":"all"}),
+        json!({"cwd":"."}),
+        json!({"task":" "}),
+        json!({"kind":"unknown"}),
+        json!({"read_only":true}),
+        json!({"target":"../item"}),
+        json!({"check":{"equals":"fake"}}),
+        json!({"force_delegate":true}),
+    ] {
+        let mut p = plan.clone();
+        p["defaults"]
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert!(step(temp.path(), "start", p).is_err(), "{invalid}");
+    }
+    let mut bad = plan.clone();
+    bad["tasks"][1]["read_only"] = json!(true);
+    assert!(step(temp.path(), "start", bad).is_err());
+    step(temp.path(), "start", plan).unwrap();
+    let tasks = &step(temp.path(), "inspect", json!({})).unwrap()["tasks"];
+    assert_eq!(
+        tasks[0]["task"],
+        "Read the local instructions and edit item"
+    );
+    assert_eq!(tasks[1]["task"], "Different brief");
+    assert_eq!(tasks[1]["target"], "item");
+}
+
+#[test]
+fn grouped_verification_requires_individual_proof_and_commits_all_or_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |a, d| step(temp.path(), a, d).unwrap();
+    run(
+        "start",
+        json!({"pool":"pool/local-worker","slots":2,"tasks":[
+            {"id":"one","cwd":".","task":"read A","read_only":true},
+            {"id":"two","cwd":".","task":"read B","read_only":true,"check":{"equals":"correct"}}
+        ]}),
+    );
+    for id in ["one", "two"] {
+        run("claim", json!({"id":id}));
+        run("started", json!({"id":id,"worker":id}));
+        run(
+            "ended",
+            json!({"worker":id,"success":true,"output":"wrong"}),
+        );
+    }
+    let before = run("inspect", json!({}));
+    let first = json!({"id":"one","evidence":"Independent read matched A"});
+    let second = json!({"id":"two","evidence":"Checked B","output":"correct","rescued":true});
+    for bad in [
+        json!({"results":[]}),
+        json!({"results":[first,first]}),
+        json!({"results":[first,{"id":"two","evidence":"missing answer"}]}),
+        json!({"results":[first,{"id":"two","evidence":"","output":"correct"}]}),
+        json!({"results":[first,{"id":"unknown","evidence":"no task"}]}),
+        json!({"results":[first,{"results":[second]}]}),
+        json!({"results":[second],"id":"one","evidence":"mixed formats"}),
+    ] {
+        assert!(step(temp.path(), "verify", bad).is_err());
+        assert_eq!(run("inspect", json!({})), before);
+    }
+    // The failed exact check queued a retry. It cannot be accepted as finished.
+    assert_eq!(before["tasks"][1]["state"], "queued");
+    assert!(step(temp.path(), "verify", json!({"results":[first,second]})).is_err());
+    assert_eq!(run("inspect", json!({})), before);
+    run("claim", json!({"id":"two"}));
+    run("started", json!({"id":"two","worker":"replacement"}));
+    run(
+        "ended",
+        json!({"worker":"replacement","success":true,"output":"wrong"}),
+    );
+    assert!(step(
+        temp.path(),
+        "verify",
+        json!({"results":[first,{"id":"two","evidence":"unproven","output":"wrong"}]})
+    )
+    .is_err());
+    assert_eq!(run("status", json!({}))["metrics"]["verified"], 0);
+    let report = run("verify", json!({"results":[first,second]}));
+    assert_eq!(report["metrics"]["verified"], 2);
+    assert_eq!(report["metrics"]["rescued"], 1);
+    assert_eq!(report["integrated"], false);
+    assert!(step(temp.path(), "verify", json!({"results":[first,second]})).is_err());
+}

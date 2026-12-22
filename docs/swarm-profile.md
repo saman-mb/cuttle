@@ -125,6 +125,47 @@ The following synthetic task checks a known fixture. Its expected value stays in
 - A terminal check failure gets at most one retry. Supply an available explicit escalation pool for a stronger retry, otherwise the same pool is used. A second failure is retained for review. Lost acknowledgements retain ownership. Pause and reconcile transport failures before resuming. A missed completion recovered from status alone requires manual verification.
 - Use `cuttle swarm status --run RUN` for counts and `cuttle swarm inspect --run RUN` for detail. The queue belongs to the originating working directory. Do not expose inspection output publicly.
 
+### Repeated tasks and grouped reviews
+
+Use `defaults` in the input to `cuttle swarm advise` and `cuttle swarm start`
+when multiple tasks have the same brief, kind or relative target. Each task
+still supplies its own ID and directory. Only `task`, `kind` and `target` can
+be shared. Per-task values take precedence. The queue validates each expanded
+assignment before dispatch. Keep permissions, checks and dependencies explicit
+on each task.
+
+```json
+{
+  "pool": "pool/local-worker-swarm",
+  "slots": 2,
+  "defaults": {
+    "kind": "edit",
+    "target": "report.txt",
+    "task": "Correct the date using the local reference file. Preserve all other text."
+  },
+  "tasks": [
+    {"id": "a", "cwd": "part-a", "objective": "Match the first report to its reference."},
+    {"id": "b", "cwd": "part-b", "objective": "Match the second report to its reference."}
+  ]
+}
+```
+
+After checking each actual diff, send one object to `cuttle swarm verify --run RUN`
+for a single task or supply a `results` array for multiple tasks. A group
+requires unique IDs and evidence for **every** item. The usual state, scope
+and independent checks still apply. If any item fails, the ledger is unchanged.
+Inspect the error and resubmit only outstanding tasks. Integration requires
+a separate acceptance check.
+
+```json
+{
+  "results": [
+    {"id": "a", "evidence": "First date matches its reference. No other changes."},
+    {"id": "b", "evidence": "Corrected the second date and checked the full diff.", "rescued": true}
+  ]
+}
+```
+
 ## Reproduce the accuracy gate
 
 ```sh
