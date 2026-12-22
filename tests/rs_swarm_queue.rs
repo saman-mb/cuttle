@@ -711,6 +711,91 @@ fn unit_and_quote_mismatches_cannot_improve_the_measured_savings() {
 }
 
 #[test]
+fn late_repairs_need_fresh_evidence_and_cannot_keep_first_pass_credit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |a, d| step(tmp.path(), a, d).unwrap();
+    let file = tmp.path().join("item");
+    std::fs::write(&file, "initial").unwrap();
+    run("start", json!({
+        "pool":"pool/local-worker-swarm","slots":1,
+        "tasks":[{"id":"edit-a","kind":"edit","cwd":".","target":"item","task":"change item"}]
+    }));
+    run("claim", json!({"id":"edit-a"}));
+    run("started", json!({"id":"edit-a","worker":"one"}));
+    std::fs::write(&file, "first version").unwrap();
+    run("ended", json!({"worker":"one","success":true}));
+    let proof = json!({"id":"edit-a","evidence":"checked initial output"});
+    run("verify", proof.clone());
+    assert!(step(tmp.path(), "verify", proof).is_err());
+    let accept = json!({"evidence":"combined checks passed"});
+    for version in ["corrected", "further correction"] {
+        std::fs::write(&file, version).unwrap();
+        let err = step(tmp.path(), "accept", accept.clone()).unwrap_err();
+        assert!(err.contains("edit-a"), "{err}");
+        assert_eq!(run("status", json!({}))["integrated"], false);
+        let q = run("verify", json!({"results":[{"id":"edit-a","evidence":format!("checked {version}")}]}));
+        assert_eq!(q["metrics"]["first_pass"], 0);
+        assert_eq!(q["metrics"]["rescued"], 1);
+    }
+    assert_eq!(run("accept", accept)["integrated"], true);
+    std::fs::write(&file, "unrelated later work").unwrap();
+    assert!(step(tmp.path(), "verify", json!({"id":"edit-a","evidence":"overwrite"})).is_err());
+}
+
+#[test]
+fn acceptance_rechecks_automatic_file_verification_and_rejects_missing_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |a, d| step(tmp.path(), a, d).unwrap();
+    let file = tmp.path().join("item");
+    std::fs::write(&file, "initial").unwrap();
+    run("start", json!({
+        "pool":"pool/local-worker-swarm","slots":1,
+        "tasks":[{"id":"exact","kind":"edit","cwd":".","task":"set item",
+        "check":{"file":"item","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}]
+    }));
+    run("claim", json!({"id":"exact"}));
+    run("started", json!({"id":"exact","worker":"one"}));
+    std::fs::write(&file, "abc").unwrap();
+    let q = run("ended", json!({"worker":"one","success":true}));
+    assert_eq!(q["metrics"]["verified"], 1);
+    std::fs::remove_file(&file).unwrap();
+    let accept = json!({"evidence":"integration passed"});
+    assert!(step(tmp.path(), "accept", accept.clone()).is_err());
+    std::fs::write(&file, "does not match").unwrap();
+    assert!(step(tmp.path(), "verify", json!({"id":"exact","evidence":"claim"})).is_err());
+    assert!(step(tmp.path(), "accept", accept.clone()).is_err());
+    std::fs::write(&file, "abc").unwrap();
+    assert_eq!(run("accept", accept)["integrated"], true);
+}
+
+#[test]
+fn acceptance_uses_the_latest_verified_writer_of_each_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |a, d| step(tmp.path(), a, d).unwrap();
+    let file = tmp.path().join("item");
+    std::fs::write(&file, "initial").unwrap();
+    run("start", json!({
+        "pool":"pool/local-worker-swarm","slots":1,
+        "tasks":(["first","next"].map(|id| json!({"id":id,"kind":"edit","cwd":".","target":"item","task":"update item"})))
+    }));
+    for id in ["first", "next"] {
+        run("claim", json!({"id":id}));
+        run("started", json!({"id":id,"worker":id}));
+        std::fs::write(&file, id).unwrap();
+        if id == "next" {
+            let early = json!({"id":"first","evidence":"second worker is still writing"});
+            assert!(step(tmp.path(), "verify", early).is_err());
+        }
+        run("ended", json!({"worker":id,"success":true}));
+        run("verify", json!({"id":id,"evidence":"checked changes"}));
+    }
+    std::fs::write(tmp.path().join("integration-result"), "ok").unwrap();
+    let q = run("accept", json!({"evidence":"checked combined output"}));
+    assert_eq!(q["integrated"], true);
+    assert_eq!(q["metrics"]["first_pass"], 2);
+}
+
+#[test]
 fn first_pass_credit_requires_an_unchanged_worker_handoff() {
     let tmp = tempfile::tempdir().unwrap();
     let run = |a, d| step(tmp.path(), a, d).unwrap();

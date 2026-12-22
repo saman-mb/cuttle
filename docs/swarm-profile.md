@@ -155,7 +155,11 @@ for a single task or supply a `results` array for multiple tasks. A group
 requires unique IDs and evidence for **every** item. The usual state, scope
 and independent checks still apply. If any item fails, the ledger is unchanged.
 Inspect the error and resubmit only outstanding tasks. Integration requires
-a separate acceptance check.
+a separate acceptance check. Keep the work directories until acceptance.
+If a reviewed file changes, check the corrected file and submit fresh evidence
+for the affected ID before accepting. A changed worker handoff counts as a
+rescue. For sequential edits of the same file, the latest review applies.
+Older unfinished runs without review fingerprints also require a fresh check.
 
 ```json
 {

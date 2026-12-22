@@ -254,7 +254,7 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
   let halted=false, noEffect=0, paused=false, completed=false, integrated=false;
   let awaitingIntegration=false;
   const scopePrompt="Compare the actual diff against the original request. Check both the allowed change and what must stay unchanged, even when tests pass.";
-  const readyPrompt="Integrate results and check the original request. "+scopePrompt+" Accept only with evidence. Report remaining blockers.";
+  const readyPrompt="All tasks are verified. Integration is pending. "+scopePrompt+" After combined checks pass, call cuttle_swarm accept with data.evidence. Otherwise report the blocker.";
   // Aggregate counters only. Native billing estimates are optional.
   const emptyUsage=()=>({turns:0,tokens:0,estimated_cost:0,priced_turns:0,wakes:0,stops:0,
     tool_calls:0,echo_turns:0,queue_checks:0,queue_actions:0});
@@ -692,6 +692,13 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         const {action}=params;
         let data=params.data;
         if (!actions.includes(action) || signal?.aborted || preparing) throw new Error("Invalid or cancelled queue action");
+        if (action==="verify" && data?.run!==undefined) {
+          // A receipt can echo the current run. Never allow a different session
+          // or discard other fields that the queue must validate atomically.
+          if (data.run!==s.id) throw new Error("Verification belongs to a different run");
+          data={...data};
+          delete data.run;
+        }
         if (["prepare","advise","start"].includes(action)) {
           preparing=true;
           try {
@@ -757,7 +764,12 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
         }
         if (active?.id===s.id && !["pause","status","inspect"].includes(action)) {
           result = await refill(active,result);
+          // Manual verification can finish the queue without a worker event.
+          // Defer one reminder until settle so an inline accept cancels it.
+          if (action==="verify" && result.complete && !result.integrated && !result.paused)
+            awaitingIntegration=true;
         }
+        const next=result.complete && !result.integrated && !result.paused ? readyPrompt : undefined;
         if (action==="inspect") {
           if (active?.id===s.id) inspectResults(result);
           const id=data?.id;
@@ -769,11 +781,11 @@ export default function install(pi: any, readCapacity: typeof capacity = capacit
           const tasks=task ? [task] : result.tasks.filter((t:Task)=>t.state!=="verified")
             .map(({task,baseline,handoff,attempt_id,started_ms,ended_ms,...summary}:any)=>summary);
           const review=tasks.some((t:Task)=>!t.read_only && ["review","failed"].includes(t.state)) ? scopePrompt : undefined;
-          return {content:[{type:"text",text:JSON.stringify({...result,tasks,review})}],details:result};
+          return {content:[{type:"text",text:JSON.stringify({...result,tasks,review,next})}],details:result};
         }
         const compact={
           run:result.run, pool:result.pool, revision:result.revision, paused:result.paused,
-          complete:result.complete, integrated:result.integrated, metrics:result.metrics,
+          complete:result.complete, integrated:result.integrated, next, metrics:result.metrics,
           running:result.tasks.filter((t:Task)=>t.state==="running").length,
           dispatchable:result.dispatchable, reconcile:result.reconcile,
           attention:result.attention, notice:result.notice, warning:result.warning,

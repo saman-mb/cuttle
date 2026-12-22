@@ -78,6 +78,15 @@ Run `20261213-0200-h-bundle` exhausted two rounds. In the 2026-12-19 queue
 fixture, resuming after a lost receipt retained a launch without attention,
 and a failed checked edit could be requeued over partial changes.
 
+**[swarm/integration] Exercise manual verification through the end of the run.**
+In a 50-file trial every assignment passed review, yet the coordinator
+stopped before recording integration. Test the last manual verification as
+well as automatic completion. A reminder should fire once if acceptance is
+missing and stay silent after acceptance, cancellation or a pause.
+Another trial marked six failing files verified and fixed them afterward.
+Check the last reviewed target again on acceptance. Require fresh evidence
+for a late edit and keep the original handoff for repair accounting.
+
 **[swarm/writeback] Fix clippy/warnings inside your own slice before handoff.**
 Rule: coordinator may only patch cross-slice gate breaks (e.g. async test lock);
 per-slice warnings are the worker's debt. Evidence: run `20261213-0045-g-wave4`

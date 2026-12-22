@@ -464,7 +464,7 @@ test("newly reviewable audit results wake the coordinator even after it settles"
   assert.equal(f.jobs.length,1);
 });
 
-test("reviews handled during an active turn leave no stale follow-ups",async t=>{
+test("reviews accepted during an active turn leave no stale follow-ups",async t=>{
   const f=fixture(t);
   f.ctx.isIdle=()=>false;
   await f.start();
@@ -474,6 +474,7 @@ test("reviews handled during an active turn leave no stale follow-ups",async t=>
     await f.call("verify",{id,evidence:"independently checked"});
   }
   assert.equal((await f.call("status")).complete,true);
+  await f.call("accept",{evidence:"checked the combined result"});
   assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
   await f.hooks.agent_settled({aborted:false},f.ctx);
   assert.deepEqual(f.mock.messages,[]);
@@ -773,13 +774,15 @@ test("only gateway pool workers tag requests, without changing messages",()=>{
   assert.deepEqual(payload.metadata,{keep:true});
 });
 
-test("failures resolved during the same turn never wake a completed queue",async t=>{
+test("a resolved failure prompts only for missing integration, never a stale retry",async t=>{
   const f=fixture(t);
   f.ctx.isIdle=()=>false;
   await f.call("start",{pool:"pool/local-worker-speed",slots:1,tasks:[{id:"a",task:"Inspect input",cwd:"."}]});
   f.done("1",false,"failed");
   assert.equal((await f.call("status")).tasks[0].state,"failed");
   await f.call("verify",{id:"a",evidence:"independent check confirmed work",rescued:true});
+  const reminder=await f.hooks.agent_before_settle({entries:[]},f.ctx);
+  assert.deepEqual(reminder?.entries.map(e=>e.customType),["cuttle-ready"]);
   assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
   await f.hooks.agent_settled({aborted:false},f.ctx);
   assert.deepEqual(f.mock.messages,[]);
@@ -1323,9 +1326,51 @@ test("shared briefs and grouped evidence retain per-task review and integration"
   assert.equal(detail.tasks[0].task,"Apply the requested edit once");
   const proof=["one","two"].map(id=>({id,evidence:id+" independently checked"}));
   await assert.rejects(f.call("verify",{results:[proof[0],proof[0]]}));
+  await assert.rejects(f.call("verify",{run:"different",results:proof}));
+  await assert.rejects(f.call("verify",{run:"example",id:"one",results:proof}));
   assert.equal((await f.call("status")).metrics.verified,0);
-  const q=await f.call("verify",{results:proof});
+  const receipt=await f.execute("verify",{run:"example",results:proof});
+  const q=receipt.details;
   assert.equal(q.metrics.verified,2);
   assert.equal(q.integrated,false);
+  assert.match(JSON.parse(receipt.content[0].text).next,/accept/);
   assert.equal((await f.call("accept",{evidence:"combined tests passed"})).integrated,true);
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
 });
+
+test("the last manual verification prompts once for missing integration, never auto-accepts",async t=>{
+  const f=fixture(t);
+  f.ctx.isIdle=()=>false;
+  await f.start();
+  for (const [index,id] of ["a","b","c"].entries()) {
+    f.done(String(index+1),true,"done","unverified");
+    await f.call("verify",{id,evidence:"independent check"});
+  }
+  const reminder=await f.hooks.agent_before_settle({entries:[]},f.ctx);
+  assert.equal(reminder?.entries[0].customType,"cuttle-ready");
+  assert.match(reminder.entries[0].content,/accept/);
+  assert.equal(await f.hooks.agent_before_settle({entries:[]},f.ctx),undefined);
+  await f.hooks.agent_settled({aborted:false},f.ctx);
+  assert.deepEqual(f.mock.messages,[]);
+  assert.equal((await f.call("status")).integrated,false);
+});
+
+for (const stop of ["pause","aborted","error"]) {
+  test("integration reminder respects "+stop+" after a grouped review",async t=>{
+    const f=fixture(t);
+    f.ctx.isIdle=()=>false;
+    await f.start();
+    for (const id of ["1","2","3"]) {
+      f.done(id,true,"done","unverified");
+      await f.call("status");
+    }
+    const results=["a","b","c"].map(id=>({id,evidence:"checked "+id}));
+    assert.equal((await f.call("verify",{results})).complete,true);
+    if (stop==="pause") await f.call("pause");
+    const outcome=stop==="pause"?"completed":stop;
+    assert.equal(await f.hooks.agent_before_settle({outcome,entries:[]},f.ctx),undefined);
+    await f.hooks.agent_settled({outcome},f.ctx);
+    assert.deepEqual(f.mock.messages,[]);
+    assert.equal((await f.call("status")).integrated,false);
+  });
+}

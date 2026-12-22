@@ -187,6 +187,12 @@ the coordinator earlier. `inspect` returns unresolved tasks and short,
 untrusted worker previews. Use `data.id` to inspect an individual completed
 task. After reload, use native artifacts for missing or truncated output.
 
+`complete: true` means the individual assignments passed review. When
+`integrated` is still false, check the combined result against the original
+request and record the evidence with `cuttle_swarm` action `accept`.
+If the coordinator misses that step after the last verification, it gets
+one reminder before settling. Cuttle never supplies acceptance evidence.
+
 For cost comparisons, sum all parent turns, including planning and final
 acceptance, across every continuation. Cross-check any tracing integration
 against the session totals. A single trace may exclude later notifications.

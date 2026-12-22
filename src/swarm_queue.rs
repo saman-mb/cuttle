@@ -5,7 +5,11 @@ use anyhow::{bail, ensure, Context, Result};
 use scope::Baseline;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
@@ -25,6 +29,14 @@ struct Queue {
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     integration: Option<String>,
+    // Sequential edits can share a target. Only its last review remains current.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reviews: BTreeMap<PathBuf, Review>,
+}
+#[derive(Serialize, Deserialize)]
+struct Review {
+    id: String,
+    digest: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +238,34 @@ impl Task {
 
     fn snapshot(&self) -> Option<Baseline> {
         Baseline::capture(&self.spec.cwd, self.spec.target.as_ref()?).ok()
+    }
+    fn record_review(
+        &self,
+        reviews: &mut BTreeMap<PathBuf, Review>,
+        digest: Option<&str>,
+    ) -> Result<()> {
+        if let Some(target) = &self.spec.target {
+            let digest = match digest {
+                Some(value) => value.to_owned(),
+                None => Baseline::current_target(&self.spec.cwd, target)?,
+            };
+            reviews.insert(
+                self.spec.cwd.join(target),
+                Review { id: self.spec.id.clone(), digest },
+            );
+        }
+        Ok(())
+    }
+    fn review_changed(&self, reviews: &BTreeMap<PathBuf, Review>) -> bool {
+        let Some(target) = &self.spec.target else {
+            return false;
+        };
+        let Some(review) = reviews.get(&self.spec.cwd.join(target)) else {
+            // Incomplete ledgers from earlier versions lack review fingerprints.
+            return true;
+        };
+        review.id == self.spec.id
+            && Baseline::current_target(&self.spec.cwd, target).ok().as_ref() != Some(&review.digest)
     }
     fn clean(&self) -> bool {
         self.spec.target.is_none()
@@ -466,6 +506,7 @@ impl Queue {
             paused: false,
             revision: 0,
             integration: None,
+            reviews: BTreeMap::new(),
         })
     }
     fn ready(&self) -> Vec<String> {
@@ -612,6 +653,15 @@ impl Queue {
                     self.tasks.iter().all(|t| t.state == "verified"),
                     "unverified tasks remain"
                 );
+                let stale: Vec<_> = self.tasks.iter()
+                    .filter(|t| t.review_changed(&self.reviews))
+                    .map(|t| t.spec.id.as_str())
+                    .collect();
+                ensure!(
+                    stale.is_empty(),
+                    "Changed or missing review targets for {}. Check these files and verify the affected IDs again before accept",
+                    stale.join(", ")
+                );
                 self.integration = Some(field(data, "evidence")?.to_owned());
             }
             "pause" => self.paused = true,
@@ -664,6 +714,9 @@ impl Queue {
                     })
                     .map(str::to_owned);
                 task.finish(data);
+                if task.state == "verified" {
+                    task.record_review(&mut self.reviews, task.handoff.as_deref())?;
+                }
                 if data["runtime_failure"] == true {
                     self.paused = true;
                 } else if !self.paused
@@ -702,11 +755,22 @@ impl Queue {
                         "worker already assigned"
                     );
                 }
-                let t = self
+                let index = self
                     .tasks
-                    .iter_mut()
-                    .find(|t| t.spec.id == id)
+                    .iter()
+                    .position(|t| t.spec.id == id)
                     .context("unknown task")?;
+                let prior = &self.tasks[index];
+                let recheck = action == "verify" && prior.state == "verified"
+                    && self.integration.is_none() && prior.review_changed(&self.reviews);
+                if recheck {
+                    ensure!(
+                        !self.tasks.iter().any(|other| prior.conflicts(other)
+                            && (other.holds_scope() || matches!(other.state.as_str(), "launching" | "running"))),
+                        "another task still owns this workspace"
+                    );
+                }
+                let t = &mut self.tasks[index];
                 if matches!(action, "started" | "unclaimed") {
                     if let Some(attempt) = data.get("attempt_id") {
                         ensure!(
@@ -744,7 +808,7 @@ impl Queue {
                         t.state = "blocked".into();
                     }
                     "verify" | "retry"
-                        if matches!(t.state.as_str(), "review" | "failed" | "blocked") =>
+                        if matches!(t.state.as_str(), "review" | "failed" | "blocked") || recheck =>
                     {
                         t.evidence = field(data, "evidence")?.into();
                         if action == "verify" {
@@ -774,6 +838,10 @@ impl Queue {
                                 "verify the complete workspace scope before accepting this change"
                             );
                             if t.spec.target.is_some() {
+                                t.record_review(
+                                    &mut self.reviews,
+                                    current.as_ref().map(|s| s.target.as_str()),
+                                )?;
                                 match (&t.handoff, current) {
                                     (Some(before), Some(after)) => t.rescued |= before != &after.target,
                                     // Older receipts have no evidence of the worker's final file.
