@@ -145,7 +145,12 @@ For a Swarm edit or test, send a single relative `target` in the assigned direct
 An independent `check.file` can supply the same path. This identifies ownership.
 Use isolated working directories and inspect the complete diff before accepting it.
 Mark a retry or verification with `rescued: true` when the coordinator supplies
-the solution. Queue metrics count verified first attempts, rescues and guard stops separately.
+the solution. For a single-file task, the queue also compares the target
+fingerprint at worker completion and manual verification. A changed target
+counts as a rescue even if the reviewer omits the flag. This cannot detect a
+solution supplied before handoff, so explicit reporting still matters.
+A missing handoff on an older pending run cannot earn first-pass credit.
+Queue metrics count verified first attempts, rescues and guard stops separately.
 Review any partial changes before retrying a guard stop.
 
 ```sh

@@ -188,6 +188,9 @@ struct Task {
     recovered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<Baseline>,
+    // Record the target fingerprint before the coordinator can make repairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +221,7 @@ impl Task {
         self.started_ms = None;
         self.ended_ms = None;
         self.state = "queued".into();
+        self.handoff = None;
     }
 
     fn snapshot(&self) -> Option<Baseline> {
@@ -230,12 +234,9 @@ impl Task {
                 .as_ref()
                 .is_some_and(|b| self.snapshot().as_ref() == Some(b))
     }
-    fn scope_ok(&self) -> bool {
+    fn scope_ok(&self, current: Option<&Baseline>) -> bool {
         self.spec.target.is_none()
-            || self
-                .baseline
-                .as_ref()
-                .is_some_and(|b| self.snapshot().is_some_and(|new| b.same_scope(&new)))
+            || self.baseline.as_ref().zip(current).is_some_and(|(b, new)| b.same_scope(new))
     }
     // A later writer would invalidate the baseline needed for review or retry.
     // Keep the workspace reserved without occupying a running worker slot.
@@ -252,6 +253,8 @@ impl Task {
     fn finish(&mut self, data: &Value) {
         let success = data["success"] == true;
         self.state = if success { "review" } else { "failed" }.into();
+        let current = self.snapshot();
+        self.handoff = current.as_ref().map(|s| s.target.clone());
         if let Some(reason @ ("tool_loop" | "context_limit")) = data["guard"].as_str() {
             self.guard_stops += 1;
             // A bounded editor may have completed the exact requested change
@@ -263,7 +266,7 @@ impl Task {
                 && self.spec.kind.as_deref() == Some("edit")
                 && matches!(&self.spec.check, Some(check @ Check::File { .. }) if check.passed(&self.spec.cwd, None))
                 && self.baseline.as_ref().is_some_and(|old| {
-                    self.snapshot().is_some_and(|new| old != &new && old.same_scope(&new))
+                    current.as_ref().is_some_and(|new| old != new && old.same_scope(new))
                 })
             {
                 self.state = "verified".into();
@@ -276,7 +279,7 @@ impl Task {
             self.state = "failed".into();
             return;
         }
-        if !self.scope_ok() {
+        if !self.scope_ok(current.as_ref()) {
             self.state = "failed".into();
             self.evidence = "Workspace changed outside the target or scope could not be established. Inspect before recovery.".into();
             return;
@@ -432,6 +435,7 @@ impl Queue {
                 rescued: false,
                 recovered: false,
                 baseline: None,
+                handoff: None,
                 model: None,
                 attempt_id: None,
             });
@@ -745,11 +749,19 @@ impl Queue {
                                     "expected the original regular target file"
                                 );
                             }
+                            let current = t.snapshot();
                             ensure!(
-                                t.scope_ok()
+                                t.scope_ok(current.as_ref())
                                     || (t.baseline.is_none() && data["scope_reviewed"] == true),
                                 "verify the complete workspace scope before accepting this change"
                             );
+                            if t.spec.target.is_some() {
+                                match (&t.handoff, current) {
+                                    (Some(before), Some(after)) => t.rescued |= before != &after.target,
+                                    // Older receipts have no evidence of the worker's final file.
+                                    _ => t.recovered = true,
+                                }
+                            }
                             t.rescued |= data["rescued"] == true;
                             t.recovered |= matches!(t.state.as_str(), "failed" | "blocked");
                             t.state = "verified".into();

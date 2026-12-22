@@ -709,3 +709,38 @@ fn unit_and_quote_mismatches_cannot_improve_the_measured_savings() {
     estimate["delegated_cost"] = json!(0.01);
     assert_eq!(go(estimate)["should_delegate"], false);
 }
+
+#[test]
+fn first_pass_credit_requires_an_unchanged_worker_handoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |a, d| step(tmp.path(), a, d).unwrap();
+    let cases = ["original", "repaired", "declared"];
+    for name in cases {
+        std::fs::create_dir(tmp.path().join(name)).unwrap();
+        std::fs::write(tmp.path().join(name).join("item"), "before").unwrap();
+    }
+    run("start", json!({
+        "pool":"pool/local-worker-swarm","slots":3,
+        "tasks":cases.map(|name| json!({"id":name,"kind":"edit","cwd":name,"target":"item","task":"edit item"}))
+    }));
+    for name in cases {
+        run("claim", json!({"id":name}));
+        run("started", json!({"id":name,"worker":name}));
+        std::fs::write(tmp.path().join(name).join("item"), "worker contribution").unwrap();
+        run("ended", json!({"worker":name,"success":true}));
+    }
+    // The coordinator fixes one result but labels a different one as rescued.
+    std::fs::write(tmp.path().join("repaired/item"), "corrected").unwrap();
+    run("ended", json!({"worker":"repaired","success":true}));
+    for name in cases {
+        run("verify", json!({"id":name,"evidence":"independent behavior check","rescued":name=="declared"}));
+    }
+    let report = run("inspect", json!({}));
+    assert_eq!(report["metrics"]["verified"], 3);
+    assert_eq!(report["metrics"]["first_pass"], 1);
+    assert_eq!(report["metrics"]["rescued"], 2);
+    assert_eq!(report["tasks"][0]["rescued"], false);
+    assert_eq!(report["tasks"][1]["rescued"], true);
+    assert_eq!(report["tasks"][2]["rescued"], true);
+    assert!(!report.to_string().contains("worker contribution"));
+}

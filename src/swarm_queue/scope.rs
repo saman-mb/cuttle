@@ -7,7 +7,7 @@ use std::{fs, io::Read, path::Path};
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(super) struct Baseline {
     others: String,
-    target: String,
+    pub(super) target: String,
 }
 
 fn frame(hash: &mut Sha256, value: &[u8]) {

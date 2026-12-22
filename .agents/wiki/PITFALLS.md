@@ -260,6 +260,14 @@ choice alone must never authorize even a disposable worker. In the same
 trial, leaving a supervisor tool after a successful edit led a worker to
 call it repeatedly. End one-file edits with a text-only turn.
 
+**[swarm/accounting] Check the worker's file at handoff.**
+A 50-assignment run reported the right number of repairs but attached one
+to the wrong task. Compare each handed-off target with the file at review.
+Keep declared rescues too, since the coordinator can supply a solution
+before handoff. Treat a missing fingerprint as unknown quality. A repeated
+completion must never replace the original handoff. Compare runs using
+independent checks on the initial files as well as the integrated result.
+
 **[models/precision] Keep precision visible and engine IDs stable.**
 Check the weight metadata for each placement before grouping models under
 one alias. Give independently routed precisions separate aliases and update
