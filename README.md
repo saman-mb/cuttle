@@ -56,6 +56,10 @@ client one URL that doesn't change.
 
 **Full guide with diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).**
 
+<p align="center">
+  <img src="docs/assets/architecture/overview-animated.gif" alt="Animated Cuttle local LLM cluster architecture: AI and coding clients route through Cuttle Router (:4000), LiteLLM Proxy (:4001), and Model Controller (:8099) to local inference engines and token-gated remote node agents (:8100), backed by cluster.yaml" width="100%">
+</p>
+
 ```
 cuttled (native user service — launchd / systemd)
  ├─ router        :4000   OpenAI-compatible · model:"auto" · streaming
