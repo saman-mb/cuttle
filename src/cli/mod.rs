@@ -43,6 +43,7 @@ mod node;
 mod setup;
 mod skills;
 mod up;
+mod worker_plan;
 
 use harness::harness_sync;
 use misc::{
@@ -408,7 +409,7 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: HarnessCmd,
     },
-    /// Upgrade the cuttle binary from a GitHub release
+    /// Upgrade the local binary or preview a rolling worker upgrade
     Upgrade {
         /// Install a specific version (e.g. 0.5.0)
         #[arg(long)]
@@ -419,6 +420,21 @@ pub enum Commands {
         /// Restore the previous binary saved by the last upgrade
         #[arg(long)]
         rollback: bool,
+        /// Plan upgrades for configured remote workers. Requires --dry-run.
+        #[arg(long, requires = "dry_run", conflicts_with_all = ["check", "rollback"])]
+        workers: bool,
+        /// Print the worker plan without installing or restarting anything
+        #[arg(long, requires = "workers")]
+        dry_run: bool,
+        /// Limit the plan to this worker (repeatable)
+        #[arg(long, requires = "workers", value_name = "NAME")]
+        host: Vec<String>,
+        /// Cluster file for worker planning
+        #[arg(long, requires = "workers", value_name = "PATH")]
+        cluster: Option<PathBuf>,
+        /// Emit the worker plan as JSON
+        #[arg(long, requires = "workers")]
+        json: bool,
     },
 }
 
@@ -2077,7 +2093,18 @@ async fn dispatch(cmd: Commands) -> i32 {
             version,
             check,
             rollback,
-        } => cmd_upgrade(version, check, rollback).await,
+            workers,
+            dry_run,
+            host,
+            cluster,
+            json,
+        } => {
+            if workers || dry_run {
+                worker_plan::run(cluster, host, version, json).await
+            } else {
+                cmd_upgrade(version, check, rollback).await
+            }
+        }
     }
 }
 /// How a change reaches a running stack.

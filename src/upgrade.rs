@@ -89,14 +89,21 @@ pub enum Report {
     },
 }
 
+const RELEASE_TARGETS: &[(&str, &str, &str)] = &[
+    ("macos", "aarch64", "aarch64-apple-darwin"),
+    ("linux", "x86_64", "x86_64-unknown-linux-gnu"),
+    ("linux", "aarch64", "aarch64-unknown-linux-gnu"),
+];
+
 /// The release target triple for this machine, when we publish for it.
 pub fn target_triple() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
-        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
-        _ => None,
-    }
+    RELEASE_TARGETS.iter().find_map(|&(os, arch, triple)| {
+        (os == std::env::consts::OS && arch == std::env::consts::ARCH).then_some(triple)
+    })
+}
+
+pub(crate) fn supported_target(triple: &str) -> bool {
+    RELEASE_TARGETS.iter().any(|&(_, _, t)| t == triple)
 }
 
 pub fn asset_name(version: &str, triple: &str) -> String {

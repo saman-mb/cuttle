@@ -1548,6 +1548,15 @@ impl ClusterScheduler {
             0.60
         };
 
+        // A lease can be visible in multiple pools. Count it once per host,
+        // including any draining placement removed by a configuration reload.
+        let mut host_active = std::collections::BTreeMap::<&str, u64>::new();
+        for p in &st.placements {
+            host_active.entry(&p.host).or_default();
+        }
+        for lease in st.active_leases.values() {
+            *host_active.entry(&lease.key.1).or_default() += 1;
+        }
         let mut pools_out = serde_json::Map::new();
         let mut pool_names: Vec<&String> = st.pools.keys().collect();
         pool_names.sort();
@@ -1600,10 +1609,14 @@ impl ClusterScheduler {
                 sum.1 += free;
             }
             let (mut hardware_slots, mut free_slots) = (0, 0);
+            let mut by_host = serde_json::Map::new();
             for (host, (limit, free)) in hosts {
                 let ceiling = pool.host_limit(host);
-                hardware_slots += limit.min(ceiling);
-                free_slots += free.min(ceiling.saturating_sub(st.host_active(host)));
+                let limit = limit.min(ceiling);
+                let free = free.min(ceiling.saturating_sub(host_active[host]));
+                hardware_slots += limit;
+                free_slots += free;
+                by_host.insert(host.into(), json!({"hardware_slots": limit, "free_slots": free}));
             }
             let rec_workers = ((hardware_slots as f64) / duty).ceil() as u64;
             // Issue #132: never recommend more workers than physical slots.
@@ -1615,6 +1628,7 @@ impl ClusterScheduler {
                 name.clone(),
                 json!({
                     "hardware_slots": hardware_slots,
+                    "hosts": by_host,
                     "active_leases": pool_active,
                     "occupied_slots": hardware_slots.saturating_sub(free_slots),
                     "free_slots": free_slots,
@@ -1636,6 +1650,7 @@ impl ClusterScheduler {
             "queue_wait_p95_ms": q_p95,
             "observed_duty_cycle": (duty * 100.0).round() / 100.0,
             "circuit_breakers": Self::breaker_snapshot_locked(&st),
+            "host_active": host_active,
             "pools": Value::Object(pools_out),
         })
     }
@@ -2845,6 +2860,15 @@ fn solo_scheduler(ttl_cfg: Value) -> Arc<ClusterScheduler> {
         assert_eq!(cap["pools"]["limited"]["hardware_slots"], 1);
         assert_eq!(cap["pools"]["limited"]["free_slots"], 0);
         assert_eq!(cap["pools"]["other"]["free_slots"], 7);
+        assert_eq!(cap["host_active"], json!({"one": 1}));
+        assert_eq!(
+            cap["pools"]["limited"]["hosts"]["one"],
+            json!({"hardware_slots": 1, "free_slots": 0})
+        );
+        assert_eq!(
+            cap["pools"]["other"]["hosts"]["one"],
+            json!({"hardware_slots": 8, "free_slots": 7})
+        );
         assert!(sched
             .reserve_approved(&req, &snap, None, Some("second"), 0)
             .is_none());

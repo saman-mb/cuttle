@@ -716,6 +716,7 @@ pub fn backend_entries_from_fingerprint(
 pub async fn fetch_agent_fingerprint(agent_url: String, agent_token: String) -> Option<JsonValue> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
         .build()
         .ok()?;

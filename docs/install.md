@@ -315,6 +315,35 @@ downloaded checksum and runs the new binary with `--version` before the
 atomic rename. On the coordinator, use `cuttle apply` during an idle window to
 activate the new stack.
 
+### Preview a rolling worker upgrade
+
+On the coordinator, preview all configured remote workers or select a subset.
+
+```bash
+cuttle upgrade --workers --dry-run
+cuttle upgrade --workers --dry-run --host worker-a --host worker-b --json
+```
+
+Both flags are required. The preview reads authenticated worker fingerprints
+and the router's current capacity. It makes no changes and does not look up
+releases. The target is the local coordinator binary's version. An optional
+`--version` must match it. Upgrade and apply the coordinator first.
+
+The proposed order lists idle workers first, then the least busy. Slot
+counts show the impact of taking **one** worker out while the rest are
+available. Pools can share hardware, so don't add their totals together.
+A worker that would remove a pool's last slot is blocked. Unknown capacity,
+unknown versions, newer workers, missing platform information, unsupported
+targets, unreachable agents and enrollment mismatches need manual review.
+The command returns a nonzero exit code if any selected worker is unresolved.
+A partial order is advisory. Fix blockers and repeat the preview before acting.
+Older agents may require a manual first upgrade to report their release target.
+
+The preview cannot drain workers or verify an available release. Before
+each upgrade, stop new assignments to that worker, wait for active requests
+to finish, recheck remaining capacity and confirm a rollback binary is available.
+Restore the previous worker's capacity before moving on.
+
 Upgrade one enrolled worker at a time. Run `cuttle upgrade` on that worker.
 An active service pointing at the upgraded binary restarts automatically.
 If its health check fails, Cuttle restores the previous binary and retries

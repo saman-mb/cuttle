@@ -108,22 +108,26 @@ pub fn explicit_worker(path: &Path, name: &str) -> Result<String> {
     Ok(format!("pool/{pool}"))
 }
 
-pub async fn capacity(path: &Path) -> Result<String> {
-    let port = crate::daemon::cluster_ports(Some(path)).0;
-    let site = load_and_validate(path)?;
+pub(crate) async fn capacity_snapshot(site: &crate::schema::Site) -> Result<Value> {
+    let port = crate::daemon::cluster_ports(Some(&site.path)).0;
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(3))
         .build()?;
     let cap = crate::credentials::router(
         client.get(format!("http://127.0.0.1:{port}/capacity")),
-        &site,
+        site,
     )
     .send()
-    .await?
-    .error_for_status()?
-    .json::<Value>()
     .await?;
+    ensure!(cap.status().is_success(), "router capacity unavailable");
+    Ok(cap.json().await?)
+}
+
+pub async fn capacity(path: &Path) -> Result<String> {
+    let site = load_and_validate(path)?;
+    let cap = capacity_snapshot(&site).await?;
     let mut slots = json!({});
     for (name, pool) in cap["pools"].as_object().context("router has no pools")? {
         let id = format!("pool/{name}");
