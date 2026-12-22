@@ -35,7 +35,7 @@ measure independent real-world accuracy. Never train on the evaluation set.
 
 ## End-to-end routing policy fixtures
 
-Run `cargo test --test rs_routing_cases` for 50 versioned, synthetic cases
+Run `cargo test --test rs_routing_cases` for 100 versioned, synthetic cases
 in `tests/fixtures/routing-v1.jsonl`. Each row supplies an overall objective,
 a worker instruction, tool availability and two scripts of evaluator replies.
 A question mark separates a low-confidence reply from its independent review.

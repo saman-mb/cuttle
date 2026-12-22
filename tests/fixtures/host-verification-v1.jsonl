@@ -1,0 +1,26 @@
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":"  receipt  ","ready":true}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":"0","ready":true}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":"OK","ready":true}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":"\n good\n","ready":true}
+{"status":201,"host_proof":["beta"],"model_proof":["chat"],"answer":"ok","ready":true}
+{"status":202,"host_proof":["beta"],"model_proof":["chat"],"answer":"✓","ready":true}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":"  \t","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":"","ready":false}
+{"status":200,"host_proof":["beta","beta"],"model_proof":["chat"],"answer":"OK","ready":false}
+{"status":200,"host_proof":["beta","alpha"],"model_proof":["chat"],"answer":"OK","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":[],"answer":"OK","ready":false}
+{"status":200,"host_proof":[],"model_proof":["chat"],"answer":"OK","ready":false}
+{"status":200,"host_proof":["BETA"],"model_proof":["chat"],"answer":"ok","ready":false}
+{"status":200,"host_proof":["alpha"],"model_proof":["chat"],"answer":"ok","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["Chat"],"answer":"ok","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["chat","chat"],"answer":"ok","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["chat,chat"],"answer":"ok","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["other"],"answer":"ok","ready":false}
+{"status":200,"host_proof":["beta,alpha"],"model_proof":["chat"],"answer":"ok","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["auto"],"answer":"ready","ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":["OK"],"ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":true,"ready":false}
+{"status":200,"host_proof":["beta"],"model_proof":["chat"],"answer":{},"ready":false}
+{"status":204,"host_proof":["beta"],"model_proof":["chat"],"answer":null,"ready":false}
+{"status":301,"host_proof":["beta"],"model_proof":["chat"],"answer":"OK","ready":false}
+{"status":503,"host_proof":["beta"],"model_proof":["chat"],"answer":"OK","ready":false}

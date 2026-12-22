@@ -1,5 +1,10 @@
 //! End-to-end verification against a two-host gateway with a common alias.
-use axum::{http::HeaderMap, routing::post, Json, Router};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    routing::post,
+    Json, Router,
+};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -7,7 +12,36 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-fn run(args: &[&str], fault: &str) -> (bool, Value, Vec<String>) {
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    status: u16,
+    host_proof: Vec<String>,
+    model_proof: Vec<String>,
+    answer: Value,
+    ready: bool,
+}
+
+fn good(host: &str) -> Reply {
+    Reply {
+        status: 200,
+        host_proof: vec![host.into()],
+        model_proof: vec!["chat".into()],
+        answer: json!("OK"),
+        ready: true,
+    }
+}
+
+fn cases() -> Vec<Reply> {
+    let cases: Vec<Reply> = include_str!("fixtures/host-verification-v1.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(cases.len(), 26);
+    cases
+}
+
+fn run(args: &[&str], beta: &Reply) -> (bool, Value, Vec<String>) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -19,7 +53,7 @@ fn run(args: &[&str], fault: &str) -> (bool, Value, Vec<String>) {
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
-    let fault = fault.to_owned();
+    let beta = beta.clone();
     let api = Router::new().route(
         "/v1/chat/completions",
         post(move |headers: HeaderMap, Json(payload): Json<Value>| {
@@ -31,32 +65,23 @@ fn run(args: &[&str], fault: &str) -> (bool, Value, Vec<String>) {
             assert_eq!(payload["model"], "chat");
             assert_eq!(headers["x-api-key"], "router-test");
             assert_eq!(headers["authorization"], "Bearer gateway-test");
-            let mode = if host == "beta" {
-                fault.as_str()
+            let reply = if host == "beta" {
+                beta.clone()
             } else {
-                "good"
+                good(host)
             };
             let mut proof = HeaderMap::new();
-            if mode != "no-host" {
-                let served = if mode == "wrong-host" { "alpha" } else { host };
-                proof.insert("x-cuttle-host", served.parse().unwrap());
+            for value in reply.host_proof {
+                proof.append("x-cuttle-host", value.parse().unwrap());
             }
-            if mode != "no-model" {
-                let model = if mode == "wrong-model" {
-                    "other"
-                } else {
-                    "chat"
-                };
-                proof.insert("x-served-model", model.parse().unwrap());
+            for value in reply.model_proof {
+                proof.append("x-served-model", value.parse().unwrap());
             }
-            if mode == "duplicate" {
-                proof.append("x-cuttle-host", "alpha".parse().unwrap());
-            }
-            let answer = if mode == "empty" { "  " } else { "OK" };
             async move {
                 (
+                    StatusCode::from_u16(reply.status).unwrap(),
                     proof,
-                    Json(json!({"choices":[{"message":{"content":answer}}]})),
+                    Json(json!({"choices":[{"message":{"content":reply.answer}}]})),
                 )
             }
         }),
@@ -127,7 +152,7 @@ routing:
 
 #[test]
 fn real_completion_is_pinned_and_identified() {
-    let (ok, out, calls) = run(&["--host", "beta"], "good");
+    let (ok, out, calls) = run(&["--host", "beta"], &good("beta"));
     assert!(ok, "{out}");
     assert_eq!(calls, ["beta"]);
     assert_eq!(out["host"], "beta");
@@ -136,43 +161,38 @@ fn real_completion_is_pinned_and_identified() {
 }
 #[test]
 fn rejects_unproven_or_empty_completion() {
-    for fault in [
-        "wrong-host",
-        "no-host",
-        "no-model",
-        "wrong-model",
-        "duplicate",
-        "empty",
-    ] {
-        let (ok, out, calls) = run(&["--host", "beta"], fault);
-        assert!(!ok, "{fault}");
-        assert_eq!(calls, ["beta"], "{fault}");
-        assert_eq!(out["ready"], false, "{fault}");
-        assert!(
-            out["error"].as_str().is_some_and(|s| !s.is_empty()),
-            "{fault}"
-        );
+    for case in cases() {
+        let (ok, out, calls) = run(&["--host", "beta"], &case);
+        assert_eq!(ok, case.ready, "{case:?}");
+        assert_eq!(calls, ["beta"], "{case:?}");
+        assert_eq!(out["ready"], case.ready, "{case:?}");
+        if !ok {
+            assert!(
+                out["error"].as_str().is_some_and(|s| !s.is_empty()),
+                "{case:?}"
+            );
+        }
     }
 }
 #[test]
 fn no_request_for_unknown_target() {
-    let (ok, v, seen) = run(&["--host", "missing"], "good");
+    let (ok, v, seen) = run(&["--host", "missing"], &good("beta"));
     assert!(!ok && seen.is_empty());
     assert_eq!(v["ready"], false);
 }
 #[test]
 fn fleet_checks_all_hosts_and_reports_partial_failure() {
-    for (fault, expected) in [("wrong-host", false), ("good", true)] {
-        let (ok, v, seen) = run(&["--all"], fault);
-        assert_eq!(ok, expected);
-        assert_eq!(v["ready"], expected);
-        assert_eq!(seen, ["alpha", "beta"]);
+    for case in cases() {
+        let (ok, v, seen) = run(&["--all"], &case);
+        assert_eq!(ok, case.ready, "{case:?}");
+        assert_eq!(v["ready"], case.ready, "{case:?}");
+        assert_eq!(seen, ["alpha", "beta"], "{case:?}");
         let hosts = v["hosts"].as_array().unwrap();
         assert_eq!(hosts.len(), 2);
         assert_eq!(hosts[0]["host"], "alpha");
         assert_eq!(hosts[0]["ready"], true);
         assert_eq!(hosts[1]["host"], "beta");
-        assert_eq!(hosts[1]["ready"], expected);
+        assert_eq!(hosts[1]["ready"], case.ready, "{case:?}");
     }
 }
 

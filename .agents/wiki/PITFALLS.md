@@ -290,6 +290,12 @@ before dispatch. Use shared fields for repeated work. A group review
 must retain per-task evidence and reject duplicate IDs without partially
 updating the ledger. Exercise both review paths and compare complete
 sessions, including the initial prompt, verification and repairs.
+In the 2026-12-22 matched trials on `9d9030b`, even a perfect worker
+handoff cost more coordinator tokens than solving the batch directly.
+Give both sides the same checker and scripting tools. Count failed starts
+and redundant inspections. A CLI ledger alone cannot launch workers.
+When timing a session, discard any idle time before the final handoff
+and wait for the coordinator to finish its review and accept integration.
 
 **[models/precision] Keep precision visible and engine IDs stable.**
 Check the weight metadata for each placement before grouping models under

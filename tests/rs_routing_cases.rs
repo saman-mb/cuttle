@@ -199,7 +199,7 @@ async fn routing_policy_v1() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(cases.len(), 50);
+    assert_eq!(cases.len(), 100);
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("CUTTLE_STATS_PATH", "none");
     std::env::set_var("CUTTLE_STICKY_PATH", "none");

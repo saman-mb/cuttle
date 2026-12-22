@@ -57,6 +57,7 @@ fn run(args: &[&str], scenario: &'static str) -> (bool, Value, Vec<String>) {
                     let version = match scenario {
                         "newer" => "999.0.0",
                         "current" => env!("CARGO_PKG_VERSION"),
+                        s if s.starts_with("mixed-") && host == "alpha" => env!("CARGO_PKG_VERSION"),
                         "invalid" => "1.0.0-beta",
                         _ => "0.1.0",
                     };
@@ -81,13 +82,25 @@ fn run(args: &[&str], scenario: &'static str) -> (bool, Value, Vec<String>) {
                 if headers.get("x-api-key").is_none_or(|h| h != "router-test") {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
-                let mut cap = json!({"host_active":{"alpha":2,"beta":0},"pools":{
-                    "pool-a":{"hardware_slots":5,"free_slots":3,
-                        "hosts":{"alpha":{"hardware_slots":3,"free_slots":1},
-                                 "beta":{"hardware_slots":2,"free_slots":2}}}
+                let (alpha, beta) = match scenario {
+                    "busy" => (3, 2),
+                    "tie" => (2, 2),
+                    _ => (2, 0),
+                };
+                let mut cap = json!({"host_active":{"alpha":alpha,"beta":beta},"pools":{
+                    "pool-a":{"hardware_slots":5,"free_slots":5-alpha-beta,
+                        "hosts":{"alpha":{"hardware_slots":3,"free_slots":3-alpha},
+                                 "beta":{"hardware_slots":2,"free_slots":2-beta}}}
                 }});
                 match scenario {
-                    "inconsistent" => cap["pools"]["pool-a"]["hardware_slots"] = json!(4),
+                    "inconsistent" | "mixed-invalid-capacity" => {
+                        cap["pools"]["pool-a"]["hardware_slots"] = json!(4);
+                    }
+                    "mixed-exclusive" => {
+                        cap["pools"]["pool-b"] = json!({
+                            "hardware_slots":2,"hosts":{"beta":{"hardware_slots":2}}
+                        });
+                    }
                     "incomplete" => cap["pools"]["pool-a"]["hosts"] = Value::Null,
                     "single" => cap["pools"]["pool-b"] = json!({"hardware_slots":1,"hosts":{"alpha":{"hardware_slots":1}}}),
                     _ => (),
@@ -189,6 +202,35 @@ fn idle_first_and_capacity_impact() {
     assert_eq!(alpha["impact"]["pool-a"]["remaining_slots"], 2);
     assert_eq!(alpha["impact"]["pool-a"]["lost_slots"], 3);
 }
+#[test]
+fn order_busy_workers_by_load_then_name() {
+    for (scenario, alpha_active, order) in [
+        ("busy", 3, ["beta", "alpha"]),
+        ("tie", 2, ["alpha", "beta"]),
+    ] {
+        let (ok, v, _) = run(&[], scenario);
+        assert!(ok, "{v}");
+        assert_eq!(row(&v, "alpha")["active_requests"], alpha_active);
+        assert_eq!(row(&v, "beta")["active_requests"], 2);
+        assert_eq!(v["order"], json!(order));
+    }
+}
+
+#[test]
+fn current_host_keeps_its_status_when_an_upgrade_is_unsafe() {
+    for (scenario, beta, order) in [
+        ("mixed-shared", "upgrade", json!(["beta"])),
+        ("mixed-exclusive", "blocked", json!([])),
+        ("mixed-invalid-capacity", "blocked", json!([])),
+    ] {
+        let (ok, v, _) = run(&[], scenario);
+        assert_eq!(ok, beta == "upgrade", "{v}");
+        assert_eq!(row(&v, "alpha")["status"], "current", "{scenario}");
+        assert_eq!(row(&v, "beta")["status"], beta, "{scenario}");
+        assert_eq!(v["order"], order, "{scenario}");
+    }
+}
+
 #[test]
 fn failed_members_are_not_scheduled() {
     for (kind, status) in [
