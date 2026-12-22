@@ -101,10 +101,16 @@ pub enum Commands {
         #[arg(long, default_value_t=8)]
         workers: usize,
     },
-    /// Test a real automatic completion through the cluster gateway
+    /// Verify a real completion via automatic routing, a named host or the fleet
     Verify {
         #[arg(long)]
         cluster: Option<PathBuf>,
+        /// Require inference on this configured host
+        #[arg(long, conflicts_with = "all")]
+        host: Option<String>,
+        /// Check every configured host, continuing after failures
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -888,9 +894,9 @@ async fn dispatch(cmd: Commands) -> i32 {
             }
         }
         Commands::Setup(args) => setup::run(args).await,
-        Commands::Verify { cluster, json } => setup::verify(cluster, json).await,
+        Commands::Verify { cluster, host, all, json } => setup::verify(cluster, host, all, json).await,
         Commands::Connect { target, cluster, dry_run } => {
-            if !dry_run && setup::verify(cluster.clone(), false).await != 0 {
+            if !dry_run && setup::verify(cluster.clone(), None, false, false).await != 0 {
                 return 1;
             }
             Box::pin(dispatch(Commands::Harness { cmd: HarnessCmd::Install {

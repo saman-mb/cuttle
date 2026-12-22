@@ -235,6 +235,32 @@ pub(crate) async fn handle_model_request(
         .strip_prefix("pool/")
         .map(ToString::to_string)
         .or(pool_header);
+    let is_explicit_local_scheduled = pool_name.is_none()
+        && model != "auto"
+        && st.router.scheduler.has_placements_for(&model);
+    let required_host = if headers.contains_key("x-cuttle-require-host") {
+        let mut values = headers.get_all("x-cuttle-require-host").iter();
+        let host = values.next().and_then(|v| v.to_str().ok()).map(str::trim);
+        let Some(host) = host.filter(|h| {
+            is_explicit_local_scheduled && upstream_path == "/v1/chat/completions"
+                && !h.is_empty() && !h.contains(',') && values.next().is_none()
+        }) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                "type":"invalid_host_constraint",
+                "message":"Require one host and an explicit scheduled chat model"
+            }}))).into_response();
+        };
+        if !st.router.config.read().await.direct_local_proxy {
+            return (StatusCode::CONFLICT, Json(json!({"error":{
+                "type":"host_verification_unavailable",
+                "message":"Enable direct local forwarding to verify a specific host"
+            }}))).into_response();
+        }
+        Some(host.to_owned())
+    } else {
+        None
+    };
+
     if let Some(worker @ ("local-worker" | "local-worker-speed" | "local-worker-intelligence")) = pool_name.as_deref() {
         let tools = body["tools"].as_array().is_some_and(|v| !v.is_empty());
         let user = super::classify::extract_last_user(body_msgs);
@@ -304,10 +330,6 @@ pub(crate) async fn handle_model_request(
             }
         }
     }
-    let is_explicit_local_scheduled = pool_name.is_none()
-        && model != "auto"
-        && st.router.scheduler.has_placements_for(&model);
-
     if pool_name.is_some() || is_explicit_local_scheduled {
         let is_pool = pool_name.is_some();
         let pool = pool_name.unwrap_or_default();
@@ -341,6 +363,7 @@ pub(crate) async fn handle_model_request(
             warm_only: false,
             pool: pool.clone(),
             explicit_model: (!is_pool).then(|| model.clone()),
+            required_host,
             session_key: aff_key.clone(),
             need_tokens,
             exclude_families,
@@ -363,7 +386,7 @@ pub(crate) async fn handle_model_request(
             let cfg = st.router.config.read().await.clone();
             let approval = match st
                 .router
-                .guard_explicit(&cfg, &pv.model, Some(&pv.host))
+                .guard_placement(&cfg, &pv.model, Some(&pv.host), sched_req.required_host.as_deref())
                 .await
             {
                 Ok(approved) => approved,

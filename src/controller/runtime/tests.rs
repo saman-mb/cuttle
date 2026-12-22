@@ -103,6 +103,16 @@ async fn managed_workers_recover_and_respect_router_inflight_before_engine_stats
             .await;
         assert_eq!(status, 200, "{decision}");
         assert_eq!(decision["host"], expected, "online={up} inflight={active}");
+        let (status, strict) = ctl
+            .ensure_placement("m", None, true, true, &inflight, HostChoice::Require("a"))
+            .await;
+        if up {
+            assert_eq!(status, 200);
+            assert_eq!(strict["host"], "a");
+        } else {
+            assert_ne!(status, 200, "must not load a peer: {strict}");
+            assert_ne!(strict["host"], "b");
+        }
     }
 }
 

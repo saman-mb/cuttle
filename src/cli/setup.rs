@@ -419,7 +419,7 @@ async fn execute(args: SetupArgs) -> Result<()> {
             == 0,
         "Startup incomplete. Run cuttle doctor and retry setup."
     );
-    completion(&path, false).await?;
+    ensure!(completion(&path, host, false, false).await?, "Host verification failed");
     println!(
         "Connect coding clients with `cuttle connect`. Add a machine later with `cuttle node add`."
     );
@@ -436,7 +436,104 @@ pub async fn run(args: SetupArgs) -> i32 {
     }
 }
 
-async fn completion(path: &Path, as_json: bool) -> Result<()> {
+fn chat_for_host<'a>(site: &Site, cfg: &'a Value, host: &str) -> Result<&'a str> {
+    ensure!(
+        site.get("hosts").and_then(|h| h.get(host)).is_some(),
+        "Unknown host {host}"
+    );
+    // Use the same resolved placements as the scheduler (including selectors).
+    // Prefer a small chat model so a readiness check does not pull in a large one.
+    cfg["placements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let name = p["model"].as_str()?;
+            let native = p["model_id"].as_str()?;
+            let model = site.get("models")?.get(name)?;
+            if p["host"] != host
+                || name == "auto"
+                || name.starts_with("pool/")
+                || !crate::probe::chat_candidate(name)
+                || !crate::probe::chat_candidate(native)
+                || model.get("embedding").and_then(|v| v.as_bool()) == Some(true)
+                || !p["gateway_url"]
+                    .as_str()
+                    .is_some_and(crate::render::host_is_local)
+            {
+                return None;
+            }
+            let size = p["memory_gb"]
+                .as_f64()
+                .filter(|n| *n > 0.)
+                .unwrap_or(f64::INFINITY);
+            Some((size, name))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, name)| name)
+        .with_context(|| format!("No scheduled chat model with a direct engine on {host}"))
+}
+
+async fn probe(
+    client: &reqwest::Client,
+    site: &Site,
+    endpoint: &str,
+    target: Option<(&str, &str)>,
+) -> Result<Value> {
+    let mut request = crate::credentials::gateway(client.post(endpoint), site);
+    let requested = if let Some((host, model)) = target {
+        request = request.header("x-cuttle-require-host", host);
+        model
+    } else {
+        "auto"
+    };
+    let response = request
+        .json(&json!({
+            "model": requested, "messages": [{"role":"user","content":"Reply OK."}],
+            "max_tokens": 64, "stream": false
+        }))
+        .send()
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Gateway unreachable. Check cuttle status and cuttle netcheck")
+        })?;
+    ensure!(
+        response.status().is_success(),
+        "Gateway returned {}. Check cuttle doctor and the selected placement.",
+        response.status()
+    );
+    let header = |key: &str| {
+        let mut values = response.headers().get_all(key).iter();
+        let value = values.next()?.to_str().ok()?.trim();
+        (!value.is_empty() && !value.contains(',') && values.next().is_none())
+            .then(|| value.to_owned())
+    };
+    let model = header("x-served-model")
+        .filter(|s| crate::probe::chat_candidate(s) && s != "auto")
+        .context("Gateway did not identify a serving model")?;
+    let host = header("x-cuttle-host");
+    if let Some((expected, alias)) = target {
+        ensure!(
+            host.as_deref() == Some(expected),
+            "Gateway did not prove inference on {expected}"
+        );
+        ensure!(
+            model == alias,
+            "Gateway did not serve the requested model {alias}"
+        );
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| anyhow::anyhow!("Invalid completion response"))?;
+    ensure!(
+        crate::model_get::probe_preview(&body, false).is_some(),
+        "No text returned by {model}. Check its chat template and context."
+    );
+    Ok(json!({"ready":true,"model":model,"host":host,"endpoint":endpoint}))
+}
+
+async fn completion(path: &Path, host: Option<&str>, all: bool, as_json: bool) -> Result<bool> {
     let site = schema::load_and_validate(path)?;
     let endpoint = format!("{}/chat/completions", crate::harness::gateway_v1_url(&site));
     let client = reqwest::Client::builder()
@@ -444,56 +541,75 @@ async fn completion(path: &Path, as_json: bool) -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()?;
-    let request = crate::credentials::gateway(client.post(&endpoint), &site).json(&json!({
-        "model": "auto", "messages": [{"role":"user","content":"Reply OK."}],
-        "max_tokens": 64, "stream": false
-    }));
-    let response = request
-        .send()
-        .await
-        .context("Gateway unreachable. Check cuttle status and cuttle netcheck")?;
-    if !response.status().is_success() {
-        bail!(
-            "Gateway returned {}. Check cuttle doctor and the default tier.",
-            response.status()
-        );
-    }
-    let header = |key: &str| {
-        response
-            .headers()
-            .get(key)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-    };
-    let model = header("x-served-model")
-        .filter(|s| crate::probe::chat_candidate(s) && s != "auto")
-        .context("Gateway did not identify a serving model")?;
-    let host = header("x-cuttle-host");
-    let body: Value = response.json().await?;
-    ensure!(
-        crate::model_get::probe_preview(&body, false).is_some(),
-        "No text returned by {model}. Check its chat template and context."
-    );
+    let report =
+        if host.is_some() || all {
+            let mut hosts = if let Some(name) = host {
+                vec![name]
+            } else {
+                site.hosts_map()
+                    .context("No configured hosts")?
+                    .keys()
+                    .filter_map(|v| v.as_str())
+                    .collect()
+            };
+            ensure!(!hosts.is_empty(), "No configured hosts");
+            hosts.sort_unstable();
+            let cfg = crate::router::routing_config(&site);
+            let mut results = Vec::new();
+            for name in hosts {
+                let result = match chat_for_host(&site, &cfg, name) {
+                    Ok(model) => probe(&client, &site, &endpoint, Some((name, model))).await,
+                    Err(e) => Err(e),
+                };
+                results.push(result.unwrap_or_else(
+                    |e| json!({"host":name,"ready":false,"error":format!("{e:#}")}),
+                ));
+            }
+            if all {
+                json!({"ready":results.iter().all(|v|v["ready"]==true),"hosts":results})
+            } else {
+                results.remove(0)
+            }
+        } else {
+            probe(&client, &site, &endpoint, None).await?
+        };
     if as_json {
-        println!(
-            "{}",
-            json!({"ready":true,"model":model,"host":host,"endpoint":endpoint})
-        );
+        println!("{report}");
     } else {
-        println!(
-            "Verified auto completion · {model}{}",
-            host.map(|h| format!(" on {h}")).unwrap_or_default()
-        );
+        for item in report["hosts"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&report))
+        {
+            let who = item["host"]
+                .as_str()
+                .map(|h| format!(" on {h}"))
+                .unwrap_or_default();
+            if let Some(err) = item["error"].as_str() {
+                eprintln!("Verification failed{who}. {err}");
+            } else {
+                let kind = if host.is_none() && !all { "auto " } else { "" };
+                println!(
+                    "Verified {kind}completion · {}{who}",
+                    item["model"].as_str().unwrap_or_default()
+                );
+            }
+        }
     }
-    Ok(())
+    Ok(report["ready"] == true)
 }
 
-pub async fn verify(cluster: Option<PathBuf>, as_json: bool) -> i32 {
+pub async fn verify(
+    cluster: Option<PathBuf>,
+    host: Option<String>,
+    all: bool,
+    as_json: bool,
+) -> i32 {
     let path = cluster
         .or_else(daemon::resolve_cluster_path)
         .unwrap_or_else(daemon::default_cluster_path);
-    match completion(&path, as_json).await {
-        Ok(()) => 0,
+    match completion(&path, host.as_deref(), all, as_json).await {
+        Ok(ready) => i32::from(!ready),
         Err(e) => {
             if as_json {
                 println!("{}", json!({"ready":false,"error":format!("{e:#}")}));
@@ -533,9 +649,9 @@ models:\n  test-chat:\n    memory_gb: 1\n    placements: [{{host: local, backend
 routing:\n  api_key: {key}\n  tiers: {{normal: [test-chat]}}\n"
         )).unwrap();
         write("old");
-        let err = completion(&path, true).await.unwrap_err();
+        let err = completion(&path, None, false, true).await.unwrap_err();
         assert!(err.to_string().contains("401"), "{err:#}");
         write("router-test");
-        completion(&path, true).await.unwrap();
+        completion(&path, None, false, true).await.unwrap();
     }
 }

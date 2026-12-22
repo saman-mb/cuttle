@@ -372,6 +372,14 @@ pub(super) async fn forward_scheduled(
             && cfg.direct_local_proxy
             && !decision.gateway_url.is_empty()
             && matches!(path, "/v1/chat/completions" | "/v1/responses");
+        // A downstream proxy may apply its own fallback policy. Only an
+        // explicitly bound engine can prove a host-specific completion.
+        if request.required_host.is_some() && !direct {
+            return (StatusCode::CONFLICT, Json(json!({"error":{
+                "type":"host_verification_unavailable",
+                "message":"Host verification requires direct forwarding to a configured engine"
+            }}))).into_response();
+        }
         let watch = SlotWatch {
             model: decision.model.clone(),
             node: decision.host.clone(),
@@ -459,7 +467,7 @@ pub(super) async fn forward_scheduled(
             let remaining = timeouts.request.saturating_sub(started.elapsed());
             match tokio::time::timeout(
                 remaining,
-                router.guard_explicit(&cfg, &next.model, Some(&next.host)),
+                router.guard_placement(&cfg, &next.model, Some(&next.host), policy.required_host.as_deref()),
             )
             .await
             {

@@ -97,9 +97,18 @@ Managed worker downloads require Ollama. For other engines install the
 model on the worker, then register it with `cuttle model add` on the
 coordinator. A worker's agent can be online while its engine is down.
 `cuttle verify` reports the model and host that actually answered through
-automatic routing, which can be a different machine. If a worker sleeps,
-new requests can use remaining eligible placements. Existing streams may
-fail. A host that changes network address may need to pair again.
+automatic routing, which can be a different machine.
+
+Use `cuttle verify --host game-pc --json` to prove that a particular machine
+generated text. This selects a small scheduled chat model and may load it.
+It requires direct engine forwarding, matching model and host headers and
+nonempty output. A missing, offline or manual-only placement fails the check.
+Use `cuttle verify --all --json` to check all configured hosts in order.
+It returns one result per host and exits unsuccessfully if any check fails.
+
+If a worker sleeps, new requests can use remaining eligible placements.
+Existing streams may fail. A host that changes network address may need
+to pair again.
 
 ## 4. Connect clients on the coordinator
 

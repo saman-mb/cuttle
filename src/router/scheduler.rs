@@ -172,6 +172,8 @@ pub struct SessionKv {
 pub struct ScheduleRequest {
     pub pool: String,
     pub explicit_model: Option<String>,
+    /// A hard placement constraint for host verification, including retries.
+    pub required_host: Option<String>,
     /// A cold load requires approval of this exact model, host and backend.
     pub approved: Option<PlacementKey>,
     /// A warm preview cannot authorize a new cold load while waiting for capacity.
@@ -1016,7 +1018,10 @@ impl ClusterScheduler {
 
         let mut scored = Vec::new();
         for p in &st.placements {
-            if (pool_models.is_none() && req.explicit_model.is_none())
+            if req.required_host.as_ref().is_some_and(|host| {
+                host != &p.host || p.gateway_url.is_empty() || !crate::render::host_is_local(&p.gateway_url)
+            })
+                || (pool_models.is_none() && req.explicit_model.is_none())
                 || pool_models.is_some_and(|pool| !pool.accepts(p))
                 || req
                     .explicit_model

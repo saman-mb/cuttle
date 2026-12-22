@@ -58,9 +58,11 @@ to check the coordinator and continue setup on that coordinator.
   with `cuttle node plan game-pc --ollama TAG`. The running coordinator
   retries after pairing or reconnection. Cancel pending work with
   `cuttle node forget game-pc`. Existing enrollment and running transfers remain.
-- Check `cuttle node ls`, `cuttle top --plain` and `cuttle verify --json`.
-  Separate the verified gateway response from the worker's status. Automatic
-  routing may use another machine.
+- Check `cuttle node ls` and `cuttle top --plain`. Run
+  `cuttle verify --host NAME --json` for the added machine. Only report it
+  ready if the result confirms that host and a successful completion.
+  Automatic routing may use another machine. A fleet check with
+  `cuttle verify --all --json` can load a model on each configured host.
 
 ## Design a cluster together
 

@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 use crate::controller::downloads::DownloadStore;
-use crate::controller::runtime::Controller;
+use crate::controller::runtime::{Controller, HostChoice};
 use crate::daemon::shutdown_signal;
 use crate::render::render_controller;
 use crate::schema::load_and_validate;
@@ -48,6 +48,8 @@ struct EnsureQuery {
     inflight: Option<String>,
     /// Preferred host for session-sticky KV cache affinity.
     preferred_host: Option<String>,
+    /// Restrict cold admission to this host, including supervised engines.
+    required_host: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,13 +136,16 @@ async fn handle_ensure(
         .unwrap_or_default();
     let (code, payload) = state
         .controller
-        .ensure_with_affinity(
+        .ensure_placement(
             &model,
             q.wait_ms,
             check_only,
             respect_host_cap,
             &host_inflight,
-            q.preferred_host.as_deref(),
+            match q.required_host.as_deref() {
+                Some(host) => HostChoice::Require(host),
+                None => HostChoice::Prefer(q.preferred_host.as_deref()),
+            },
         )
         .await;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

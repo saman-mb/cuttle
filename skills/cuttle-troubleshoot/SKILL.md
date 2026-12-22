@@ -28,7 +28,9 @@ enrollment. Power it on, connect it to the home network and run
 check the worker's power, network and agent service before pairing again.
 A queued pull needs a running coordinator and a reachable Ollama worker.
 Run `cuttle node probe` after engine changes. Use `cuttle verify --json`
-to identify who actually served the request.
+to identify who actually served an automatic request. For a specific
+worker run `cuttle verify --host NAME --json` and check the host and
+readiness result. A fallback reply cannot verify that worker.
 
 If a paired computer is intentionally offline, leave it paired. Check
 `cuttle mode capacity` for the remaining slots. When it returns, allow up

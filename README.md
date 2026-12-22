@@ -84,6 +84,8 @@ Setup shows what it found and asks before making changes. It can reuse a
 configured chat model or suggest a download based on the workload and machine.
 Use `--use-case coding` or `--use-case reasoning` for a new model.
 `cuttle verify` sends a real request through `auto` and reports who answered.
+Use `cuttle verify --host NAME` for proof of inference on one machine or
+`cuttle verify --all --json` for a report on every configured host.
 `cuttle connect` verifies the gateway before changing detected client settings.
 
 **Another computer still in the cupboard?** Save it now with

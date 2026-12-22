@@ -1450,6 +1450,16 @@ impl RouterService {
         model: &str,
         preferred_host: Option<&str>,
     ) -> Result<EnsureOutcome, Response> {
+        self.guard_placement(cfg, model, preferred_host, None).await
+    }
+
+    async fn guard_placement(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        preferred_host: Option<&str>,
+        required_host: Option<&str>,
+    ) -> Result<EnsureOutcome, Response> {
         let in_tiers = cfg
             .tiers
             .values()
@@ -1458,7 +1468,7 @@ impl RouterService {
             return Ok(EnsureOutcome::default());
         }
         let wait = Self::wait_for_cfg(cfg, model);
-        if wait == 0 {
+        if wait == 0 && required_host.is_none() {
             self.counters.lock().unwrap().preflight_skip += 1;
             return Ok(EnsureOutcome::default());
         }
@@ -1473,6 +1483,9 @@ impl RouterService {
             ]);
             if let Some(inflight) = inflight.as_deref() {
                 req = req.query(&[("inflight", inflight)]);
+            }
+            if let Some(host) = required_host {
+                req = req.query(&[("required_host", host)]);
             }
             if let Some(pref) = preferred_host.filter(|h| !h.is_empty()) {
                 req = req.query(&[("preferred_host", pref)]);
@@ -1494,15 +1507,13 @@ impl RouterService {
             let resp = build_req().send().await;
             self.counters.lock().unwrap().preflight_ensure += 1;
             match resp {
-                Ok(r) if r.status() == reqwest::StatusCode::OK => {
+                Ok(r) if matches!(r.status(), StatusCode::OK | StatusCode::ACCEPTED) => {
                     let payload = r.json::<Value>().await.unwrap_or(Value::Null);
-                    return EnsureOutcome::parse(&payload, model).map_err(|reason| {
-                        (StatusCode::CONFLICT, Json(json!({"error":{"message":reason}}))).into_response()
-                    });
-                }
-                // Still loading on another placement: the forward waits it out.
-                Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
-                    let payload = r.json::<Value>().await.unwrap_or(Value::Null);
+                    if required_host.is_some() && payload["host"].as_str() != required_host {
+                        return refuse(StatusCode::CONFLICT, json!({"error":{
+                            "message":"Controller did not approve the requested host"
+                        }}));
+                    }
                     return EnsureOutcome::parse(&payload, model).map_err(|reason| {
                         (StatusCode::CONFLICT, Json(json!({"error":{"message":reason}}))).into_response()
                     });
@@ -1551,7 +1562,7 @@ impl RouterService {
                     });
                     return refuse(status, payload);
                 }
-                Err(_) if cfg.fail_open => return Ok(EnsureOutcome::default()),
+                Err(_) if cfg.fail_open && required_host.is_none() => return Ok(EnsureOutcome::default()),
                 Err(_) => {
                     return Err((
                         StatusCode::SERVICE_UNAVAILABLE,

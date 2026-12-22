@@ -684,6 +684,11 @@ fn append_pressure_preempt_decision(path: &Path, ts: f64, host: &str, model: &st
     }
 }
 
+pub(crate) enum HostChoice<'a> {
+    Prefer(Option<&'a str>),
+    Require(&'a str),
+}
+
 pub struct Controller {
     config: RwLock<ControllerConfig>,
     client: reqwest::Client,
@@ -1417,6 +1422,20 @@ impl Controller {
         host_inflight: &HashMap<String, u64>,
         preferred_host: Option<&str>,
     ) -> (u16, Value) {
+        self.ensure_placement(
+            model, wait_ms, check_only, respect_host_cap, host_inflight, HostChoice::Prefer(preferred_host),
+        ).await
+    }
+
+    pub(crate) async fn ensure_placement(
+        &self,
+        model: &str,
+        wait_ms: Option<u64>,
+        check_only: bool,
+        respect_host_cap: bool,
+        host_inflight: &HashMap<String, u64>,
+        choice: HostChoice<'_>,
+    ) -> (u16, Value) {
         let lock = self.model_lock(model).await;
         let _guard = lock.lock().await;
 
@@ -1431,17 +1450,23 @@ impl Controller {
             .cloned()
             .unwrap_or_default();
 
-        if placements.is_empty() {
-            return (
-                200,
-                json!({ "model": model, "status": "unmanaged" }),
-            );
-        }
-
-        let controllable: Vec<&Value> = placements
+        let mut controllable: Vec<&Value> = placements
             .iter()
             .filter(|p| !p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false))
             .collect();
+        let preferred_host = match choice {
+            HostChoice::Require(host) => {
+                controllable.retain(|p| !host.is_empty() && p["host"] == host);
+                if controllable.is_empty() {
+                    return (404, json!({"error":"no managed placement on required host"}));
+                }
+                Some(host)
+            }
+            HostChoice::Prefer(_) if placements.is_empty() => {
+                return (200, json!({ "model": model, "status": "unmanaged" }));
+            }
+            HostChoice::Prefer(host) => host,
+        };
 
         // Scored selection: every controllable, non-supervised placement is
         // scored once, in configured order. Supervised placements are excluded
