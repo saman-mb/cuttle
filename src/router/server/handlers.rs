@@ -212,7 +212,7 @@ pub(crate) async fn handle_model_request(
     // transcript (capped, would under-count) and not just the last user turn
     // (a 200k-token transcript ending in "ok" is still a 200k-token request).
     let empty_msgs: Vec<Value> = Vec::new();
-    // Volatile display-only correlation. Never forward the worker ID to inference.
+    // Correlate the active stream and isolate pool affinity. Strip before forwarding.
     let worker = take_worker_tag(&mut body);
     let swarm_context = body.as_object_mut().and_then(|o| o.remove("swarm_context"));
     let body_msgs = body
@@ -330,6 +330,8 @@ pub(crate) async fn handle_model_request(
             }
         }
     }
+    let pool_worker = pool_name.as_ref().and(worker.as_deref());
+    let aff_key = affinity_session_key(&headers, body_msgs, pool_worker);
     if pool_name.is_some() || is_explicit_local_scheduled {
         let is_pool = pool_name.is_some();
         let pool = pool_name.unwrap_or_default();
@@ -349,7 +351,6 @@ pub(crate) async fn handle_model_request(
                     .collect()
             })
             .unwrap_or_default();
-        let aff_key = affinity_session_key(&headers, body_msgs);
         let priority = Priority::from_header(
             headers
                 .get("x-cuttle-priority")
@@ -364,7 +365,7 @@ pub(crate) async fn handle_model_request(
             pool: pool.clone(),
             explicit_model: (!is_pool).then(|| model.clone()),
             required_host,
-            session_key: aff_key.clone(),
+            session_key: aff_key,
             need_tokens,
             exclude_families,
             requires_vision,
@@ -456,7 +457,6 @@ pub(crate) async fn handle_model_request(
             let cfg = st.router.config.read().await;
             if !cfg.model_nodes.contains_key(&model) && !(cfg.model_nodes.is_empty() && cfg.tiers.values().flatten().any(|id| id==&model)) && !model.rsplit_once('@').is_some_and(|(id,host)| cfg.model_hosts.get(id).is_some_and(|hosts|hosts.iter().any(|h|h==host))) {return (StatusCode::NOT_FOUND,Json(json!({"error":"unknown local model"}))).into_response();}
         }
-        let aff_key = affinity_session_key(&headers, body_msgs);
         let pref_host = aff_key
             .as_deref()
             .and_then(|k| st.router.preferred_host(k, &model));
@@ -579,7 +579,6 @@ pub(crate) async fn handle_model_request(
             .await
     };
     let tier = hit.tier;
-    let aff_key = affinity_session_key(&headers, body_msgs);
     let tier_lock = st.router.ensure_lock(&format!("tier:{tier}"));
     let ensure_guard = tier_lock.lock().await;
     let req = ScheduleRequest {

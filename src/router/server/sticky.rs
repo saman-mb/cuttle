@@ -24,7 +24,11 @@ fn now_hhmm() -> String {
     format!("{:02}:{:02}", (local / 3600) % 24, (local % 3600) / 60)
 }
 
-pub(crate) fn affinity_session_key(headers: &HeaderMap, messages: &[Value]) -> Option<String> {
+pub(crate) fn affinity_session_key(
+    headers: &HeaderMap,
+    messages: &[Value],
+    worker: Option<&str>,
+) -> Option<String> {
     for name in ["x-cuttle-session", "x-session-id"] {
         if let Some(val) = headers
             .get(name)
@@ -35,10 +39,29 @@ pub(crate) fn affinity_session_key(headers: &HeaderMap, messages: &[Value]) -> O
             return Some(format!("hdr:{val}"));
         }
     }
+    // Parallel workers can share the entire opening prompt. Keep separate
+    // placement histories without retaining their IDs as scheduler keys.
+    if let Some(worker) = worker {
+        let digest = Sha256::digest(worker.as_bytes());
+        return Some(format!("worker:{}", hex::encode(&digest[..16])));
+    }
     if messages.is_empty() {
         return None;
     }
     Some(session_prompt_key(messages).unwrap_or_else(|| sticky_key(messages)))
+}
+
+#[test]
+fn worker_affinity_is_private_and_defers_to_explicit_sessions() {
+    let worker = "ac000000-0000-0000-0000-000000000001";
+    let mut headers = HeaderMap::new();
+    let key = affinity_session_key(&headers, &[], Some(worker)).unwrap();
+    assert!(!key.contains(worker));
+    assert_eq!(affinity_session_key(&headers, &[], None), None);
+    for name in ["x-session-id", "x-cuttle-session"] {
+        headers.insert(name, name.parse().unwrap());
+        assert_eq!(affinity_session_key(&headers, &[], Some(worker)), Some(format!("hdr:{name}")));
+    }
 }
 
 /// Issue #40: conversation identity = hash(system + first user text). Stable

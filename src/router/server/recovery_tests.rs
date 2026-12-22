@@ -249,6 +249,42 @@ fn healthy_backends(router: &RouterService) {
     }}));
 }
 
+#[tokio::test]
+async fn identical_briefs_keep_separate_worker_sessions() {
+    let gateway = engine().await;
+    let router = Arc::new(RouterService::with_telemetry(
+        config(&ensure_controller().await, &gateway),
+        &gateway,
+        0,
+        Arc::new(TelemetryStore::with_stats_path(None)),
+    ));
+    healthy_backends(&router);
+    let a = "ac000000-0000-0000-0000-000000000001";
+    let b = "ac000000-0000-0000-0000-000000000002";
+    let brief = "Read the local rules and edit the assigned file.";
+    for (id, text, count) in [
+        (a, brief, 1),
+        (b, brief, 2),
+        (a, "Continue with the next check.", 2),
+        ("invalid", brief, 3),
+        ("also invalid", brief, 3),
+    ] {
+        let response = handle_model_request(
+            AppState { router: router.clone(), site_path: None },
+            HeaderMap::new(),
+            json!({"model":"pool/home", "metadata":{"cuttle_worker":id},
+                   "messages":[{"role":"user","content":text}]}),
+            "/v1/chat/completions",
+            text.into(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let snapshot = router.scheduler.debug_snapshot(&Default::default(), &Default::default());
+        assert_eq!(snapshot["session_kv_count"], count);
+    }
+}
+
 /// Upstream that accepts the request, sends SSE headers, and then never
 /// yields a chunk — the exact wedge from the issue #126 audit.
 async fn stalled_sse_engine() -> String {

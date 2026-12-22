@@ -115,6 +115,13 @@ Both paths (gateway `auto` and Pi extension) are independent and optional.
 
 ## Local worker profiles
 
+Pool requests use `x-cuttle-session` or `x-session-id` for placement affinity
+when supplied. Give each independent worker a distinct session. Otherwise a
+valid `metadata.cuttle_worker` UUID separates workers with identical briefs.
+The gateway strips this field before inference and uses a digest in memory.
+Untagged requests retain the prompt fallback. Affinity is a preference.
+Capacity and health can still move a worker between hosts.
+
 With no active mode, legacy routing continues unchanged. Run `cuttle mode list`, `cuttle mode status` and `cuttle mode set speed --dry-run`. Switch with `cuttle mode set speed` or `cuttle mode set intelligence` after active leases and waiters drain. The TUI command palette offers both modes. Switching saves a backup and reloads the router. Models load on demand. Existing requests must finish before switching.
 
 The following optional settings belong under the existing routing mapping. Substitute configured local model and host names.

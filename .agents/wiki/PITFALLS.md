@@ -233,6 +233,13 @@ exercised simultaneous generation. Neither trial substitutes for the other.
 Check the explicit pool under each default. On 2026-12-19 a small smoke
 test overstated coverage and changing defaults changed the explicit limit.
 
+**[routing/affinity] Repeated instructions can hide separate sessions.**
+Workers editing different directories can have identical first messages.
+In a 50-task trial the fallback prompt key was the same for every worker.
+Check that two tagged workers get separate placement histories, a follow-up
+reuses its own history and explicit session headers still take precedence.
+Count actual placements per turn when measuring cache reuse.
+
 **[routing/context] Compare the per-request window with a live slot.**
 A launch context can be shared across several workers. The engine may round
 the per-slot allocation. Prefer live slot sizes, use the launch flags as an
