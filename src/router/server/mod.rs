@@ -850,7 +850,7 @@ impl RouterService {
 
     async fn classify_structured(&self, cfg: &RouterConfig, prompt: &str) -> Option<(String, f64)> {
         let instruction = build_classifier_instruction(cfg);
-        let snippet: String = prompt.chars().take(6000).collect();
+        let snippet = classify::bounded_context(prompt, 6000);
         let native = cfg.decision_method == "decisions";
         let model_id = &cfg.evaluator.as_ref()?.model_id;
         let endpoint = if native { "decisions" } else { "chat/completions" };

@@ -315,12 +315,24 @@ pub fn build_session_classify_context(messages: &[Value]) -> String {
         sections.push(format!("[{label}]: {txt}"));
     }
 
-    let joined = sections.join("\n");
-    if joined.chars().count() <= TOTAL_CAP {
-        joined
-    } else {
-        joined.chars().take(TOTAL_CAP).collect()
+    bounded_context(&sections.join("\n"), TOTAL_CAP)
+}
+
+// Reserve room for the latest instruction even when an earlier tool result
+// or assistant message is huge. Both transcript and evaluator have limits.
+pub(super) fn bounded_context(text: &str, limit: usize) -> String {
+    if limit < 6 {
+        return text.chars().take(limit).collect();
     }
+    if text.chars().nth(limit).is_none() {
+        return text.to_string();
+    }
+    let tail = limit / 3;
+    let mut out: String = text.chars().take(limit - tail - 3).collect();
+    out.push_str("\n…\n");
+    let start = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    out.push_str(&text[start..]);
+    out
 }
 
 /// Lightweight transcript for the classify-prompt path (issue #40): system head
@@ -330,35 +342,26 @@ pub fn build_session_classify_context(messages: &[Value]) -> String {
 /// issue #63 since merging them would change what the fallback classifier sees.
 pub fn build_classify_context(messages: &[Value]) -> String {
     const MAX_CHARS: usize = 8_000;
-    let mut parts: Vec<(String, String)> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
 
     if let Some(sys) = messages.iter().find(|m| msg_role(m) == Some("system")) {
         let text = message_text(sys.get("content"));
         let head: String = text.chars().take(MAX_CHARS / 4).collect();
-        parts.push(("system".into(), head));
+        parts.push(head);
     }
-    if let Some(first) = messages.iter().find(|m| msg_role(m) == Some("user")) {
-        parts.push(("first user".into(), message_text(first.get("content"))));
+    let mut users = messages.iter().filter(|m| msg_role(m) == Some("user"));
+    let first = users.next();
+    let last = users.next_back();
+    if let (Some(first), Some(_)) = (first, last) {
+        parts.push(message_text(first.get("content")));
     }
     if let Some(last_asst) = messages.iter().rev().find(|m| msg_role(m) == Some("assistant")) {
-        parts.push(("last assistant".into(), message_text(last_asst.get("content"))));
+        parts.push(message_text(last_asst.get("content")));
     }
-    if let Some(last_user) = messages.iter().rev().find(|m| msg_role(m) == Some("user")) {
-        parts.push(("last user".into(), message_text(last_user.get("content"))));
+    if let Some(last_user) = last.or(first) {
+        parts.push(message_text(last_user.get("content")));
     }
 
-    let mut out = String::new();
-    for (_label, text) in parts {
-        if text.trim().is_empty() {
-            continue;
-        }
-        if out.chars().count() + text.chars().count() > MAX_CHARS {
-            let room = MAX_CHARS.saturating_sub(out.chars().count());
-            out.push_str(&text.chars().take(room).collect::<String>());
-            break;
-        }
-        out.push('\n');
-        out.push_str(&text);
-    }
-    out
+    parts.retain(|text| !text.trim().is_empty());
+    bounded_context(&parts.join("\n"), MAX_CHARS)
 }

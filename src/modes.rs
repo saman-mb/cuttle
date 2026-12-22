@@ -214,14 +214,6 @@ fn compile_defaults(raw: &Value, cfg: &mut Value) -> Result<()> {
             settings["routing"]["active_mode"] = json!(profile);
             compile_defaults(&settings, target)?;
         }
-        for p in cfg["placements"]
-            .as_array_mut()
-            .context("missing placements")?
-        {
-            if p["exclusive_group"].is_null() {
-                p["exclusive_group"] = json!("mode-engine");
-            }
-        }
         for (profile, target) in [("speed", speed), ("intelligence", deep)] {
             for role in ["worker", "fast", "coder", "review"] {
                 let key = format!("local-{role}");
@@ -251,7 +243,7 @@ fn compile_defaults(raw: &Value, cfg: &mut Value) -> Result<()> {
         "expected host limits"
     );
     let placements = cfg["placements"]
-        .as_array_mut()
+        .as_array()
         .context("missing placements")?;
     for (host, n) in limits.as_object().into_iter().flatten() {
         n.as_u64()
@@ -280,11 +272,6 @@ fn compile_defaults(raw: &Value, cfg: &mut Value) -> Result<()> {
                         .any(|p| p["model"] == *name && p["host"] == *host),
                 "missing placement {name} on {host}"
             );
-        }
-    }
-    for p in placements.iter_mut() {
-        if p["exclusive_group"].is_null() {
-            p["exclusive_group"] = json!("mode-engine");
         }
     }
     ensure!(
@@ -868,6 +855,46 @@ mod tests {
                 cap["pools"]["local-worker"]["hardware_slots"],
                 if mode == "intelligence" { 6 } else { 2 }
             );
+        }
+    }
+
+    #[test]
+    fn resident_coordinator_can_run_alongside_workers_without_loading_or_overriding_exclusivity() {
+        use crate::router::{scheduler::ScheduleRequest, ClusterScheduler};
+        for mode in ["auto", "speed", "intelligence"] {
+            for (loaded, group, allowed) in [
+                (true, None, true),
+                (false, None, false),
+                (true, Some("shared"), false),
+                (true, Some("mode-engine"), false),
+            ] {
+                let raw = json!({"routing":{"active_mode":mode,"modes":{
+                    "swarm":{"models":["small"],"limits":{"node":2}}
+                }}});
+                let placement = |id: &str| json!({"model":id,"model_id":id,"host":"node",
+                    "backend":"engine","family":"unit","max_parallel":2,"context":4096,
+                    "memory_gb":1,"exclusive_group":group});
+                let mut cfg = json!({"pools":{"local-coder":{"models":["large"]}},
+                    "placements":[placement("small"),placement("large")]});
+                compile(&raw, &mut cfg).unwrap();
+                let sched = std::sync::Arc::new(ClusterScheduler::from_router_config(&cfg));
+                sched.update_cluster_state(&json!({"backends":{"node/engine":{
+                    "host":"node","backend":"engine","models":[{"id":"small"},{"id":"large","loaded":loaded}]
+                }}}));
+                let acquire = |req| sched.acquire_lease(&req, &Default::default(), &Default::default());
+                let _worker = acquire(ScheduleRequest {
+                    pool:"local-worker-swarm".into(), ..Default::default()
+                }).unwrap();
+                let coordinator = acquire(ScheduleRequest {
+                    explicit_model: Some("large".into()), ..Default::default()
+                });
+                assert_eq!(coordinator.is_some(), allowed, "{mode} {group:?} {loaded}");
+                if allowed {
+                    // A co-resident coordinator still consumes a physical host slot.
+                    let cap = sched.capacity_snapshot(&Default::default());
+                    assert_eq!(cap["pools"]["local-worker-swarm"]["free_slots"], 0);
+                }
+            }
         }
     }
 

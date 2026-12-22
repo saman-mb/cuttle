@@ -261,6 +261,9 @@ impl Drop for WaiterGuard<'_> {
 }
 
 struct SchedulerState {
+    // Profiles conservatively budget one model per engine unless actual
+    // residency proves a concurrent request needs no swap.
+    profiled: bool,
     placements: Vec<PlacementSpec>,
     pools: HashMap<String, PoolSpec>,
     backends: HashMap<(String, String), BackendLiveState>,
@@ -294,6 +297,7 @@ struct SchedulerState {
 impl Default for SchedulerState {
     fn default() -> Self {
         Self {
+            profiled: false,
             placements: Vec::new(),
             pools: HashMap::new(),
             backends: HashMap::new(),
@@ -337,6 +341,10 @@ impl SchedulerState {
             .count() as u64
     }
 
+    fn budget_group<'a>(&self, p: &'a PlacementSpec) -> Option<&'a str> {
+        p.exclusive_group.as_deref().or(self.profiled.then_some("mode-engine"))
+    }
+
     /// Physical limits stay on the placement. All pools share live leases,
     /// but each request applies its own profile's aggregate host ceiling.
     fn slots(
@@ -347,7 +355,10 @@ impl SchedulerState {
     ) -> PlacementSlots {
         let key = (p.model.clone(), p.host.clone(), p.backend.clone());
         let active = self.active_leases.values().filter(|l| l.key == key).count() as u64;
-        let blocked = p.exclusive_group.is_some()
+        let backend = self.backends.get(&(p.host.clone(), p.backend.clone()));
+        // Explicit groups are hard constraints, even for a backend that
+        // reports both models loaded. Never cold-load over another model.
+        let blocked = self.budget_group(p).is_some()
             && self.active_leases.values().any(|l| {
                 l.key.1 == p.host
                     && l.key.2 == p.backend
@@ -357,6 +368,9 @@ impl SchedulerState {
                             && other.backend == p.backend
                             && other.model == l.key.0
                             && other.exclusive_group == p.exclusive_group
+                            && (p.exclusive_group.is_some()
+                                || !p.loaded_on(backend)
+                                || !other.loaded_on(backend))
                     })
             });
         let breaker = ClusterScheduler::breaker_state(self, &key);
@@ -509,6 +523,7 @@ impl ClusterScheduler {
                 }
             }
         }
+        st.profiled = matches!(cfg_json["active_mode"].as_str(), Some("speed" | "intelligence" | "auto"));
         st.placements = placements;
         st.pools = pools;
         st.migration_hysteresis = cfg_json
@@ -1495,7 +1510,7 @@ impl ClusterScheduler {
             if !st.healthy(b_state) {
                 continue;
             }
-            if let Some(grp) = p.exclusive_group.as_deref() {
+            if let Some(grp) = st.budget_group(p) {
                 if !seen_excl.insert((p.host.clone(), p.backend.clone(), grp.to_string())) {
                     continue;
                 }
@@ -1547,7 +1562,7 @@ impl ClusterScheduler {
                 let loaded = slots.healthy && p.loaded_on(b_state);
                 pool_active += slots.active;
                 if slots.healthy {
-                    let group = p.exclusive_group.as_deref();
+                    let group = st.budget_group(p);
                     let model = if group.is_some() { "" } else { &p.model };
                     let engine = engines
                         .entry((&p.host, &p.backend, group, model))

@@ -32,3 +32,20 @@ measure independent real-world accuracy. Never train on the evaluation set.
    100 ms and under 2 GB additional memory. Inspect errors before deployment.
 5. Keep training, model publication and automatic installation separate
    decisions. No model is selected by this offline suite.
+
+## End-to-end routing policy fixtures
+
+Run `cargo test --test rs_routing_cases` for 50 versioned, synthetic cases
+in `tests/fixtures/routing-v1.jsonl`. Each row supplies an overall objective,
+a worker instruction, tool availability and two scripts of evaluator replies.
+A question mark separates a low-confidence reply from its independent review.
+An invalid reply exercises the heuristic fallback. Ambiguous worker cases
+also include a long earlier response to check that the current instruction
+reaches both evaluations.
+
+The test sends requests through the HTTP router to loopback fixtures and
+checks the chosen profile, worker pool, host and model ID sent to the engine.
+When both hosts are online, only the right host belongs to the pool. With
+neither available, the expected result is a refusal for the selected pool.
+The labels test routing behavior given the scripted replies. Measuring a
+model's classification accuracy requires separate predictions.

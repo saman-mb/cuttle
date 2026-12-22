@@ -148,6 +148,12 @@ Enable with `cuttle mode set auto`. Run `cuttle mode resolve --context "the over
 
 For direct API clients using `pool/local-worker`, pass a shared `swarm_context` string in the request body. Cuttle removes it before forwarding. Without that field the router uses the first user turn or the task itself. The resolved pool avoids repeating the profile decision. Manual Speed and Intelligence stay fixed until changed.
 
+Profile capacity counts one model per engine when a swap might be needed.
+A coordinator and workers may run on different models on the same backend
+when a fresh probe shows both models loaded. An explicit backend
+`exclusive_group` always prevents simultaneous use of different models.
+Pool limits still account for other active requests on the same host.
+
 Click **Decision engine** in the coordinator TUI, then select a local classifier. The header shows the configured model and the engine used for the last classification, including heuristic fallback. The selector uses local placements by default. To curate choices, configure a top-level `decision_engines` mapping. Each entry uses the same fields as `decisioning`. Only use a native endpoint that supports the decisions API.
 
 ```yaml
