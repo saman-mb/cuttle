@@ -8,6 +8,8 @@
 
 <h1 align="center">Cuttle</h1>
 
+<p align="center"><a href="https://saman-mb.github.io/cuttle/"><strong>Visit the Cuttle website</strong></a></p>
+
 <p align="center">
   <a href="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/cuttle/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://crates.io/crates/cuttle-local-llm"><img src="https://img.shields.io/crates/v/cuttle-local-llm.svg" alt="crates.io"></a>
