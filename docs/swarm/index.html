@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Cuttle Swarm — How local agents work together</title>
+  <meta name="description" content="Try an interactive Cuttle Swarm example. Follow three local AI workers as they split a job, fix a broken link and verify the result.">
+  <meta name="theme-color" content="#020e22">
+  <link rel="icon" href="../assets/logo.png">
+  <link rel="preload" href="../assets/pages/jersey-10.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/pages/sora.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/pages/site.css">
+  <script defer src="../assets/pages/common.js"></script>
+  <script defer src="../assets/pages/swarm.js"></script>
+  <link rel="stylesheet" href="../assets/pages/swarm.css">
+</head>
+<body id="top">
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+  <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="terminal" viewBox="0 0 24 24"><path d="m3 5 7 7-7 7m10-1h8"/></symbol>
+  <symbol id="forward" viewBox="0 0 24 24"><path d="M3 12h18m-7-7 7 7-7 7"/></symbol>
+  <symbol id="github" viewBox="0 0 24 24">
+    <path stroke="none" fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56v-2.15c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.78 1.2 1.78 1.2 1.04 1.77 2.72 1.26 3.38.96.1-.74.41-1.26.74-1.55-2.58-.3-5.29-1.29-5.29-5.73 0-1.27.45-2.3 1.2-3.11-.12-.3-.52-1.48.11-3.07 0 0 .98-.32 3.2 1.18a11 11 0 0 1 5.8 0c2.22-1.5 3.19-1.18 3.19-1.18.64 1.59.24 2.77.12 3.07.75.81 1.19 1.84 1.19 3.11 0 4.45-2.72 5.43-5.3 5.72.42.36.79 1.07.79 2.16v3.16c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/>
+  </symbol>
+</svg>
+<a class="skip" href="#demo">Skip to demo</a>
+<header>
+  <div class="wrap">
+    <a class="brand" href="../"><img src="../assets/logo.png" alt="" width="48" height="48">Cuttle</a>
+    <nav id="navigation" aria-label="Main">
+      <a href="../">Overview</a>
+      <a href="#demo">Demo</a>
+      <a href="#setup">Setup</a>
+      <a href="./" class="swarm-link" aria-current="page">Swarm</a>
+      <a href="https://github.com/saman-mb/cuttle/blob/main/docs/swarm-profile.md">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </nav>
+    <a class="btn github" href="https://github.com/saman-mb/cuttle"><svg aria-hidden="true"><use href="#github"/></svg>GitHub</a>
+    <button id="menu" aria-label="Toggle navigation" aria-controls="navigation" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h20M2 12h20M2 18h20"/></svg></button>
+  </div>
+</header>
+<main>
+  <section class="hero" aria-labelledby="headline">
+    <div class="ocean">
+      <img src="../assets/pages/swarm.webp" alt="Three little cuttlefish connected to a coordinator above a glowing reef of servers." width="1774" height="887" fetchpriority="high">
+      <div class="bubbles" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+    </div>
+    <div class="wrap">
+      <div class="badge"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="m10 8-4 7m8-7 4 7M8 18h8"/></svg>Cuttle Swarm</div>
+      <h1 id="headline">One goal.<br><span>Many agents.</span></h1>
+      <p>Your assistant acts as coordinator. It splits a job among local AI workers, checks their work and combines the results.</p>
+      <div class="actions">
+        <a class="btn primary" href="#demo"><svg aria-hidden="true" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M5 3v18l16-9Z"/></svg>Try the demo</a>
+        <a class="btn" href="#setup">Set up Swarm <svg aria-hidden="true"><use href="#forward"/></svg></a>
+      </div>
+    </div>
+  </section>
+  <section id="demo" class="wrap install" aria-labelledby="demo-title">
+    <div class="row">
+      <h2 id="demo-title">Fix six broken links</h2>
+      <span class="sample">Interactive example</span>
+    </div>
+    <p class="brief">The help center moved. Update one link on each page and leave the rest of the text alone.</p>
+    <noscript>Enable JavaScript for the interactive example. Below, you can read about how Cuttle checks each page.</noscript>
+    <div class="board">
+      <div class="lead">
+        <img src="../assets/logo.png" alt="" width="58" height="58">
+        <div><h3>Coordinator</h3><span id="phase">Planning</span></div>
+        <span id="summary">6 pages queued</span>
+      </div>
+      <ul class="workers" aria-label="Local workers and assigned pages">
+        <li><h3><span class="sprite"></span>Worker 1</h3><ul><li>Account</li><li>Billing</li></ul></li>
+        <li><h3><span class="sprite"></span>Worker 2</h3><ul><li>Login</li><li>Security</li></ul></li>
+        <li><h3><span class="sprite"></span>Worker 3</h3><ul><li>Search</li><li>Export</li></ul></li>
+      </ul>
+    </div>
+    <div class="controls">
+      <div role="status" aria-atomic="true">
+        <h3 id="step">1 of 5 · Split the job</h3>
+        <p id="explanation">Each page can change independently. This example assumes Cuttle has already confirmed the job is worth splitting and three workers are available.</p>
+      </div>
+      <div class="buttons">
+        <button id="back" class="btn" aria-label="Previous step" disabled><svg aria-hidden="true"><use href="#forward"/></svg></button>
+        <button class="btn primary" id="advance"><span>Send tasks</span><svg aria-hidden="true"><use href="#forward"/></svg></button>
+      </div>
+    </div>
+    <p class="note">This simulation runs in your browser. It uses no models and changes no files.</p>
+  </section>
+  <section class="wrap guide" id="explained" aria-labelledby="explained-title">
+    <h2 id="explained-title">When does a swarm help?</h2>
+    <div class="answers">
+      <details open>
+        <summary>Can the work happen in parallel?</summary>
+        <p>Six pages with one broken link each are a good fit. Each worker gets its own workspace, a narrow task and a way to check the result. If every edit depends on the previous one, the coordinator handles the job alone.</p>
+      </details>
+      <details>
+        <summary>Is splitting the job worth it?</summary>
+        <p>Sending instructions and reviewing answers takes time and tokens. By default, Cuttle looks for measured savings on similar work and at least two tasks that can start independently. Without enough evidence, the coordinator works solo.</p>
+        <a href="https://github.com/saman-mb/cuttle/blob/main/docs/swarm-profile.md#when-to-delegate">How Cuttle compares runs <svg aria-hidden="true"><use href="#external"/></svg></a>
+      </details>
+      <details>
+        <summary>What if a worker gets it wrong?</summary>
+        <p>The coordinator checks the actual change. In the example, it compares the new link with the expected destination and checks that no other text changed. A failed check can trigger one retry. A second failure stays open for review. The coordinator also checks the combined result before accepting it.</p>
+      </details>
+      <details>
+        <summary>Does everything stay on my machine?</summary>
+        <p>Workers use the local models you configure. Your coordinator keeps its existing provider and receives worker results. If the project has to stay on your machines, use a local coordinator too.</p>
+      </details>
+    </div>
+  </section>
+  <section id="setup" class="wrap setup" aria-labelledby="setup-title">
+    <div>
+      <h2 id="setup-title">Set up Swarm</h2>
+      <p>Start with <a href="../#install">Cuttle</a> and a local model. Pi is the supported client for managed workers. You’ll also need the <a href="https://github.com/nicobailon/pi-subagents">pi-subagents extension</a>.</p>
+      <a class="btn primary" href="https://github.com/saman-mb/cuttle/blob/main/docs/harnesses/pi.md#keep-the-current-coordinator-and-use-local-workers">Open the Pi guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </div>
+    <ol>
+      <li>
+        <h3>Choose local workers</h3>
+        <p>Configure a <a href="https://github.com/saman-mb/cuttle/blob/main/docs/swarm-profile.md">worker pool</a>, the set of local models allowed to take tasks. Check available slots with <code>cuttle mode capacity</code>.</p>
+      </li>
+      <li>
+        <h3>Give Pi a task</h3>
+        <p>Follow the Pi guide to install the skill, enable local workers and verify the setup. Start a new Pi session in your project and try a request like this.</p>
+        <pre><code>/skill:cuttle-swarm Update the examples in each package and check them.</code></pre>
+        <p>The skill asks Cuttle to decide whether to delegate. A solo run is a normal outcome.</p>
+      </li>
+      <li>
+        <h3>Watch the team in Colony</h3>
+        <p>Open Cuttle’s terminal view to follow assignments, retries and reviews. Select a worker with the arrow keys and press <kbd>Enter</kbd> to inspect it.</p>
+        <div class="command">
+          <code id="command">cuttle top --swarm</code>
+          <button id="copy" aria-label="Copy Colony command"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="13" rx="2"/><path d="M5 16H4q-2 0-2-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button>
+        </div>
+      </li>
+    </ol>
+  </section>
+</main>
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="../assets/logo.png" alt="" width="38" height="38">Cuttle</a>
+    <a href="https://github.com/saman-mb/cuttle/blob/main/LICENSE">Apache 2.0</a>
+    <a href="https://github.com/saman-mb/cuttle/issues">Issues</a>
+    <a href="https://github.com/saman-mb/cuttle">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+  </div>
+</footer>
+</body>
+</html>

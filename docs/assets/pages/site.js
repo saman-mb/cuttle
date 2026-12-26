@@ -1,20 +1,3 @@
-const menu = document.querySelector("#menu");
-const nav = document.querySelector("#navigation");
-function setMenu(open) {
-  menu.setAttribute("aria-expanded", open);
-  nav.classList.toggle("open", open);
-}
-menu.addEventListener("click", () => setMenu(!nav.classList.contains("open")));
-document.addEventListener("click", event => {
-  if (!menu.contains(event.target)) setMenu(false);
-});
-document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && nav.classList.contains("open")) {
-    setMenu(false);
-    menu.focus();
-  }
-});
-
 const dialog = document.querySelector("dialog");
 const video = dialog.querySelector("video");
 document.querySelector("#watch").addEventListener("click", () => {
@@ -26,7 +9,6 @@ dialog.addEventListener("click", event => {
   if (event.target === dialog && !dialog.matches(":hover")) dialog.close();
 });
 
-const command = document.querySelector("#command");
 const installs = {
   shell: command.textContent,
   cargo: "cargo install cuttle-local-llm --root ~/.local",
@@ -37,23 +19,6 @@ const tasks = {
   bug: ["Normal", "Fix the date parser and add a regression test.", "Routine code changes go to a general-purpose model in the normal tier."],
   design: ["Heavy", "Design a resilient queue for our build workers.", "Architecture decisions can use a more capable model in the heavy tier."]
 };
-
-const copy = document.querySelector("#copy");
-const message = copy.querySelector("span");
-let reset;
-copy.addEventListener("click", async () => {
-  const text = command.textContent;
-  try {
-    await navigator.clipboard.writeText(text);
-    if (text !== command.textContent) return;
-    message.textContent = "Copied";
-  } catch {
-    window.getSelection().selectAllChildren(command);
-    message.textContent = "Selected";
-  }
-  clearTimeout(reset);
-  reset = setTimeout(() => message.textContent = "Copy", 2000);
-});
 
 const methods = document.querySelectorAll("[data-install]");
 const examples = document.querySelectorAll("[data-task]");
