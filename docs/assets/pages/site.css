@@ -77,6 +77,8 @@ section[id] { scroll-margin-top:36px }
 .command:before { content:"$"; color:var(--sea); font:bold 18px monospace; align-self:flex-start; padding-top:8px }
 code { font: .94em/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; color:#d7f1fa; overflow-wrap:anywhere }
 #copy { gap:8px; padding:8px 12px; font-size:13px; color:#e6f4ff; border:1px solid var(--line); background:#112841; border-radius:8px; margin-left:auto }
+.install-links { display:flex; flex-wrap:wrap; gap:10px 20px; flex-shrink:0 }
+.install-links a { gap:6px }
 .after,.after a,.routing a,.engines a,dialog { font-size:14px }
 .after p,p,dd { color:var(--mist) }
 .after a,.routing a,.engines a,dialog a { color:var(--sea); width:fit-content; flex-shrink:0; font-weight:500 }
@@ -104,6 +106,7 @@ dialog::backdrop { background:#010513dd; backdrop-filter:blur(7px) }
 dialog button { padding:10px }
 dialog p { margin:0 0 10px }
 video { display:block; width:100%; aspect-ratio:1638/962; max-height:62dvh; background:black; margin:15px 0 }
+#trailer video { aspect-ratio:16/9 }
 @media(min-width:1700px) {
   .ocean { max-width:1700px; margin:auto; mask-image:linear-gradient(to right,transparent,black 5%,black 95%,transparent) }
   .install { margin-top:-50px }

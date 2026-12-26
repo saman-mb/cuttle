@@ -1,13 +1,17 @@
-const dialog = document.querySelector("dialog");
-const video = dialog.querySelector("video");
-document.querySelector("#watch").addEventListener("click", () => {
-  dialog.showModal();
-  video.play().catch(() => { /* Native controls remain available. */ });
-});
-dialog.addEventListener("close", () => video.pause());
-dialog.addEventListener("click", event => {
-  if (event.target === dialog && !dialog.matches(":hover")) dialog.close();
-});
+for (const link of document.querySelectorAll('a[aria-haspopup="dialog"]')) {
+  const dialog = document.getElementById(link.getAttribute("aria-controls"));
+  const video = dialog.querySelector("video");
+  link.addEventListener("click", event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !dialog.showModal) return;
+    event.preventDefault();
+    dialog.showModal();
+    video.play().catch(() => { /* Native controls remain available. */ });
+  });
+  dialog.addEventListener("close", () => video.pause());
+  dialog.addEventListener("click", event => {
+    if (event.target === dialog && !dialog.matches(":hover")) dialog.close();
+  });
+}
 
 const installs = {
   shell: command.textContent,

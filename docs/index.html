@@ -9,9 +9,9 @@
   <link rel="icon" href="assets/logo.png">
   <link rel="preload" href="assets/pages/jersey-10.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="assets/pages/sora.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="assets/pages/site.css">
+  <link rel="stylesheet" href="assets/pages/site.css?v=2">
   <script defer src="assets/pages/common.js"></script>
-  <script defer src="assets/pages/site.js"></script>
+  <script defer src="assets/pages/site.js?v=2"></script>
 </head>
 <body id="top">
 <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -51,7 +51,7 @@
       <p>Run models across your machines through one OpenAI‑compatible API. Cuttle routes requests, loads models and frees up memory.</p>
       <div class="actions">
         <a class="btn primary" href="#install"><svg aria-hidden="true"><use href="#terminal"/></svg>Get started</a>
-        <button class="btn" id="watch" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/></svg>Watch demo</button>
+        <a class="btn" href="assets/pages/cuttle-trailer.mp4" aria-haspopup="dialog" aria-controls="trailer"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/></svg>Watch trailer</a>
       </div>
     </div>
   </section>
@@ -70,7 +70,10 @@
     </div>
     <div class="row after">
       <p>Next, run <code>cuttle setup</code> to discover your hardware, then <code>cuttle connect</code> to link your clients.</p>
-      <a href="https://github.com/saman-mb/cuttle/blob/main/docs/install.md">Install guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+      <div class="install-links">
+        <a href="assets/tui-demo-v0.4-metrics.mp4" aria-haspopup="dialog" aria-controls="demo"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/></svg>Watch demo</a>
+        <a href="https://github.com/saman-mb/cuttle/blob/main/docs/install.md">Install guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+      </div>
     </div>
   </section>
   <section class="wrap routing" id="routing" aria-labelledby="route-title">
@@ -124,7 +127,16 @@
     <a href="https://github.com/saman-mb/cuttle">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
   </div>
 </footer>
-<dialog aria-labelledby="demo-title">
+<dialog id="trailer" aria-labelledby="trailer-title">
+  <form method="dialog" class="row">
+    <h2 id="trailer-title">Cuttle trailer</h2>
+    <button aria-label="Close trailer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  </form>
+  <video controls preload="none" playsinline aria-labelledby="trailer-title" aria-describedby="trailer-description" src="assets/pages/cuttle-trailer.mp4"></video>
+  <p id="trailer-description">Cuttle tightens a bolt and plugs in a cable. Servers light up across the reef. Local LLMs. One endpoint.</p>
+  <a href="assets/pages/cuttle-trailer.mp4">Open video file (22 seconds)</a>
+</dialog>
+<dialog id="demo" aria-labelledby="demo-title">
   <form method="dialog" class="row">
     <h2 id="demo-title">Cuttle in the terminal</h2>
     <button autofocus aria-label="Close demo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
