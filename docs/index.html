@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Cuttle — One endpoint for your local LLMs</title>
+  <meta name="description" content="Serve local LLMs across your machines with Cuttle. Route requests, manage model memory and monitor your cluster from one OpenAI-compatible endpoint.">
+  <meta name="theme-color" content="#020e22">
+  <link rel="icon" href="assets/logo.png">
+  <link rel="preload" href="assets/pages/jersey-10.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/pages/sora.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/pages/site.css">
+  <script defer src="assets/pages/site.js"></script>
+</head>
+<body id="top">
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+  <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="terminal" viewBox="0 0 24 24"><path d="m3 5 7 7-7 7m10-1h8"/></symbol>
+  <symbol id="forward" viewBox="0 0 24 24"><path d="M3 12h18m-7-7 7 7-7 7"/></symbol>
+  <symbol id="github" viewBox="0 0 24 24">
+    <path stroke="none" fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56v-2.15c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.78 1.2 1.78 1.2 1.04 1.77 2.72 1.26 3.38.96.1-.74.41-1.26.74-1.55-2.58-.3-5.29-1.29-5.29-5.73 0-1.27.45-2.3 1.2-3.11-.12-.3-.52-1.48.11-3.07 0 0 .98-.32 3.2 1.18a11 11 0 0 1 5.8 0c2.22-1.5 3.19-1.18 3.19-1.18.64 1.59.24 2.77.12 3.07.75.81 1.19 1.84 1.19 3.11 0 4.45-2.72 5.43-5.3 5.72.42.36.79 1.07.79 2.16v3.16c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/>
+  </symbol>
+</svg>
+<a class="skip" href="#install">Skip to installation</a>
+<header>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/logo.png" alt="" width="48" height="48">Cuttle</a>
+    <nav id="navigation" aria-label="Main">
+      <a href="#install">Install</a>
+      <a href="#routing">How it works</a>
+      <a href="#engines">Engines</a>
+      <a href="https://github.com/saman-mb/cuttle/blob/main/docs/quickstart.md">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </nav>
+    <a class="btn github" href="https://github.com/saman-mb/cuttle"><svg aria-hidden="true"><use href="#github"/></svg>GitHub</a>
+    <button id="menu" aria-label="Toggle navigation" aria-controls="navigation" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h20M2 12h20M2 18h20"/></svg></button>
+  </div>
+</header>
+<main>
+  <section class="hero" aria-labelledby="headline">
+    <div class="ocean">
+      <img src="assets/pages/reef.webp" alt="The Cuttle mascot with goggles and wrench above a reef of connected servers." width="1774" height="887" fetchpriority="high">
+      <div class="bubbles" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+    </div>
+    <div class="wrap">
+      <a class="release" href="https://github.com/saman-mb/cuttle/releases/tag/v0.11.4">
+        <span></span>v0.11.4 <b>Release notes</b><svg aria-hidden="true"><use href="#forward"/></svg>
+      </a>
+      <h1 id="headline">Local LLMs.<br><span>One endpoint.</span></h1>
+      <p>Run models across your machines through one OpenAI‑compatible API. Cuttle routes requests, loads models and frees up memory.</p>
+      <div class="actions">
+        <a class="btn primary" href="#install"><svg aria-hidden="true"><use href="#terminal"/></svg>Get started</a>
+        <button class="btn" id="watch" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/></svg>Watch demo</button>
+      </div>
+    </div>
+  </section>
+  <section class="wrap install" id="install" aria-labelledby="install-title">
+    <div class="row">
+      <h2 id="install-title"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="3" width="22" height="18" rx="3"/><path d="m6 9 3 3-3 3m7 0h5"/></svg>Quick install</h2>
+      <div class="options" role="group" aria-label="Install method">
+        <button data-install="shell" aria-pressed="true">Shell</button>
+        <button data-install="cargo" aria-pressed="false">Cargo</button>
+        <button data-install="source" aria-pressed="false">Source</button>
+      </div>
+    </div>
+    <div class="command">
+      <code id="command">curl -fsSL https://github.com/saman-mb/cuttle/releases/latest/download/install.sh | sh</code>
+      <button id="copy" aria-label="Copy command"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="13" rx="2"/><path d="M5 16H4q-2 0-2-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button>
+    </div>
+    <div class="row after">
+      <p>Next, run <code>cuttle setup</code> to discover your hardware, then <code>cuttle connect</code> to link your clients.</p>
+      <a href="https://github.com/saman-mb/cuttle/blob/main/docs/install.md">Install guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </div>
+  </section>
+  <section class="wrap routing" id="routing" aria-labelledby="route-title">
+    <div>
+      <h2 id="route-title">How Cuttle routes a request</h2>
+      <p>Point your client at <code>http://localhost:4000/v1</code> and set <code>model: "auto"</code>. Cuttle classifies the task, checks which machines have room and routes it to an eligible model.</p>
+      <p>The <code>x-served-model</code> response header tells you which model answered.</p>
+      <a href="https://github.com/saman-mb/cuttle/blob/main/docs/routing.md">Read the routing guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </div>
+    <div class="simulator">
+      <h3>Explore example requests</h3>
+      <div class="options" role="group" aria-label="Example request">
+        <button data-task="command" aria-pressed="true">Command</button>
+        <button data-task="bug" aria-pressed="false">Bug fix</button>
+        <button data-task="design" aria-pressed="false">Architecture</button>
+      </div>
+      <div aria-live="polite" aria-atomic="true">
+        <blockquote id="prompt">“How do I list running processes?”</blockquote>
+        <div class="flow">
+          <code>auto</code><span></span><img loading="lazy" src="assets/logo.png" width="60" height="60" alt="Cuttle"><span></span><strong id="tier">Trivial</strong>
+        </div>
+        <p id="result">A single command can go to a small model in the first tier.</p>
+      </div>
+    </div>
+  </section>
+  <section class="wrap engines" id="engines" aria-labelledby="engines-title">
+    <h2 id="engines-title">Keep your engines.</h2>
+    <p>Mix runtimes on one machine or spread them across your network. Use <code>cuttle top</code> to watch the whole cluster.</p>
+    <dl>
+      <div><dt>oMLX, llama-swap</dt><dd>Cuttle uses the engine’s API to load and unload models.</dd></div>
+      <div><dt>Ollama, LM Studio, vLLM</dt><dd>The engine manages its own models. Cuttle routes requests to it.</dd></div>
+      <div><dt>llama.cpp, MTPLX</dt><dd>Cuttle can start, monitor and stop the server process.</dd></div>
+      <div><dt>OpenAI-compatible endpoints</dt><dd>Cuttle checks endpoint health and routes to configured models.</dd></div>
+    </dl>
+    <a href="https://github.com/saman-mb/cuttle/blob/main/docs/ARCHITECTURE.md">Explore the architecture <svg aria-hidden="true"><use href="#external"/></svg></a>
+  </section>
+</main>
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/logo.png" alt="" width="38" height="38">Cuttle</a>
+    <a href="https://github.com/saman-mb/cuttle/blob/main/LICENSE">Apache 2.0</a>
+    <a href="https://github.com/saman-mb/cuttle/issues">Issues</a>
+    <a href="https://github.com/saman-mb/cuttle">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+  </div>
+</footer>
+<dialog aria-labelledby="demo-title">
+  <form method="dialog" class="row">
+    <h2 id="demo-title">Cuttle in the terminal</h2>
+    <button autofocus aria-label="Close demo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  </form>
+  <video preload="none" controls playsinline muted aria-label="Recorded cuttle top demo" aria-describedby="description" src="assets/tui-demo-v0.4-metrics.mp4"></video>
+  <p id="description">A recording of <code>cuttle top</code> showing token throughput, machine health and active requests across a sample cluster.</p>
+  <a href="assets/tui-demo-v0.4-metrics.mp4">Open video file</a>
+</dialog>
+</body>
+</html>
